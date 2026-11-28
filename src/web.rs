@@ -19,7 +19,11 @@ use iroh_webrtc_transport::{NativeWebRtcIrohNode, WebRtcNodeConfig};
 use n0_future::task;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::{collections::BTreeMap, sync::Arc, time::Duration};
+use std::{
+    collections::BTreeMap,
+    sync::{Arc, Weak},
+    time::Duration,
+};
 use tokio::sync::Mutex as AsyncMutex;
 use tokio_tungstenite::connect_async;
 use tokio_tungstenite::tungstenite::{Message, client::IntoClientRequest};
@@ -29,6 +33,11 @@ const MAX_FRAME: usize = 32 * 1024 * 1024;
 const MAX_PREAUTH_FRAME: usize = 64 * 1024;
 const MAX_STREAMS_PER_CONNECTION: usize = 64;
 const AUTH_TIMEOUT: Duration = Duration::from_secs(15);
+
+/// The bridge does not own Link. A strong reference here kept the old iroh
+/// endpoint alive after a restart, so its fixed UDP port stayed bound and the
+/// replacement endpoint failed with `Address already in use`.
+type LinkRef = Arc<AsyncMutex<Option<Weak<LinkManager>>>>;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct Frame {
@@ -70,7 +79,7 @@ pub struct WebBridge {
     local_port: u16,
     client: reqwest::Client,
     bridge_token: String,
-    link: Arc<AsyncMutex<Option<Arc<LinkManager>>>>,
+    link: LinkRef,
 }
 
 impl std::fmt::Debug for WebBridge {
@@ -208,7 +217,13 @@ impl WebBridge {
     }
 
     pub async fn set_link_manager(&self, link: Arc<LinkManager>) {
-        *self.link.lock().await = Some(link);
+        *self.link.lock().await = Some(Arc::downgrade(&link));
+    }
+
+    /// Forget the Link manager before it is shut down or replaced. The bridge
+    /// must not keep a dead endpoint alive after Link restarts.
+    pub async fn clear_link_manager(&self) {
+        *self.link.lock().await = None;
     }
 
     /// Install managed relay credentials on the bridge's signaling endpoint.
@@ -271,7 +286,7 @@ async fn serve_connection(
     connection: iroh::endpoint::Connection,
     client: reqwest::Client,
     bridge_token: String,
-    link: Arc<AsyncMutex<Option<Arc<LinkManager>>>>,
+    link: LinkRef,
     bridge_endpoint: String,
     local_port: u16,
 ) -> Result<()> {
@@ -324,7 +339,7 @@ async fn handle_stream(
     authenticated: Arc<AsyncMutex<Option<String>>>,
     client: reqwest::Client,
     bridge_token: String,
-    link: Arc<AsyncMutex<Option<Arc<LinkManager>>>>,
+    link: LinkRef,
     remote_id: String,
     bridge_endpoint: String,
     local_port: u16,
@@ -337,7 +352,7 @@ async fn handle_stream(
     match frame.kind.as_str() {
         "auth" => {
             let token = frame.token.as_deref().unwrap_or_default();
-            let link = link.lock().await.clone();
+            let link = link.lock().await.as_ref().and_then(Weak::upgrade);
             let allowed = match link {
                 Some(link) => link
                     .web_session_authorized(token, &bridge_endpoint)
@@ -375,7 +390,7 @@ async fn handle_stream(
                 bail!("browser relay request before authentication");
             }
             let session_token = authenticated.lock().await.clone();
-            let link = link.lock().await.clone();
+            let link = link.lock().await.as_ref().and_then(Weak::upgrade);
             let Some(link) = link else {
                 write_frame(
                     send,

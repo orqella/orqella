@@ -3,6 +3,15 @@
 All notable changes to the open-source Orqella core, dashboard, browser client,
 and desktop client are recorded here.
 
+## 0.10.1 — 2026-11-28
+
+- Fixed **Restart Link** and Link re-sign-in failing with `Failed to bind
+  sockets: Address already in use (os error 98)`. The browser WebRTC bridge held
+  a strong reference to the previous Link manager, so its fixed UDP port was
+  never released. The bridge now holds a weak reference, Link restarts clear it,
+  and binding retries briefly while an old endpoint finishes closing.
+- Desktop 0.3.5 rebuilds the shared Link transport with this fix.
+
 ## 0.10.0 — 2026-11-27
 
 - Added the Orqella MCP gateway. `orqella mcp` serves the running daemon over

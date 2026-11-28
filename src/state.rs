@@ -455,6 +455,12 @@ pub async fn restart_link(state: Arc<AppState>) -> Result<()> {
     // A resume watchdog and the settings/account handlers can all request a
     // restart. Keep them from tearing down and rebuilding Link concurrently.
     let _restart = state.link_restart_lock.lock().await;
+    // Drop the bridge's reference first so the old iroh endpoint can release
+    // its fixed UDP port before the replacement binds it.
+    let web = state.web.read().expect("web bridge lock").clone();
+    if let Some(web) = &web {
+        web.clear_link_manager().await;
+    }
     let old = state.link.write().expect("link lock").take();
     if let Some(link) = old {
         link.shutdown().await;
@@ -556,6 +562,12 @@ pub async fn restart_link(state: Arc<AppState>) -> Result<()> {
 
 pub async fn stop_link(state: Arc<AppState>) {
     let _restart = state.link_restart_lock.lock().await;
+    // Release the bridge's hold on the manager so the endpoint and its fixed
+    // UDP port are actually dropped.
+    let web = state.web.read().expect("web bridge lock").clone();
+    if let Some(web) = &web {
+        web.clear_link_manager().await;
+    }
     let old = state.link.write().expect("link lock").take();
     if let Some(link) = old {
         link.shutdown().await;

@@ -1783,8 +1783,12 @@ impl LinkNode {
     }
 
     pub async fn shutdown(self) -> Result<()> {
-        self.router.shutdown().await?;
+        let router = self.router.shutdown().await;
+        // Close the endpoint even if the router failed to stop. The UDP socket
+        // is only released when every Endpoint handle is dropped, so skipping
+        // this leaks the fixed Link port.
         self.endpoint.close().await;
+        router?;
         Ok(())
     }
 }
@@ -2353,7 +2357,7 @@ pub struct LinkManager {
     token: String,
     device: Device,
     endpoint_id: String,
-    endpoint: Endpoint,
+    endpoint: Mutex<Option<Endpoint>>,
     direct_addresses: Vec<String>,
     relay_urls: Arc<Mutex<Vec<String>>>,
     entitlement: Arc<RwLock<Entitlement>>,
@@ -2367,6 +2371,36 @@ pub struct LinkManager {
 
 fn is_hub_kind(kind: &str) -> bool {
     !matches!(kind, "mobile" | "browser" | "desktop-client")
+}
+
+fn is_addr_in_use(error: &anyhow::Error) -> bool {
+    error
+        .chain()
+        .filter_map(|cause| cause.downcast_ref::<io::Error>())
+        .any(|cause| cause.kind() == io::ErrorKind::AddrInUse)
+}
+
+/// Bind the fixed Link port, tolerating the short handoff from a previous
+/// endpoint. iroh releases the UDP socket only after the last `Endpoint` handle
+/// is dropped, which can trail the `shutdown()` call.
+async fn bind_fixed_link_port(secret: SecretKey, port: u16) -> Result<Endpoint> {
+    const ATTEMPTS: usize = 30;
+    let mut last = None;
+    for attempt in 0..ATTEMPTS {
+        match LinkNode::bind_with_port(secret.clone(), port).await {
+            Ok(endpoint) => return Ok(endpoint),
+            Err(error) if is_addr_in_use(&error) => {
+                last = Some(error);
+                if attempt + 1 < ATTEMPTS {
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                }
+            }
+            Err(error) => return Err(error),
+        }
+    }
+    Err(last.expect("bind attempts").context(format!(
+        "could not bind the Link UDP port {port}; another process may be using it"
+    )))
 }
 
 impl LinkManager {
@@ -2388,7 +2422,11 @@ impl LinkManager {
         let config = account.config().await?;
         let ticket_keys = Arc::new(RwLock::new(collect_signing_keys(&config)));
         let secret = load_or_create_secret(secret_path)?;
-        let endpoint = LinkNode::bind_with_port(secret, link_port).await?;
+        let endpoint = if link_port == 0 {
+            LinkNode::bind_with_port(secret, 0).await?
+        } else {
+            bind_fixed_link_port(secret, link_port).await?
+        };
         let forward_endpoint = endpoint.clone();
         let mut advertised_urls = advertised_relay_urls(&endpoint);
         let relay_url = advertised_urls.first().cloned().unwrap_or_default();
@@ -2596,7 +2634,7 @@ impl LinkManager {
                 ..device
             },
             endpoint_id,
-            endpoint: manager_endpoint,
+            endpoint: Mutex::new(Some(manager_endpoint)),
             direct_addresses: addresses_for_heartbeat,
             relay_urls,
             entitlement,
@@ -2701,7 +2739,10 @@ impl LinkManager {
     /// Refresh the local peer forwards after machines are added to or removed
     /// from the account. Existing forwards are kept; new hubs are added.
     pub async fn refresh_peers(&self) {
-        self.start_peer_forwards(self.endpoint.clone()).await;
+        let endpoint = self.endpoint.lock().expect("link endpoint lock").clone();
+        if let Some(endpoint) = endpoint {
+            self.start_peer_forwards(endpoint).await;
+        }
     }
 
     pub async fn start_peer_forwards(&self, endpoint: Endpoint) {
@@ -2800,6 +2841,14 @@ impl LinkManager {
         if let Some(node) = node {
             let _ = node.shutdown().await;
         }
+        // Release the manager's own endpoint handle now. The UDP socket is only
+        // freed when every Endpoint handle is dropped, and another owner (the
+        // browser bridge, a request, or a forward task) must not keep the fixed
+        // Link port bound after a restart.
+        let endpoint = self.endpoint.lock().expect("link endpoint lock").take();
+        if let Some(endpoint) = endpoint {
+            endpoint.close().await;
+        }
     }
 }
 
@@ -2833,6 +2882,14 @@ mod tests {
             exp: u64::MAX,
             nonce: "nonce".into(),
         }
+    }
+
+    #[test]
+    fn addr_in_use_is_detected_through_the_error_chain() {
+        let error = anyhow::Error::new(io::Error::from(io::ErrorKind::AddrInUse))
+            .context("could not bind the Link UDP port");
+        assert!(is_addr_in_use(&error));
+        assert!(!is_addr_in_use(&anyhow::anyhow!("unrelated failure")));
     }
 
     #[test]
