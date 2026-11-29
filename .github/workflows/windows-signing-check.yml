@@ -1,9 +1,9 @@
 name: Windows signing check
 
-# Diagnostic only: signs a disposable copy of notepad.exe with Azure Artifact
-# Signing and verifies the signature and timestamp. It does not create or
-# update a release. Run this after changing signing credentials or workflow
-# wiring; see docs/WINDOWS_SIGNING.md.
+# Diagnostic only: compiles a disposable unsigned executable, signs it with
+# Azure Artifact Signing, and verifies the signature and timestamp. It does not
+# create or update a release. Run this after changing signing credentials or
+# workflow wiring; see docs/WINDOWS_SIGNING.md.
 
 on:
   workflow_dispatch:
@@ -40,7 +40,16 @@ jobs:
           $ErrorActionPreference = "Stop"
           $target = Join-Path $env:RUNNER_TEMP "orqella-signing-check.exe"
           try {
-            Copy-Item "$env:SystemRoot\System32\notepad.exe" $target
+            Remove-Item -LiteralPath $target -Force -ErrorAction SilentlyContinue
+            $source = 'public static class Program { public static void Main() { System.Console.WriteLine("Orqella signing check"); } }'
+            Add-Type -TypeDefinition $source -Language CSharp `
+              -OutputAssembly $target -OutputType ConsoleApplication
+
+            $unsigned = Get-AuthenticodeSignature -FilePath $target
+            if ($unsigned.Status -ne "NotSigned") {
+              throw "the test binary was already signed: $($unsigned.Status)"
+            }
+
             ./scripts/sign-windows.ps1 $target
 
             $signature = Get-AuthenticodeSignature -FilePath $target
@@ -49,6 +58,9 @@ jobs:
             }
             if (-not $signature.TimeStamperCertificate) {
               throw "the signature is not timestamped"
+            }
+            if ($signature.SignerCertificate.Subject -notmatch "Griffin ONeill") {
+              throw "unexpected signer: $($signature.SignerCertificate.Subject)"
             }
             Write-Host "Signer: $($signature.SignerCertificate.Subject)"
             Write-Host "Timestamp: $($signature.TimeStamperCertificate.Subject)"
