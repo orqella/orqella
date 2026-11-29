@@ -33,9 +33,10 @@ Expected secrets:
   `TAURI_SIGNING_PRIVATE_KEY_PASSWORD`
 
 Windows signing also uses the `ARTIFACT_SIGNING_ENDPOINT`,
-`ARTIFACT_SIGNING_ACCOUNT`, and `ARTIFACT_SIGNING_PROFILE` repository
+`ARTIFACT_SIGNING_ACCOUNT`, and `ARTIFACT_SIGNING_PROFILE` environment
 variables. The update signing key stays offline. CI verifies a signed update
-manifest; it never receives the minisign secret key.
+manifest; it never receives the minisign secret key. Run
+`windows-signing-check.yml` after changing Azure credentials or roles.
 
 ## Local checks
 
