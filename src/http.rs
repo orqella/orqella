@@ -643,20 +643,18 @@ async fn host_and_csrf(
         )
             .into_response();
     }
-    // Remote module pages/assets attach the peer token and must only be
-    // reachable from the shell's privileged session. Local /p app surfaces
-    // are allowed only on their configured app host; the shell's app frame
-    // and the browser bridge use that path.
+    // Remote module documents attach the peer token and must only be reachable
+    // from the shell's privileged session. Module scripts are CORS requests
+    // from an opaque sandboxed origin and cannot present the shell cookie, so
+    // static assets (and the token/capability-checked WebSocket and media
+    // routes) are exempt. Local /p app surfaces are allowed only on their
+    // configured app host; the shell's app frame and the browser bridge use
+    // that path.
     let app_host = app_route_for_host(request.headers(), &config).is_some();
-    let remote_module = path.starts_with("/n/") && path.split('/').nth(3) == Some("m");
-    // The node-scoped media route verifies its own short-lived capability and
-    // proxies with the peer token. Module media elements cannot present the
-    // shell cookie, so do not require a privileged session for this one path.
-    let remote_media = remote_module && path.split('/').nth(5) == Some("media");
     let local_app_path =
         path.starts_with("/p/") || (path.starts_with("/n/") && path.split('/').nth(3) == Some("p"));
     if auth != AuthLevel::Privileged
-        && ((remote_module && !remote_media) || (local_app_path && !app_host))
+        && (remote_module_requires_privileged_session(path) || (local_app_path && !app_host))
     {
         return (
             StatusCode::UNAUTHORIZED,
@@ -928,6 +926,22 @@ fn module_sandbox_path(path: &str) -> bool {
     let mut parts = rest.split('/');
     parts.next(); // node id
     parts.next() == Some("m")
+}
+
+/// Remote module *documents* need the shell's privileged session. Their static
+/// assets do not: an ES module is fetched with CORS from an opaque sandboxed
+/// origin and therefore drops the SameSite shell cookie. The peer token is
+/// still attached server-side by the remote module route.
+fn remote_module_requires_privileged_session(path: &str) -> bool {
+    let parts = path.split('/').collect::<Vec<_>>();
+    if parts.get(1) != Some(&"n") || parts.get(3) != Some(&"m") {
+        return false;
+    }
+    match parts.len() {
+        5 => true,
+        6 => matches!(parts[5], "" | "overview" | "settings"),
+        _ => false,
+    }
 }
 
 /// Module WebSocket routes are reached from the shell, from the sandboxed

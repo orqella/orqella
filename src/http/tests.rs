@@ -155,6 +155,36 @@ fn module_paths_allow_opaque_origins() {
 }
 
 #[test]
+fn remote_module_assets_do_not_require_the_shell_session() {
+    for path in [
+        "/n/laptop/m/files",
+        "/n/laptop/m/files/",
+        "/n/laptop/m/files/overview",
+        "/n/laptop/m/files/settings",
+    ] {
+        assert!(
+            remote_module_requires_privileged_session(path),
+            "{path} is a module document"
+        );
+    }
+    for path in [
+        "/n/laptop/m/files/ui/app.js",
+        "/n/laptop/m/files/app.css",
+        "/n/laptop/m/files/asset/ui/app.js",
+        "/n/laptop/m/files/ui/index.html",
+        "/n/laptop/m/files/ws/stream",
+        "/n/laptop/m/files/media/token/video.mp4",
+        "/n/laptop/p/opencode/",
+        "/m/files/ui/app.js",
+    ] {
+        assert!(
+            !remote_module_requires_privileged_session(path),
+            "{path} is not a module document"
+        );
+    }
+}
+
+#[test]
 fn module_websockets_are_limited_to_shell_and_opaque_origins() {
     assert!(module_websocket_path("/m/terminal/ws/terminal"));
     assert!(module_websocket_path("/n/laptop/m/terminal/ws/terminal"));
