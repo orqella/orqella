@@ -32,9 +32,9 @@ CLI, and desktop client together:
 curl -fsSL https://orqella.io/install.sh | sh
 ```
 
-The signed desktop release channel is not published yet. For a manual install,
-build from source, or use a development artifact produced by the packaging
-commands below:
+Desktop releases are published from `desktop-v*` tags on
+[GitHub Releases](https://github.com/orqella/orqella/releases?q=desktop-v). For a
+manual install, build from source or use a release artifact:
 
 | Platform | Artifact |
 | --- | --- |
@@ -43,9 +43,11 @@ commands below:
 | Windows | `Orqella Desktop_<version>_x64-setup.exe` |
 | macOS | `Orqella Desktop_<version>_x64.dmg` |
 
-The current artifacts are unsigned development builds. macOS signing/
-notarization, Windows Authenticode, and the signed updater manifest are still
-pending; see [`docs/BLOCKERS.md`](docs/BLOCKERS.md).
+macOS releases are signed with a Developer ID certificate and notarized by
+Apple. Windows releases are Authenticode-signed with Azure Artifact Signing.
+The Tauri updater artifacts are signed separately. Local development builds
+remain unsigned; see [`docs/RELEASE.md`](docs/RELEASE.md) and
+[`../docs/WINDOWS_SIGNING.md`](../docs/WINDOWS_SIGNING.md).
 
 ### Build from source
 

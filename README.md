@@ -251,8 +251,9 @@ updates, and uses the shared Link transport for remote machines.
 
 Desktop bundles are published from `desktop-v*` tags on
 [GitHub Releases](https://github.com/orqella/orqella/releases?q=desktop-v).
-macOS and Windows builds are unsigned until the platform signing secrets are
-configured; see [the desktop release checklist](client/docs/RELEASE.md).
+macOS builds are signed and notarized, and Windows builds are Authenticode-signed
+with Azure Artifact Signing. See [the desktop release checklist](client/docs/RELEASE.md)
+and [docs/WINDOWS_SIGNING.md](docs/WINDOWS_SIGNING.md).
 
 ```bash
 cd client
