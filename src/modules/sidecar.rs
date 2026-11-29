@@ -146,8 +146,18 @@ pub fn sandbox_available() -> bool {
     }
 }
 
+/// Whether the daemon policy and the module manifest ask for OS sandboxing.
+///
+/// This deliberately ignores whether the host can provide a sandbox. Callers
+/// use [`sandbox_available`] for that. Keeping the two separate means a module
+/// that opts out with `[backend] sandbox = false` is not blocked on hosts
+/// without `bubblewrap`.
+fn wants_sandbox(policy_sandbox: bool, module_sandbox: Option<bool>) -> bool {
+    policy_sandbox && module_sandbox.unwrap_or(true)
+}
+
 pub fn effective_sandbox(policy: &SidecarPolicy, manifest: &Manifest) -> bool {
-    policy.sandbox && manifest.backend.sandbox.unwrap_or(true) && sandbox_available()
+    wants_sandbox(policy.sandbox, manifest.backend.sandbox) && sandbox_available()
 }
 
 pub fn effective_sandbox_for_manifest(manifest: &Manifest) -> bool {
@@ -488,15 +498,20 @@ impl SidecarManager {
         if self.is_running(&module.manifest.id) {
             return Ok(());
         }
+        let requested = wants_sandbox(self.policy.sandbox, module.manifest.backend.sandbox);
         #[cfg(target_os = "linux")]
-        if self.policy.sandbox && !command_exists("bwrap") {
+        if requested && !command_exists("bwrap") {
             bail!(
-                "sidecar sandbox is enabled but bwrap is not installed; install bubblewrap or set [sidecar] sandbox = false"
+                "module `{}` requires sandboxing but bwrap is not installed; install bubblewrap or set [backend] sandbox = false for this module",
+                module.manifest.id
             );
         }
         #[cfg(target_os = "macos")]
-        if self.policy.sandbox && !command_exists("sandbox-exec") {
-            bail!("sidecar sandbox is enabled but sandbox-exec is not available");
+        if requested && !command_exists("sandbox-exec") {
+            bail!(
+                "module `{}` requires sandboxing but sandbox-exec is not available",
+                module.manifest.id
+            );
         }
         let port = crate::util::free_port()?;
         let token = uuid::Uuid::new_v4().simple().to_string();
@@ -511,7 +526,7 @@ impl SidecarManager {
         let log_err = log.try_clone()?;
 
         let (executable, executable_args) = self.sidecar_command(module).await?;
-        let sandbox = effective_sandbox(&self.policy, &module.manifest);
+        let sandbox = requested && sandbox_available();
         for path in &module.manifest.backend.read_paths {
             if self.protected_read_path(path) {
                 bail!(
@@ -1499,6 +1514,15 @@ fn reap_child(mut child: Child) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn unsandboxed_modules_do_not_request_sandboxing() {
+        assert!(wants_sandbox(true, None));
+        assert!(wants_sandbox(true, Some(true)));
+        assert!(!wants_sandbox(true, Some(false)));
+        assert!(!wants_sandbox(false, None));
+        assert!(!wants_sandbox(false, Some(true)));
+    }
 
     #[test]
     fn retry_backoff_is_bounded() {
