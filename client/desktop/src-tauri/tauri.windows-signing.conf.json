@@ -6,6 +6,7 @@
         "cmd": "powershell",
         "args": [
           "-NoProfile",
+          "-NonInteractive",
           "-ExecutionPolicy",
           "Bypass",
           "-File",

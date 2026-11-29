@@ -50,7 +50,7 @@ and desktop client are recorded here.
   Signing. The Windows daemon, combined NSIS setup, and desktop bundles are
   signed and verified in CI; local Tauri builds stay unsigned. See
   `docs/WINDOWS_SIGNING.md`.
-- Desktop 0.3.6 rebuilds the desktop bundles with Windows Authenticode signing;
+- Desktop 0.3.7 rebuilds the desktop bundles with Windows Authenticode signing;
   there are no desktop behavior changes in this release.
 - Unsandboxed sidecars now show the warning inside the `backend` permission
   description. Checking `backend` accepts it, so the separate acknowledgment

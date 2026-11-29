@@ -109,7 +109,7 @@ function Get-ArtifactSigningDlib {
     if (-not (Test-Path -LiteralPath $package -PathType Leaf)) {
         $url = "https://api.nuget.org/v3-flatcontainer/microsoft.artifactsigning.client/$packageVersion/microsoft.artifactsigning.client.$packageVersion.nupkg"
         Write-Host "Downloading Artifact Signing client $packageVersion."
-        Invoke-WebRequest -UseBasicParsing -Uri $url -OutFile $package
+        Invoke-WebRequest -UseBasicParsing -TimeoutSec 120 -Uri $url -OutFile $package
     }
 
     if (Test-Path -LiteralPath $clientRoot) {
@@ -128,6 +128,52 @@ function Get-ArtifactSigningDlib {
 $SignTool = Get-SignTool
 $Dlib = Get-ArtifactSigningDlib
 
+function Invoke-SignTool {
+    param(
+        [string]$Tool,
+        [string[]]$Arguments,
+        [int]$TimeoutSeconds
+    )
+
+    $stdoutPath = Join-Path ([IO.Path]::GetTempPath()) "orqella-signtool-$([guid]::NewGuid().ToString('N')).out.log"
+    $stderrPath = Join-Path ([IO.Path]::GetTempPath()) "orqella-signtool-$([guid]::NewGuid().ToString('N')).err.log"
+    $quotedArguments = $Arguments | ForEach-Object {
+        if ($_ -match '[\s"]') {
+            '"' + ($_ -replace '"', '\"') + '"'
+        } else {
+            $_
+        }
+    }
+    $process = Start-Process -FilePath $Tool `
+        -ArgumentList ($quotedArguments -join ' ') `
+        -PassThru -NoNewWindow `
+        -RedirectStandardOutput $stdoutPath `
+        -RedirectStandardError $stderrPath
+
+    try {
+        $null = $process | Wait-Process -Timeout $TimeoutSeconds -ErrorAction SilentlyContinue
+        if (-not $process.HasExited) {
+            try { $process.Kill() } catch { }
+            $process.WaitForExit()
+            $stdout = Get-Content -LiteralPath $stdoutPath -Raw -ErrorAction SilentlyContinue
+            $stderr = Get-Content -LiteralPath $stderrPath -Raw -ErrorAction SilentlyContinue
+            if ($stdout) { Write-Host $stdout.TrimEnd() }
+            if ($stderr) { Write-Host $stderr.TrimEnd() }
+            throw "signtool timed out after ${TimeoutSeconds}s on $($Arguments[-1])"
+        }
+
+        $stdout = Get-Content -LiteralPath $stdoutPath -Raw -ErrorAction SilentlyContinue
+        $stderr = Get-Content -LiteralPath $stderrPath -Raw -ErrorAction SilentlyContinue
+        if ($stdout) { Write-Host $stdout.TrimEnd() }
+        if ($stderr) { Write-Host $stderr.TrimEnd() }
+        if ($process.ExitCode -ne 0) {
+            throw "signtool exited $($process.ExitCode) while processing $($Arguments[-1])"
+        }
+    } finally {
+        Remove-Item -LiteralPath $stdoutPath, $stderrPath -Force -ErrorAction SilentlyContinue
+    }
+}
+
 $metadataPath = Join-Path ([IO.Path]::GetTempPath()) "orqella-artifact-signing-$([guid]::NewGuid().ToString('N')).json"
 $metadata = @{
     Endpoint = $Endpoint.TrimEnd('/')
@@ -139,15 +185,13 @@ $utf8 = New-Object System.Text.UTF8Encoding($false)
 
 try {
     Write-Host "Signing $File with Azure Artifact Signing."
-    & $SignTool sign /v /debug /fd SHA256 /tr "http://timestamp.acs.microsoft.com" /td SHA256 /dlib $Dlib /dmdf $metadataPath /d "Orqella" $File
-    if ($LASTEXITCODE -ne 0) {
-        throw "signtool failed to sign $File (exit $LASTEXITCODE)."
-    }
+    Invoke-SignTool -Tool $SignTool -Arguments @(
+        "sign", "/v", "/debug", "/fd", "SHA256",
+        "/tr", "http://timestamp.acs.microsoft.com", "/td", "SHA256",
+        "/dlib", $Dlib, "/dmdf", $metadataPath, "/d", "Orqella", $File
+    ) -TimeoutSeconds 300
 
-    & $SignTool verify /pa /v $File
-    if ($LASTEXITCODE -ne 0) {
-        throw "signtool could not verify the signature on $File (exit $LASTEXITCODE)."
-    }
+    Invoke-SignTool -Tool $SignTool -Arguments @("verify", "/pa", "/v", $File) -TimeoutSeconds 120
     Write-Host "Signed and verified $File."
 } finally {
     Remove-Item -LiteralPath $metadataPath -Force -ErrorAction SilentlyContinue

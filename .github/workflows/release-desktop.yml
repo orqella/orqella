@@ -146,6 +146,45 @@ jobs:
           client-id: ${{ secrets.AZURE_CLIENT_ID }}
           tenant-id: ${{ secrets.AZURE_TENANT_ID }}
           subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+      - name: Install the Artifact Signing client
+        if: matrix.os == 'windows-2022'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $version = "1.0.151"
+          $root = Join-Path $env:RUNNER_TEMP "orqella-artifact-signing-client-$version"
+          $dlib = Join-Path $root "bin\x64\Azure.CodeSigning.Dlib.dll"
+          if (-not (Test-Path $dlib)) {
+            $package = Join-Path $env:RUNNER_TEMP "Microsoft.ArtifactSigning.Client.$version.nupkg"
+            curl.exe -fsSL "https://api.nuget.org/v3-flatcontainer/microsoft.artifactsigning.client/$version/microsoft.artifactsigning.client.$version.nupkg" -o $package
+            if ($LASTEXITCODE -ne 0) { throw "could not download the Artifact Signing client" }
+            if (Test-Path $root) { Remove-Item -Recurse -Force $root }
+            Add-Type -AssemblyName System.IO.Compression.FileSystem
+            [IO.Compression.ZipFile]::ExtractToDirectory($package, $root)
+          }
+          if (-not (Test-Path $dlib)) { throw "Artifact Signing dlib was not installed" }
+          "ARTIFACT_SIGNING_DLIB=$dlib" >> $env:GITHUB_ENV
+      - name: Validate Windows signing
+        if: matrix.os == 'windows-2022'
+        shell: powershell
+        run: |
+          $ErrorActionPreference = "Stop"
+          $target = Join-Path $env:RUNNER_TEMP "orqella-signing-preflight.exe"
+          Remove-Item -LiteralPath $target -Force -ErrorAction SilentlyContinue
+          $source = 'public static class Program { public static void Main() { System.Console.WriteLine("Orqella signing preflight"); } }'
+          Add-Type -TypeDefinition $source -Language CSharp `
+            -OutputAssembly $target -OutputType ConsoleApplication
+          if ((Get-AuthenticodeSignature -FilePath $target).Status -ne "NotSigned") {
+            throw "the preflight binary was already signed"
+          }
+          ./scripts/sign-windows.ps1 $target
+          $signature = Get-AuthenticodeSignature -FilePath $target
+          if ($signature.Status -ne "Valid") { throw "preflight signature is $($signature.Status)" }
+          if (-not $signature.TimeStamperCertificate) { throw "preflight signature is not timestamped" }
+          if ($signature.SignerCertificate.Subject -notmatch "Griffin ONeill") {
+            throw "unexpected preflight signer: $($signature.SignerCertificate.Subject)"
+          }
+          Remove-Item -LiteralPath $target -Force -ErrorAction SilentlyContinue
       - name: Configure macOS signing
         if: matrix.os == 'macos-15'
         shell: bash
@@ -197,6 +236,7 @@ jobs:
           }
       - id: tauri
         name: Build and publish desktop bundles
+        timeout-minutes: 45
         uses: tauri-apps/tauri-action@1deb371b0cd8bd54025b384f1cd735e725c4060f # v1.0.0
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
