@@ -84,6 +84,29 @@ On a host running firewalld, inspecting rich rules requires elevation, so
 active. Run `orqella firewall install` from an interactive terminal (it invokes
 `sudo firewall-cmd`) or add the LAN-scoped UDP rule manually.
 
+## Waking a sleeping machine
+
+Selecting an offline machine with a cached LAN interface sends a short burst
+of wake-on-LAN magic packets to the machine's unicast address, the subnet
+broadcast, and the limited broadcast (`255.255.255.255`). Wi-Fi access points often drop the
+subnet-directed broadcast for a sleeping client while still forwarding the
+limited broadcast; the unicast copy covers a fresh ARP entry. Over Wi-Fi, macOS
+usually needs Wake on Demand instead: a TCP connection to a Bonjour-advertised
+service makes an on-network Sleep Proxy wake the Mac. Orqella therefore also
+opens a short TCP connection to the peer's LAN address on port 22. This is the
+same trigger an SSH client uses and does not exchange any data. Remote Login
+must be enabled on the peer, and this only works for peers on the same LAN.
+
+User-driven requests for an offline peer also trigger the same best-effort wake,
+with a short throttle so a page load does not send a packet per asset. The
+background health probe never wakes a machine. The explicit wake action waits up
+to 45 seconds for the peer to answer before the dashboard falls back to its own
+polling.
+
+Wake-on-LAN and Wake on Demand are disabled by macOS on battery by default; a
+sleeping laptop is only wakeable while "Wake for network access" is enabled for
+the current power source.
+
 ## What stays local
 
 The Link control plane handles identity, device enrollment, tickets, and

@@ -85,7 +85,7 @@ step = 500
 
 Module settings are declared with `[[config.fields]]` and render automatically on the Settings page. Read the saved values from `context.config`; do not hard-code user preferences. A module must define `entry`, `overview`, or both.
 
-Overview cards should declare a preferred size with `ui.overview_width` and `ui.overview_height` in dashboard grid cells (default `2x3`). Size the card for its normal content so it does not need an internal scrollbar; a dashboard uses this as the starting size, and users can move and resize cards from **Edit** on the Overview or any custom dashboard. Cards keep their positions; empty cells stay empty. Page and dashboard tabs are reordered by dragging their grips in the sidebar (or the mobile menu) while editing. Custom dashboard definitions, visible cards, and layouts are shared by every client of the daemon. Each dashboard keeps a desktop layout and a separate mobile order, and the desktop grid folds down to fit narrow windows without horizontal scrolling. Custom dashboards are created in **Settings → Dashboards**; they use the same cards and are not modules.
+Overview cards should declare a preferred size with `ui.overview_width` and `ui.overview_height` in dashboard grid cells (default `2x3`). Size the card for its normal content so it does not need an internal scrollbar; a dashboard uses this as the starting size, and users can move and resize cards from **Edit** on the Overview or any custom dashboard. Cards keep their positions; dropping one over occupied cells pushes the displaced cards to the next free slots, and empty cells stay empty. Page and dashboard tabs are reordered by dragging their grips in the sidebar (or the mobile menu) while editing. Custom dashboard definitions, visible cards, and layouts are shared by every client of the daemon. Each dashboard keeps a desktop layout and a separate mobile order, and the desktop grid folds down to fit narrow windows without horizontal scrolling. Custom dashboards are created in **Settings → Dashboards**; they use the same cards and are not modules.
 
 ### Node scope
 
@@ -103,6 +103,7 @@ Only ask for what you use:
 | `node.metrics` | CPU, memory, load, uptime, process count, disks, networks, temperatures, and GPUs where available. |
 | `node.services` | List configured proxy mounts. |
 | `nodes.read` | List local and peer machines. |
+| `modules.read` | List installed modules on the local machine and online peers. |
 | `storage` | Module-private key/value storage. |
 | `backend` | Talk to this module's sidecar. |
 | `node.proxy:<mount>` | Use a configured proxy mount such as `myapp`. |
@@ -162,7 +163,26 @@ Params: `{ node?: string }`. Returns CPU, memory, load, uptime, process count, O
 
 ### `nodes.list`
 
-Returns the local machine and configured peers with online state. Requires `nodes.read`.
+Returns the local machine and configured peers with online state. Requires `nodes.read`. A Link-signed local entry includes `link_id`, the alias other machines use for this hub.
+
+### `modules.list`
+
+Returns installed modules for the local machine and every online peer. Requires
+`modules.read`. Each entry includes `node`, `node_name`, `id`, `name`, `version`,
+description, icon path, `has_page`, `has_overview`, `has_settings`, preferred
+card size, and `enabled`. Offline peers are omitted; per-node failures appear in
+`errors`. Use `storage` to cache the last inventory for offline machines.
+
+### `module.open` / `modules.open`
+
+`module.open` opens this module's own page. `modules.open` opens any installed
+module page on a machine: `{ module, node, node_name?, path }`. Both take a
+root-relative `path` and neither grants access to the other module's data.
+`modules.open` fails for an offline machine or a missing, disabled, or
+page-less target unless `wake: true` is passed; that runs the shell's standard
+cancellable wake flow before opening. Pass the displayed machine name as
+`node_name` for cards that may render from a peer; it is used only when `node`
+is unknown and the name is unique.
 
 ### `storage.get` / `storage.set`
 

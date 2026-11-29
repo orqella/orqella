@@ -85,7 +85,7 @@ pub(super) async fn node_list_dirs(
     if node == "local" {
         return list_dirs(Query(query)).await;
     }
-    let peer = match peer_by_id(&state, &node) {
+    let peer = match peer_by_id(&state, &node).await {
         Ok(peer) => peer,
         Err(error) => return (StatusCode::NOT_FOUND, error.to_string()).into_response(),
     };

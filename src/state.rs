@@ -34,6 +34,9 @@ pub struct AppState {
     pub link_error: RwLock<Option<String>>,
     pub peer_health: RwLock<HashMap<String, PeerHealth>>,
     pub wake_cache: RwLock<crate::wake::WakeCache>,
+    /// Last user-driven wake attempt per peer. Asset requests for an offline
+    /// machine must not each send another magic packet.
+    wake_attempts: Mutex<HashMap<String, Instant>>,
     sessions: RwLock<HashMap<String, SessionRecord>>,
     ws_tokens: RwLock<HashMap<String, String>>,
     audit_lock: Mutex<()>,
@@ -128,6 +131,7 @@ impl AppState {
             link_error: RwLock::new(None),
             peer_health: RwLock::new(HashMap::new()),
             wake_cache: RwLock::new(wake_cache),
+            wake_attempts: Mutex::new(HashMap::new()),
             sessions: RwLock::new(HashMap::new()),
             ws_tokens: RwLock::new(HashMap::new()),
             audit_lock: Mutex::new(()),
@@ -280,6 +284,44 @@ impl AppState {
             .expect("wake cache lock")
             .interfaces(node, name);
         crate::wake::matching_targets(&interfaces, &crate::wake::local_interfaces())
+    }
+
+    /// Best-effort wake when a user-driven request targets an offline peer.
+    ///
+    /// This sends the magic packet and the TCP wake trigger without waiting for
+    /// the machine to answer, so an ordinary page or module request is not held
+    /// for the whole wake window. The explicit wake endpoint does the retry.
+    /// Attempts are throttled because a single page can fan out into many peer
+    /// requests.
+    pub async fn wake_peer_best_effort(&self, peer: &crate::config::PeerConfig) {
+        let online = self
+            .peer_health
+            .read()
+            .expect("peer health lock")
+            .get(&peer.id)
+            .map(|health| health.online)
+            .unwrap_or(false);
+        if online {
+            return;
+        }
+        let targets = self.wake_targets(&peer.id, &peer.name);
+        if targets.is_empty() {
+            return;
+        }
+        {
+            let mut attempts = self.wake_attempts.lock().expect("wake attempts lock");
+            if attempts
+                .get(&peer.id)
+                .is_some_and(|at| at.elapsed() < Duration::from_secs(30))
+            {
+                return;
+            }
+            attempts.insert(peer.id.clone(), Instant::now());
+        }
+        let _ = tokio::join!(
+            crate::wake::send_targets(&targets, 2),
+            crate::wake::trigger_tcp(&targets, crate::wake::DEFAULT_WAKE_TCP_PORT),
+        );
     }
 
     pub fn record_wake_interfaces(

@@ -10,6 +10,7 @@
   const OVERVIEW_DASHBOARD_ID = "overview";
   const DASHBOARDS_KEY = "orqella.dashboards.v1";
   const DASHBOARDS_SHARED_KEY = "orqella.dashboards.shared.v1";
+  const LAYOUT_PENDING_KEY = "orqella.layout.pending.v1";
   const VIEW_KEY = "orqella.view.v1";
 
   function storage() {
@@ -300,6 +301,52 @@
     try { storage().setItem("orqella.page.visible", JSON.stringify(state.pagePrefs)); } catch {}
   }
 
+  // A layout write is asynchronous. Mark a dashboard/profile dirty before the
+  // daemon acknowledges it so an immediate reload, crash, or failed request
+  // does not replace the user's newer local layout with an older server copy.
+  function loadPendingLayouts() {
+    try {
+      const parsed = JSON.parse(storage().getItem(LAYOUT_PENDING_KEY) || "{}");
+      return parsed && typeof parsed === "object" && !Array.isArray(parsed) ? parsed : {};
+    } catch {
+      return {};
+    }
+  }
+
+  function savePendingLayouts(value) {
+    try { storage().setItem(LAYOUT_PENDING_KEY, JSON.stringify(value)); } catch {}
+  }
+
+  function pendingLayoutKey(id, profile) {
+    return `${id}\u0000${profile}`;
+  }
+
+  function markPendingLayout(id, profile) {
+    if (!id || (profile !== "desktop" && profile !== "mobile")) return;
+    const pending = loadPendingLayouts();
+    pending[pendingLayoutKey(id, profile)] = Date.now();
+    savePendingLayouts(pending);
+  }
+
+  function clearPendingLayout(id, profile) {
+    const pending = loadPendingLayouts();
+    const key = pendingLayoutKey(id, profile);
+    if (!Object.prototype.hasOwnProperty.call(pending, key)) return;
+    delete pending[key];
+    savePendingLayouts(pending);
+  }
+
+  function pendingLayoutEntries() {
+    return Object.keys(loadPendingLayouts()).flatMap((key) => {
+      const split = key.indexOf("\u0000");
+      if (split <= 0) return [];
+      const id = key.slice(0, split);
+      const profile = key.slice(split + 1);
+      if (profile !== "desktop" && profile !== "mobile") return [];
+      return [{ id, profile }];
+    });
+  }
+
   global.OrqellaStore = {
     OVERVIEW_DEFAULT_COLUMNS,
     OVERVIEW_MAX_COLUMNS,
@@ -309,6 +356,7 @@
     OVERVIEW_MOBILE_QUERY,
     OVERVIEW_DASHBOARD_ID,
     DASHBOARDS_KEY,
+    LAYOUT_PENDING_KEY,
     VIEW_KEY,
     clampInt,
     loadOverviewPrefs,
@@ -339,5 +387,9 @@
     mergeSharedDashboards,
     savePageOrder,
     savePagePrefs,
+    loadPendingLayouts,
+    markPendingLayout,
+    clearPendingLayout,
+    pendingLayoutEntries,
   };
 })(typeof window !== "undefined" ? window : globalThis);

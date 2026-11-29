@@ -13,7 +13,7 @@ name: Release Orqella Desktop
 # Required for signed Tauri updater artifacts:
 #   TAURI_SIGNING_PRIVATE_KEY, TAURI_SIGNING_PRIVATE_KEY_PASSWORD
 # Windows artifacts are Authenticode-signed with Azure Artifact Signing. The
-# required repository secrets and variables are documented in
+# required release environment secrets and variables are documented in
 # docs/WINDOWS_SIGNING.md.
 on:
   push:

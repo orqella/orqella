@@ -67,7 +67,7 @@ pub(super) async fn node_download(
     if node == "local" {
         return serve_ticket(&state, &id, &headers).await;
     }
-    let peer = match peer_by_id(&state, &node) {
+    let peer = match peer_by_id(&state, &node).await {
         Ok(peer) => peer,
         Err(error) => return (StatusCode::NOT_FOUND, error.to_string()).into_response(),
     };

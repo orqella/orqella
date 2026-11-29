@@ -203,7 +203,7 @@ pub(super) async fn node_modules(
             .collect::<Vec<_>>();
         return Json(modules).into_response();
     }
-    let peer = match peer_by_id(&state, &node) {
+    let peer = match peer_by_id(&state, &node).await {
         Ok(peer) => peer,
         Err(error) => return (StatusCode::NOT_FOUND, error.to_string()).into_response(),
     };
@@ -250,7 +250,7 @@ pub(super) async fn node_module_rpc(
     if node == "local" {
         return module_rpc(State(state), Path(id), Json(body)).await;
     }
-    let peer = match peer_by_id(&state, &node) {
+    let peer = match peer_by_id(&state, &node).await {
         Ok(peer) => peer,
         Err(error) => return (StatusCode::NOT_FOUND, error.to_string()).into_response(),
     };
@@ -497,7 +497,7 @@ pub(super) async fn remote_module_file(
     if util::validate_module_id(&id).is_err() {
         return (StatusCode::BAD_REQUEST, "invalid module id").into_response();
     }
-    let peer = match peer_by_id(&state, &node) {
+    let peer = match peer_by_id(&state, &node).await {
         Ok(peer) => peer,
         Err(error) => return (StatusCode::NOT_FOUND, error.to_string()).into_response(),
     };
@@ -724,7 +724,7 @@ pub(super) async fn remote_module_media(
     if node == "local" {
         return serve_module_media(&state, &id, &token, &path, &uri, &headers).await;
     }
-    let peer = match peer_by_id(&state, &node) {
+    let peer = match peer_by_id(&state, &node).await {
         Ok(peer) => peer,
         Err(error) => return (StatusCode::NOT_FOUND, error.to_string()).into_response(),
     };
@@ -844,7 +844,7 @@ pub(super) async fn remote_module_ws(
     let Some(path) = proxy::safe_rest(&path) else {
         return (StatusCode::BAD_REQUEST, "invalid module websocket path").into_response();
     };
-    let peer = match peer_by_id(&state, &node) {
+    let peer = match peer_by_id(&state, &node).await {
         Ok(peer) => peer,
         Err(error) => return (StatusCode::NOT_FOUND, error.to_string()).into_response(),
     };

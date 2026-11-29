@@ -141,6 +141,57 @@ command = ["sh", "-c", "sleep 60"]
 }
 
 #[tokio::test]
+async fn modules_list_returns_safe_local_inventory() {
+    let temp = tempfile::tempdir().unwrap();
+    let paths = paths(temp.path());
+    paths.ensure().unwrap();
+    let source = temp.path().join("source");
+    write_module(&source, "0.1.0", "\"modules.read\"");
+    let state = AppState::new(paths, Config::default()).await.unwrap();
+    state.modules.install_from_path(&source).unwrap();
+
+    let app = router(state.clone());
+    let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let task = tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+
+    let response = reqwest::Client::new()
+        .post(format!(
+            "http://{address}/api/v1/modules/permission-test/rpc"
+        ))
+        .header("X-Orqella", "1")
+        .header("X-Orqella-Admin-Token", &state.admin_token)
+        .json(&serde_json::json!({ "method": "modules.list", "params": {} }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let body: serde_json::Value = response.json().await.unwrap();
+    let modules = body["result"]["modules"].as_array().unwrap();
+    let entry = modules
+        .iter()
+        .find(|module| module["id"] == "permission-test")
+        .expect("local module inventory entry");
+    assert_eq!(entry["node"], "local");
+    assert_eq!(entry["local"], true);
+    assert_eq!(entry["enabled"], true);
+    assert_eq!(entry["has_page"], true);
+    assert_eq!(entry["has_overview"], false);
+    assert_eq!(entry["overview_width"], 2);
+    assert_eq!(entry["overview_height"], 3);
+    for private in ["config", "permissions", "git", "ws_token", "source"] {
+        assert!(
+            entry.get(private).is_none(),
+            "inventory leaked {private}: {entry}"
+        );
+    }
+    assert!(body["result"]["errors"].as_array().unwrap().is_empty());
+    task.abort();
+}
+
+#[tokio::test]
 async fn trust_changes_require_the_private_admin_token() {
     let temp = tempfile::tempdir().unwrap();
     let paths = paths(temp.path());

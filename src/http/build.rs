@@ -140,12 +140,13 @@ pub(super) async fn open_build_session(
     }
 }
 
-pub(super) fn build_peer(
+pub(super) async fn build_peer(
     state: &AppState,
     node: &str,
 ) -> Result<crate::config::PeerConfig, (StatusCode, String)> {
-    let peer =
-        peer_by_id(state, node).map_err(|error| (StatusCode::NOT_FOUND, error.to_string()))?;
+    let peer = peer_by_id(state, node)
+        .await
+        .map_err(|error| (StatusCode::NOT_FOUND, error.to_string()))?;
     if state.peer_url(&peer).is_none() {
         return Err((
             StatusCode::BAD_GATEWAY,
@@ -173,7 +174,7 @@ pub(super) async fn node_list_builds(
     if node == "local" {
         return list_builds(State(state)).await;
     }
-    let peer = match build_peer(&state, &node) {
+    let peer = match build_peer(&state, &node).await {
         Ok(peer) => peer,
         Err((status, message)) => return (status, message).into_response(),
     };
@@ -206,7 +207,7 @@ pub(super) async fn node_start_build(
     if node == "local" {
         return start_build(State(state), Json(body)).await;
     }
-    let peer = match build_peer(&state, &node) {
+    let peer = match build_peer(&state, &node).await {
         Ok(peer) => peer,
         Err((status, message)) => return (status, message).into_response(),
     };
@@ -275,7 +276,7 @@ pub(super) async fn node_open_build(
     if node == "local" {
         return open_build_session(State(state), Path(id)).await;
     }
-    let peer = match build_peer(&state, &node) {
+    let peer = match build_peer(&state, &node).await {
         Ok(peer) => peer,
         Err((status, message)) => return (status, message).into_response(),
     };

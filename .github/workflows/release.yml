@@ -4,8 +4,8 @@ name: Release Orqella
 # Linux, macOS (Intel and Apple Silicon), and Windows, publishes SHA-256
 # checksums, and attaches the signed update manifest when one is present.
 # Windows binaries and the combined setup are Authenticode-signed with Azure
-# Artifact Signing; see docs/WINDOWS_SIGNING.md for the required repository
-# secrets and variables.
+# Artifact Signing; see docs/WINDOWS_SIGNING.md for the required release
+# environment secrets and variables.
 on:
   push:
     tags:

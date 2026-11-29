@@ -25,6 +25,7 @@ use serde_json::{Value, json};
 use std::future::IntoFuture;
 use std::net::SocketAddr;
 use std::sync::Arc;
+use std::time::Duration;
 use tokio::io::AsyncReadExt;
 use tokio::net::TcpListener;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
@@ -983,6 +984,11 @@ async fn refresh_nodes(State(state): State<Arc<AppState>>) -> Response {
     nodes(State(state)).await
 }
 
+/// How long the explicit wake flow waits for a peer to answer. Sleep-resumed
+/// machines can take half a minute to re-establish Link; the dashboard
+/// continues polling after this, so the total modal timeout is a little longer.
+const WAKE_RETRY_SECS: u64 = 45;
+
 async fn probe_node(State(state): State<Arc<AppState>>, Path(node): Path<String>) -> Response {
     if node != "local"
         && supervisors::probe_peer(Arc::clone(&state), &node)
@@ -997,12 +1003,21 @@ async fn probe_node(State(state): State<Arc<AppState>>, Path(node): Path<String>
 async fn nodes(State(state): State<Arc<AppState>>) -> Response {
     let local = crate::wake::local_interfaces();
     let cache = state.wake_cache.read().expect("wake cache lock");
+    // Other machines see this hub as `link-<device id>`. Expose the same alias
+    // locally so cross-machine cards can ask the shell to open a page here.
+    let link_id = state
+        .config()
+        .link
+        .device_id
+        .as_ref()
+        .map(|id| format!("link-{id}"));
     let mut nodes = vec![json!({
         "id": "local",
         "name": local_name(),
         "online": true,
         "local": true,
         "latency_ms": 0,
+        "link_id": link_id,
     })];
     for peer in state.peer_health.read().expect("peer health lock").values() {
         let wake = !crate::wake::matching_targets(&cache.interfaces(&peer.id, &peer.name), &local)
@@ -1027,7 +1042,7 @@ async fn node_system(State(state): State<Arc<AppState>>, Path(node): Path<String
     if node == "local" {
         return shell::system(State(state)).await;
     }
-    let peer = match peer_by_id(&state, &node) {
+    let peer = match peer_by_id(&state, &node).await {
         Ok(peer) => peer,
         Err(error) => return (StatusCode::NOT_FOUND, error.to_string()).into_response(),
     };
@@ -1055,27 +1070,66 @@ async fn wake_node(State(state): State<Arc<AppState>>, Path(node): Path<String>)
         )
             .into_response();
     }
-    match crate::wake::send_targets(&targets, 3).await {
-        Ok(sent) => {
-            state.audit(
-                "node.wake",
-                json!({
-                    "node": peer.id,
-                    "name": peer.name,
-                    "targets": targets.len(),
-                    "sent": sent,
-                }),
-            );
-            Json(json!({
-                "ok": true,
-                "node": peer.id,
-                "name": peer.name,
-                "sent": sent,
-            }))
-            .into_response()
-        }
-        Err(error) => (StatusCode::BAD_GATEWAY, format!("{error:#}")).into_response(),
+    let magic = crate::wake::send_targets(&targets, 3).await;
+    let tcp = crate::wake::trigger_tcp(&targets, crate::wake::DEFAULT_WAKE_TCP_PORT).await;
+    if magic.is_err() && tcp.attempted == 0 {
+        let error = magic
+            .err()
+            .map(|error| format!("{error:#}"))
+            .unwrap_or_default();
+        return (StatusCode::BAD_GATEWAY, error).into_response();
     }
+    // A sleeping Mac needs a few seconds to wake and re-announce itself. Probe
+    // the peer here so the explicit wake flow gets a definitive answer; the
+    // dashboard also keeps polling while the modal is open. Keep the total wait
+    // bounded even when each probe runs into its own request timeout.
+    let mut online = false;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(WAKE_RETRY_SECS);
+    loop {
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining.is_zero() {
+            break;
+        }
+        tokio::time::sleep(remaining.min(Duration::from_secs(1))).await;
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining.is_zero() {
+            break;
+        }
+        match tokio::time::timeout(
+            remaining,
+            supervisors::probe_peer(Arc::clone(&state), &peer.id),
+        )
+        .await
+        {
+            Ok(Some(health)) if health.online => {
+                online = true;
+                break;
+            }
+            _ => {}
+        }
+    }
+    state.audit(
+        "node.wake",
+        json!({
+            "node": peer.id,
+            "name": peer.name,
+            "targets": targets.len(),
+            "sent": magic.as_ref().ok().copied().unwrap_or(0),
+            "tcp_targets": tcp.attempted,
+            "tcp_connected": tcp.connected,
+            "online": online,
+        }),
+    );
+    Json(json!({
+        "ok": true,
+        "node": peer.id,
+        "name": peer.name,
+        "sent": magic.as_ref().ok().copied().unwrap_or(0),
+        "tcp_targets": tcp.attempted,
+        "tcp_connected": tcp.connected,
+        "online": online,
+    }))
+    .into_response()
 }
 
 async fn peer_wake(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
@@ -1277,14 +1331,19 @@ fn node_from_params(params: &Value) -> String {
         .to_string()
 }
 
-fn peer_by_id(state: &AppState, id: &str) -> Result<crate::config::PeerConfig> {
-    state
+async fn peer_by_id(state: &AppState, id: &str) -> Result<crate::config::PeerConfig> {
+    let peer = state
         .config()
         .peers
         .iter()
         .find(|peer| peer.id == id)
         .cloned()
-        .with_context(|| format!("unknown node {id}"))
+        .with_context(|| format!("unknown node {id}"))?;
+    // A user-visible request for an offline machine is a good moment to wake
+    // it. This is best-effort: the request does not wait for the machine to come
+    // online, and the client's next poll sees it once it is awake.
+    state.wake_peer_best_effort(&peer).await;
+    Ok(peer)
 }
 
 fn local_name() -> String {

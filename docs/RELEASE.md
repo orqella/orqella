@@ -20,8 +20,8 @@ fails the release; otherwise it publishes binary assets only.
 Desktop releases sign macOS with a Developer ID certificate and notarize with
 Apple. Windows desktop bundles and the daemon/CLI Windows assets are signed
 with Azure Artifact Signing; see `docs/WINDOWS_SIGNING.md` for the required
-repository secrets and variables. Tauri updater signing is separate and uses
-`TAURI_SIGNING_PRIVATE_KEY` and `TAURI_SIGNING_PRIVATE_KEY_PASSWORD`.
+release environment secrets and variables. Tauri updater signing is separate
+and uses `TAURI_SIGNING_PRIVATE_KEY` and `TAURI_SIGNING_PRIVATE_KEY_PASSWORD`.
 
 Expected secrets:
 

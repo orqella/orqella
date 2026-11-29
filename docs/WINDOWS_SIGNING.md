@@ -49,7 +49,8 @@ for only three days, so the timestamp is what keeps old releases verifiable.
      --scope "$SCOPE"
    ```
 
-6. Add these repository secrets (Settings → Secrets and variables → Actions):
+6. Add these secrets to the **`release` environment** (Settings →
+   Environments → `release` → Environment secrets):
 
    | Secret | Value |
    | --- | --- |
@@ -57,13 +58,26 @@ for only three days, so the timestamp is what keeps old releases verifiable.
    | `AZURE_TENANT_ID` | Entra tenant ID |
    | `AZURE_SUBSCRIPTION_ID` | Subscription containing the signing account |
 
-7. Add these repository variables:
+7. Add these **environment variables** to the same environment:
 
    | Variable | Example |
    | --- | --- |
    | `ARTIFACT_SIGNING_ENDPOINT` | `https://eus.codesigning.azure.net` |
    | `ARTIFACT_SIGNING_ACCOUNT` | `orqella-signing` |
    | `ARTIFACT_SIGNING_PROFILE` | `orqella-public-trust` |
+
+## Current Orqella configuration
+
+These are the non-secret values currently used by the release workflows:
+
+| Setting | Value |
+| --- | --- |
+| Azure signing account | `Orqella` |
+| Certificate profile | `Orqella` |
+| Endpoint | `https://eus.codesigning.azure.net` |
+| Entra app registration | `orqella-windows-signing` |
+| GitHub environment | `release` |
+| Federated credential subject | `repo:orqella/orqella:environment:release` |
 
 ## How CI signs
 
@@ -81,6 +95,18 @@ The desktop build loads
 `client/desktop/src-tauri/tauri.windows-signing.conf.json` through Tauri's
 `--config` flag. That overlay installs the signing command only for CI; local
 Tauri builds remain unsigned and do not need Azure credentials.
+
+## Signing smoke test
+
+`windows-signing-check.yml` is a manual diagnostic workflow. It signs a
+disposable copy of `notepad.exe`, verifies the signature and timestamp, and
+does not publish anything. Run it after changing credentials or workflow
+wiring:
+
+```bash
+gh workflow run windows-signing-check.yml --repo orqella/orqella
+gh run list --repo orqella/orqella --workflow windows-signing-check.yml
+```
 
 ## Failure behavior
 

@@ -521,6 +521,7 @@ accepted; reserved namespaces are rejected by the validator.
 | `node.metrics` | CPU, memory, load, uptime, processes, disks, networks, temperatures, GPUs. |
 | `node.services` | List configured proxy mounts. |
 | `nodes.read` | Local and peer machine list. |
+| `modules.read` | Installed-module inventory for this machine and online peers. |
 | `node.proxy:<mount>` | A configured proxy mount. |
 | `node.proxy.manage:<mount>` | Create or update this module's own proxy mount. Sensitive. |
 | `app.open` | Open a dedicated app surface. |
@@ -543,7 +544,8 @@ Host APIs:
 | `system.info` | `node.info` | Local hostname, OS, architecture. |
 | `system.metrics` | `node.metrics` | Metrics; pass `node` for a peer. |
 | `proxy.list` / `services.list` | `node.services` | Configured proxy mounts. |
-| `nodes.list` | `nodes.read` | Local machine plus peers with online state. |
+| `nodes.list` | `nodes.read` | Local machine plus peers with online state; the local entry includes a `link_id` alias when signed in. |
+| `modules.list` | `modules.read` | Installed modules on this machine and online peers, with per-node errors. |
 | `storage.get` / `storage.set` | `storage` | Module-private JSON storage. |
 | `backend.request` | `backend` | Forward an HTTP request to the module sidecar. |
 | `download.prepare` | `backend` + `downloads` | Mint a short-lived download URL for a sidecar file; the shell saves it with native browser progress. |
@@ -551,6 +553,7 @@ Host APIs:
 | `proxy.configure` | `node.proxy:<mount>` + `node.proxy.manage:<mount>` | Create or update this module's own proxy mount; applies without a daemon restart. |
 | `app.open` | `app.open` | Open a full app surface; accepts optional `path` and `handoff`. |
 | `module.open` | none | Open this module's own page at a root-relative path. |
+| `modules.open` | none | Open another installed module's page on a named machine (`{ module, node, node_name?, path, wake? }`); navigation only. `wake: true` uses the cancellable wake flow for an offline machine. |
 | `shell.fullscreen` | none | Desktop shell only: enter or leave native window fullscreen. |
 | `system.pick_directory` | `fs.pick` | Trusted-shell folder picker; returns the chosen path. |
 | `hooks.list` / `hooks.run` | none / hook-specific | Discover and run named hooks. |
@@ -671,7 +674,7 @@ may keep its session running.
 
 ## Dashboards, settings, and themes
 
-Settings has four tabs:
+Settings has five tabs:
 
 - **General** — daemon settings, theme, Link sign-in, machines, and module
   installation/creation.
@@ -681,6 +684,10 @@ Settings has four tabs:
 - **Modules** — select a module, enable/disable it, open it, export or remove
   it, review permissions, edit generated settings, inspect repository state,
   restart the sidecar, and show its log.
+- **Fleet** — a machine × module version matrix across every reachable
+  machine, with per-cell, per-module, and per-machine update actions. Index-
+  managed modules update from the module index; git checkouts update from
+  their origin.
 
 The **Overview** dashboard is the protected default. It opens from the Orqella
 brand in the top-left and cannot be deleted. Custom dashboards are shell pages,

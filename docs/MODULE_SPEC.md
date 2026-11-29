@@ -70,7 +70,7 @@ help = "How often the page refreshes."
 
 A module must define `entry`, `overview`, or both. Modules with only an overview card do not appear in the page navigation. `page_default = false` keeps a page out of the tab list until the user enables it in Settings → Modules; the page remains available from Settings when enabled. Page tabs and dashboard tabs are reordered together by dragging tab grips in the sidebar (or the mobile menu) while editing any dashboard. Dashboard order is shared with other clients of the daemon; the interleaved sidebar order and module page visibility remain per device.
 
-Overview cards declare a preferred size in dashboard grid cells with `ui.overview_width` and `ui.overview_height` (defaults: `2` columns by `3` rows). A dashboard uses that size when no saved override exists. Choose a size that fits the card's normal content without requiring an internal scrollbar; users can move and resize cards from **Edit** on the Overview or a custom dashboard. Card visibility and layout are stored by the daemon, so every client sees the same dashboard. Layouts have independent desktop and mobile profiles: the desktop grid is authored once and folds its column count down to fit narrow windows (never horizontally scrolling), while the phone uses its own single-column order and card heights. Cards keep explicit grid positions, so moving or resizing one does not reflow the others; empty cells stay empty.
+Overview cards declare a preferred size in dashboard grid cells with `ui.overview_width` and `ui.overview_height` (defaults: `2` columns by `3` rows). A dashboard uses that size when no saved override exists. Choose a size that fits the card's normal content without requiring an internal scrollbar; users can move and resize cards from **Edit** on the Overview or a custom dashboard. Card visibility and layout are stored by the daemon, so every client sees the same dashboard. Layouts have independent desktop and mobile profiles: the desktop grid is authored once and folds its column count down to fit narrow windows (never horizontally scrolling), while the phone uses its own single-column order and card heights. Cards keep explicit grid positions. Dropping a card over occupied cells pushes the displaced cards to the next free slots, which lets a large card move above a row of smaller cards; resizing is limited to open cells. Empty cells stay empty. A layout edit is marked locally before the daemon acknowledges it and resumes on the next load if that write was interrupted, so a quick reload does not restore an older arrangement.
 
 Custom dashboards are shell pages, not modules. They have no manifest, page entry, sidecar, or permissions. Users create, rename, and delete them in **Settings → Dashboards**; the protected Overview dashboard is always present and cannot be deleted. The daemon stores custom dashboard definitions, card selection, and layouts, so every client connected to the same machine sees the same dashboards and the same arrangement.
 
@@ -92,6 +92,7 @@ Custom dashboards are shell pages, not modules. They have no manifest, page entr
 | `node.metrics` | CPU, memory, load, uptime, processes, disks, networks, temperatures, and GPUs. |
 | `node.services` | Configured proxy mount inventory (`proxy.list`, with `services.list` as an alias). |
 | `nodes.read` | Local and peer machine list. |
+| `modules.read` | Installed-module inventory for the local machine and online peers. |
 | `node.proxy:<mount>` | A configured proxy mount. |
 | `node.proxy.manage:<mount>` | Create or update this module's own proxy mount (sensitive). |
 | `app.open` | Ask the shell to open a dedicated app surface. |
@@ -151,12 +152,36 @@ the returned job ID. The job result includes `status`, `log`, `error`,
 
 Requires `media.record`. These are handled by the trusted shell, not by the daemon process, because module iframes have opaque origins. `start` prompts for microphone access; `stop` returns `{ audio, mime, size }` with base64 audio. Modules should send the clip to their sidecar for transcription.
 
+### `modules.list`
+
+Requires `modules.read`. Returns a small per-node inventory of installed
+modules with `id`, `name`, `version`, description, icon path, page/card
+availability, preferred card size, and enabled state. Online peers are fetched
+in parallel; offline peers are omitted and per-node failures are returned in
+`errors`. The response does not include config, permissions, git state, sidecar
+output, or WebSocket tokens. See
+[`HOST_API.md`](HOST_API.md#moduleslist) for the full shape.
+
 ### `module.open`
 
 No permission. Opens this module's own page at a root-relative path, switching
 the machine selector first when the module is installed on a peer. The shell
 rejects paths that do not start with `/`, start with `//`, or target a different
 module. Overview cards use this to hand off to their full page.
+
+### `modules.open`
+
+No permission. Opens any installed module page on a named machine:
+`{ "module": "system", "node": "studio", "node_name": "studio", "path": "/" }`.
+The shell switches the machine selector, then opens the page. It fails when the
+machine is offline or the target module is missing, disabled, has no page, or
+receives an unsafe path. Pass `wake: true` to allow an offline machine to use
+the shell's standard cancellable wake flow first. `node_name` is an optional
+unique-name fallback for
+cards rendered from a peer, whose inventory uses peer-relative node IDs; the
+shell also accepts another machine's `link_id` alias. This is navigation only
+and does not grant access to the target module's data. Older shells do not
+implement it.
 
 ### `system.pick_directory`
 

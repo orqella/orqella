@@ -85,7 +85,7 @@ pub(super) async fn rpc(
                     .map_err(|error| anyhow::anyhow!("metrics unavailable: {error}"))?;
                 Ok(serde_json::to_value(snapshot)?)
             } else {
-                let peer = peer_by_id(&state, &node)?;
+                let peer = peer_by_id(&state, &node).await?;
                 let url = state.peer_url(&peer);
                 Ok(
                     peers::fetch_json(&state.client, &peer, url.as_deref(), "/api/v1/peer/system")
@@ -111,12 +111,19 @@ pub(super) async fn rpc(
         }
         "nodes.list" => {
             permission("nodes.read")?;
+            let link_id = state
+                .config()
+                .link
+                .device_id
+                .as_ref()
+                .map(|id| format!("link-{id}"));
             let mut values = vec![json!({
                 "id": "local",
                 "name": local_name(),
                 "online": true,
                 "local": true,
                 "latency_ms": 0,
+                "link_id": link_id,
             })];
             for peer in state.peer_health.read().expect("peer health lock").values() {
                 values.push(json!({
@@ -130,6 +137,10 @@ pub(super) async fn rpc(
                 }));
             }
             Ok(json!(values))
+        }
+        "modules.list" => {
+            permission("modules.read")?;
+            module_inventory(&state).await
         }
         "storage.get" => {
             permission("storage")?;
@@ -296,7 +307,7 @@ pub(super) async fn rpc(
                     app_url_for_node(&state, mount, "local").unwrap_or_default(),
                 )
             } else {
-                let peer = peer_by_id(&state, &node)?;
+                let peer = peer_by_id(&state, &node).await?;
                 let peer_url = state.peer_url(&peer).context("peer has no reachable URL")?;
                 let target = format!(
                     "{}/api/v1/peer/proxy/{}/",
@@ -559,6 +570,209 @@ pub(super) async fn rpc(
         }
         other => bail!("unknown module API method `{other}`"),
     }
+}
+
+/// A deliberately small module summary for the ecosystem inventory. This is
+/// not `ModuleView`: config, permissions, git state, sidecar logs, and
+/// WebSocket tokens must never cross the host-API boundary.
+#[derive(Debug, Clone, Serialize)]
+struct ModuleInventoryEntry {
+    node: String,
+    node_name: String,
+    local: bool,
+    id: String,
+    name: String,
+    version: String,
+    api_version: String,
+    description: String,
+    icon: Option<String>,
+    has_page: bool,
+    has_overview: bool,
+    has_settings: bool,
+    overview_width: u16,
+    overview_height: u16,
+    enabled: bool,
+}
+
+impl ModuleInventoryEntry {
+    fn from_summary(
+        summary: &crate::modules::manifest::ManifestSummary,
+        node: &str,
+        node_name: &str,
+        local: bool,
+        enabled: bool,
+    ) -> Self {
+        Self {
+            node: node.to_string(),
+            node_name: node_name.to_string(),
+            local,
+            id: summary.id.clone(),
+            name: summary.name.clone(),
+            version: summary.version.clone(),
+            api_version: summary.api_version.clone(),
+            description: summary.description.clone(),
+            icon: summary.icon.clone(),
+            has_page: summary.has_page,
+            has_overview: summary.has_overview,
+            has_settings: summary.has_settings,
+            overview_width: summary.overview_width,
+            overview_height: summary.overview_height,
+            enabled,
+        }
+    }
+
+    fn from_peer(value: &Value, node: &str, node_name: &str) -> Option<Self> {
+        let id = value.get("id").and_then(Value::as_str)?.trim();
+        if id.is_empty() {
+            return None;
+        }
+        Some(Self {
+            node: node.to_string(),
+            node_name: node_name.to_string(),
+            local: false,
+            id: id.to_string(),
+            name: value
+                .get("name")
+                .and_then(Value::as_str)
+                .unwrap_or(id)
+                .to_string(),
+            version: value
+                .get("version")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_string(),
+            api_version: value
+                .get("api_version")
+                .and_then(Value::as_str)
+                .unwrap_or("1")
+                .to_string(),
+            description: value
+                .get("description")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_string(),
+            icon: value
+                .get("icon")
+                .and_then(Value::as_str)
+                .map(str::to_string),
+            has_page: value
+                .get("has_page")
+                .and_then(Value::as_bool)
+                .unwrap_or(false),
+            has_overview: value
+                .get("has_overview")
+                .and_then(Value::as_bool)
+                .unwrap_or(false),
+            has_settings: value
+                .get("has_settings")
+                .and_then(Value::as_bool)
+                .unwrap_or(false),
+            overview_width: value
+                .get("overview_width")
+                .and_then(Value::as_u64)
+                .unwrap_or(2)
+                .clamp(1, 12) as u16,
+            overview_height: value
+                .get("overview_height")
+                .and_then(Value::as_u64)
+                .unwrap_or(3)
+                .clamp(1, 24) as u16,
+            enabled: value
+                .get("enabled")
+                .and_then(Value::as_bool)
+                .unwrap_or(true),
+        })
+    }
+}
+
+/// Return the installed modules on this machine and every online peer.
+///
+/// Peer inventory is fetched in parallel and each peer has its own timeout.
+/// Offline peers are omitted; callers already get machine health from
+/// `nodes.list` and can show a cached snapshot. A peer inventory failure is
+/// reported per node rather than failing the whole call.
+async fn module_inventory(state: &Arc<AppState>) -> Result<Value> {
+    let health = state.peer_health.read().expect("peer health lock").clone();
+    let config = state.config();
+    let local_name = local_name();
+    let mut entries = Vec::new();
+    for module in state.modules.installed() {
+        let summary = module.manifest.summary();
+        entries.push(ModuleInventoryEntry::from_summary(
+            &summary,
+            "local",
+            &local_name,
+            true,
+            module.state.enabled,
+        ));
+    }
+
+    let peers = config
+        .peers
+        .iter()
+        .filter(|peer| health.get(&peer.id).is_some_and(|health| health.online))
+        .cloned()
+        .collect::<Vec<_>>();
+    let results = stream::iter(peers.into_iter().map(|peer| {
+        let client = state.client.clone();
+        let url = state.peer_url(&peer);
+        async move {
+            let result =
+                peers::fetch_json(&client, &peer, url.as_deref(), "/api/v1/peer/modules").await;
+            (peer, result)
+        }
+    }))
+    .buffer_unordered(8)
+    .collect::<Vec<_>>()
+    .await;
+
+    let mut errors = Vec::new();
+    for (peer, result) in results {
+        match result {
+            Ok(value) => {
+                let Some(modules) = value.as_array() else {
+                    errors.push(json!({
+                        "node": peer.id,
+                        "name": peer.name,
+                        "error": "peer returned an invalid module list",
+                    }));
+                    continue;
+                };
+                for module in modules {
+                    if let Some(entry) =
+                        ModuleInventoryEntry::from_peer(module, &peer.id, &peer.name)
+                    {
+                        entries.push(entry);
+                    }
+                }
+            }
+            Err(error) => errors.push(json!({
+                "node": peer.id,
+                "name": peer.name,
+                "error": format!("{error:#}"),
+            })),
+        }
+    }
+
+    entries.sort_by(|a, b| {
+        b.local
+            .cmp(&a.local)
+            .then_with(|| a.node_name.to_lowercase().cmp(&b.node_name.to_lowercase()))
+            .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+    });
+    errors.sort_by_key(|value| {
+        value
+            .get("name")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_lowercase()
+    });
+
+    Ok(json!({
+        "modules": entries,
+        "errors": errors,
+        "fetched_at": crate::util::now_iso(),
+    }))
 }
 
 /// Upsert a proxy mount for a module that has both the use and manage grants.
@@ -831,5 +1045,59 @@ mod tests {
                 "{base_url}"
             );
         }
+    }
+
+    #[test]
+    fn module_inventory_peer_entries_keep_only_safe_fields() {
+        let value = json!({
+            "id": "system",
+            "name": "System",
+            "version": "0.3.6",
+            "api_version": "1",
+            "description": "Live host metrics.",
+            "icon": "ui/icon.svg",
+            "has_page": true,
+            "has_overview": true,
+            "has_settings": false,
+            "overview_width": 2,
+            "overview_height": 3,
+            "enabled": true,
+            "config": { "token": "secret" },
+            "source": "/home/me/private",
+            "git": { "repository": "git@example.com:private/repo" },
+            "ws_token": "secret",
+            "granted_permissions": ["agent"]
+        });
+        let entry = ModuleInventoryEntry::from_peer(&value, "peer-a", "Studio").unwrap();
+        assert_eq!(entry.id, "system");
+        assert_eq!(entry.node, "peer-a");
+        assert!(!entry.local);
+        let serialized = serde_json::to_string(&entry).unwrap();
+        for secret in [
+            "secret",
+            "config",
+            "source",
+            "repository",
+            "ws_token",
+            "granted_permissions",
+            "/home/me/private",
+        ] {
+            assert!(
+                !serialized.contains(secret),
+                "inventory leaked {secret}: {serialized}"
+            );
+        }
+    }
+
+    #[test]
+    fn module_inventory_peer_entries_tolerate_missing_fields() {
+        let entry =
+            ModuleInventoryEntry::from_peer(&json!({ "id": "files" }), "peer", "Peer").unwrap();
+        assert_eq!(entry.name, "files");
+        assert_eq!(entry.overview_width, 2);
+        assert_eq!(entry.overview_height, 3);
+        assert!(entry.enabled);
+        assert!(!entry.has_page);
+        assert!(ModuleInventoryEntry::from_peer(&json!({}), "peer", "Peer").is_none());
     }
 }

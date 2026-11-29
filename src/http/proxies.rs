@@ -106,7 +106,7 @@ pub(super) async fn remote_proxy(
     if node == "local" {
         return proxy::handle(State(state), Path((mount, rest)), request).await;
     }
-    let peer = match peer_by_id(&state, &node) {
+    let peer = match peer_by_id(&state, &node).await {
         Ok(peer) => peer,
         Err(error) => return (StatusCode::NOT_FOUND, error.to_string()).into_response(),
     };

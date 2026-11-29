@@ -48,6 +48,14 @@
   let themeAgentTimer = null;
   let moduleIndexData = null;
   let moduleIndexNode = null;
+  let fleetCache = null;
+  let fleetLoading = false;
+  let fleetIndexLoading = false;
+  let fleetError = "";
+  let fleetOnlyUpdates = false;
+  let fleetSearch = "";
+  let fleetRequest = 0;
+  const fleetUpdating = new Set();
 
   function nodeApi(path, node = state.node) {
     return `/api/v1/nodes/${encodeURIComponent(node || "local")}${path}`;
@@ -86,6 +94,7 @@
   // Its settings live in Settings → Agents instead of the generic module page.
   const AGENT_HARNESS_ID = "agent-harness";
   const AGENTS_TAB = "agents";
+  const FLEET_TAB = "fleet";
 
   function agentHarnessModule() {
     return state.localModules.find((module) => module.id === AGENT_HARNESS_ID) || null;
@@ -93,7 +102,7 @@
 
   function renderSettings() {
     const root = $("coreView");
-    const settingsTabs = new Set(["general", "agents", "dashboards", "modules"]);
+    const settingsTabs = new Set(["general", "agents", "dashboards", "modules", FLEET_TAB]);
     if (!settingsTabs.has(state.settingsTab)) {
       const legacyModule = selectedModules().find((module) => module.id === state.settingsTab);
       if (legacyModule) {
@@ -109,6 +118,7 @@
       { id: "agents", label: "Agents" },
       { id: "dashboards", label: "Dashboards" },
       { id: "modules", label: "Modules", pending },
+      { id: FLEET_TAB, label: "Fleet" },
     ];
     root.innerHTML = `<div class="stack"><nav class="settings-tabs" aria-label="Settings sections">${tabs.map((tab) => `
       <button class="settings-tab ${state.settingsTab === tab.id ? "active" : ""}" data-settings-tab="${esc(tab.id)}">${esc(tab.label)}${tab.pending ? `<span class="tab-count">${tab.pending}</span>` : ""}</button>`).join("")}</nav><div id="settingsPanel"></div></div>`;
@@ -126,6 +136,7 @@
     if (state.settingsTab === "general") renderSettingsGeneral();
     else if (state.settingsTab === AGENTS_TAB) renderSettingsAgents();
     else if (state.settingsTab === "dashboards") renderSettingsDashboards();
+    else if (state.settingsTab === FLEET_TAB) renderSettingsFleet();
     else renderSettingsModules();
   }
 
@@ -158,6 +169,423 @@
       return;
     }
     renderSettingsModule(state.settingsModule, $("settingsModulePanel"));
+  }
+
+  // ---------------------------------------------------------------------------
+  // Fleet: versions and updates across every machine
+  // ---------------------------------------------------------------------------
+
+  function fleetSortNodes(nodes) {
+    return [...nodes].sort((a, b) => {
+      const aLocal = a.id === "local" ? 0 : 1;
+      const bLocal = b.id === "local" ? 0 : 1;
+      if (aLocal !== bLocal) return aLocal - bLocal;
+      const aOnline = a.online === false ? 1 : 0;
+      const bOnline = b.online === false ? 1 : 0;
+      if (aOnline !== bOnline) return aOnline - bOnline;
+      return String(a.name || a.id).localeCompare(String(b.name || b.id), undefined, { sensitivity: "base" });
+    });
+  }
+
+  function fleetRowMap() {
+    const rows = new Map();
+    if (!fleetCache) return rows;
+    for (const node of fleetCache.nodes) {
+      for (const module of fleetCache.modules.get(node.id) || []) {
+        let row = rows.get(module.id);
+        if (!row) {
+          row = { id: module.id, name: module.name || module.id, byNode: new Map() };
+          rows.set(module.id, row);
+        }
+        row.byNode.set(node.id, module);
+      }
+    }
+    return rows;
+  }
+
+  function fleetUpdateFor(row, nodeId) {
+    if (!fleetCache || !row) return null;
+    const node = fleetCache.nodes.find((entry) => entry.id === nodeId);
+    if (!node || node.online === false) return null;
+    const module = row.byNode.get(nodeId);
+    if (!module) return null;
+    const index = fleetCache.index?.get(nodeId)?.get(row.id);
+    if (index?.update_available
+      && String(module.source || "").startsWith("index:")
+      && index.latest_version) {
+      return { kind: "index", latest: index.latest_version, module };
+    }
+    if (module.git?.is_repo && Number(module.git.behind) > 0) {
+      return {
+        kind: "git",
+        behind: Number(module.git.behind),
+        upstream: module.git.upstream || module.git.repository || "origin",
+        module,
+      };
+    }
+    return null;
+  }
+
+  function fleetUpdateTarget(row, nodeId) {
+    const update = fleetUpdateFor(row, nodeId);
+    if (!update) return null;
+    return {
+      nodeId,
+      moduleId: row.id,
+      name: row.name,
+      kind: update.kind,
+      latest: update.latest || "",
+    };
+  }
+
+  function fleetFilteredRows() {
+    let rows = [...fleetRowMap().values()];
+    if (fleetOnlyUpdates) {
+      rows = rows.filter((row) => fleetCache.nodes.some((node) => node.online !== false && fleetUpdateFor(row, node.id)));
+    }
+    const search = fleetSearch.trim().toLowerCase();
+    if (search) {
+      rows = rows.filter((row) =>
+        row.name.toLowerCase().includes(search) || row.id.toLowerCase().includes(search)
+      );
+    }
+    return rows.sort((a, b) => a.name.localeCompare(b.name, undefined, { sensitivity: "base" }));
+  }
+
+  function fleetMachineUpdates(nodeId) {
+    return [...fleetRowMap().values()]
+      .map((row) => fleetUpdateTarget(row, nodeId))
+      .filter(Boolean);
+  }
+
+  function fleetRowUpdates(row) {
+    if (!fleetCache) return [];
+    return fleetCache.nodes
+      .filter((node) => node.online !== false)
+      .map((node) => fleetUpdateTarget(row, node.id))
+      .filter(Boolean);
+  }
+
+  function fleetUpdateLabel(update, nodeId) {
+    if (!update) return "";
+    if (update.kind === "index") {
+      return `Update to v${update.latest} from the module index`;
+    }
+    return `Update ${update.behind} commit${update.behind === 1 ? "" : "s"} from ${update.upstream}`;
+  }
+
+  function fleetKey(nodeId, moduleId) {
+    return `${nodeId}\u0000${moduleId}`;
+  }
+
+  function paintFleetTable() {
+    if (state.settingsTab !== FLEET_TAB) return;
+    const table = $("fleetTable");
+    const status = $("fleetStatus");
+    if (!table || !status) return;
+    if (fleetError) {
+      table.innerHTML = `<div class="empty"><h3>Fleet unavailable</h3><p>${esc(fleetError)}</p></div>`;
+      status.textContent = "";
+      return;
+    }
+    if (!fleetCache) {
+      table.innerHTML = `<div class="empty"><h3>${fleetLoading ? "Reading fleet…" : "No fleet data yet"}</h3><p>${fleetLoading ? "Checking versions across every machine." : "Refresh to read the installed modules."}</p></div>`;
+      status.textContent = "";
+      return;
+    }
+    const allRows = [...fleetRowMap().values()];
+    const allUpdates = allRows.reduce((total, row) => total + fleetRowUpdates(row).length, 0);
+    const nodes = fleetCache.nodes;
+    const online = nodes.filter((node) => node.online !== false).length;
+    const rows = fleetFilteredRows();
+    const parts = [
+      `${allRows.length} module${allRows.length === 1 ? "" : "s"}`,
+      `${allUpdates} update${allUpdates === 1 ? "" : "s"}`,
+      `${online}/${nodes.length} machine${nodes.length === 1 ? "" : "s"} online`,
+    ];
+    if (fleetLoading) parts.unshift("reading…");
+    else if (fleetIndexLoading) parts.unshift("checking index…");
+    status.textContent = parts.join(" · ");
+
+    if (!nodes.length) {
+      table.innerHTML = `<div class="empty"><h3>No machines</h3><p>No local or linked machines are configured.</p></div>`;
+      return;
+    }
+    if (!rows.length) {
+      table.innerHTML = `<div class="empty"><h3>${allRows.length ? "No matching modules" : "No modules installed"}</h3><p>${allRows.length ? "Clear the filter to see the rest of the fleet." : "Install a module on a machine to populate the fleet matrix."}</p></div>`;
+      return;
+    }
+
+    const header = `<th class="fleet-module-head">Module</th>${nodes.map((node) => {
+      const nodeOnline = node.online !== false;
+      const updates = nodeOnline ? fleetMachineUpdates(node.id) : [];
+      const checked = checkedAge(node.checked_at);
+      const stateText = nodeOnline ? "online" : `offline${checked ? ` · ${checked}` : ""}`;
+      return `<th class="fleet-machine-head ${nodeOnline ? "" : "is-offline"}">
+        <span class="fleet-machine-line"><span class="status-dot ${nodeOnline ? "online" : ""}"></span><span class="fleet-machine-name" title="${esc(node.name || node.id)}">${esc(node.name || node.id)}</span>${node.id === "local" ? '<span class="chip">local</span>' : ""}</span>
+        <span class="fleet-machine-meta"><span>${esc(stateText)}</span>${updates.length ? `<button class="fleet-update fleet-machine-update" type="button" data-fleet-machine-update="${esc(node.id)}" title="${esc(`Update all ${updates.length} available module${updates.length === 1 ? "" : "s"} on ${node.name || node.id}`)}">↑ ${updates.length}</button>` : ""}</span>
+        ${fleetCache.errors.get(node.id) ? `<span class="fleet-error" title="${esc(fleetCache.errors.get(node.id))}">read error</span>` : ""}
+      </th>`;
+    }).join("")}`;
+
+    const body = rows.map((row) => {
+      const rowUpdates = fleetRowUpdates(row);
+      const modules = nodes.map((node) => {
+        const module = row.byNode.get(node.id);
+        const nodeOnline = node.online !== false;
+        if (!nodeOnline) {
+          return `<td class="fleet-cell is-offline"><span class="fleet-missing" title="${esc(`${node.name || node.id} is offline`)}">—</span></td>`;
+        }
+        if (fleetCache.errors.get(node.id)) {
+          return `<td class="fleet-cell"><span class="fleet-missing" title="${esc(fleetCache.errors.get(node.id))}">—</span></td>`;
+        }
+        if (!module) {
+          return `<td class="fleet-cell"><span class="fleet-missing" title="${esc(`Not installed on ${node.name || node.id}`)}">—</span></td>`;
+        }
+        const update = fleetUpdateTarget(row, node.id);
+        const key = fleetKey(node.id, row.id);
+        const updating = fleetUpdating.has(key);
+        const version = module.version ? `v${module.version}` : "unknown";
+        return `<td class="fleet-cell${module.enabled === false ? " is-disabled" : ""}">
+          <span class="fleet-version" title="${esc(`${module.name || row.name}${module.version ? ` ${version}` : ""}${module.enabled === false ? " · disabled" : ""}`)}">${esc(version)}</span>
+          ${update ? `<button class="fleet-update" type="button" data-fleet-cell-update="${esc(node.id)}" data-fleet-module="${esc(row.id)}" title="${esc(fleetUpdateLabel(update, node.id))}" ${updating ? "disabled" : ""}>${updating ? "…" : "↑"}</button>` : ""}
+        </td>`;
+      }).join("");
+      return `<tr>
+        <th class="fleet-module" scope="row">
+          <span class="fleet-module-copy"><span class="fleet-module-name">${esc(row.name)}</span><span class="fleet-module-id">${esc(row.id)}</span></span>
+          ${rowUpdates.length ? `<button class="fleet-update fleet-row-update" type="button" data-fleet-row-update="${esc(row.id)}" title="${esc(`Update this module on ${rowUpdates.length} machine${rowUpdates.length === 1 ? "" : "s"}`)}">↑ ${rowUpdates.length}</button>` : ""}
+        </th>
+        ${modules}
+      </tr>`;
+    }).join("");
+
+    table.innerHTML = `<div class="fleet-table-wrap"><table class="fleet-table"><thead><tr>${header}</tr></thead><tbody>${body}</tbody></table></div>`;
+    table.querySelectorAll("[data-fleet-cell-update]").forEach((button) => {
+      button.onclick = () => {
+        const row = fleetRowMap().get(button.dataset.fleetModule);
+        const target = row ? fleetUpdateTarget(row, button.dataset.fleetCellUpdate) : null;
+        if (target) void runFleetUpdates([target], { bulk: false });
+      };
+    });
+    table.querySelectorAll("[data-fleet-row-update]").forEach((button) => {
+      button.onclick = () => {
+        const row = fleetRowMap().get(button.dataset.fleetRowUpdate);
+        if (!row) return;
+        const targets = fleetRowUpdates(row);
+        if (!targets.length) return;
+        if (!window.confirm(`Update ${row.name} on ${targets.length} machine${targets.length === 1 ? "" : "s"}?`)) return;
+        void runFleetUpdates(targets, { bulk: true });
+      };
+    });
+    table.querySelectorAll("[data-fleet-machine-update]").forEach((button) => {
+      button.onclick = () => {
+        const targets = fleetMachineUpdates(button.dataset.fleetMachineUpdate);
+        if (!targets.length) return;
+        if (!window.confirm(`Update ${targets.length} module${targets.length === 1 ? "" : "s"} on ${machineName(button.dataset.fleetMachineUpdate)}?`)) return;
+        void runFleetUpdates(targets, { bulk: true });
+      };
+    });
+  }
+
+  function fleetShell() {
+    return `<div class="stack">
+      <article class="card">
+        <div class="row spread fleet-head">
+          <div>
+            <p class="eyebrow">Settings</p>
+            <h2>Fleet</h2>
+            <p class="small muted" style="margin:7px 0 0;max-width:640px">Installed module versions across every machine. Update a single cell, a whole module, or one machine. Index-managed modules update from the module index; git checkouts update from their origin.</p>
+          </div>
+          <button class="button ghost small-button" id="fleetRefresh" type="button">Refresh</button>
+        </div>
+        <div class="fleet-toolbar">
+          <input class="field" id="fleetSearch" placeholder="Filter modules" autocomplete="off" value="${esc(fleetSearch)}">
+          <label class="config-check fleet-only-updates"><input id="fleetOnlyUpdates" type="checkbox" ${fleetOnlyUpdates ? "checked" : ""}><span><b>Only updates</b></span></label>
+          <span class="small muted" id="fleetStatus"></span>
+        </div>
+        <div id="fleetTable"></div>
+        <p class="small muted fleet-help">Updates run one at a time. Git updates may ask before accepting an unsigned publisher.</p>
+      </article>
+    </div>`;
+  }
+
+  function bindFleetControls(panel) {
+    $("fleetRefresh")?.addEventListener("click", () => void loadFleet({ force: true }));
+    const search = $("fleetSearch");
+    search?.addEventListener("input", () => {
+      fleetSearch = search.value;
+      paintFleetTable();
+    });
+    $("fleetOnlyUpdates")?.addEventListener("change", (event) => {
+      fleetOnlyUpdates = event.target.checked;
+      paintFleetTable();
+    });
+  }
+
+  async function loadFleet({ force = false } = {}) {
+    if (fleetLoading) return;
+    if (!force && fleetCache && Date.now() - fleetCache.loadedAt < 30000) {
+      paintFleetTable();
+      return;
+    }
+    const request = ++fleetRequest;
+    fleetLoading = true;
+    fleetError = "";
+    fleetIndexLoading = false;
+    paintFleetTable();
+    try {
+      const rawNodes = await api("/api/v1/nodes");
+      if (request !== fleetRequest) return;
+      const nodes = fleetSortNodes(Array.isArray(rawNodes) ? rawNodes : []);
+      const modules = new Map();
+      const errors = new Map();
+      await Promise.all(
+        nodes
+          .filter((node) => node.id === "local" || node.online !== false)
+          .map(async (node) => {
+            try {
+              const list = await api(`/api/v1/nodes/${encodeURIComponent(node.id)}/modules`);
+              modules.set(node.id, Array.isArray(list) ? list : []);
+            } catch (error) {
+              errors.set(node.id, error.message);
+            }
+          }),
+      );
+      if (request !== fleetRequest) return;
+      fleetCache = { nodes, modules, index: new Map(), errors, loadedAt: Date.now() };
+      fleetLoading = false;
+      paintFleetTable();
+
+      fleetIndexLoading = true;
+      paintFleetTable();
+      await Promise.all(
+        nodes
+          .filter((node) => node.id === "local" || node.online !== false)
+          .map(async (node) => {
+            try {
+              const catalog = await api(`/api/v1/nodes/${encodeURIComponent(node.id)}/module-index`);
+              if (request !== fleetRequest || !fleetCache) return;
+              const index = new Map(
+                (Array.isArray(catalog?.modules) ? catalog.modules : [])
+                  .map((entry) => [entry.id, entry]),
+              );
+              fleetCache.index.set(node.id, index);
+            } catch {
+              // The module index is optional for Fleet. Git updates still work.
+            }
+          }),
+      );
+      if (request !== fleetRequest) return;
+      fleetIndexLoading = false;
+      if (fleetCache) fleetCache.loadedAt = Date.now();
+      paintFleetTable();
+    } catch (error) {
+      if (request !== fleetRequest) return;
+      fleetLoading = false;
+      fleetIndexLoading = false;
+      fleetError = error.message;
+      paintFleetTable();
+    }
+  }
+
+  function patchFleetModule(nodeId, module) {
+    if (!fleetCache || !module?.id) return;
+    const list = fleetCache.modules.get(nodeId);
+    const index = Array.isArray(list) ? list.findIndex((entry) => entry.id === module.id) : -1;
+    if (index >= 0) list[index] = { ...list[index], ...module };
+    if (nodeId === state.node) {
+      const source = nodeId === "local" ? state.localModules : state.modules;
+      const current = Array.isArray(source) ? source.findIndex((entry) => entry.id === module.id) : -1;
+      if (current >= 0) source[current] = { ...source[current], ...module };
+    }
+    const catalog = fleetCache.index.get(nodeId)?.get(module.id);
+    if (catalog) catalog.update_available = false;
+  }
+
+  async function fleetUpdateOne(target, { bulk = false } = {}) {
+    const moduleId = target.moduleId;
+    if (target.kind === "index") {
+      const result = await api(nodeApi("/modules/install", target.nodeId), {
+        method: "POST",
+        body: JSON.stringify({ index_id: moduleId, index_version: target.latest || "" }),
+      });
+      if (result?.sidecar_error) throw new Error(result.sidecar_error);
+      return result?.module || null;
+    }
+    const update = (allowUnsigned) => api(
+      nodeApi(`/modules/${encodeURIComponent(moduleId)}/update`, target.nodeId),
+      { method: "POST", body: JSON.stringify({ allow_unsigned: allowUnsigned }) },
+    );
+    try {
+      const result = await update(false);
+      return result?.module || null;
+    } catch (error) {
+      if (!/unsigned/i.test(error.message)) throw error;
+      if (bulk) throw error;
+      if (!window.confirm(`This update is not signed by a trusted publisher. Update ${target.name} on ${machineName(target.nodeId)} anyway? Only do this for code you trust.`)) {
+        return null;
+      }
+      const result = await update(true);
+      return result?.module || null;
+    }
+  }
+
+  async function runFleetUpdates(targets, { bulk = false } = {}) {
+    const queue = [];
+    const seen = new Set();
+    for (const target of targets) {
+      if (!target) continue;
+      const key = fleetKey(target.nodeId, target.moduleId);
+      if (seen.has(key) || fleetUpdating.has(key)) continue;
+      seen.add(key);
+      queue.push(target);
+    }
+    if (!queue.length) return;
+    let updated = 0;
+    const failures = [];
+    for (const target of queue) {
+      const key = fleetKey(target.nodeId, target.moduleId);
+      fleetUpdating.add(key);
+      paintFleetTable();
+      try {
+        const module = await fleetUpdateOne(target, { bulk });
+        if (module) {
+          patchFleetModule(target.nodeId, module);
+          updated += 1;
+        }
+      } catch (error) {
+        failures.push(`${machineName(target.nodeId)} · ${target.name}: ${error.message}`);
+      } finally {
+        fleetUpdating.delete(key);
+        paintFleetTable();
+      }
+    }
+    if (updated) {
+      try { await refresh(); } catch {}
+      await loadFleet({ force: true });
+      toast("Fleet updated", `${updated} module${updated === 1 ? "" : "s"} updated.`, "ok");
+    }
+    if (failures.length) {
+      toast(
+        "Some updates failed",
+        failures[0] + (failures.length > 1 ? ` (+${failures.length - 1} more)` : ""),
+        "bad",
+      );
+    }
+  }
+
+  function renderSettingsFleet() {
+    const panel = $("settingsPanel");
+    if (!panel) return;
+    panel.innerHTML = fleetShell();
+    bindFleetControls(panel);
+    if (!fleetCache && !fleetLoading) {
+      void loadFleet();
+    } else if (fleetCache && Date.now() - fleetCache.loadedAt > 60000 && !fleetLoading) {
+      void loadFleet();
+    }
+    paintFleetTable();
   }
 
   function dashboardCardCount(dashboard) {

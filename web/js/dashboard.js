@@ -163,13 +163,19 @@
     return { x: 0, y: 0 };
   }
 
-  function ensureOverviewPositions(modules, profile = activeOverviewProfile(), compact = overviewCompact()) {
+  function ensureOverviewPositions(modules, profile = activeOverviewProfile(), compact = overviewCompact(), priorityId = "") {
     if (compact) return [];
     const columns = profile?.columns || OVERVIEW_DEFAULT_COLUMNS;
     const positions = profile.positions || {};
     const placed = [];
     let changed = false;
-    modules.forEach((module) => {
+    const priority = priorityId
+      ? modules.find((module) => module.id === priorityId)
+      : null;
+    const ordered = priority
+      ? [priority, ...modules.filter((module) => module.id !== priorityId)]
+      : modules;
+    ordered.forEach((module) => {
       const size = overviewCardSize(module, profile, false);
       const stored = positions[module.id];
       const candidate = stored
@@ -671,7 +677,10 @@
     const fits = overviewCanPlace(others, id, other.x, other.y, width, height, columns)
       && overviewCanPlace(others, other.id, original.x, original.y, other.width, other.height, columns);
     if (fits) return { kind: "swap", target: { x: other.x, y: other.y }, other };
-    return { kind: "invalid", target };
+    // A larger card can legitimately overlap several cards. Keep the drop as
+    // a push: the dragged card lands at the pointer, and ensureOverviewPositions
+    // moves the displaced cards to the next free slots.
+    return { kind: "push", target, displaced: overlaps.map((entry) => entry.id) };
   }
 
   function overviewPreviewPosition(preview, target, width, height, metrics) {
@@ -878,7 +887,9 @@
         state.modules.filter((module) => module.has_overview && module.enabled && overviewVisible(module)),
         profile,
       );
-      ensureOverviewPositions(visibleModules, profile, false);
+      // The dragged card wins its target. Any cards displaced by a push are
+      // re-slotted around it by ensureOverviewPositions.
+      ensureOverviewPositions(visibleModules, profile, false, id);
       overviewSyncOrderFromPositions();
       saveOverviewLayout();
       renderHome();
@@ -974,6 +985,7 @@
     orderedOverviewModules,
     overviewCardSize,
     overviewCardPosition,
+    overviewDropPlacement,
     ensureOverviewPositions,
     setOverviewColumns,
     resetOverviewLayout,

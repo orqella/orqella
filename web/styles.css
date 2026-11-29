@@ -438,6 +438,151 @@ label.form-label { display: block; color: var(--muted); font-size: 11px; margin-
 .dashboard-settings-row .field { flex: 1; min-width: 140px; }
 .dashboard-settings-create { display: flex; gap: 8px; align-items: center; margin-top: 14px; }
 .dashboard-settings-create .field { flex: 1; max-width: 320px; }
+.fleet-head { align-items: flex-start; }
+.fleet-toolbar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px;
+  margin: 15px 0 10px;
+}
+.fleet-toolbar .field { flex: 1 1 220px; max-width: 340px; }
+.fleet-only-updates {
+  flex: 0 0 auto;
+  padding: 0;
+  border: 0;
+  background: transparent;
+}
+.fleet-only-updates input { margin: 0; }
+#fleetStatus { margin-left: auto; text-align: right; }
+.fleet-help { margin: 10px 0 0; }
+
+.fleet-table-wrap {
+  overflow: auto;
+  border: 1px solid var(--line-soft);
+  border-radius: 10px;
+  background: var(--panel-2);
+  scrollbar-width: thin;
+  scrollbar-color: var(--line-strong) transparent;
+}
+.fleet-table {
+  width: 100%;
+  min-width: 640px;
+  border-collapse: separate;
+  border-spacing: 0;
+  font-size: 12px;
+}
+.fleet-table th,
+.fleet-table td {
+  padding: 8px 9px;
+  border-bottom: 1px solid var(--line-soft);
+  text-align: left;
+  vertical-align: middle;
+}
+.fleet-table tbody tr:last-child th,
+.fleet-table tbody tr:last-child td { border-bottom: 0; }
+.fleet-table thead th {
+  background: var(--panel);
+  color: var(--muted-2);
+  font-size: 9px;
+  font-weight: 600;
+  letter-spacing: .08em;
+  text-transform: uppercase;
+}
+.fleet-module-head {
+  position: sticky;
+  left: 0;
+  top: 0;
+  z-index: 3;
+  min-width: 190px;
+}
+.fleet-module {
+  position: sticky;
+  left: 0;
+  z-index: 1;
+  min-width: 190px;
+  background: var(--panel-2);
+}
+.fleet-module-copy {
+  display: inline-flex;
+  flex-direction: column;
+  gap: 1px;
+  min-width: 0;
+  max-width: 180px;
+  vertical-align: middle;
+}
+.fleet-module-name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-weight: 560;
+}
+.fleet-module-id {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--muted-2);
+  font: 9px var(--font-mono);
+}
+.fleet-machine-head {
+  min-width: 132px;
+  white-space: nowrap;
+}
+.fleet-machine-line {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  min-width: 0;
+}
+.fleet-machine-name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--ink);
+  font-size: 11px;
+  font-weight: 560;
+  letter-spacing: 0;
+  text-transform: none;
+}
+.fleet-machine-head .chip { padding: 0 4px; font-size: 8px; }
+.fleet-machine-meta {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin-top: 3px;
+  color: var(--muted-2);
+  font-size: 9px;
+  font-weight: 400;
+  letter-spacing: 0;
+  text-transform: none;
+}
+.fleet-machine-head.is-offline { opacity: .65; }
+.fleet-error { display: block; margin-top: 3px; color: var(--red); font-size: 9px; }
+.fleet-cell { text-align: center; white-space: nowrap; }
+.fleet-version { color: var(--muted); font: 10px var(--font-mono); }
+.fleet-cell.is-disabled .fleet-version { color: var(--muted-2); }
+.fleet-missing { color: var(--muted-2); opacity: .42; }
+.fleet-update {
+  display: inline-grid;
+  place-items: center;
+  min-width: 20px;
+  height: 18px;
+  margin-left: 5px;
+  padding: 0 4px;
+  border: 1px solid var(--warn-border);
+  border-radius: 6px;
+  background: transparent;
+  color: var(--amber);
+  font: 9px/1 var(--font-mono);
+  cursor: pointer;
+  vertical-align: middle;
+}
+.fleet-update:hover { background: var(--hover); }
+.fleet-update:disabled { opacity: .45; cursor: wait; }
+.fleet-machine-update { margin: 0; }
+.fleet-row-update { margin-left: 8px; }
+.fleet-table .status-dot { width: 6px; height: 6px; }
+
 @media (max-width: 680px) {
   .dashboard-settings-row { flex-wrap: wrap; }
   .dashboard-settings-row .field { flex-basis: 100%; }
@@ -445,6 +590,10 @@ label.form-label { display: block; color: var(--muted); font-size: 11px; margin-
   .dashboard-settings-create .field { max-width: none; }
   .settings-module-picker { align-items: stretch; flex-direction: column; gap: 6px; }
   .settings-module-picker .field { max-width: none; }
+  .fleet-toolbar { align-items: stretch; flex-direction: column; gap: 7px; }
+  .fleet-toolbar .field { max-width: none; }
+  #fleetStatus { margin-left: 0; text-align: left; }
+  .fleet-table { min-width: 560px; }
 }
 .settings-ui-card { padding: 0; overflow: hidden; }
 .settings-frame { display: block; width: 100%; min-height: 320px; height: 560px; border: 0; background: transparent; }

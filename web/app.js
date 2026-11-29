@@ -85,6 +85,9 @@
     normalizeDesktopLayout,
     normalizeMobileLayout,
     normalizeDashboardVisible,
+    markPendingLayout,
+    clearPendingLayout,
+    pendingLayoutEntries,
     overviewProfile,
     resolveOverviewColumns,
     projectOverviewSpan,
@@ -251,9 +254,10 @@
     return profile === "mobile" ? dashboard.layout.profiles.mobile : dashboard.layout.profiles.desktop;
   }
 
-  function queueDashboardLayoutPush(id, profile, { quiet = false } = {}) {
+  function queueDashboardLayoutPush(id, profile, { quiet = false, pending = true } = {}) {
     if (!layoutsLoaded || (profile !== "desktop" && profile !== "mobile")) return;
     if (!dashboardLayout(id, profile)) return;
+    if (pending) markPendingLayout(id, profile);
     const key = `${id}\u0000${profile}`;
     const previous = pendingLayoutPushes.get(key);
     pendingLayoutPushes.set(key, {
@@ -285,10 +289,16 @@
             // the next poll from re-rendering every card for a revision bump.
             dashboardsRevision = revision;
           }
+          if (!pendingLayoutPushes.has(key)) {
+            clearPendingLayout(entry.id, entry.profile);
+          }
           layoutsInitialized = true;
         } catch (error) {
           if (!entry.quiet) toast("Could not sync layout", error.message, "bad");
           if (!layoutsInitialized) layoutSeedPending = false;
+          if (/dashboard not found|not found|404/i.test(error?.message || "")) {
+            clearPendingLayout(entry.id, entry.profile);
+          }
         }
       }
     } finally {
@@ -297,6 +307,52 @@
       else layoutSeedPending = false;
     }
   }
+
+  function pendingLayoutTargets() {
+    const targets = [];
+    for (const entry of pendingLayoutEntries()) {
+      if (!dashboardLayout(entry.id, entry.profile)) {
+        clearPendingLayout(entry.id, entry.profile);
+        continue;
+      }
+      targets.push(entry);
+    }
+    return targets;
+  }
+
+  function queuePendingLayoutTargets(targets) {
+    for (const entry of targets) {
+      queueDashboardLayoutPush(entry.id, entry.profile, { quiet: true, pending: false });
+    }
+  }
+
+  /// Last-chance write for a reload/close that happens before the normal queue
+  /// acknowledges. The local pending marker is the durable fallback: the next
+  /// boot resumes any write that this keepalive request does not complete.
+  function flushPendingLayoutsKeepalive() {
+    if (!layoutsLoaded) return;
+    for (const entry of pendingLayoutTargets()) {
+      const layout = dashboardLayout(entry.id, entry.profile);
+      if (!layout) continue;
+      try {
+        void fetch(
+          `/api/v1/dashboards/${encodeURIComponent(entry.id)}/layout/${encodeURIComponent(entry.profile)}`,
+          {
+            method: "PUT",
+            keepalive: true,
+            credentials: "same-origin",
+            headers: { "Content-Type": "application/json", "X-Orqella": "1" },
+            body: JSON.stringify({ layout }),
+          },
+        ).catch(() => {});
+      } catch {}
+    }
+  }
+
+  window.addEventListener("pagehide", flushPendingLayoutsKeepalive);
+  document.addEventListener("visibilitychange", () => {
+    if (document.hidden) flushPendingLayoutsKeepalive();
+  });
 
   function saveDashboardLayout(id, profile) {
     queueDashboardLayoutPush(id, profile);
@@ -402,6 +458,12 @@
     if (!remote || typeof remote !== "object") return false;
     layoutsLoaded = true;
     if (state.overviewEditing) return false;
+    const revision = Number(remote.revision) || 0;
+    // A newer local layout can be waiting for an acknowledgement that never
+    // arrived (reload, crash, offline write). Resume it and do not let this
+    // poll replace it with the older server copy.
+    const pendingTargets = pendingLayoutTargets();
+    const hasPendingLayouts = pendingTargets.length > 0;
     const migrate = !sharedDashboardsMigrated();
     if (!remote.initialized) {
       dashboardsLoaded = true;
@@ -437,18 +499,18 @@
         layoutsInitialized = remote.layoutsInitialized === true;
         applySharedDashboards(merged, {
           rerender,
-          layouts: remote.layouts,
-          overview: remote.overview,
+          layouts: hasPendingLayouts ? null : remote.layouts,
+          overview: hasPendingLayouts ? null : remote.overview,
         });
-        layoutsRevision = dashboardsRevision;
+        layoutsRevision = hasPendingLayouts ? revision : dashboardsRevision;
+        if (hasPendingLayouts) queuePendingLayoutTargets(pendingTargets);
         seedDashboardState(remote);
         return true;
       }
       markSharedDashboardsMigrated();
     }
-    const revision = Number(remote.revision) || 0;
     layoutsInitialized = remote.layoutsInitialized === true;
-    const localLayoutPending = layoutPushRunning || pendingLayoutPushes.size > 0;
+    const localLayoutPending = layoutPushRunning || pendingLayoutPushes.size > 0 || hasPendingLayouts;
     // A layout write bumps the shared revision, so our own push can hide a
     // profile another device saved just before it. Compare the actual payloads
     // as well as the revision instead of trusting the counter alone.
@@ -460,18 +522,23 @@
       || revision !== dashboardsRevision
       || sharedDashboardsChanged(server);
     if (!applyLayouts && !refreshDefinitions) {
+      if (hasPendingLayouts) {
+        layoutsRevision = revision;
+        queuePendingLayoutTargets(pendingTargets);
+      }
       seedDashboardState(remote);
       return false;
     }
     dashboardsRevision = revision;
     dashboardsLoaded = true;
-    if (applyLayouts) layoutsRevision = revision;
+    if (applyLayouts || hasPendingLayouts) layoutsRevision = revision;
     applySharedDashboards(server, {
       rerender: rerender && !(state.overviewEditing && dashboardIdFromView(state.view)),
       layouts: applyLayouts ? remote.layouts : null,
       overview: applyLayouts ? remote.overview : null,
     });
     if (applyLayouts) saveDashboards();
+    if (hasPendingLayouts) queuePendingLayoutTargets(pendingTargets);
     seedDashboardState(remote);
     return true;
   }
@@ -1367,6 +1434,51 @@
     return { ok: true, module: moduleId, path };
   }
 
+  async function openModuleOnNode(params, caller) {
+    const moduleId = typeof params.module === "string" ? params.module : "";
+    if (!/^[A-Za-z0-9][A-Za-z0-9._-]{0,95}$/.test(moduleId)) {
+      throw new Error("invalid module id");
+    }
+    let node = typeof params.node === "string" && params.node ? params.node : "local";
+    const path = typeof params.path === "string" ? params.path : "";
+    const wake = params.wake === true;
+    if (path && !cleanModuleInnerPath(path)) {
+      throw new Error("invalid module path");
+    }
+    // A module installed on a peer reports that peer as "local". Translate
+    // that id to the peer the shell is currently viewing.
+    if (node === "local" && caller?.remote_node) node = caller.remote_node;
+    // Peer-relative inventory can use a node id that is not known to this
+    // shell (most commonly the hub, which is "local" here). A unique machine
+    // name is a safe fallback for those cross-machine cards.
+    const requestedName = typeof params.node_name === "string" ? params.node_name.trim() : "";
+    let target = state.nodes.find((entry) => entry.id === node);
+    if (!target) {
+      target = state.nodes.find((entry) => entry.link_id && entry.link_id === node);
+    }
+    if (!target && requestedName) {
+      const matches = state.nodes.filter(
+        (entry) => String(entry.name || "").toLowerCase() === requestedName.toLowerCase(),
+      );
+      if (matches.length === 1) target = matches[0];
+    }
+    if (target) node = target.id;
+    let woke = false;
+    if (target?.online === false) {
+      if (!wake) throw new Error("machine unavailable");
+      woke = await wakeAndSelect(target);
+      if (!woke) throw new Error("machine did not come online");
+    } else if (node !== state.node && !(await switchNode(node))) {
+      throw new Error("machine unavailable");
+    }
+    const module = state.modules.find((entry) => entry.id === moduleId);
+    if (!module) throw new Error("module is not installed on this machine");
+    if (!module.has_page) throw new Error("this module only provides an overview card");
+    if (!module.enabled) throw new Error("module is disabled");
+    if (!selectModule(moduleId, path)) throw new Error("could not open the module page");
+    return { ok: true, module: moduleId, node, path, woke };
+  }
+
   async function handleFrameRequest(target, message, respond) {
     if (message.type !== "orqella:request") return;
     if (!frameNonceMatches(target.frame, target.surface, target.id, message.nonce)
@@ -1382,6 +1494,9 @@
         response = { result: await directoryPicker(target.id, message.params || {}) };
       } else if (message.method === "module.open") {
         response = { result: await openModulePath(target.id, message.params || {}) };
+      } else if (message.method === "modules.open") {
+        const caller = state.modules.find((entry) => entry.id === target.id) || null;
+        response = { result: await openModuleOnNode(message.params || {}, caller) };
       } else if (message.method === "shell.fullscreen") {
         response = {
           result: {
@@ -1570,7 +1685,7 @@
   }
 
   async function wakeAndSelect(target) {
-    if (state.wake) return;
+    if (state.wake) return false;
     const attempt = {
       node: target.id,
       name: target.name,
@@ -1578,14 +1693,13 @@
     };
     state.wake = attempt;
     $("wakeTitle").textContent = `Waking ${target.name}…`;
-    $("wakeHint").textContent = "Sending a wake-on-LAN packet and waiting for the machine to come online. This can take up to a minute.";
+    $("wakeHint").textContent = "Sending a wake request and waiting for the machine to come online. This can take up to two minutes.";
     showWake(true);
     renderNodeSelect();
     try {
       await api(`/api/v1/nodes/${encodeURIComponent(target.id)}/wake`, { method: "POST", body: "{}" });
     } catch (error) {
-      await finishWake(false, error.message);
-      return;
+      return await finishWake(false, error.message);
     }
     const deadline = Date.now() + WAKE_TIMEOUT_MS;
     let nextProbe = 0;
@@ -1597,13 +1711,13 @@
       const node = await probeNode(target.id);
       if (state.wake !== attempt) return;
       if (node?.online) {
-        await finishWake(true);
-        return;
+        return await finishWake(true);
       }
     }
     if (state.wake === attempt) {
-      await finishWake(false, `${target.name} did not come online.`);
+      return await finishWake(false, `${target.name} did not come online.`);
     }
+    return false;
   }
 
   async function finishWake(success, detail = "", kind = "bad", title = "Could not wake machine") {
@@ -1614,7 +1728,7 @@
     if (success) {
       toast("Machine awake", `${attempt.name} is online.`, "ok");
       await applyNodeSelection(attempt.node);
-      return;
+      return true;
     }
     const previous = state.nodes.find((node) => node.id === attempt.previous && node.online);
     state.node = previous ? attempt.previous : "local";
@@ -1623,6 +1737,7 @@
     render();
     const machine = state.nodes.find((node) => node.id === state.node);
     toast(title, detail || `Staying on ${machine?.name || "this machine"}.`, kind);
+    return false;
   }
 
   $("cancelWake").addEventListener("click", () => {

@@ -17,7 +17,7 @@ pub(super) async fn sync_module(
     let Some(module) = state.modules.get(&module_id) else {
         return (StatusCode::NOT_FOUND, "module not found").into_response();
     };
-    let peer = match peer_by_id(&state, &peer_id) {
+    let peer = match peer_by_id(&state, &peer_id).await {
         Ok(peer) => peer,
         Err(error) => return (StatusCode::NOT_FOUND, error.to_string()).into_response(),
     };
@@ -533,7 +533,7 @@ pub(super) async fn node_module_index(
     if node == "local" {
         return get_module_index(State(state)).await;
     }
-    let peer = match peer_by_id(&state, &node) {
+    let peer = match peer_by_id(&state, &node).await {
         Ok(peer) => peer,
         Err(error) => return (StatusCode::NOT_FOUND, error.to_string()).into_response(),
     };
@@ -604,7 +604,7 @@ pub(super) async fn node_install_module(
     if node == "local" {
         return install_module(State(state), Json(body)).await;
     }
-    let peer = match peer_by_id(&state, &node) {
+    let peer = match peer_by_id(&state, &node).await {
         Ok(peer) => peer,
         Err(error) => return (StatusCode::NOT_FOUND, error.to_string()).into_response(),
     };
@@ -687,7 +687,7 @@ async fn forward_peer_module(
     if let Err(error) = util::validate_module_id(id) {
         return (StatusCode::BAD_REQUEST, error.to_string()).into_response();
     }
-    let peer = match peer_by_id(state, node) {
+    let peer = match peer_by_id(state, node).await {
         Ok(peer) => peer,
         Err(error) => return (StatusCode::NOT_FOUND, error.to_string()).into_response(),
     };
@@ -748,7 +748,7 @@ async fn forward_peer_module_export(state: &Arc<AppState>, node: &str, id: &str)
     if let Err(error) = util::validate_module_id(id) {
         return (StatusCode::BAD_REQUEST, error.to_string()).into_response();
     }
-    let peer = match peer_by_id(state, node) {
+    let peer = match peer_by_id(state, node).await {
         Ok(peer) => peer,
         Err(error) => return (StatusCode::NOT_FOUND, error.to_string()).into_response(),
     };

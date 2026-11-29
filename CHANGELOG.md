@@ -10,6 +10,42 @@ and desktop client are recorded here.
   node responses and `orqella_nodes` now include `checked_at`, and the
   dashboard shows how long ago an offline machine was checked. Wake-on-LAN
   polling uses the targeted probe instead of refreshing the whole list.
+- Waking a sleeping peer now also opens a short TCP connection to its LAN SSH
+  port to trigger a macOS Bonjour Sleep Proxy, the same way an SSH client wakes
+  a Mac. Magic packets are sent to the peer's unicast address, the subnet
+  broadcast, and the limited broadcast (`255.255.255.255`) because Wi-Fi access
+  points often drop the subnet broadcast for sleeping clients. User-driven
+  requests for an offline peer trigger the same best-effort wake, and the
+  explicit wake action retries the peer for up to 45 seconds.
+- Added **Settings → Fleet**, a machine × module version matrix across every
+  reachable machine. It shows installed versions, missing modules, disabled
+  modules, and update availability from the module index or a git upstream,
+  with per-cell, per-module, and per-machine update actions. Per-module
+  settings, permissions, and sidecar controls stay on the existing Modules tab.
+- Added `wake: true` to the `modules.open` host action. When the target is
+  offline, the shell runs its normal cancellable wake flow and opens the module
+  after the machine comes online.
+- Reworked the Ecosystem module into a launcher: online machines and their
+  usable app pages, per-machine pins, in-card overflow sheets, and a collapsed
+  offline footer that wakes machines on demand. Versions, drift, install counts,
+  and metrics were removed from the card; version maintenance now lives in
+  Settings → Fleet.
+- Dashboard card drops now push displaced cards into the next free slots
+  instead of rejecting a drop over multiple cards. This makes it possible to
+  move a full-width card above a row of smaller cards. Layout edits are marked
+  in local storage before the layout write is acknowledged, retried on
+  `pagehide`, and resumed on the next load if a reload or failed request
+  interrupts the write, so an older server layout cannot overwrite a newer
+  local arrangement.
+- Added the `modules.read` host permission and `modules.list` host API for
+  cross-machine module inventory, plus the permission-free `modules.open`
+  shell navigation action. Together they let an overview card list the modules
+  installed on every online machine and jump directly to a module page on its
+  machine. The inventory response strips config, permissions, git state,
+  sidecar output, and WebSocket tokens, and reports per-node failures so one
+  stale peer does not hide the rest of the ecosystem. `nodes.list` exposes the
+  local hub's `link_id` alias, and `modules.open` accepts it plus a unique-name
+  fallback, so a card rendered from a peer can navigate back to the hub.
 - Added Windows Authenticode signing for release artifacts with Azure Artifact
   Signing. The Windows daemon, combined NSIS setup, and desktop bundles are
   signed and verified in CI; local Tauri builds stay unsigned. See

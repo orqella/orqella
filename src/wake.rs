@@ -4,14 +4,25 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::Path;
-use tokio::net::UdpSocket;
+use tokio::net::{TcpStream, UdpSocket};
 use tokio::time::{Duration, sleep};
 
 const DEFAULT_PORT: u16 = 9;
 const DEFAULT_REPEAT: u8 = 3;
 const REPEAT_DELAY: Duration = Duration::from_millis(200);
+/// Wi-Fi access points may deliver broadcast frames to a sleeping client only
+/// on specific beacon/DTIM slots. A short dedicated burst of limited broadcasts
+/// is much more reliable than one packet per repeat.
+const LIMITED_BROADCAST_REPEAT: usize = 10;
+const LIMITED_BROADCAST_DELAY: Duration = Duration::from_millis(100);
 const CACHE_FRESH_SECS: i64 = 15 * 60;
 const CACHE_MAX_AGE_SECS: i64 = 30 * 24 * 60 * 60;
+/// Port used for the TCP wake trigger. A connection to a Bonjour-advertised
+/// service makes a macOS Sleep Proxy wake the host, exactly like an SSH
+/// connection does. Remote Login is the service peers are most likely to
+/// already advertise.
+pub const DEFAULT_WAKE_TCP_PORT: u16 = 22;
+const TCP_WAKE_TIMEOUT: Duration = Duration::from_secs(3);
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WakeInterface {
@@ -25,8 +36,18 @@ pub struct WakeInterface {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WakeTarget {
     pub mac: String,
+    pub ip: Ipv4Addr,
     pub broadcast: Ipv4Addr,
+    /// The limited broadcast address (255.255.255.255). Kept as a field so
+    /// tests can point it at a loopback address instead of the live LAN.
+    pub limited_broadcast: Ipv4Addr,
     pub port: u16,
+}
+
+#[derive(Debug, Clone, Copy, Default, Serialize)]
+pub struct WakeTcpOutcome {
+    pub attempted: usize,
+    pub connected: usize,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -169,7 +190,9 @@ pub fn matching_targets(cached: &[WakeInterface], local: &[WakeInterface]) -> Ve
         }
         let candidate = WakeTarget {
             mac: target.mac.clone(),
+            ip: target.ip,
             broadcast: target.broadcast,
+            limited_broadcast: Ipv4Addr::BROADCAST,
             port: DEFAULT_PORT,
         };
         if !targets.iter().any(|existing: &WakeTarget| {
@@ -197,20 +220,65 @@ pub async fn send_targets(targets: &[WakeTarget], repeat: u8) -> Result<usize> {
         .set_broadcast(true)
         .context("could not enable broadcast on the wake-on-LAN socket")?;
     let mut sent = 0;
-    for index in 0..repeat {
-        for (target, packet) in &packets {
-            let destination = SocketAddr::new(IpAddr::V4(target.broadcast), target.port);
+    // Send the limited broadcast first, as its own burst. Some Wi-Fi access
+    // points deliver broadcast frames to a sleeping client only on specific
+    // beacon/DTIM slots; this is the sequence that reliably wakes a Steam Deck
+    // in deep sleep. Unicast and the subnet broadcast follow as fallbacks.
+    for (target, packet) in &packets {
+        for _ in 0..LIMITED_BROADCAST_REPEAT {
+            let destination = SocketAddr::new(IpAddr::V4(target.limited_broadcast), target.port);
             socket
                 .send_to(packet, destination)
                 .await
                 .with_context(|| format!("could not send wake-on-LAN packet to {destination}"))?;
             sent += 1;
+            // Keep unit tests fast; only the real limited broadcast is paced.
+            if target.limited_broadcast == Ipv4Addr::BROADCAST {
+                sleep(LIMITED_BROADCAST_DELAY).await;
+            }
+        }
+    }
+    for index in 0..repeat {
+        for (target, packet) in &packets {
+            let mut destinations = vec![IpAddr::V4(target.ip), IpAddr::V4(target.broadcast)];
+            destinations.dedup();
+            for destination in destinations {
+                let destination = SocketAddr::new(destination, target.port);
+                socket.send_to(packet, destination).await.with_context(|| {
+                    format!("could not send wake-on-LAN packet to {destination}")
+                })?;
+                sent += 1;
+            }
         }
         if index + 1 < repeat {
             sleep(REPEAT_DELAY).await;
         }
     }
     Ok(sent)
+}
+
+/// Open a short TCP connection to the target's wake-on-demand service.
+///
+/// macOS does not wake for arbitrary UDP traffic, but a TCP connection to a
+/// Bonjour-advertised service makes an on-network Sleep Proxy send the magic
+/// packet. Remote Login (sshd) is the service most peers already advertise, so
+/// a plain port 22 connection is enough to wake them like an SSH client does.
+/// The connection is closed immediately; no data is exchanged.
+pub async fn trigger_tcp(targets: &[WakeTarget], port: u16) -> WakeTcpOutcome {
+    let checks = targets.iter().map(|target| {
+        let address = SocketAddr::new(IpAddr::V4(target.ip), port);
+        async move {
+            matches!(
+                tokio::time::timeout(TCP_WAKE_TIMEOUT, TcpStream::connect(address)).await,
+                Ok(Ok(_))
+            )
+        }
+    });
+    let results = futures_util::future::join_all(checks).await;
+    WakeTcpOutcome {
+        attempted: results.len(),
+        connected: results.iter().filter(|connected| **connected).count(),
+    }
 }
 
 fn same_subnet(target: &WakeInterface, local: &WakeInterface) -> bool {
@@ -491,10 +559,12 @@ mod tests {
         let port = listener.local_addr().unwrap().port();
         let targets = vec![WakeTarget {
             mac: "b4:8c:9d:07:e9:55".into(),
+            ip: Ipv4Addr::LOCALHOST,
             broadcast: Ipv4Addr::LOCALHOST,
+            limited_broadcast: Ipv4Addr::LOCALHOST,
             port,
         }];
-        assert_eq!(send_targets(&targets, 1).await.unwrap(), 1);
+        assert_eq!(send_targets(&targets, 1).await.unwrap(), 11);
         let mut buffer = [0u8; 128];
         let (length, _) =
             tokio::time::timeout(Duration::from_secs(2), listener.recv_from(&mut buffer))
@@ -503,5 +573,67 @@ mod tests {
                 .unwrap();
         assert_eq!(length, 102);
         assert_eq!(&buffer[6..12], &[0xb4, 0x8c, 0x9d, 0x07, 0xe9, 0x55]);
+    }
+
+    #[tokio::test]
+    async fn sends_unicast_and_broadcast_copies() {
+        let listener = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)).await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let targets = vec![WakeTarget {
+            mac: "b4:8c:9d:07:e9:55".into(),
+            ip: Ipv4Addr::LOCALHOST,
+            broadcast: Ipv4Addr::new(127, 0, 0, 2),
+            limited_broadcast: Ipv4Addr::new(127, 0, 0, 3),
+            port,
+        }];
+        assert_eq!(send_targets(&targets, 1).await.unwrap(), 12);
+        let mut buffer = [0u8; 128];
+        for _ in 0..3 {
+            tokio::time::timeout(Duration::from_secs(2), listener.recv_from(&mut buffer))
+                .await
+                .expect("wake packet timed out")
+                .unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn tcp_trigger_connects_to_an_open_service() {
+        let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+            .await
+            .unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let accept = tokio::spawn(async move {
+            let _ = listener.accept().await;
+        });
+        let targets = vec![WakeTarget {
+            mac: "b4:8c:9d:07:e9:55".into(),
+            ip: Ipv4Addr::LOCALHOST,
+            broadcast: Ipv4Addr::LOCALHOST,
+            limited_broadcast: Ipv4Addr::LOCALHOST,
+            port: 9,
+        }];
+        let outcome = trigger_tcp(&targets, port).await;
+        assert_eq!(outcome.attempted, 1);
+        assert_eq!(outcome.connected, 1);
+        accept.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn tcp_trigger_reports_a_closed_port() {
+        let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+            .await
+            .unwrap();
+        let port = listener.local_addr().unwrap().port();
+        drop(listener);
+        let targets = vec![WakeTarget {
+            mac: "b4:8c:9d:07:e9:55".into(),
+            ip: Ipv4Addr::LOCALHOST,
+            broadcast: Ipv4Addr::LOCALHOST,
+            limited_broadcast: Ipv4Addr::LOCALHOST,
+            port: 9,
+        }];
+        let outcome = trigger_tcp(&targets, port).await;
+        assert_eq!(outcome.attempted, 1);
+        assert_eq!(outcome.connected, 0);
     }
 }

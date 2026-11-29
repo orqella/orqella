@@ -79,7 +79,52 @@ alias. There is no separate local-service inventory API.
 
 ## `nodes.list`
 
-Requires `nodes.read`. Returns the local machine plus peers with online state, last-checked timestamp, latency, and last error.
+Requires `nodes.read`. Returns the local machine plus peers with online state,
+last-checked timestamp, latency, and last error. When this hub is signed in to
+Link, its local entry also includes `link_id` — the peer ID other machines use
+for it. `modules.open` accepts that alias, which lets a card rendered from a
+peer jump back to the hub.
+
+## `modules.list`
+
+Requires `modules.read`. Returns a small inventory of the modules installed on
+the local machine and every online peer:
+
+```json
+{
+  "modules": [
+    {
+      "node": "local",
+      "node_name": "studio",
+      "local": true,
+      "id": "system",
+      "name": "System",
+      "version": "0.3.6",
+      "api_version": "1",
+      "description": "Live host metrics, the Network Universe, and system services.",
+      "icon": "ui/icon.svg",
+      "has_page": true,
+      "has_overview": true,
+      "has_settings": false,
+      "overview_width": 2,
+      "overview_height": 3,
+      "enabled": true
+    }
+  ],
+  "errors": [
+    { "node": "studio-2", "name": "studio-2", "error": "peer returned 502" }
+  ],
+  "fetched_at": "2026-11-28T18:00:00.000Z"
+}
+```
+
+Modules are returned for every online peer that answers, including disabled
+modules. Offline peers are omitted; combine this with `nodes.list` and cache
+the last known inventory if a card should show offline machines. `errors`
+contains per-node failures so one slow or older peer does not hide the rest of
+the inventory. The response never includes module config, permissions, git
+state, sidecar output, or WebSocket tokens. A peer running a build without the
+peer inventory route is reported in `errors`.
 
 ## `storage.get` / `storage.set`
 
@@ -272,6 +317,37 @@ the calling module. The shell switches to the module's page and, for a module
 installed on a peer, switches the machine selector first. This is the supported
 way for an overview card to hand off to its full page; it does not grant access
 to any other module or to shell settings.
+
+## `modules.open`
+
+No permission. Asks the shell to open any installed module page on a machine:
+
+```json
+{ "module": "system", "node": "studio", "node_name": "studio", "path": "/", "wake": true }
+```
+
+The shell switches the machine selector first when needed, then opens the
+module page. `module` must be an installed module ID, `node` defaults to
+`local`, and `path` is an optional root-relative path inside that module. The
+call fails when the machine is offline, the module is not installed there, the
+module is disabled, the module has no page, or the path is unsafe.
+
+Set `wake: true` to allow an offline machine to use the shell's standard
+cancellable wake flow. The call waits for the machine to come online, then
+switches to it and opens the module. Cancelling the wake prompt or failing to
+wake rejects the call without changing the selected machine.
+
+`node_name` is an optional fallback for cross-machine cards. Inventory fetched
+from a peer describes that peer as `local` and the shell's machine as a peer
+ID, so a card rendered from a peer can pass the display name it shows. When
+`node` is unknown, the shell first checks the other machines' `link_id` aliases,
+then falls back to the name when exactly one known machine matches. A card
+installed on a peer is also translated to that peer when it asks for `local`.
+
+This is a navigation action only: it does not grant the calling module access to
+the target module's data, settings, sidecar, or storage. It is intended for
+cross-machine overview cards. Older shells do not implement this method; treat
+an `unknown module API method` error as unsupported and keep the card usable.
 
 ## `shell.fullscreen`
 

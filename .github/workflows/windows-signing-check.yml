@@ -1,0 +1,57 @@
+name: Windows signing check
+
+# Diagnostic only: signs a disposable copy of notepad.exe with Azure Artifact
+# Signing and verifies the signature and timestamp. It does not create or
+# update a release. Run this after changing signing credentials or workflow
+# wiring; see docs/WINDOWS_SIGNING.md.
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  id-token: write
+
+jobs:
+  sign:
+    name: Sign a disposable executable
+    runs-on: windows-2022
+    environment: release
+    env:
+      ARTIFACT_SIGNING_ENDPOINT: ${{ vars.ARTIFACT_SIGNING_ENDPOINT }}
+      ARTIFACT_SIGNING_ACCOUNT: ${{ vars.ARTIFACT_SIGNING_ACCOUNT }}
+      ARTIFACT_SIGNING_PROFILE: ${{ vars.ARTIFACT_SIGNING_PROFILE }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - name: Check signing configuration
+        shell: pwsh
+        run: ./scripts/sign-windows.ps1 -Check
+      - name: Sign in to Azure
+        uses: azure/login@a641126d1b8aa4d1fa005f4f92df94a3a4c4c906 # v3.1.0
+        with:
+          client-id: ${{ secrets.AZURE_CLIENT_ID }}
+          tenant-id: ${{ secrets.AZURE_TENANT_ID }}
+          subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+      - name: Sign and verify a disposable binary
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $target = Join-Path $env:RUNNER_TEMP "orqella-signing-check.exe"
+          try {
+            Copy-Item "$env:SystemRoot\System32\notepad.exe" $target
+            ./scripts/sign-windows.ps1 $target
+
+            $signature = Get-AuthenticodeSignature -FilePath $target
+            if ($signature.Status -ne "Valid") {
+              throw "signature status is $($signature.Status)"
+            }
+            if (-not $signature.TimeStamperCertificate) {
+              throw "the signature is not timestamped"
+            }
+            Write-Host "Signer: $($signature.SignerCertificate.Subject)"
+            Write-Host "Timestamp: $($signature.TimeStamperCertificate.Subject)"
+          } finally {
+            Remove-Item -LiteralPath $target -Force -ErrorAction SilentlyContinue
+          }
