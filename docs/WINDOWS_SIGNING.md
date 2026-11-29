@@ -98,9 +98,9 @@ Tauri builds remain unsigned and do not need Azure credentials.
 
 ## Signing smoke test
 
-`windows-signing-check.yml` is a manual diagnostic workflow. It signs a
-disposable copy of `notepad.exe`, verifies the signature and timestamp, and
-does not publish anything. Run it after changing credentials or workflow
+`windows-signing-check.yml` is a manual diagnostic workflow. It compiles a
+disposable unsigned executable, signs it, verifies the signature and timestamp,
+and does not publish anything. Run it after changing credentials or workflow
 wiring:
 
 ```bash
