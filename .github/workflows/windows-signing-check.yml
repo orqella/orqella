@@ -35,7 +35,9 @@ jobs:
           tenant-id: ${{ secrets.AZURE_TENANT_ID }}
           subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
       - name: Sign and verify a disposable binary
-        shell: pwsh
+        # Windows PowerShell 5.1 supports Add-Type -OutputType ConsoleApplication;
+        # PowerShell 7 only supports Library output.
+        shell: powershell
         run: |
           $ErrorActionPreference = "Stop"
           $target = Join-Path $env:RUNNER_TEMP "orqella-signing-check.exe"
