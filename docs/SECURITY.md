@@ -105,8 +105,8 @@ module has been granted `backend`; the same grant is required for its WebSocket
 bridge. Sandboxing and limits are daemon defaults (`[sidecar]`). A module may
 set `[backend] sandbox = false` to run unsandboxed when it needs desktop,
 keyring, model, or setup access; that is a trusted-code decision. The permission
-review requires an explicit unsandboxed acknowledgment before granting
-`backend`. Linux uses
+review shows the unsandboxed warning in the `backend` permission description;
+checking `backend` accepts it. Linux uses
 bubblewrap with a read-only system filesystem, writable module directory,
 private `/tmp`, and an address-space limit. `backend.network` is reserved for the
 sidecar transport rework; network namespaces are not yet enforced because the

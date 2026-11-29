@@ -1058,6 +1058,19 @@
     setMachineButton(button, "Check for updates");
   }
 
+  function checkedAge(value) {
+    const checked = Date.parse(value || "");
+    if (!Number.isFinite(checked)) return "";
+    const seconds = Math.max(0, Math.round((Date.now() - checked) / 1000));
+    if (seconds < 5) return "just now";
+    if (seconds < 60) return `${seconds}s ago`;
+    const minutes = Math.floor(seconds / 60);
+    if (minutes < 60) return `${minutes}m ago`;
+    const hours = Math.floor(minutes / 60);
+    if (hours < 24) return `${hours}h ago`;
+    return `${Math.floor(hours / 24)}d ago`;
+  }
+
   function renderMachineList() {
     const list = $("machineList");
     if (!list) return;
@@ -1078,7 +1091,9 @@
     ];
     list.innerHTML = machines.map((node) => {
       const online = node.local || node.online;
-      return `<article class="peer-card machine-row" data-machine="${esc(node.id)}"><div class="peer-main"><b>${esc(node.name || node.id)}</b><small>${node.local ? "This machine" : esc(node.id)}</small></div><div class="machine-actions"><span class="chip ${online ? "ok" : "bad"}">${online ? "online" : "offline"}</span><button class="button ghost small-button" data-machine-action="${esc(node.id)}" ${online ? "" : "disabled"}>Check for updates</button></div></article>`;
+      const checked = node.local ? "" : checkedAge(node.checked_at);
+      const meta = node.local ? "This machine" : `${node.id}${checked ? ` · checked ${checked}` : ""}`;
+      return `<article class="peer-card machine-row" data-machine="${esc(node.id)}"><div class="peer-main"><b>${esc(node.name || node.id)}</b><small>${esc(meta)}</small></div><div class="machine-actions"><span class="chip ${online ? "ok" : "bad"}">${online ? "online" : "offline"}</span><button class="button ghost small-button" data-machine-action="${esc(node.id)}" ${online ? "" : "disabled"}>Check for updates</button></div></article>`;
     }).join("");
     list.querySelectorAll("[data-machine-action]").forEach((button) => {
       button.onclick = () => machineAction(button.dataset.machineAction, button);
@@ -1259,13 +1274,18 @@
       error = caught;
     }
     try {
+      await api("/api/v1/nodes/refresh", { method: "POST", body: "{}" });
+    } catch (caught) {
+      if (!error) error = caught;
+    }
+    try {
       await reloadMachines();
     } catch (caught) {
       if (!error) error = caught;
     }
     await refreshLinkStatus();
     if (error) toast("Could not refresh linked devices", error.message, "bad");
-    else toast("Machines refreshed", "Machine status is up to date.", "ok");
+    else toast("Machines refreshed", "Probed all machines.", "ok");
     const current = $("linkRefresh");
     if (current) {
       current.disabled = false;

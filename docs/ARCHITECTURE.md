@@ -106,7 +106,7 @@ own host allow-list on top of the shell's Host check.
 
 ## Sidecars
 
-`ModuleStore` owns module metadata. `SidecarManager` starts sidecar processes, allocates a loopback port, injects a sidecar module token, waits for health, and proxies `backend.request` calls. Sandboxing and memory limits are daemon defaults under `[sidecar]`; a module can opt out of filesystem sandboxing with `[backend] sandbox = false`, which requires an explicit acknowledgment in the permission review. A failed update restores the previous module directory.
+`ModuleStore` owns module metadata. `SidecarManager` starts sidecar processes, allocates a loopback port, injects a sidecar module token, waits for health, and proxies `backend.request` calls. Sandboxing and memory limits are daemon defaults under `[sidecar]`; a module can opt out of filesystem sandboxing with `[backend] sandbox = false`, which is called out in the `backend` permission description in the review. A failed update restores the previous module directory.
 
 ## Machines and Link
 

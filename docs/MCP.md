@@ -157,7 +157,7 @@ clients never receive that token.
 | Tool | Purpose |
 | --- | --- |
 | `orqella_status` | Version, machine, theme, agent, Link state, and counts. Call first. |
-| `orqella_nodes` | Local machine and Link peers with online state, latency, wake support, and errors. |
+| `orqella_nodes` | Local machine and Link peers with online state, last-checked timestamp, latency, wake support, and errors. |
 | `orqella_metrics` | CPU, memory, load, disks, network, temperatures, GPUs, and batteries. `node` selects a peer; `sections` narrows the result. |
 | `orqella_modules` | Installed modules with version, enabled state, sidecar state, page path, and pending permissions. |
 | `orqella_module` | One module's manifest, permissions, config, sidecar, git, signature, and contributed MCP tools. |

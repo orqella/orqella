@@ -1151,14 +1151,29 @@
 
   let nodeMenuSignature = "";
 
+  function checkedAge(value) {
+    const checked = Date.parse(value || "");
+    if (!Number.isFinite(checked)) return "";
+    const seconds = Math.max(0, Math.round((Date.now() - checked) / 1000));
+    if (seconds < 5) return "just now";
+    if (seconds < 60) return `${seconds}s ago`;
+    const minutes = Math.floor(seconds / 60);
+    if (minutes < 60) return `${minutes}m ago`;
+    const hours = Math.floor(minutes / 60);
+    if (hours < 24) return `${hours}h ago`;
+    return `${Math.floor(hours / 24)}d ago`;
+  }
+
   function renderNodeSelect() {
     const button = $("nodeButton");
     const menu = $("nodeMenu");
     const selectedId = state.wake?.node || state.node;
     const items = state.nodes.map((node) => {
       const selected = node.id === selectedId;
-      const stateLabel = node.online ? "" : '<span class="machine-state">offline</span>';
-      return `<button type="button" class="machine-menu-item" role="option" aria-selected="${selected}" aria-disabled="${node.online ? "false" : "true"}" data-node-id="${esc(node.id)}" title="${esc(node.name)}"><span class="status-dot ${node.online ? "online" : ""}"></span><span class="machine-name">${esc(node.name)}</span>${stateLabel}</button>`;
+      const checked = node.local ? "" : checkedAge(node.checked_at);
+      const stateLabel = node.online ? "" : `<span class="machine-state">offline${checked ? ` · ${esc(checked)}` : ""}</span>`;
+      const title = `${node.name}${checked ? ` · checked ${checked}` : ""}`;
+      return `<button type="button" class="machine-menu-item" role="option" aria-selected="${selected}" aria-disabled="${node.online ? "false" : "true"}" data-node-id="${esc(node.id)}" title="${esc(title)}"><span class="status-dot ${node.online ? "online" : ""}"></span><span class="machine-name">${esc(node.name)}</span>${stateLabel}</button>`;
     }).join("");
     const signature = `${items}\u0000${selectedId}\u0000${Boolean(state.wake)}`;
     if (signature !== nodeMenuSignature) {
@@ -1227,6 +1242,15 @@
     render();
     saveViewState();
     return true;
+  }
+
+  async function probeNode(nodeId) {
+    try {
+      const nodes = await api(`/api/v1/nodes/${encodeURIComponent(nodeId)}/probe`, { method: "POST", body: "{}" });
+      if (Array.isArray(nodes)) state.nodes = nodes;
+    } catch {}
+    renderNodeSelect();
+    return state.nodes.find((node) => node.id === nodeId);
   }
 
   async function switchNode(nodeId) {
@@ -1564,18 +1588,18 @@
       return;
     }
     const deadline = Date.now() + WAKE_TIMEOUT_MS;
+    let nextProbe = 0;
     while (state.wake === attempt && Date.now() < deadline) {
       await new Promise((resolve) => setTimeout(resolve, WAKE_POLL_MS));
       if (state.wake !== attempt) return;
-      try {
-        state.nodes = await api("/api/v1/nodes");
-        renderNodeSelect();
-        const node = state.nodes.find((candidate) => candidate.id === target.id);
-        if (node?.online) {
-          await finishWake(true);
-          return;
-        }
-      } catch {}
+      if (Date.now() < nextProbe) continue;
+      nextProbe = Date.now() + 5000;
+      const node = await probeNode(target.id);
+      if (state.wake !== attempt) return;
+      if (node?.online) {
+        await finishWake(true);
+        return;
+      }
     }
     if (state.wake === attempt) {
       await finishWake(false, `${target.name} did not come online.`);
@@ -1618,12 +1642,21 @@
     if (!item) return;
     setNodeMenu(false);
     if (state.wake) return;
-    const target = state.nodes.find((node) => node.id === item.dataset.nodeId);
+    let target = state.nodes.find((node) => node.id === item.dataset.nodeId);
     if (!target) {
       renderNodeSelect();
       return;
     }
     if (!target.online) {
+      target = await probeNode(target.id);
+      if (!target) {
+        renderNodeSelect();
+        return;
+      }
+      if (target.online) {
+        await applyNodeSelection(target.id);
+        return;
+      }
       if (target.wake) {
         await wakeAndSelect(target);
         return;
@@ -1720,7 +1753,10 @@
     $("permissionList").innerHTML = (module.permissions || []).map((permission) => {
       const granted = (module.granted_permissions || []).includes(permission);
       const pending = (module.pending_permissions || []).includes(permission);
-      return `<label class="permission-row"><input type="checkbox" data-permission="${esc(permission)}" ${granted ? "checked" : ""}><span class="perm" title="${esc(permissionTitle(permission))}">${esc(permission)}</span><span>${pending ? "newly requested — leave unchecked to deny" : granted ? "already granted" : "declared by module"}${permissionTitle(permission) ? ` · ${esc(permissionTitle(permission))}` : ""}</span></label>`;
+      const warning = unsandboxed && permission === "backend"
+        ? `<small class="permission-warning">This sidecar runs unsandboxed as your logged-in user, outside the module sandbox. Granting backend accepts that; only do so if you trust ${esc(module.name)}.</small>`
+        : "";
+      return `<label class="permission-row"><input type="checkbox" data-permission="${esc(permission)}" ${granted ? "checked" : ""}><span class="perm" title="${esc(permissionTitle(permission))}">${esc(permission)}</span><span>${pending ? "newly requested — leave unchecked to deny" : granted ? "already granted" : "declared by module"}${permissionTitle(permission) ? ` · ${esc(permissionTitle(permission))}` : ""}${warning}</span></label>`;
     }).join("") || `<div class="empty">This module declares no host permissions.</div>`;
     const mcpTools = module.mcp?.enabled ? (module.mcp.tools || []) : [];
     const mcpBox = $("permissionMcpTools");
@@ -1728,19 +1764,6 @@
     mcpBox.innerHTML = mcpTools.length
       ? `<b>Agent tools</b><p class="small muted" style="margin:6px 0 8px">Granting <span class="mono">mcp</span> exposes these tools to connected MCP clients. Mutating tools also require the dev profile.</p>${mcpTools.map((tool) => `<div class="permission-row"><span class="perm">module.${esc(module.id)}.${esc(tool.name)}</span><span>${esc(tool.description)} · ${tool.mutating ? "changes state" : "read-only"}</span></div>`).join("")}`
       : "";
-    $("permissionSandboxAck").checked = false;
-    $("permissionSandboxHelp").textContent =
-      `The ${module.name} sidecar runs as your logged-in user with access outside the module sandbox. Only grant backend if you trust it.`;
-    const syncSandboxAck = () => {
-      const backend = $("permissionList").querySelector('[data-permission="backend"]');
-      const required = Boolean(unsandboxed && backend?.checked);
-      $("permissionSandboxRow").hidden = !required;
-      if (!required) $("permissionSandboxAck").checked = false;
-    };
-    $("permissionList").querySelectorAll("[data-permission]").forEach((box) => {
-      box.onchange = syncSandboxAck;
-    });
-    syncSandboxAck();
     $("permissionModal").hidden = false;
     $("permissionModal").dataset.module = id;
     $("permissionModal").dataset.node = node || "local";
@@ -1760,11 +1783,9 @@
       && (module.backend_sandbox_effective ?? module.backend_sandbox) === false
       && permissions.includes("backend")
     );
-    const sandboxAcknowledged = !$("permissionSandboxRow").hidden && $("permissionSandboxAck").checked;
-    if (unsandboxedBackend && !sandboxAcknowledged) {
-      toast("Confirm sandbox access", "Check the unsandboxed warning before granting backend.", "bad");
-      return;
-    }
+    // Checking `backend` accepts the unsandboxed warning shown in that
+    // permission's description. The API still requires the explicit flag.
+    const sandboxAcknowledged = unsandboxedBackend;
     try {
       await api(`/api/v1/nodes/${encodeURIComponent(node)}/modules/${encodeURIComponent(id)}/permissions`, { method: "POST", body: JSON.stringify({ permissions, sandbox_acknowledged: sandboxAcknowledged }) });
       closePermissions();

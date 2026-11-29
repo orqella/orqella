@@ -10,6 +10,7 @@ pub struct PeerHealth {
     pub latency_ms: u128,
     pub error: Option<String>,
     pub url: Option<String>,
+    pub checked_at: String,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -43,6 +44,7 @@ pub async fn probe(
             latency_ms: 0,
             error: Some("peer has no reachable URL yet".into()),
             url: resolved_url.map(str::to_string),
+            checked_at: crate::util::now_iso(),
         };
     };
     let result = client
@@ -70,6 +72,7 @@ pub async fn probe(
                     ))
                 },
                 url: resolved_url.map(str::to_string),
+                checked_at: crate::util::now_iso(),
             }
         }
         Err(error) => PeerHealth {
@@ -79,6 +82,7 @@ pub async fn probe(
             latency_ms: started.elapsed().as_millis(),
             error: Some(error.to_string()),
             url: resolved_url.map(str::to_string),
+            checked_at: crate::util::now_iso(),
         },
     }
 }
@@ -155,6 +159,11 @@ mod coverage_tests {
             Some("peer has no reachable URL yet")
         );
         assert_eq!(health.url, None);
+        assert!(
+            chrono::DateTime::parse_from_rfc3339(&health.checked_at).is_ok(),
+            "{}",
+            health.checked_at
+        );
     }
 
     #[tokio::test]
@@ -180,6 +189,11 @@ mod coverage_tests {
         .await;
         assert!(health.online, "{health:?}");
         assert!(health.error.is_none());
+        assert!(
+            chrono::DateTime::parse_from_rfc3339(&health.checked_at).is_ok(),
+            "{}",
+            health.checked_at
+        );
         assert_eq!(
             health.url.as_deref(),
             Some(format!("http://{address}/").as_str())

@@ -4,9 +4,9 @@ Status: accepted.
 
 Sidecar sandboxing and memory limits are daemon policy. The defaults are
 configured under `[sidecar]`; a module may request an unsandboxed sidecar with
-`[backend] sandbox = false`, but the permission review must show an explicit
-warning and require the user's acknowledgment before granting `backend`.
-Memory limits remain daemon-owned.
+`[backend] sandbox = false`, but the permission review must show the unsandboxed
+warning in the `backend` permission description, and checking `backend` must
+accept it. Memory limits remain daemon-owned.
 
 On Linux, `sandbox = true` uses bubblewrap with read-only system paths, a
 writable module directory, private `/tmp`, and an address-space limit. If no

@@ -1985,7 +1985,7 @@ fn tool_specs() -> Vec<ToolSpec> {
         ToolSpec {
             name: "orqella_nodes".into(),
             title: "List machines".into(),
-            description: "List the local machine and Link peers with online state, latency, wake support, and any connection error.".into(),
+            description: "List the local machine and Link peers with online state, last-checked timestamp, latency, wake support, and any connection error.".into(),
             profile: McpProfile::Read,
             schema: schema(json!({}), &[]),
             read_only: true,

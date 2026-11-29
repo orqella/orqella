@@ -224,6 +224,8 @@ pub fn router(state: Arc<AppState>) -> Router {
         )
         .route("/api/v1/system", get(shell::system))
         .route("/api/v1/nodes", get(nodes))
+        .route("/api/v1/nodes/refresh", post(refresh_nodes))
+        .route("/api/v1/nodes/{node}/probe", post(probe_node))
         .route("/api/v1/nodes/{node}/system", get(node_system))
         .route("/api/v1/fs/dirs", get(paths::list_dirs))
         .route("/api/v1/nodes/{node}/fs/dirs", get(paths::node_list_dirs))
@@ -962,6 +964,22 @@ fn origin_allowed(origin: &str, config: &Config) -> bool {
             .is_some_and(|idx| host[idx..].eq_ignore_ascii_case(&suffix))
 }
 
+async fn refresh_nodes(State(state): State<Arc<AppState>>) -> Response {
+    supervisors::refresh_all_peers(Arc::clone(&state)).await;
+    nodes(State(state)).await
+}
+
+async fn probe_node(State(state): State<Arc<AppState>>, Path(node): Path<String>) -> Response {
+    if node != "local"
+        && supervisors::probe_peer(Arc::clone(&state), &node)
+            .await
+            .is_none()
+    {
+        return (StatusCode::NOT_FOUND, format!("unknown machine: {node}")).into_response();
+    }
+    nodes(State(state)).await
+}
+
 async fn nodes(State(state): State<Arc<AppState>>) -> Response {
     let local = crate::wake::local_interfaces();
     let cache = state.wake_cache.read().expect("wake cache lock");
@@ -982,6 +1000,7 @@ async fn nodes(State(state): State<Arc<AppState>>) -> Response {
             "local": false,
             "latency_ms": peer.latency_ms,
             "error": peer.error,
+            "checked_at": peer.checked_at,
             "wake": wake,
         }));
     }
@@ -1083,6 +1102,7 @@ async fn list_peers(State(state): State<Arc<AppState>>) -> Response {
                 value["online"] = json!(status.online);
                 value["latency_ms"] = json!(status.latency_ms);
                 value["error"] = json!(status.error);
+                value["checked_at"] = json!(status.checked_at);
             }
             value
         })

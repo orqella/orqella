@@ -17,22 +17,25 @@ in the tagged revision, the daemon workflow verifies and attaches it. When
 `ORQELLA_UPDATE_PUBLIC_KEY` is configured, a tag without a signed manifest
 fails the release; otherwise it publishes binary assets only.
 
-Desktop releases currently have no Apple or Windows code-signing
-certificates: the workflow intentionally omits `APPLE_CERTIFICATE` and
-`WINDOWS_CERTIFICATE` because passing an empty certificate makes Tauri attempt
-a PKCS#12 import and fail the bundle. Tauri updater signing is required and
-uses `TAURI_SIGNING_PRIVATE_KEY` and `TAURI_SIGNING_PRIVATE_KEY_PASSWORD`.
-To enable platform code signing, add the Apple/Windows secrets and pass them to
-the `tauri-action` step. The expected secrets are:
+Desktop releases sign macOS with a Developer ID certificate and notarize with
+Apple. Windows desktop bundles and the daemon/CLI Windows assets are signed
+with Azure Artifact Signing; see `docs/WINDOWS_SIGNING.md` for the required
+repository secrets and variables. Tauri updater signing is separate and uses
+`TAURI_SIGNING_PRIVATE_KEY` and `TAURI_SIGNING_PRIVATE_KEY_PASSWORD`.
+
+Expected secrets:
 
 - macOS: `APPLE_CERTIFICATE`, `APPLE_CERTIFICATE_PASSWORD`,
-  `APPLE_SIGNING_IDENTITY`, `APPLE_ID`, `APPLE_PASSWORD`, `APPLE_TEAM_ID`
-- Windows: `WINDOWS_CERTIFICATE`, `WINDOWS_CERTIFICATE_PASSWORD`
-- Tauri updater (when enabled): `TAURI_SIGNING_PRIVATE_KEY`,
+  `APPLE_SIGNING_IDENTITY`, `APPLE_API_KEY`, `APPLE_API_KEY_P8`,
+  `APPLE_API_ISSUER`, `APPLE_TEAM_ID`
+- Windows: `AZURE_CLIENT_ID`, `AZURE_TENANT_ID`, `AZURE_SUBSCRIPTION_ID`
+- Tauri updater: `TAURI_SIGNING_PRIVATE_KEY`,
   `TAURI_SIGNING_PRIVATE_KEY_PASSWORD`
 
-The update signing key stays offline. CI verifies a signed update manifest; it
-never receives the minisign secret key.
+Windows signing also uses the `ARTIFACT_SIGNING_ENDPOINT`,
+`ARTIFACT_SIGNING_ACCOUNT`, and `ARTIFACT_SIGNING_PROFILE` repository
+variables. The update signing key stays offline. CI verifies a signed update
+manifest; it never receives the minisign secret key.
 
 ## Local checks
 
@@ -106,7 +109,8 @@ The Windows setup is a per-user NSIS installer that bundles the daemon with the
 latest published Orqella Desktop NSIS setup. It installs both apps, adds the
 CLI to the user PATH, and registers the startup entry. If no published desktop
 release is available, the workflow does not attach a combined setup and the
-Windows archive remains the fallback.
+Windows archive remains the fallback. The Windows archive binary and the
+combined setup are Authenticode-signed with Azure Artifact Signing.
 
 `install.sh` is the Linux/macOS one-command installer served at
 `https://orqella.io/install.sh`. It resolves the latest daemon and desktop

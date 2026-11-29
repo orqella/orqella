@@ -618,9 +618,9 @@ ready_timeout_ms = 15000
   Settings → Modules when startup or `backend.request` fails.
 
 `[backend] sandbox = false` opts out of filesystem sandboxing for modules that
-need local desktop, keyring, model, or setup access. The permission review must
-show an explicit warning and require an acknowledgment before granting
-`backend`. Treat the sidecar as trusted code either way.
+need local desktop, keyring, model, or setup access. The permission review shows
+the unsandboxed warning in the `backend` permission description; checking
+`backend` accepts it. Treat the sidecar as trusted code either way.
 
 For a prebuilt sidecar, declare exactly one of `url` or `path` per artifact,
 plus a SHA-256 digest:

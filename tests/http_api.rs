@@ -1654,6 +1654,59 @@ async fn link_unlock_requires_a_signed_in_and_registered_hub() {
 }
 
 #[tokio::test]
+async fn nodes_expose_checked_at_and_support_on_demand_probes() {
+    let harness = Harness::new().await;
+    harness
+        .state
+        .update_config(|config| {
+            config.peers = vec![orqella::config::PeerConfig {
+                id: "peer1".into(),
+                name: "Peer One".into(),
+                url: Some("http://127.0.0.1:1".into()),
+                token: "peer-secret".into(),
+            }];
+        })
+        .unwrap();
+
+    let response = harness
+        .json(Method::POST, "/api/v1/nodes/refresh", json!({}))
+        .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let nodes = body_json(response).await;
+    let peer = nodes
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|node| node["id"] == "peer1")
+        .expect("probed peer");
+    assert_eq!(peer["online"], false);
+    assert!(
+        peer["checked_at"]
+            .as_str()
+            .is_some_and(|value| !value.is_empty()),
+        "{peer}"
+    );
+
+    let response = harness
+        .json(Method::POST, "/api/v1/nodes/peer1/probe", json!({}))
+        .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let nodes = body_json(response).await;
+    assert!(
+        nodes
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|node| node["id"] == "peer1" && node["checked_at"].is_string())
+    );
+
+    let response = harness
+        .json(Method::POST, "/api/v1/nodes/missing/probe", json!({}))
+        .await;
+    assert_eq!(response.status(), StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
 async fn targeted_update_routes_reject_unknown_machines() {
     let harness = Harness::new().await;
 

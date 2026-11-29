@@ -68,6 +68,16 @@ pub async fn sidecar_supervisor(state: Arc<AppState>) {
     }
 }
 
+fn annotate_probe_error(health: &mut peers::PeerHealth) {
+    if !health.online
+        && let Some(error) = health.error.as_mut()
+        && !error.contains("direct-only")
+    {
+        error.push_str(" (direct-only Link; check the Link UDP port and firewall on that machine)");
+    }
+}
+
+/// Probe every configured peer immediately, ignoring the background schedule.
 pub async fn refresh_all_peers(state: Arc<AppState>) {
     let peers = state.config().peers.clone();
     let checks = peers.into_iter().map(|peer| {
@@ -77,9 +87,31 @@ pub async fn refresh_all_peers(state: Arc<AppState>) {
     let health = futures_util::future::join_all(checks)
         .await
         .into_iter()
-        .map(|health| (health.id.clone(), health))
+        .map(|mut health| {
+            annotate_probe_error(&mut health);
+            (health.id.clone(), health)
+        })
         .collect();
     *state.peer_health.write().expect("peer health lock") = health;
+}
+
+/// Probe one configured peer immediately and publish the result. Returns
+/// `None` when the machine is not configured.
+pub async fn probe_peer(state: Arc<AppState>, id: &str) -> Option<peers::PeerHealth> {
+    let peer = state
+        .config()
+        .peers
+        .iter()
+        .find(|peer| peer.id == id)
+        .cloned()?;
+    let mut health = peers::probe(&state.client, &peer, peer.url.as_deref()).await;
+    annotate_probe_error(&mut health);
+    state
+        .peer_health
+        .write()
+        .expect("peer health lock")
+        .insert(health.id.clone(), health.clone());
+    Some(health)
 }
 
 /// Cache the LAN interfaces reported by online peers. The cache lets the hub
@@ -255,14 +287,7 @@ async fn refresh_due_peers(
     let results = futures_util::future::join_all(checks).await;
     let mut updates = Vec::with_capacity(results.len());
     for mut health in results {
-        if !health.online
-            && let Some(error) = health.error.as_mut()
-            && !error.contains("direct-only")
-        {
-            error.push_str(
-                " (direct-only Link; check the Link UDP port and firewall on that machine)",
-            );
-        }
+        annotate_probe_error(&mut health);
         let next = if health.online {
             Instant::now() + PEER_ONLINE_INTERVAL
         } else {
@@ -432,11 +457,53 @@ mod coverage_tests {
             .expect("peer health");
         assert!(health.online, "{health:?}");
         assert_eq!(health.name, "Test peer");
+        assert!(
+            chrono::DateTime::parse_from_rfc3339(&health.checked_at).is_ok(),
+            "{}",
+            health.checked_at
+        );
 
         refresh_wake_cache(Arc::clone(&state)).await;
         assert!(state.wake_cache_fresh("link-test"));
         let cache = std::fs::read_to_string(paths.data_dir.join("wake.json")).unwrap();
         assert!(cache.contains("enp6s0"));
         assert!(cache.contains("aa:bb:cc:dd:ee:ff"));
+    }
+
+    #[tokio::test]
+    async fn on_demand_probe_updates_one_peer() {
+        let root = tempfile::tempdir().unwrap();
+        let paths = paths(root.path());
+        paths.ensure().unwrap();
+        let url = peer_server().await;
+        let config = Config {
+            peers: vec![PeerConfig {
+                id: "link-test".into(),
+                name: "Test peer".into(),
+                url: Some(url),
+                token: "peer-token".into(),
+            }],
+            ..Config::default()
+        };
+        let state = AppState::new(paths, config).await.unwrap();
+
+        let health = probe_peer(Arc::clone(&state), "link-test")
+            .await
+            .expect("peer health");
+        assert!(health.online, "{health:?}");
+        assert!(
+            chrono::DateTime::parse_from_rfc3339(&health.checked_at).is_ok(),
+            "{}",
+            health.checked_at
+        );
+        let cached = state
+            .peer_health
+            .read()
+            .expect("peer health lock")
+            .get("link-test")
+            .cloned()
+            .expect("cached peer health");
+        assert_eq!(cached.checked_at, health.checked_at);
+        assert!(probe_peer(Arc::clone(&state), "missing").await.is_none());
     }
 }

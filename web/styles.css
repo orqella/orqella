@@ -856,6 +856,7 @@ label.form-label { display: block; color: var(--muted); font-size: 11px; margin-
 .permission-row input { margin-top: 3px; accent-color: var(--mint); }
 .permission-row .perm { flex: 0 0 auto; }
 .permission-row span:last-child { color: var(--muted); }
+.permission-row .permission-warning { display: block; margin-top: 4px; color: var(--red); }
 
 .onboarding { position: fixed; inset: 0; z-index: 45; display: grid; place-items: center; padding: 20px; background: radial-gradient(900px 500px at 50% 0%, var(--onboarding-glow), transparent 60%), var(--bg); }
 .onboarding[hidden] { display: none !important; }

@@ -3,6 +3,21 @@
 All notable changes to the open-source Orqella core, dashboard, browser client,
 and desktop client are recorded here.
 
+## 0.10.2 — 2026-11-28
+
+- Added on-demand machine probing. `POST /api/v1/nodes/refresh` probes every
+  configured peer and `POST /api/v1/nodes/{node}/probe` probes one machine;
+  node responses and `orqella_nodes` now include `checked_at`, and the
+  dashboard shows how long ago an offline machine was checked. Wake-on-LAN
+  polling uses the targeted probe instead of refreshing the whole list.
+- Added Windows Authenticode signing for release artifacts with Azure Artifact
+  Signing. The Windows daemon, combined NSIS setup, and desktop bundles are
+  signed and verified in CI; local Tauri builds stay unsigned. See
+  `docs/WINDOWS_SIGNING.md`.
+- Unsandboxed sidecars now show the warning inside the `backend` permission
+  description. Checking `backend` accepts it, so the separate acknowledgment
+  checkbox is gone.
+
 ## 0.10.1 — 2026-11-28
 
 - Fixed **Restart Link** and Link re-sign-in failing with `Failed to bind

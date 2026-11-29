@@ -438,6 +438,43 @@ test("settings tabs render and switch", { skip: chromium ? false : "playwright i
   });
 });
 
+test("unsandboxed backend warns inside its permission row and grants with one check", { skip: chromium ? false : "playwright is not installed" }, async () => {
+  const unsandboxed = {
+    ...demoModule,
+    id: "unsandboxed",
+    name: "Unsandboxed demo",
+    has_overview: false,
+    backend: "sidecar",
+    backend_sandbox: false,
+    backend_sandbox_effective: false,
+    permissions: ["backend"],
+    granted_permissions: [],
+    pending_permissions: ["backend"],
+  };
+  await withPage(async (page, errors) => {
+    await page.click("[data-view='settings']");
+    await page.click("[data-settings-tab='modules']");
+    await page.waitForSelector("[data-review='unsandboxed']");
+    await page.click("[data-review='unsandboxed']");
+    await page.waitForSelector("#permissionModal:not([hidden])");
+    assert.equal(await page.locator("#permissionSandboxAck").count(), 0);
+    const row = page.locator("#permissionList .permission-row", {
+      has: page.locator("[data-permission='backend']"),
+    });
+    assert.match(await row.textContent(), /This sidecar runs unsandboxed/);
+    assert.equal(await row.locator("input[type='checkbox']").count(), 1);
+    await page.check("#permissionList [data-permission='backend']");
+    const request = page.waitForRequest((req) =>
+      req.url().includes("/modules/unsandboxed/permissions") && req.method() === "POST"
+    );
+    await page.click("#grantPermissions");
+    const body = (await request).postDataJSON();
+    assert.deepEqual(body.permissions, ["backend"]);
+    assert.equal(body.sandbox_acknowledged, true);
+    assert.deepEqual(errors, []);
+  }, { modules: [unsandboxed] });
+});
+
 test("btop keeps the install module header clear of the index body", { skip: chromium ? false : "playwright is not installed" }, async () => {
   await withPage(async (page, errors) => {
     await page.addStyleTag({ path: new URL("../themes/btop.css", import.meta.url).pathname });

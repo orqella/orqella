@@ -126,6 +126,7 @@ pub(super) async fn rpc(
                     "local": false,
                     "latency_ms": peer.latency_ms,
                     "error": peer.error,
+                    "checked_at": peer.checked_at,
                 }));
             }
             Ok(json!(values))

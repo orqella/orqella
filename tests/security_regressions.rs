@@ -33,11 +33,14 @@ fn support_bundle_redaction_is_callable_without_live_modules() {
 }
 
 #[test]
-fn unsandboxed_sidecars_require_an_explicit_acknowledgment() {
+fn unsandboxed_sidecars_warn_in_the_backend_permission() {
     let shell = include_str!("../web/app.js");
+    let page = include_str!("../web/index.html");
     let source = include_str!("../src/http/modules.rs");
-    assert!(shell.contains("permissionSandboxAck"));
+    assert!(shell.contains("permission-warning"));
+    assert!(shell.contains("This sidecar runs unsandboxed"));
     assert!(shell.contains("sandbox_acknowledged"));
+    assert!(!page.contains("permissionSandboxAck"));
     assert!(source.contains("sandbox_acknowledged"));
 }
 

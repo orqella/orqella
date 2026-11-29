@@ -3,6 +3,9 @@ name: Release Orqella
 # Public releases are cut from tags. A tag release builds the daemon/CLI for
 # Linux, macOS (Intel and Apple Silicon), and Windows, publishes SHA-256
 # checksums, and attaches the signed update manifest when one is present.
+# Windows binaries and the combined setup are Authenticode-signed with Azure
+# Artifact Signing; see docs/WINDOWS_SIGNING.md for the required repository
+# secrets and variables.
 on:
   push:
     tags:
@@ -89,6 +92,10 @@ jobs:
   build:
     name: Build ${{ matrix.platform }}
     needs: [prepare, verify]
+    environment: release
+    permissions:
+      contents: write
+      id-token: write
     strategy:
       fail-fast: false
       matrix:
@@ -110,17 +117,36 @@ jobs:
             platform: windows-x86_64
             archive: zip
     runs-on: ${{ matrix.os }}
+    env:
+      ARTIFACT_SIGNING_ENDPOINT: ${{ vars.ARTIFACT_SIGNING_ENDPOINT }}
+      ARTIFACT_SIGNING_ACCOUNT: ${{ vars.ARTIFACT_SIGNING_ACCOUNT }}
+      ARTIFACT_SIGNING_PROFILE: ${{ vars.ARTIFACT_SIGNING_PROFILE }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           ref: ${{ needs.prepare.outputs.tag }}
           persist-credentials: false
+      - name: Check Windows signing configuration
+        if: matrix.os == 'windows-2022'
+        shell: pwsh
+        run: ./scripts/sign-windows.ps1 -Check
       - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
         with:
           targets: ${{ matrix.target }}
       - uses: Swatinem/rust-cache@e9d7b9f1e587218970671bac74e5511ed9506e6a # v2
       - name: Build
         run: cargo build --release --locked --target ${{ matrix.target }}
+      - name: Sign in to Azure
+        if: matrix.os == 'windows-2022'
+        uses: azure/login@a641126d1b8aa4d1fa005f4f92df94a3a4c4c906 # v3.1.0
+        with:
+          client-id: ${{ secrets.AZURE_CLIENT_ID }}
+          tenant-id: ${{ secrets.AZURE_TENANT_ID }}
+          subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+      - name: Sign the Windows daemon
+        if: matrix.os == 'windows-2022'
+        shell: pwsh
+        run: ./scripts/sign-windows.ps1 "target/${{ matrix.target }}/release/orqella.exe"
       - name: Import the macOS signing certificate
         if: matrix.os == 'macos-15'
         shell: bash
@@ -276,12 +302,23 @@ jobs:
   windows-installer:
     name: Build Windows setup
     needs: [prepare, build]
+    environment: release
+    permissions:
+      contents: write
+      id-token: write
     runs-on: windows-2022
+    env:
+      ARTIFACT_SIGNING_ENDPOINT: ${{ vars.ARTIFACT_SIGNING_ENDPOINT }}
+      ARTIFACT_SIGNING_ACCOUNT: ${{ vars.ARTIFACT_SIGNING_ACCOUNT }}
+      ARTIFACT_SIGNING_PROFILE: ${{ vars.ARTIFACT_SIGNING_PROFILE }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           ref: ${{ needs.prepare.outputs.tag }}
           persist-credentials: false
+      - name: Check Windows signing configuration
+        shell: pwsh
+        run: ./scripts/sign-windows.ps1 -Check
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           name: orqella-windows-x86_64
@@ -344,6 +381,13 @@ jobs:
           if ($actual -ne $expected) { throw "checksum mismatch for $($setup.Name)" }
           "desktop_setup=$($setup.FullName)" >> $env:GITHUB_OUTPUT
           "desktop_tag=$($desktop.tag_name)" >> $env:GITHUB_OUTPUT
+      - name: Sign in to Azure
+        if: steps.desktop.outputs.desktop_setup != '' && hashFiles('installer/windows/orqella.nsi') != ''
+        uses: azure/login@a641126d1b8aa4d1fa005f4f92df94a3a4c4c906 # v3.1.0
+        with:
+          client-id: ${{ secrets.AZURE_CLIENT_ID }}
+          tenant-id: ${{ secrets.AZURE_TENANT_ID }}
+          subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
       - name: Compile the combined setup
         if: steps.desktop.outputs.desktop_setup != '' && hashFiles('installer/windows/orqella.nsi') != ''
         shell: pwsh
@@ -376,6 +420,7 @@ jobs:
           if ($env:DESKTOP_SETUP) { $nsisArgs += "/DDESKTOP_SETUP=$env:DESKTOP_SETUP" }
           & $makensis @nsisArgs installer/windows/orqella.nsi
           if ($LASTEXITCODE -ne 0) { throw "makensis failed" }
+          & "$env:GITHUB_WORKSPACE\scripts\sign-windows.ps1" $outfile
           $hash = (Get-FileHash $outfile -Algorithm SHA256).Hash.ToLower()
           "$hash  $name" | Set-Content "dist\$name.sha256"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
@@ -439,7 +484,8 @@ jobs:
           Windows: download `Orqella-Setup-<version>-windows-x86_64.exe` from
           this release when present. It installs the daemon, CLI, desktop app,
           and startup entry for the current user. If no setup is attached, use
-          the Windows archive.
+          the Windows archive. The Windows archive binary and the combined
+          setup are Authenticode-signed.
 
           Manual archives are also attached. Verify them against
           `SHA256SUMS.txt`. The archives include the README, license, changelog,

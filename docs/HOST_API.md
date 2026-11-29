@@ -79,7 +79,7 @@ alias. There is no separate local-service inventory API.
 
 ## `nodes.list`
 
-Requires `nodes.read`. Returns the local machine plus peers with online state, latency, and last error.
+Requires `nodes.read`. Returns the local machine plus peers with online state, last-checked timestamp, latency, and last error.
 
 ## `storage.get` / `storage.set`
 
