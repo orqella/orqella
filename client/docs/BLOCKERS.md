@@ -3,29 +3,18 @@
 Everything below needs a resource that is not available in this Linux
 development environment. Code paths are implemented unless stated otherwise.
 
-## macOS signing/notarization and Apple Silicon
+## Platform signing
 
-The Intel macOS 12.7.6 host builds and runs the app; WKWebView app origins are
-verified. Still needed:
-
-- M6-02/M6-11: Developer ID signing, hardened runtime, notarization, stapling,
-  and Apple Silicon coverage.
-
-Required: an Apple Developer team, a Developer ID Application certificate,
-notarization credentials, and Apple Silicon hardware.
-
-## Windows Authenticode certificate
-
-M6-03's installer, WebView2 bootstrapper, silent install/launch/uninstall, and
-daemon-data preservation are verified. Signing is not.
-
-Required: an Authenticode code-signing certificate and timestamp service.
+macOS Developer ID signing/notarization and Windows Authenticode signing are
+wired into the release workflows and verified in CI. See
+`../docs/WINDOWS_SIGNING.md` and `RELEASE.md`. Clean-device smoke tests still
+need real Mac and Windows hardware.
 
 ## Signed update/beta hosting
 
-M5-09's check, notes, download/install, progress, and relaunch are implemented.
-M6-05/M6-12 need a hosted `latest.json`, signed platform artifacts, and a beta
-channel. The private updater key is intentionally absent from the repository.
+The release workflows publish signed Tauri updater artifacts and a hosted
+`latest.json`. Beta-channel promotion still needs a deliberate channel policy;
+the private updater key remains outside the repository.
 
 ## Network matrix
 

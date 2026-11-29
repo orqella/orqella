@@ -41,7 +41,6 @@ target/release/bundle/appimage/Orqella Desktop_0.2.1_amd64.AppImage
 
 ## Blocking release items
 
-- macOS and Windows signing/notarization credentials.
-- A hosted signed updater manifest.
+- Clean-device smoke tests on macOS and Windows.
 - Platform WebView validation on macOS and Windows.
 - Independent security review.
