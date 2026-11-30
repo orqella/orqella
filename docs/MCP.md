@@ -164,7 +164,7 @@ clients never receive that token.
 | `orqella_module_log` | Bounded sidecar log tail. Logs may contain sensitive data. |
 | `orqella_catalog` | Curated module index with install/update state, permissions, and compatibility. |
 | `orqella_builds` | Build/edit jobs, status, module id, session id, workspace, and error. |
-| `orqella_dashboards` | Shared dashboards, card visibility, and layouts. |
+| `orqella_dashboards` | Shared dashboards, card visibility, and layouts. The Ecosystem home page is not a dashboard. |
 
 ### Dev profile
 
@@ -174,7 +174,7 @@ clients never receive that token.
 | `orqella_module_control` | `enable`, `disable`, `restart`, or `checkpoint` a module. |
 | `orqella_module_configure` | Save declared module settings after schema validation. |
 | `orqella_build_start` | Start the configured headless agent on a build or edit job; returns a job handle. |
-| `orqella_dashboard_edit` | Create/rename a dashboard or show/hide a card. Raw layout editing stays in the UI. |
+| `orqella_dashboard_edit` | Create/rename a dashboard or show/hide a card on one. Raw layout editing stays in the UI. |
 
 ### Admin profile
 

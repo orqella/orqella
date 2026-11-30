@@ -376,7 +376,7 @@ description = "What this page does."
 entry = "ui/index.html"          # optional if overview exists
 overview = "ui/overview.html"    # optional card entry
 settings = "ui/settings.html"    # optional custom settings UI
-overview_default = true          # card starts visible
+overview_default = true          # auto-show on the seeded Dashboard
 page_default = true              # page tab starts visible
 icon = "ui/icon.svg"             # optional
 node_scope = "node"              # node | aggregate | hub
@@ -404,9 +404,14 @@ At least one of `entry` or `overview` must exist. Modules with only an overview
 card do not appear in page navigation. `page_default = false` keeps a page out
 of the tab list until the user enables it in Settings → Modules. Overview cards
 declare a preferred size (default `2×3`); users can move and resize them from
-**Edit** on the Overview or a custom dashboard. Entry, overview, settings, and
-icon paths are relative to the module root and must exist; icons must be image
-files.
+**Edit** on a dashboard. Entry, overview, settings, and icon paths are relative
+to the module root and must exist; icons must be image files.
+
+A daemon with no dashboard document seeds one ordinary, deletable **Dashboard**.
+Installed modules with an overview card and `overview_default = true` appear
+there automatically, and modules installed later do the same. Hiding a card
+keeps that choice. Deleting the Dashboard is remembered: it is not recreated and
+later module installs do not repopulate it.
 
 `node_scope` declares how the page uses machines: `node` acts on the selected
 machine, `aggregate` compares multiple machines, and `hub` is only meaningful
@@ -672,7 +677,13 @@ daemon restarts. `[agent].timeout_secs = 0` (the default) means no timeout; a
 positive value stops the agent process group, though a service-backed harness
 may keep its session running.
 
-## Dashboards, settings, and themes
+## Home, dashboards, settings, and themes
+
+The shell's home view is the built-in **Ecosystem** launcher, not a dashboard.
+It opens from the Orqella brand in the top-left. It lists every online machine
+and the module pages installed there, keeps per-machine pins, shows a cached
+snapshot for offline machines, and opens a page on its machine with the normal
+wake flow when needed. It does not depend on an installed Ecosystem module.
 
 Settings has five tabs:
 
@@ -680,7 +691,7 @@ Settings has five tabs:
   installation/creation.
 - **Agents** — the daemon's headless default agent, the default agent for new
   conversations, workspace behavior, and the embedded agent registry.
-- **Dashboards** — create, rename, and delete custom dashboards.
+- **Dashboards** — create, rename, and delete dashboards.
 - **Modules** — select a module, enable/disable it, open it, export or remove
   it, review permissions, edit generated settings, inspect repository state,
   restart the sidecar, and show its log.
@@ -689,16 +700,22 @@ Settings has five tabs:
   managed modules update from the module index; git checkouts update from
   their origin.
 
-The **Overview** dashboard is the protected default. It opens from the Orqella
-brand in the top-left and cannot be deleted. Custom dashboards are shell pages,
-not modules: they have no manifest, page iframe, sidecar, permissions, or
-package. Dashboard definitions, selected cards, and layouts are shared with
-every client connected to the same machine. Each dashboard stores an
+Dashboards are extra card grids for modules that provide an overview card.
+They are shell pages, not modules: they have no manifest, page iframe, sidecar,
+permissions, or package. Dashboard definitions, selected cards, and layouts are
+shared with every client connected to the same machine. Each dashboard stores an
 independent desktop layout and mobile card order; the desktop grid fills the
-window and folds its column count down to fit narrow screens without
-horizontal scrolling. **Edit** on a dashboard shows the card picker and grid
-controls. Page tabs and dashboards are reordered by dragging their grips while
-editing; module page visibility remains per device.
+window and folds its column count down to fit narrow screens without horizontal
+scrolling. **Edit** on a dashboard shows the card picker and grid controls.
+Page tabs and dashboards are reordered by dragging their grips while editing;
+module page visibility remains per device.
+
+A fresh daemon seeds one ordinary, deletable dashboard named **Dashboard**. It
+shows the installed overview cards that opt in with `overview_default = true`.
+Later module installs appear there automatically under the same condition.
+Hiding a card keeps it hidden. Deleting the Dashboard is remembered; it is not
+recreated and later module installs do not repopulate it. Additional dashboards
+are created in **Settings → Dashboards**.
 
 Built-in themes: `nocturne` (default), `signal`, `daybreak`, `foundry`, `cyber`,
 `btop`, and `night-city`. The picker is Settings → General → Theme; the
@@ -839,7 +856,8 @@ enrollment flow; run `orqella open` and use Settings to link the machine first.
   and iroh still attempts NAT hole punching when no LAN path is available; the
   UDP port is never exposed publicly.
 - **Module missing from navigation:** it may be overview-only, disabled, or
-  `page_default = false`. Enable the page in Settings → Modules.
+  `page_default = false`. Enable the page in Settings → Modules. Overview-only
+  cards are enabled from **Edit** on a dashboard.
 - **Permission errors:** review and save the module's permission sheet in
   Settings → Modules. Sensitive permissions start pending.
 - **Sidecar will not start:** confirm `backend` is granted, the configured health
