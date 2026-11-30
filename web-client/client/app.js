@@ -383,8 +383,9 @@ window.addEventListener('message', async (event) => {
     return;
   }
   const appMount = appMountForOrigin(event.origin);
-  // Module iframes are opaque origins. The browser client does not support
-  // module surfaces, so do not accept a bare `null` origin as authority.
+  // Module frames run on their own per-module origins, not opaque origins.
+  // Only the shell origin and configured app origins may drive the transport;
+  // never accept a bare `null` origin as authority.
   if (event.origin !== location.origin && !appMount) return;
   handleWsControl(data, event.source, appMount);
 });

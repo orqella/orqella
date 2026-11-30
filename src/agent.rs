@@ -48,6 +48,36 @@ pub struct BuildJob {
     pub finished_at: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub session_id: Option<String>,
+    /// Set when a previously interrupted job is completed from its workshop
+    /// copy rather than by the live agent process.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub recovered: bool,
+}
+
+fn is_false(value: &bool) -> bool {
+    !*value
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RemoveBuildError {
+    NotFound,
+    Active,
+}
+
+fn is_build_job(job: &BuildJob) -> bool {
+    matches!(job.kind.as_str(), "module" | "edit")
+}
+
+fn is_active_job(job: &BuildJob) -> bool {
+    matches!(job.status.as_str(), "queued" | "running")
+}
+
+const RESTART_INTERRUPTED_PREFIX: &str = "Orqella restarted before this agent job finished";
+
+fn interrupted_message() -> String {
+    format!(
+        "{RESTART_INTERRUPTED_PREFIX}; the harness session may still be running. Use Recover result to validate and install a completed module."
+    )
 }
 
 pub struct ThemeJobRequest {
@@ -128,6 +158,161 @@ impl BuildManager {
         self.jobs.read().expect("build jobs lock").get(id).cloned()
     }
 
+    /// Remove one finished build job and its workshop copy. Active jobs are
+    /// never deleted out from under a running agent.
+    pub fn remove_build(&self, id: &str) -> std::result::Result<BuildJob, RemoveBuildError> {
+        let job = {
+            let mut jobs = self.jobs.write().expect("build jobs lock");
+            let Some(job) = jobs.get(id).cloned() else {
+                return Err(RemoveBuildError::NotFound);
+            };
+            if !is_build_job(&job) {
+                return Err(RemoveBuildError::NotFound);
+            }
+            if is_active_job(&job) {
+                return Err(RemoveBuildError::Active);
+            }
+            jobs.remove(id);
+            job
+        };
+        self.remove_job_files(&job);
+        Ok(job)
+    }
+
+    /// Remove every finished build job and its workshop copy.
+    pub fn clear_finished_builds(&self) -> usize {
+        let removed = {
+            let mut jobs = self.jobs.write().expect("build jobs lock");
+            let ids = jobs
+                .iter()
+                .filter(|(_, job)| is_build_job(job) && !is_active_job(job))
+                .map(|(id, _)| id.clone())
+                .collect::<Vec<_>>();
+            ids.iter()
+                .filter_map(|id| jobs.remove(id))
+                .collect::<Vec<_>>()
+        };
+        for job in &removed {
+            self.remove_job_files(job);
+        }
+        removed.len()
+    }
+
+    fn remove_job_files(&self, job: &BuildJob) {
+        let record = self.jobs_dir.join(format!("{}.json", job.id));
+        if let Err(error) = std::fs::remove_file(&record)
+            && error.kind() != std::io::ErrorKind::NotFound
+        {
+            warn!(job = %job.id, %error, "could not delete agent job record");
+        }
+        let workspace = Path::new(&job.workspace);
+        let jobs_root = self.paths.workshop_dir.join("jobs");
+        let is_workspace = std::fs::symlink_metadata(workspace)
+            .map(|metadata| metadata.file_type().is_dir())
+            .unwrap_or(false);
+        // Only delete a directory the daemon created directly under jobs/.
+        // A persisted or hand-edited job file must not widen this into an
+        // arbitrary recursive delete.
+        if is_workspace
+            && workspace.parent() == Some(jobs_root.as_path())
+            && let Err(error) = std::fs::remove_dir_all(workspace)
+        {
+            warn!(job = %job.id, %error, "could not delete agent workspace");
+        }
+    }
+
+    /// Validate the workshop copy left by an interrupted job and install its
+    /// module. Recovery is explicit: a valid but unfinished tree is never
+    /// installed automatically at daemon startup.
+    pub async fn recover_build(
+        self: &Arc<Self>,
+        id: &str,
+        modules: Arc<ModuleStore>,
+    ) -> Result<BuildJob> {
+        let job = self.get(id).context("build job not found")?;
+        if !is_build_job(&job) {
+            anyhow::bail!("build job not found");
+        }
+        if is_active_job(&job) {
+            anyhow::bail!("this build session is still running");
+        }
+        if job.status == "succeeded" {
+            anyhow::bail!("this build session already succeeded");
+        }
+        let workspace = PathBuf::from(&job.workspace);
+        let jobs_root = self.paths.workshop_dir.join("jobs");
+        if workspace.parent() != Some(jobs_root.as_path()) || !workspace.is_dir() {
+            anyhow::bail!("the workshop copy for this build session is missing");
+        }
+        let manifest = Manifest::load(&workspace)
+            .context("the workshop copy does not contain a valid module")?;
+        manifest
+            .validate(&workspace)
+            .context("the workshop copy does not contain a valid module")?;
+        let _ = util::init_git_repo(&workspace);
+        let installed = match job.kind.as_str() {
+            "edit" => {
+                let expected = job
+                    .module_id
+                    .as_deref()
+                    .context("this build session does not record which module it edits")?;
+                if manifest.id != expected {
+                    anyhow::bail!(
+                        "the workshop copy contains `{}`, not the edited module `{expected}`",
+                        manifest.id
+                    );
+                }
+                if let Some(current) = modules.get(expected) {
+                    copy_git_metadata(&current.root, &workspace)?;
+                }
+                util::git_commit(&workspace, "Orqella agent module edit recovery");
+                let was_running = self.sidecars.is_running(expected);
+                let installed = modules
+                    .install_from_path_preserving_git(&workspace)
+                    .context("the workshop copy could not be installed")?;
+                if was_running {
+                    self.sidecars.stop(expected);
+                    if let Some(module) = modules.get(expected)
+                        && let Err(error) = self.sidecars.start(&module).await
+                    {
+                        warn!(
+                            module = %expected,
+                            "module recovered, but its sidecar did not restart: {error:#}"
+                        );
+                    }
+                }
+                installed
+            }
+            _ => {
+                util::git_commit(&workspace, "Orqella agent module recovery");
+                let was_running = self.sidecars.is_running(&manifest.id);
+                let installed = modules
+                    .install_from_path(&workspace)
+                    .context("the workshop copy could not be installed")?;
+                if was_running {
+                    self.sidecars.stop(&installed.manifest.id);
+                    if let Some(module) = modules.get(&installed.manifest.id)
+                        && let Err(error) = self.sidecars.start(&module).await
+                    {
+                        warn!(
+                            module = %installed.manifest.id,
+                            "module recovered, but its sidecar did not restart: {error:#}"
+                        );
+                    }
+                }
+                installed
+            }
+        };
+        self.update(id, |job| {
+            job.status = "succeeded".into();
+            job.error = None;
+            job.module_id = Some(installed.manifest.id.clone());
+            job.finished_at = Some(util::now_iso());
+            job.recovered = true;
+        });
+        self.get(id).context("build job disappeared after recovery")
+    }
+
     fn check_capacity(&self) -> Result<()> {
         let jobs = self.jobs.read().expect("build jobs lock");
         let active = jobs
@@ -147,7 +332,7 @@ impl BuildManager {
         }
         let mut finished = jobs
             .iter()
-            .filter(|(_, job)| matches!(job.status.as_str(), "succeeded" | "failed"))
+            .filter(|(_, job)| !is_active_job(job))
             .map(|(id, job)| (job.started_at.clone(), id.clone()))
             .collect::<Vec<_>>();
         finished.sort();
@@ -198,6 +383,7 @@ impl BuildManager {
             started_at: util::now_iso(),
             finished_at: None,
             session_id: None,
+            recovered: false,
         };
         self.jobs
             .write()
@@ -258,6 +444,7 @@ impl BuildManager {
             started_at: util::now_iso(),
             finished_at: None,
             session_id: None,
+            recovered: false,
         };
         self.jobs
             .write()
@@ -312,6 +499,7 @@ impl BuildManager {
             started_at: util::now_iso(),
             finished_at: None,
             session_id: None,
+            recovered: false,
         };
         self.jobs
             .write()
@@ -358,6 +546,7 @@ impl BuildManager {
             started_at: util::now_iso(),
             finished_at: None,
             session_id: None,
+            recovered: false,
         };
         self.jobs
             .write()
@@ -670,7 +859,7 @@ impl BuildManager {
         loop {
             let job = self.get(id)?;
             if job.session_id.is_some()
-                || matches!(job.status.as_str(), "failed" | "succeeded")
+                || matches!(job.status.as_str(), "failed" | "succeeded" | "interrupted")
                 || tokio::time::Instant::now() >= deadline
             {
                 return Some(job);
@@ -837,18 +1026,25 @@ fn load_jobs(dir: &Path) -> HashMap<String, BuildJob> {
             .ok()
             .and_then(|value| value.get("log").cloned())
             .is_some();
-        let was_active = matches!(job.status.as_str(), "queued" | "running");
-        if was_active {
-            job.status = "failed".into();
-            job.error = Some(
-                "Orqella restarted before this agent job finished; the harness session may still be running"
-                    .into(),
-            );
-            job.finished_at = Some(util::now_iso());
+        let was_active = is_active_job(&job);
+        // Older releases rewrote interrupted jobs as failed at startup. Keep
+        // them distinct so the shell can offer a recovery action instead of
+        // reporting a success as a failure.
+        let was_restart_failure = job.status == "failed"
+            && job
+                .error
+                .as_deref()
+                .is_some_and(|error| error.starts_with(RESTART_INTERRUPTED_PREFIX));
+        if was_active || was_restart_failure {
+            job.status = "interrupted".into();
+            job.error = Some(interrupted_message());
+            if job.finished_at.is_none() {
+                job.finished_at = Some(util::now_iso());
+            }
         }
         jobs.insert(job.id.clone(), job.clone());
         // Rewrite old job files so agent output is not retained on disk.
-        if was_active || had_log {
+        if was_active || was_restart_failure || had_log {
             let _ = write_job(&entry.path(), &job);
         }
     }
@@ -1070,7 +1266,7 @@ mod tests {
     }
 
     #[test]
-    fn loads_persisted_jobs_and_marks_interrupted_work_failed() {
+    fn loads_persisted_jobs_and_marks_interrupted_work_interrupted() {
         let dir = tempfile::tempdir().expect("temp dir");
         let running = BuildJob {
             id: "running-job".into(),
@@ -1083,6 +1279,7 @@ mod tests {
             started_at: "2026-11-11T20:00:00.000Z".into(),
             finished_at: None,
             session_id: Some("ses_123".into()),
+            recovered: false,
         };
         let finished = BuildJob {
             id: "finished-job".into(),
@@ -1109,7 +1306,7 @@ mod tests {
         let jobs = load_jobs(dir.path());
         assert_eq!(jobs.len(), 2);
         let restored = jobs.get("running-job").expect("running job");
-        assert_eq!(restored.status, "failed");
+        assert_eq!(restored.status, "interrupted");
         assert_eq!(restored.session_id.as_deref(), Some("ses_123"));
         assert!(
             restored
@@ -1118,14 +1315,127 @@ mod tests {
                 .unwrap_or("")
                 .contains("restarted")
         );
+        assert!(
+            restored
+                .error
+                .as_deref()
+                .unwrap_or("")
+                .contains("Recover result")
+        );
         let rewritten = std::fs::read(dir.path().join("running-job.json")).expect("read");
         let rewritten: Value = serde_json::from_slice(&rewritten).expect("json");
         assert!(rewritten.get("log").is_none());
-        assert_eq!(rewritten["status"], "failed");
+        assert_eq!(rewritten["status"], "interrupted");
         assert_eq!(
             jobs.get("finished-job").expect("finished job").status,
             "succeeded"
         );
+    }
+
+    #[test]
+    fn migrates_legacy_restart_failures_to_interrupted() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let job = BuildJob {
+            id: "legacy-job".into(),
+            prompt: "build it".into(),
+            status: "failed".into(),
+            error: Some(
+                "Orqella restarted before this agent job finished; the harness session may still be running"
+                    .into(),
+            ),
+            module_id: None,
+            workspace: "/tmp/workspace".into(),
+            kind: "module".into(),
+            started_at: "2026-11-11T20:00:00.000Z".into(),
+            finished_at: Some("2026-11-11T20:10:00.000Z".into()),
+            session_id: None,
+            recovered: false,
+        };
+        std::fs::write(
+            dir.path().join("legacy-job.json"),
+            serde_json::to_vec(&job).expect("serialize"),
+        )
+        .expect("write");
+        let jobs = load_jobs(dir.path());
+        let restored = jobs.get("legacy-job").expect("legacy job");
+        assert_eq!(restored.status, "interrupted");
+        assert!(!restored.recovered);
+        assert_eq!(
+            restored.finished_at.as_deref(),
+            Some("2026-11-11T20:10:00.000Z")
+        );
+        assert!(
+            restored
+                .error
+                .as_deref()
+                .unwrap_or("")
+                .contains("Recover result")
+        );
+    }
+
+    #[tokio::test]
+    async fn recovers_an_interrupted_build_from_its_workshop_copy() {
+        let root = tempfile::tempdir().unwrap();
+        let paths = Paths::from_root(root.path()).unwrap();
+        let workspace = paths.workshop_dir.join("jobs/recover-me");
+        std::fs::create_dir_all(workspace.join("ui")).unwrap();
+        std::fs::write(workspace.join("ui/index.html"), "<html>recovered</html>").unwrap();
+        std::fs::write(
+            workspace.join("module.toml"),
+            r#"schema = 1
+id = "com.example.recovered"
+name = "Recovered"
+version = "0.1.0"
+api_version = "1"
+description = "Recovered module"
+entry = "ui/index.html"
+"#,
+        )
+        .unwrap();
+        let jobs_dir = paths.workshop_dir.join("agent-jobs");
+        std::fs::create_dir_all(&jobs_dir).unwrap();
+        let job = BuildJob {
+            id: "recover-me".into(),
+            prompt: "build it".into(),
+            status: "interrupted".into(),
+            error: Some(interrupted_message()),
+            module_id: None,
+            workspace: workspace.to_string_lossy().into_owned(),
+            kind: "module".into(),
+            started_at: "2026-11-11T20:00:00.000Z".into(),
+            finished_at: Some("2026-11-11T20:10:00.000Z".into()),
+            session_id: None,
+            recovered: false,
+        };
+        std::fs::write(
+            jobs_dir.join("recover-me.json"),
+            serde_json::to_vec(&job).unwrap(),
+        )
+        .unwrap();
+        let sidecars = Arc::new(SidecarManager::new(
+            crate::config::SidecarPolicy::default(),
+            root.path().join("sidecar"),
+            root.path().join("logs"),
+            root.path().join("venvs"),
+            Vec::new(),
+        ));
+        let manager = Arc::new(BuildManager::new(
+            paths.clone(),
+            AgentConfig::default(),
+            sidecars,
+        ));
+        let modules = Arc::new(ModuleStore::load(paths).await.unwrap());
+        let recovered = manager
+            .recover_build("recover-me", Arc::clone(&modules))
+            .await
+            .expect("recover build");
+        assert_eq!(recovered.status, "succeeded");
+        assert!(recovered.recovered);
+        assert_eq!(
+            recovered.module_id.as_deref(),
+            Some("com.example.recovered")
+        );
+        assert!(modules.get("com.example.recovered").is_some());
     }
 
     #[test]
@@ -1235,5 +1545,81 @@ mod tests {
         assert_eq!(session_id_from_line(r#"{"id":"not-a-session"}"#), None);
         assert_eq!(session_id_from_line(r#"{"session_id":"   "}"#), None);
         assert_eq!(session_id_from_line(""), None);
+    }
+
+    #[test]
+    fn clearing_build_history_removes_records_and_workshop_copies() {
+        let root = tempfile::tempdir().unwrap();
+        let paths = Paths::from_root(root.path()).unwrap();
+        let jobs_dir = paths.workshop_dir.join("agent-jobs");
+        let workspaces = paths.workshop_dir.join("jobs");
+        std::fs::create_dir_all(&jobs_dir).unwrap();
+
+        let job = |id: &str, status: &str, kind: &str| BuildJob {
+            id: id.into(),
+            prompt: "build it".into(),
+            status: status.into(),
+            error: None,
+            module_id: (kind == "edit").then(|| "com.example.demo".into()),
+            workspace: workspaces.join(id).to_string_lossy().into_owned(),
+            kind: kind.into(),
+            started_at: "2026-11-11T20:00:00.000Z".into(),
+            finished_at: Some("2026-11-11T20:10:00.000Z".into()),
+            session_id: None,
+            recovered: false,
+        };
+        let finished = job("finished-build", "succeeded", "module");
+        let other = job("other-build", "failed", "edit");
+        let theme = job("finished-theme", "succeeded", "theme");
+        for entry in [&finished, &other, &theme] {
+            std::fs::create_dir_all(&entry.workspace).unwrap();
+            std::fs::write(Path::new(&entry.workspace).join("TASK.md"), "done").unwrap();
+            std::fs::write(
+                jobs_dir.join(format!("{}.json", entry.id)),
+                serde_json::to_vec(entry).unwrap(),
+            )
+            .unwrap();
+        }
+
+        let sidecars = Arc::new(SidecarManager::new(
+            crate::config::SidecarPolicy::default(),
+            root.path().join("sidecar"),
+            root.path().join("logs"),
+            root.path().join("venvs"),
+            Vec::new(),
+        ));
+        let manager = BuildManager::new(paths, AgentConfig::default(), sidecars);
+        let active = job("running-build", "running", "module");
+        std::fs::create_dir_all(&active.workspace).unwrap();
+        manager
+            .jobs
+            .write()
+            .expect("build jobs lock")
+            .insert(active.id.clone(), active.clone());
+
+        assert!(matches!(
+            manager.remove_build("missing-build"),
+            Err(RemoveBuildError::NotFound)
+        ));
+        assert!(matches!(
+            manager.remove_build("running-build"),
+            Err(RemoveBuildError::Active)
+        ));
+        assert!(matches!(
+            manager.remove_build("finished-theme"),
+            Err(RemoveBuildError::NotFound)
+        ));
+        assert!(manager.remove_build("finished-build").is_ok());
+        assert_eq!(manager.clear_finished_builds(), 1);
+        assert!(manager.get("other-build").is_none());
+        assert!(manager.get("running-build").is_some());
+        assert!(manager.get("finished-theme").is_some());
+        assert!(!Path::new(&other.workspace).exists());
+        assert!(Path::new(&active.workspace).exists());
+        assert!(Path::new(&theme.workspace).exists());
+        for id in ["finished-build", "other-build"] {
+            assert!(!jobs_dir.join(format!("{id}.json")).exists());
+        }
+        assert!(jobs_dir.join("finished-theme.json").exists());
     }
 }

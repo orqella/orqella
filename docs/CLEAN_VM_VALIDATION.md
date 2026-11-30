@@ -114,7 +114,9 @@ Expected: `{"ok":true,...}` and the dashboard opens at
 
 Check:
 
-- The Overview dashboard renders.
+- The Ecosystem home page renders from the Orqella brand.
+- A fresh configuration shows a **Dashboard** tab with the installed overview cards.
+- Installing a module with an overview card adds it to that dashboard; hiding the card keeps it hidden, and deleting the dashboard does not recreate it.
 - Settings opens and shows a version.
 - The machine selector shows the local machine.
 - A local example module can be installed:

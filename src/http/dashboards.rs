@@ -11,8 +11,12 @@ const MAX_LAYOUT_ENTRIES: usize = 4096;
 const MAX_LAYOUT_KEY_LEN: usize = 200;
 const MAX_LAYOUT_COLUMNS: u64 = 48;
 const MAX_DOCUMENT_BYTES: usize = 8 * 1024 * 1024;
-const OVERVIEW_ID: &str = "overview";
 const LAYOUT_PROFILES: [&str; 2] = ["desktop", "mobile"];
+/// Fresh daemons seed one ordinary, deletable dashboard. The client treats
+/// this id as the auto-show dashboard for overview cards, so newly installed
+/// modules with `overview_default = true` appear without a manual pick.
+const DEFAULT_DASHBOARD_ID: &str = "dashboard-default";
+const DEFAULT_DASHBOARD_NAME: &str = "Dashboard";
 
 /// A custom dashboard shared by every client connected to this daemon.
 ///
@@ -26,14 +30,6 @@ pub(super) struct SharedDashboard {
     pub visible: BTreeMap<String, bool>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
-struct OverviewStore {
-    #[serde(default)]
-    initialized: bool,
-    #[serde(default)]
-    visible: BTreeMap<String, bool>,
-}
-
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct DashboardDocument {
     #[serde(default = "document_version")]
@@ -42,8 +38,6 @@ struct DashboardDocument {
     revision: u64,
     #[serde(default)]
     dashboards: Vec<SharedDashboard>,
-    #[serde(default)]
-    overview: OverviewStore,
     /// Dashboard id -> profile (`desktop` or `mobile`) -> layout document.
     #[serde(default)]
     layouts: BTreeMap<String, BTreeMap<String, Value>>,
@@ -57,7 +51,6 @@ impl Default for DashboardDocument {
             version: document_version(),
             revision: 0,
             dashboards: Vec::new(),
-            overview: OverviewStore::default(),
             layouts: BTreeMap::new(),
             layouts_initialized: false,
         }
@@ -68,14 +61,6 @@ impl Default for DashboardDocument {
 pub(super) struct DashboardUpdate {
     #[serde(default)]
     dashboards: Vec<SharedDashboard>,
-    #[serde(default)]
-    overview: Option<OverviewUpdate>,
-}
-
-#[derive(Deserialize)]
-pub(super) struct OverviewUpdate {
-    #[serde(default)]
-    visible: BTreeMap<String, bool>,
 }
 
 #[derive(Deserialize)]
@@ -84,7 +69,7 @@ pub(super) struct LayoutUpdate {
 }
 
 fn document_version() -> u32 {
-    2
+    3
 }
 
 fn store_path(state: &AppState) -> std::path::PathBuf {
@@ -116,22 +101,48 @@ fn write_document(
 }
 
 fn document_json(document: &DashboardDocument, initialized: bool) -> Value {
+    // Only expose geometry for dashboards that still exist. Older documents
+    // may contain a layout for the retired protected Overview dashboard.
+    let ids: HashSet<&str> = document
+        .dashboards
+        .iter()
+        .map(|dashboard| dashboard.id.as_str())
+        .collect();
+    let layouts: BTreeMap<&str, &BTreeMap<String, Value>> = document
+        .layouts
+        .iter()
+        .filter(|(id, _)| ids.contains(id.as_str()))
+        .map(|(id, layout)| (id.as_str(), layout))
+        .collect();
     json!({
         "version": document.version,
         "revision": document.revision,
         "initialized": initialized,
         "dashboards": document.dashboards,
-        "overview": {
-            "initialized": document.overview.initialized,
-            "visible": document.overview.visible,
-        },
-        "layouts": document.layouts,
+        "layouts": layouts,
         "layoutsInitialized": document.layouts_initialized,
     })
 }
 
-fn empty_json() -> Value {
-    document_json(&DashboardDocument::default(), false)
+/// Seed the dashboard document for a daemon that has never written one.
+///
+/// Existing daemons with an empty (but present) document keep it empty: that
+/// is how an explicit deletion of the default dashboard is remembered.
+fn default_document(state: &AppState) -> DashboardDocument {
+    let mut visible = BTreeMap::new();
+    for module in state.modules.installed() {
+        let summary = module.manifest.summary();
+        if module.state.enabled && summary.has_overview && summary.overview_default {
+            visible.insert(summary.id, true);
+        }
+    }
+    let mut document = DashboardDocument::default();
+    document.dashboards.push(SharedDashboard {
+        id: DEFAULT_DASHBOARD_ID.to_string(),
+        name: DEFAULT_DASHBOARD_NAME.to_string(),
+        visible,
+    });
+    document
 }
 
 fn validate_visible(visible: &BTreeMap<String, bool>) -> std::result::Result<(), String> {
@@ -157,7 +168,6 @@ fn normalize(
     }
     let mut ids = HashSet::new();
     let mut names = HashSet::new();
-    names.insert("overview".to_string());
     for dashboard in &mut dashboards {
         dashboard.id = dashboard.id.trim().to_string();
         dashboard.name = dashboard.name.trim().to_string();
@@ -172,9 +182,6 @@ fn normalize(
                 "dashboard ids may contain only letters, numbers, dashes, underscores, and dots"
                     .into(),
             );
-        }
-        if dashboard.id.eq_ignore_ascii_case("overview") {
-            return Err("the overview dashboard id is reserved".into());
         }
         if !ids.insert(dashboard.id.clone()) {
             return Err(format!("duplicate dashboard id `{}`", dashboard.id));
@@ -255,9 +262,16 @@ fn validate_layout(profile: &str, layout: &Value) -> std::result::Result<(), Str
 }
 
 pub(super) async fn list_dashboards(State(state): State<Arc<AppState>>) -> Response {
+    let _guard = state.dashboards_lock.lock().await;
     match read_document(&state) {
         Ok(Some(document)) => Json(document_json(&document, true)).into_response(),
-        Ok(None) => Json(empty_json()).into_response(),
+        Ok(None) => {
+            let document = default_document(&state);
+            if let Err(error) = write_document(&state, &document) {
+                return (StatusCode::INTERNAL_SERVER_ERROR, error).into_response();
+            }
+            Json(document_json(&document, true)).into_response()
+        }
         Err(error) => (StatusCode::INTERNAL_SERVER_ERROR, format!("{error:#}")).into_response(),
     }
 }
@@ -278,20 +292,11 @@ pub(super) async fn save_dashboards(
             return (StatusCode::INTERNAL_SERVER_ERROR, format!("{error:#}")).into_response();
         }
     };
-    if let Some(overview) = body.overview {
-        if let Err(error) = validate_visible(&overview.visible) {
-            return (StatusCode::BAD_REQUEST, error).into_response();
-        }
-        document.overview.visible = overview.visible;
-        document.overview.initialized = true;
-    }
     let keep: HashSet<&str> = dashboards
         .iter()
         .map(|dashboard| dashboard.id.as_str())
         .collect();
-    document
-        .layouts
-        .retain(|id, _| id == OVERVIEW_ID || keep.contains(id.as_str()));
+    document.layouts.retain(|id, _| keep.contains(id.as_str()));
     document.version = document_version();
     document.dashboards = dashboards;
     document.revision = document.revision.saturating_add(1);
@@ -317,7 +322,7 @@ pub(super) async fn save_layout(
     if let Err(error) = validate_layout(&profile, &body.layout) {
         return (StatusCode::BAD_REQUEST, error).into_response();
     }
-    if id != OVERVIEW_ID && (id.is_empty() || id.chars().count() > MAX_ID_LEN) {
+    if id.is_empty() || id.chars().count() > MAX_ID_LEN {
         return (StatusCode::BAD_REQUEST, "invalid dashboard id".to_string()).into_response();
     }
     let _guard = state.dashboards_lock.lock().await;
@@ -328,11 +333,10 @@ pub(super) async fn save_layout(
             return (StatusCode::INTERNAL_SERVER_ERROR, format!("{error:#}")).into_response();
         }
     };
-    if id != OVERVIEW_ID
-        && !document
-            .dashboards
-            .iter()
-            .any(|dashboard| dashboard.id == id)
+    if !document
+        .dashboards
+        .iter()
+        .any(|dashboard| dashboard.id == id)
     {
         return (StatusCode::NOT_FOUND, "dashboard not found").into_response();
     }

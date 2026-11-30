@@ -43,7 +43,6 @@
   let OVERVIEW_ROW_UNIT;
   let OVERVIEW_MIN_COLUMN_WIDTH;
   let OVERVIEW_MOBILE_QUERY;
-  let OVERVIEW_DASHBOARD_ID;
 
   function install(ctx) {
     ({
@@ -56,7 +55,6 @@
       loadSharedDashboards,
       OVERVIEW_DEFAULT_COLUMNS, OVERVIEW_MIN_COLUMN_WIDTH, OVERVIEW_MOBILE_QUERY,
       OVERVIEW_MAX_COLUMNS, OVERVIEW_MAX_ROWS, OVERVIEW_ROW_UNIT,
-      OVERVIEW_DASHBOARD_ID,
     } = ctx);
     installCompactWatcher();
   }
@@ -77,7 +75,7 @@
     const onChange = (event) => {
       if (event.matches === compact) return;
       compact = event.matches;
-      if (dashboardIdFromView(state.view)) renderHome();
+      if (dashboardIdFromView(state.view)) renderDashboard();
     };
     if (typeof query.addEventListener === "function") query.addEventListener("change", onChange);
     else if (typeof query.addListener === "function") query.addListener(onChange);
@@ -250,7 +248,7 @@
     profile.columns = clampInt(value, 1, OVERVIEW_MAX_COLUMNS, OVERVIEW_DEFAULT_COLUMNS);
     profile.positions = {};
     saveOverviewLayout();
-    if (dashboardIdFromView(state.view)) renderHome();
+    if (dashboardIdFromView(state.view)) renderDashboard();
   }
 
   function moveOverviewCardTo(id, targetId) {
@@ -278,13 +276,13 @@
     }
     dashboard.layout = state.overviewLayout;
     saveOverviewLayout();
-    if (dashboardIdFromView(state.view)) renderHome();
+    if (dashboardIdFromView(state.view)) renderDashboard();
   }
 
   function setOverviewEditing(editing) {
     state.overviewEditing = !!editing;
     renderNav();
-    renderHome();
+    renderDashboard();
     if (!editing) void loadSharedDashboards({ quiet: true });
   }
 
@@ -311,7 +309,7 @@
   }
 
   function orderedPageEntries() {
-    const dashboards = state.dashboards.filter((dashboard) => dashboard.id !== OVERVIEW_DASHBOARD_ID);
+    const dashboards = state.dashboards.slice();
     const entries = [
       ...dashboards.map((dashboard, index) => ({
         kind: "dashboard",
@@ -332,7 +330,7 @@
   }
 
   function allPageKeys() {
-    const dashboards = state.dashboards.filter((dashboard) => dashboard.id !== OVERVIEW_DASHBOARD_ID);
+    const dashboards = state.dashboards.slice();
     const entries = [
       ...dashboards.map((dashboard, index) => ({
         key: dashboardPageKey(dashboard.id),
@@ -522,13 +520,23 @@
     state.overviewResizeHandler = handler;
   }
 
-  function renderHome() {
+  function renderDashboard() {
     const root = $("coreView");
     const scrollTop = root.scrollTop;
+    const dashboard = activeDashboard();
+    state.overviewFrames = new Map();
+    for (const key of [...state.readyFrames]) {
+      if (key.startsWith("overview:")) state.readyFrames.delete(key);
+    }
+    if (!dashboard) {
+      state.overviewEditing = false;
+      root.innerHTML = `<div class="stack"><div class="empty"><h2>No dashboards yet</h2><p>Create one in <b>Settings → Dashboards</b> to arrange module cards alongside the Ecosystem home page.</p></div></div>`;
+      return;
+    }
     const editing = state.overviewEditing;
     const compact = overviewCompact();
     const profile = activeOverviewProfile();
-    const dashboardName = activeDashboard()?.name || "Overview";
+    const dashboardName = dashboard.name || "Dashboard";
     const overviewModules = state.modules.filter((module) => module.has_overview && module.enabled && moduleUsable(module));
     const modules = orderedOverviewModules(overviewModules.filter(overviewVisible), profile);
     ensureOverviewPositions(modules, profile, compact);
@@ -588,7 +596,7 @@
     root.querySelectorAll("[data-open-module]").forEach((button) => button.onclick = () => selectModule(button.dataset.openModule));
     root.querySelectorAll("[data-overview-toggle]").forEach((input) => input.onchange = () => {
       setOverviewVisible(input.dataset.overviewToggle, input.checked);
-      renderHome();
+      renderDashboard();
     });
     $("overviewEditToggle")?.addEventListener("click", () => setOverviewEditing(true));
     $("overviewEditDone")?.addEventListener("click", () => setOverviewEditing(false));
@@ -855,7 +863,7 @@
         if (ordered.join("\u0000") === originalOrder.join("\u0000")) return;
         overviewMergeVisibleOrder(ordered);
         saveOverviewLayout();
-        renderHome();
+        renderDashboard();
         return;
       }
       if (!dropPlacement || dropPlacement.kind === "invalid") return;
@@ -892,7 +900,7 @@
       ensureOverviewPositions(visibleModules, profile, false, id);
       overviewSyncOrderFromPositions();
       saveOverviewLayout();
-      renderHome();
+      renderDashboard();
     };
     document.addEventListener("pointermove", move);
     document.addEventListener("pointerup", finish);
@@ -941,7 +949,7 @@
       document.removeEventListener("pointercancel", finish);
       card.classList.remove("overview-resizing");
       commitOverviewCardSize(id, width, height, columns);
-      renderHome();
+      renderDashboard();
     };
     document.addEventListener("pointermove", move);
     document.addEventListener("pointerup", finish);
@@ -973,7 +981,7 @@
 
   global.OrqellaDashboard = {
     install,
-    renderHome,
+    renderDashboard,
     bindOverviewEditing,
     bindPageReorder,
     toggleModule,

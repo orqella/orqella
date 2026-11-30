@@ -1,17 +1,36 @@
 import assert from "node:assert/strict";
 import { createServer } from "node:http";
 import { readFile } from "node:fs/promises";
-import { createRequire } from "node:module";
 import { extname, join, normalize } from "node:path";
 import test from "node:test";
 
 // Playwright is optional for local runs. CI can install it or skip this file.
-const require = createRequire(import.meta.url);
-let chromium;
+// PLAYWRIGHT_MODULE points at a specific install; ORQELLA_TEST_BROWSER=firefox
+// selects Firefox when the system Chromium cannot start in this environment.
+let playwright = null;
 try {
-  ({ chromium } = require("playwright"));
+  playwright = await import(process.env.PLAYWRIGHT_MODULE || "playwright");
 } catch {
   test("dashboard DOM smoke tests", { skip: "playwright is not installed" }, () => {});
+}
+const chromium = playwright?.chromium;
+const firefox = playwright?.firefox;
+const domSkip = chromium || firefox ? false : "playwright is not installed";
+
+async function launchBrowser() {
+  if (process.env.ORQELLA_TEST_BROWSER === "firefox" && firefox) {
+    return firefox.launch({ headless: true });
+  }
+  if (!chromium) return firefox.launch({ headless: true });
+  try {
+    return await chromium.launch({
+      headless: true,
+      executablePath: process.env.CHROMIUM_PATH || "/usr/bin/chromium",
+    });
+  } catch (error) {
+    if (!firefox) throw error;
+    return firefox.launch({ headless: true });
+  }
 }
 
 const ROOT = new URL("..", import.meta.url).pathname;
@@ -169,6 +188,7 @@ const demoLauncher = {
 
 async function withPage(fn, {
   dashboards = null,
+  dashboardHome = true,
   localStorage: localStorageSeed = null,
   modules = [demoModule],
   nativeBridge = false,
@@ -179,7 +199,7 @@ async function withPage(fn, {
   await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
   const port = server.address().port;
   const origin = `http://127.0.0.1:${port}`;
-  const browser = await chromium.launch({ headless: true, executablePath: process.env.CHROMIUM_PATH || "/usr/bin/chromium" });
+  const browser = await launchBrowser();
   const context = await browser.newContext(viewport ? { viewport } : {});
   const page = await context.newPage();
   const errors = [];
@@ -208,6 +228,27 @@ async function withPage(fn, {
       Object.defineProperty(window, "visualViewport", { configurable: true, value: fake });
     }, { width: viewport?.width || 1280, height: viewport?.height || 720 });
   }
+  const homeDashboard = { id: "dashboard-home", name: "Home", visible: { demo: true, second: true } };
+  const seedDashboards = dashboards === false
+    ? null
+    : (Array.isArray(dashboards) ? dashboards : [homeDashboard]);
+  let dashboardStore = seedDashboards
+    ? {
+        version: 3,
+        revision: 1,
+        initialized: true,
+        dashboards: seedDashboards,
+        layouts: {},
+        layoutsInitialized: true,
+      }
+    : {
+        version: 3,
+        revision: 0,
+        initialized: false,
+        dashboards: [],
+        layouts: {},
+        layoutsInitialized: false,
+      };
   if (localStorageSeed) {
     await page.addInitScript((entries) => {
       try {
@@ -215,26 +256,20 @@ async function withPage(fn, {
       } catch {}
     }, localStorageSeed);
   }
+  const initialDashboardId = dashboardHome && seedDashboards?.length
+    ? seedDashboards[0].id
+    : null;
+  if (initialDashboardId) {
+    await page.addInitScript((id) => {
+      try {
+        localStorage.setItem("orqella.view.v1", JSON.stringify({
+          view: `dashboard:${id}`,
+          modulePath: "",
+        }));
+      } catch {}
+    }, initialDashboardId);
+  }
   let linkConnected = false;
-  let dashboardStore = dashboards
-    ? {
-        version: 2,
-        revision: 1,
-        initialized: true,
-        dashboards,
-        overview: { initialized: true, visible: {} },
-        layouts: {},
-        layoutsInitialized: true,
-      }
-    : {
-        version: 2,
-        revision: 0,
-        initialized: false,
-        dashboards: [],
-        overview: { initialized: false, visible: {} },
-        layouts: {},
-        layoutsInitialized: false,
-      };
   let themeCatalog = info(origin).themes;
   const generatedTheme = {
     id: "custom-moonlit-12345678",
@@ -250,6 +285,15 @@ async function withPage(fn, {
       return route.fulfill({ json: { ...info(origin), themes: themeCatalog } });
     }
     if (path === "/api/v1/modules") return route.fulfill({ json: modules });
+    if (path === "/api/v1/nodes") {
+      return route.fulfill({
+        json: [{ id: "local", name: "test", online: true, local: true, latency_ms: 0 }],
+      });
+    }
+    if (path === "/api/v1/nodes/local/modules") {
+      return route.fulfill({ json: modules });
+    }
+    if (path === "/api/v1/peers") return route.fulfill({ json: [] });
     if (path === "/api/v1/module-index" || path === "/api/v1/nodes/local/module-index") {
       return route.fulfill({ json: demoIndex });
     }
@@ -364,7 +408,7 @@ async function withPage(fn, {
       const body = route.request().postDataJSON();
       dashboardStore = {
         ...dashboardStore,
-        version: 2,
+        version: 3,
         revision: dashboardStore.revision + 1,
         initialized: true,
         layoutsInitialized: true,
@@ -380,13 +424,10 @@ async function withPage(fn, {
         const body = route.request().postDataJSON();
         dashboardStore = {
           ...dashboardStore,
-          version: 2,
+          version: 3,
           revision: dashboardStore.revision + 1,
           initialized: true,
           dashboards: Array.isArray(body?.dashboards) ? body.dashboards : [],
-          overview: body?.overview
-            ? { initialized: true, visible: body.overview.visible || {} }
-            : dashboardStore.overview,
         };
         return route.fulfill({ json: dashboardStore });
       }
@@ -404,19 +445,21 @@ async function withPage(fn, {
   }
 }
 
-test("shell boots and renders the overview card", { skip: chromium ? false : "playwright is not installed" }, async () => {
+test("shell boots and renders the ecosystem home", { skip: domSkip }, async () => {
   await withPage(async (page, errors) => {
-    await page.waitForSelector("[data-overview-card='demo']");
+    await page.waitForSelector("#ecosystem");
+    await page.waitForSelector(".machine");
     assert.equal(await page.locator("#railNode").textContent(), "test");
+    assert.equal(await page.locator("[data-dashboard]").count(), 0);
     assert.deepEqual(errors, []);
-  });
+  }, { dashboardHome: false, dashboards: false });
 });
 
-test("settings tabs render and switch", { skip: chromium ? false : "playwright is not installed" }, async () => {
+test("settings tabs render and switch", { skip: domSkip }, async () => {
   await withPage(async (page, errors) => {
     await page.click("[data-view='settings']");
     await page.waitForSelector("[data-settings-tab='general']");
-    assert.equal(await page.locator("[data-settings-tab]").count(), 4);
+    assert.equal(await page.locator("[data-settings-tab]").count(), 5);
     assert.equal(await page.locator("#generalSettings").count(), 1);
     assert.equal(await page.locator("#daemonSettings, #updateSettings, #linkSettings, #peerSettings").count(), 0);
     await page.waitForSelector(".module-index-item");
@@ -438,7 +481,7 @@ test("settings tabs render and switch", { skip: chromium ? false : "playwright i
   });
 });
 
-test("unsandboxed backend warns inside its permission row and grants with one check", { skip: chromium ? false : "playwright is not installed" }, async () => {
+test("unsandboxed backend warns inside its permission row and grants with one check", { skip: domSkip }, async () => {
   const unsandboxed = {
     ...demoModule,
     id: "unsandboxed",
@@ -475,7 +518,7 @@ test("unsandboxed backend warns inside its permission row and grants with one ch
   }, { modules: [unsandboxed] });
 });
 
-test("btop keeps the install module header clear of the index body", { skip: chromium ? false : "playwright is not installed" }, async () => {
+test("btop keeps the install module header clear of the index body", { skip: domSkip }, async () => {
   await withPage(async (page, errors) => {
     await page.addStyleTag({ path: new URL("../themes/btop.css", import.meta.url).pathname });
     await page.click("[data-view='settings']");
@@ -491,7 +534,7 @@ test("btop keeps the install module header clear of the index body", { skip: chr
   }, { viewport: { width: 390, height: 844 } });
 });
 
-test("a collapsed desktop rail does not collapse the mobile top bar", { skip: chromium ? false : "playwright is not installed" }, async () => {
+test("a collapsed desktop rail does not collapse the mobile top bar", { skip: domSkip }, async () => {
   await withPage(async (page, errors) => {
     await page.waitForSelector("[data-overview-card='demo']");
     assert.equal(await page.locator("#railNode").textContent(), "test");
@@ -508,7 +551,7 @@ test("a collapsed desktop rail does not collapse the mobile top bar", { skip: ch
   }, { viewport: { width: 390, height: 844 }, localStorage: { "orqella.rail.collapsed": "1" } });
 });
 
-test("a collapsed rail still collapses the desktop sidebar", { skip: chromium ? false : "playwright is not installed" }, async () => {
+test("a collapsed rail still collapses the desktop sidebar", { skip: domSkip }, async () => {
   await withPage(async (page, errors) => {
     await page.waitForSelector("[data-overview-card='demo']");
     const state = await page.evaluate(() => ({
@@ -523,7 +566,7 @@ test("a collapsed rail still collapses the desktop sidebar", { skip: chromium ? 
   }, { viewport: { width: 1280, height: 800 }, localStorage: { "orqella.rail.collapsed": "1" } });
 });
 
-test("header chrome follows the visual viewport after rotation", { skip: chromium ? false : "playwright is not installed" }, async () => {
+test("header chrome follows the visual viewport after rotation", { skip: domSkip }, async () => {
   await withPage(async (page, errors) => {
     await page.waitForSelector("[data-overview-card='demo']");
     await page.evaluate(() => {
@@ -549,7 +592,7 @@ test("header chrome follows the visual viewport after rotation", { skip: chromiu
   }, { viewport: { width: 390, height: 844 }, visualViewport: true });
 });
 
-test("machine check turns into an update action", { skip: chromium ? false : "playwright is not installed" }, async () => {
+test("machine check turns into an update action", { skip: domSkip }, async () => {
   await withPage(async (page, errors) => {
     await page.click("[data-view='settings']");
     const action = page.locator("[data-machine-action='local']");
@@ -562,13 +605,16 @@ test("machine check turns into an update action", { skip: chromium ? false : "pl
   });
 });
 
-test("theme prompt starts the default agent and applies the result", { skip: chromium ? false : "playwright is not installed" }, async () => {
+test("theme prompt starts the default agent and applies the result", { skip: domSkip }, async () => {
   await withPage(async (page, errors) => {
     await page.click("[data-view='settings']");
     await page.fill("#themePrompt", "a moonlit theme");
     await page.click("#generateTheme");
     await page.waitForFunction(() =>
       document.querySelector("#themeAgentStatus")?.textContent === "Theme created."
+    );
+    await page.waitForFunction(() =>
+      document.querySelector("#themeSelect")?.value === "custom-moonlit-12345678"
     );
     assert.equal(await page.locator("#themeSelect").inputValue(), "custom-moonlit-12345678");
     assert.equal(await page.locator("#themeSelect option:checked").textContent(), "Moonlit");
@@ -577,7 +623,7 @@ test("theme prompt starts the default agent and applies the result", { skip: chr
   });
 });
 
-test("link sign-in fallback restores the connected actions", { skip: chromium ? false : "playwright is not installed" }, async () => {
+test("link sign-in fallback restores the connected actions", { skip: domSkip }, async () => {
   await withPage(async (page, errors) => {
     await page.click("[data-view='settings']");
     assert.equal(await page.locator("#linkSignIn").isVisible(), true);
@@ -592,7 +638,7 @@ test("link sign-in fallback restores the connected actions", { skip: chromium ? 
   });
 });
 
-test("creating a dashboard from settings persists it locally and in the daemon", { skip: chromium ? false : "playwright is not installed" }, async () => {
+test("creating a dashboard from settings persists it locally and in the daemon", { skip: domSkip }, async () => {
   await withPage(async (page, errors) => {
     await page.click("[data-view='settings']");
     await page.click("[data-settings-tab='dashboards']");
@@ -613,28 +659,26 @@ test("creating a dashboard from settings persists it locally and in the daemon",
     assert.ok(remote.dashboards.some((dashboard) => dashboard.name === "Lab"));
     assert.ok(remote.dashboards.every((dashboard) => !("layout" in dashboard)));
     assert.deepEqual(errors, []);
-  });
+  }, { dashboardHome: false, dashboards: false });
 });
 
-test("pre-sync local dashboards merge into the daemon once", { skip: chromium ? false : "playwright is not installed" }, async () => {
+test("pre-sync local dashboards merge into the daemon once", { skip: domSkip }, async () => {
   await withPage(async (page, errors) => {
     await page.locator("[data-dashboard]", { hasText: "Legacy" }).waitFor();
-    await page.locator("[data-dashboard]", { hasText: "Team" }).waitFor();
     const remote = await page.evaluate(async () => {
       const response = await fetch("/api/v1/dashboards", { headers: { "X-Orqella": "1" }, cache: "no-store" });
       return response.json();
     });
     assert.ok(remote.dashboards.some((dashboard) => dashboard.name === "Legacy"));
-    assert.ok(remote.dashboards.some((dashboard) => dashboard.name === "Team"));
     assert.equal(await page.evaluate(() => localStorage.getItem("orqella.dashboards.shared.v1")), "1");
     assert.deepEqual(errors, []);
   }, {
-    dashboards: [{ id: "dashboard-team", name: "Team", visible: { demo: true } }],
+    dashboardHome: false,
+    dashboards: false,
     localStorage: {
       "orqella.dashboards.v1": JSON.stringify({
         version: 1,
         dashboards: [
-          { id: "overview", name: "Overview", protected: true, defaultVisible: true, layout: {}, visible: {} },
           { id: "dashboard-legacy", name: "Legacy", protected: false, defaultVisible: false, layout: {}, visible: { demo: true } },
         ],
       }),
@@ -642,7 +686,7 @@ test("pre-sync local dashboards merge into the daemon once", { skip: chromium ? 
   });
 });
 
-test("dashboards stored by the daemon appear for a new client", { skip: chromium ? false : "playwright is not installed" }, async () => {
+test("dashboards stored by the daemon appear for a new client", { skip: domSkip }, async () => {
   await withPage(async (page, errors) => {
     await page.locator("[data-dashboard]", { hasText: "Team" }).waitFor();
     await page.locator("[data-dashboard]", { hasText: "Team" }).click();
@@ -657,16 +701,17 @@ test("dashboards stored by the daemon appear for a new client", { skip: chromium
   });
 });
 
-test("settings build button opens the build view", { skip: chromium ? false : "playwright is not installed" }, async () => {
+test("settings build button opens the build view", { skip: domSkip }, async () => {
   await withPage(async (page, errors) => {
     await page.click("[data-view='settings']");
+    await page.click("#moduleIndexSettings summary");
     await page.click("#newModule");
     await page.waitForSelector("#buildPrompt");
     assert.deepEqual(errors, []);
   });
 });
 
-test("build view renders the prompt form", { skip: chromium ? false : "playwright is not installed" }, async () => {
+test("build view renders the prompt form", { skip: domSkip }, async () => {
   await withPage(async (page, errors) => {
     await page.click("[data-view='build']");
     await page.waitForSelector("#buildPrompt");
@@ -675,21 +720,36 @@ test("build view renders the prompt form", { skip: chromium ? false : "playwrigh
   });
 });
 
-test("legacy overview storage is migrated before the first render", { skip: chromium ? false : "playwright is not installed" }, async () => {
+test("legacy overview storage is migrated before the first render", { skip: domSkip }, async () => {
   await withPage(async (page, errors) => {
     const stored = await page.evaluate(() => ({
       dashboards: localStorage.getItem("orqella.dashboards.v1"),
       marker: localStorage.getItem("orqella.migrations.v1"),
       legacyVisible: localStorage.getItem("orqella.overview.visible"),
     }));
-    assert.ok(stored.dashboards);
-    assert.ok(stored.marker);
     assert.equal(stored.legacyVisible, null);
+    assert.equal(stored.marker.includes('"ecosystemHome":true'), true);
+    if (stored.dashboards) {
+      const parsed = JSON.parse(stored.dashboards);
+      assert.ok(parsed.dashboards.every((dashboard) => dashboard.id !== "overview"));
+    }
+    await page.waitForSelector("#ecosystem");
     assert.deepEqual(errors, []);
+  }, {
+    dashboardHome: false,
+    dashboards: false,
+    localStorage: {
+      "orqella.dashboards.v1": JSON.stringify({
+        version: 1,
+        dashboards: [{ id: "overview", name: "Overview", visible: { demo: true } }],
+      }),
+      "orqella.overview.visible": JSON.stringify({ demo: true }),
+      "orqella.overview.layout": JSON.stringify({ columns: 2 }),
+    },
   });
 });
 
-test("overview edit mode toggles with a rendered card", { skip: chromium ? false : "playwright is not installed" }, async () => {
+test("overview edit mode toggles with a rendered card", { skip: domSkip }, async () => {
   await withPage(async (page, errors) => {
     await page.waitForSelector("[data-overview-card='demo']");
     await page.click("#overviewEditToggle");
@@ -700,7 +760,7 @@ test("overview edit mode toggles with a rendered card", { skip: chromium ? false
   });
 });
 
-test("overview edit toggle sits below the cards at the left", { skip: chromium ? false : "playwright is not installed" }, async () => {
+test("overview edit toggle sits below the cards at the left", { skip: domSkip }, async () => {
   await withPage(async (page, errors) => {
     await page.waitForSelector("[data-overview-card='demo']");
     const placement = await page.evaluate(() => {
@@ -721,7 +781,7 @@ test("overview edit toggle sits below the cards at the left", { skip: chromium ?
   });
 });
 
-test("overview grid uses the full content width on wide screens", { skip: chromium ? false : "playwright is not installed" }, async () => {
+test("overview grid uses the full content width on wide screens", { skip: domSkip }, async () => {
   await withPage(async (page, errors) => {
     await page.waitForSelector("[data-overview-card='demo']");
     const metrics = await page.evaluate(() => {
@@ -740,7 +800,7 @@ test("overview grid uses the full content width on wide screens", { skip: chromi
   }, { viewport: { width: 1920, height: 1080 } });
 });
 
-test("desktop and mobile card orders render independently", { skip: chromium ? false : "playwright is not installed" }, async () => {
+test("desktop and mobile card orders render independently", { skip: domSkip }, async () => {
   const second = { ...demoModule, id: "second", name: "Second" };
   const layout = {
     profiles: {
@@ -779,19 +839,38 @@ test("desktop and mobile card orders render independently", { skip: chromium ? f
       "orqella.dashboards.v1": JSON.stringify({
         version: 1,
         dashboards: [{
-          id: "overview",
-          name: "Overview",
-          protected: true,
-          defaultVisible: true,
+          id: "dashboard-home",
+          name: "Home",
+          protected: false,
+          defaultVisible: false,
           layout,
-          visible: {},
+          visible: { demo: true, second: true },
         }],
       }),
     },
   });
 });
 
-test("overview visibility is saved to the daemon", { skip: chromium ? false : "playwright is not installed" }, async () => {
+test("the seeded default dashboard auto-shows overview cards", { skip: domSkip }, async () => {
+  await withPage(async (page, errors) => {
+    await page.waitForSelector("[data-dashboard='dashboard-default']");
+    await page.waitForSelector("[data-overview-card='demo']");
+    await page.click("#overviewEditToggle");
+    await page.waitForSelector("[data-overview-toggle='demo']");
+    await page.uncheck("[data-overview-toggle='demo']");
+    await page.waitForFunction(async () => {
+      const response = await fetch("/api/v1/dashboards", { headers: { "X-Orqella": "1" }, cache: "no-store" });
+      const data = await response.json();
+      return data.dashboards?.some((dashboard) =>
+        dashboard.id === "dashboard-default" && dashboard.visible?.demo === false
+      );
+    });
+    assert.equal(await page.locator("[data-overview-card='demo']").count(), 0);
+    assert.deepEqual(errors, []);
+  }, { dashboards: [{ id: "dashboard-default", name: "Dashboard", visible: {} }] });
+});
+
+test("overview visibility is saved to the daemon", { skip: domSkip }, async () => {
   await withPage(async (page, errors) => {
     await page.waitForSelector("[data-overview-card='demo']");
     await page.click("#overviewEditToggle");
@@ -800,14 +879,16 @@ test("overview visibility is saved to the daemon", { skip: chromium ? false : "p
     await page.waitForFunction(async () => {
       const response = await fetch("/api/v1/dashboards", { headers: { "X-Orqella": "1" }, cache: "no-store" });
       const data = await response.json();
-      return data.overview?.initialized === true && data.overview?.visible?.demo === false;
+      return data.dashboards?.some((dashboard) =>
+        dashboard.id === "dashboard-home" && dashboard.visible?.demo === false
+      );
     });
     assert.equal(await page.locator("[data-overview-card='demo']").count(), 0);
     assert.deepEqual(errors, []);
-  }, { dashboards: [] });
+  });
 });
 
-test("narrow windows fold grid columns without horizontal overflow", { skip: chromium ? false : "playwright is not installed" }, async () => {
+test("narrow windows fold grid columns without horizontal overflow", { skip: domSkip }, async () => {
   const second = { ...demoModule, id: "second", name: "Second" };
   const layout = {
     profiles: {
@@ -847,12 +928,12 @@ test("narrow windows fold grid columns without horizontal overflow", { skip: chr
       "orqella.dashboards.v1": JSON.stringify({
         version: 1,
         dashboards: [{
-          id: "overview",
-          name: "Overview",
-          protected: true,
-          defaultVisible: true,
+          id: "dashboard-home",
+          name: "Home",
+          protected: false,
+          defaultVisible: false,
           layout,
-          visible: {},
+          visible: { demo: true, second: true },
         }],
       }),
     },
@@ -860,7 +941,7 @@ test("narrow windows fold grid columns without horizontal overflow", { skip: chr
   });
 });
 
-test("native pull-to-refresh reports the shell scroll and blocks overlays", { skip: chromium ? false : "playwright is not installed" }, async () => {
+test("native pull-to-refresh reports the shell scroll and blocks overlays", { skip: domSkip }, async () => {
   await withPage(async (page, errors) => {
     await page.waitForSelector("[data-overview-card='demo']");
     await page.waitForFunction(() =>
@@ -909,7 +990,7 @@ test("native pull-to-refresh reports the shell scroll and blocks overlays", { sk
   }, { nativeBridge: true, viewport: { width: 390, height: 844 } });
 });
 
-test("dragging on desktop leaves the mobile order untouched", { skip: chromium ? false : "playwright is not installed" }, async () => {
+test("dragging on desktop leaves the mobile order untouched", { skip: domSkip }, async () => {
   const second = { ...demoModule, id: "second", name: "Second" };
   const layout = {
     profiles: {
@@ -937,7 +1018,7 @@ test("dragging on desktop leaves the mobile order untouched", { skip: chromium ?
     await page.mouse.up();
     await page.waitForTimeout(400);
     const stored = await page.evaluate(() => JSON.parse(localStorage.getItem("orqella.dashboards.v1")));
-    const overview = stored.dashboards.find((dashboard) => dashboard.id === "overview");
+    const overview = stored.dashboards.find((dashboard) => dashboard.id === "dashboard-home");
     assert.deepEqual(overview.layout.profiles.mobile.order, ["second", "demo"]);
     assert.notDeepEqual(overview.layout.profiles.desktop.positions, {
       demo: { x: 0, y: 0 },
@@ -956,12 +1037,12 @@ test("dragging on desktop leaves the mobile order untouched", { skip: chromium ?
       "orqella.dashboards.v1": JSON.stringify({
         version: 1,
         dashboards: [{
-          id: "overview",
-          name: "Overview",
-          protected: true,
-          defaultVisible: true,
+          id: "dashboard-home",
+          name: "Home",
+          protected: false,
+          defaultVisible: false,
           layout,
-          visible: {},
+          visible: { demo: true, second: true },
         }],
       }),
     },
@@ -969,7 +1050,7 @@ test("dragging on desktop leaves the mobile order untouched", { skip: chromium ?
   });
 });
 
-test("swap preview stays stable while the pointer remains over the same card", { skip: chromium ? false : "playwright is not installed" }, async () => {
+test("swap preview stays stable while the pointer remains over the same card", { skip: domSkip }, async () => {
   const second = { ...demoModule, id: "second", name: "Second" };
   await withPage(async (page, errors) => {
     await page.waitForSelector("[data-overview-card='second']");
@@ -1014,7 +1095,7 @@ test("swap preview stays stable while the pointer remains over the same card", {
   });
 });
 
-test("dragging a folded grid writes back into the authored columns", { skip: chromium ? false : "playwright is not installed" }, async () => {
+test("dragging a folded grid writes back into the authored columns", { skip: domSkip }, async () => {
   const second = { ...demoModule, id: "second", name: "Second" };
   const layout = {
     profiles: {
@@ -1043,7 +1124,7 @@ test("dragging a folded grid writes back into the authored columns", { skip: chr
     await page.mouse.up();
     await page.waitForTimeout(400);
     const stored = await page.evaluate(() => JSON.parse(localStorage.getItem("orqella.dashboards.v1")));
-    const desktop = stored.dashboards.find((dashboard) => dashboard.id === "overview").layout.profiles.desktop;
+    const desktop = stored.dashboards.find((dashboard) => dashboard.id === "dashboard-home").layout.profiles.desktop;
     for (const id of ["demo", "second"]) {
       const placement = desktop.positions[id];
       const width = desktop.sizes[id]?.width || 12;
@@ -1060,12 +1141,12 @@ test("dragging a folded grid writes back into the authored columns", { skip: chr
       "orqella.dashboards.v1": JSON.stringify({
         version: 1,
         dashboards: [{
-          id: "overview",
-          name: "Overview",
-          protected: true,
-          defaultVisible: true,
+          id: "dashboard-home",
+          name: "Home",
+          protected: false,
+          defaultVisible: false,
           layout,
-          visible: {},
+          visible: { demo: true, second: true },
         }],
       }),
     },
@@ -1073,21 +1154,24 @@ test("dragging a folded grid writes back into the authored columns", { skip: chr
   });
 });
 
-test("a new client adopts the daemon dashboard layout", { skip: chromium ? false : "playwright is not installed" }, async () => {
+test("a new client adopts the daemon dashboard layout", { skip: domSkip }, async () => {
   const second = { ...demoModule, id: "second", name: "Second" };
   const server = staticServer();
   await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
   const port = server.address().port;
   const origin = `http://127.0.0.1:${port}`;
-  const browser = await chromium.launch({ headless: true, executablePath: process.env.CHROMIUM_PATH || "/usr/bin/chromium" });
+  const browser = await launchBrowser();
   let store = {
-    version: 2,
-    revision: 0,
-    initialized: false,
-    dashboards: [],
-    overview: { initialized: false, visible: {} },
+    version: 3,
+    revision: 1,
+    initialized: true,
+    dashboards: [{
+      id: "dashboard-home",
+      name: "Home",
+      visible: { demo: true, second: true },
+    }],
     layouts: {},
-    layoutsInitialized: false,
+    layoutsInitialized: true,
   };
   const routeApi = async (route) => {
     const url = new URL(route.request().url());
@@ -1096,6 +1180,9 @@ test("a new client adopts the daemon dashboard layout", { skip: chromium ? false
     if (path === "/api/v1/modules") return route.fulfill({ json: [demoModule, second] });
     if (path === "/api/v1/nodes") {
       return route.fulfill({ json: [{ id: "local", name: "test", online: true, local: true, latency_ms: 0 }] });
+    }
+    if (path === "/api/v1/nodes/local/modules") {
+      return route.fulfill({ json: [demoModule, second] });
     }
     if (path === "/api/v1/peers") return route.fulfill({ json: [] });
     const layoutRoute = path.match(/^\/api\/v1\/dashboards\/([^/]+)\/layout\/(desktop|mobile)$/);
@@ -1122,9 +1209,6 @@ test("a new client adopts the daemon dashboard layout", { skip: chromium ? false
           revision: store.revision + 1,
           initialized: true,
           dashboards: Array.isArray(body?.dashboards) ? body.dashboards : [],
-          overview: body?.overview
-            ? { initialized: true, visible: body.overview.visible || {} }
-            : store.overview,
         };
       }
       return route.fulfill({ json: store });
@@ -1136,6 +1220,7 @@ test("a new client adopts the daemon dashboard layout", { skip: chromium ? false
     const pageA = await contextA.newPage();
     await pageA.route("**/api/v1/**", routeApi);
     await pageA.goto(origin + "/", { waitUntil: "domcontentloaded" });
+    await pageA.click("[data-dashboard='dashboard-home']");
     await pageA.waitForSelector("[data-overview-card='second']");
     await pageA.click("#overviewEditToggle");
     await pageA.waitForSelector(".overview-editbar");
@@ -1150,13 +1235,13 @@ test("a new client adopts the daemon dashboard layout", { skip: chromium ? false
     await pageA.waitForFunction(async () => {
       const response = await fetch("/api/v1/dashboards", { headers: { "X-Orqella": "1" }, cache: "no-store" });
       const data = await response.json();
-      return Boolean(data.layouts?.overview?.desktop?.positions);
+      return Boolean(data.layouts?.["dashboard-home"]?.desktop?.positions);
     });
     const snapshot = await pageA.evaluate(async () => {
       const response = await fetch("/api/v1/dashboards", { headers: { "X-Orqella": "1" }, cache: "no-store" });
       return response.json();
     });
-    const desktop = snapshot.layouts.overview.desktop;
+    const desktop = snapshot.layouts["dashboard-home"].desktop;
     assert.equal(desktop.order.length, 2);
     await contextA.close();
 
@@ -1164,12 +1249,13 @@ test("a new client adopts the daemon dashboard layout", { skip: chromium ? false
     const pageB = await contextB.newPage();
     await pageB.route("**/api/v1/**", routeApi);
     await pageB.goto(origin + "/", { waitUntil: "domcontentloaded" });
+    await pageB.click("[data-dashboard='dashboard-home']");
     await pageB.waitForSelector("[data-overview-card='second']");
     const order = await pageB.evaluate(() =>
       [...document.querySelectorAll("[data-overview-card]")].map((card) => card.dataset.overviewCard));
     const local = await pageB.evaluate(() => {
       const stored = JSON.parse(localStorage.getItem("orqella.dashboards.v1"));
-      return stored.dashboards.find((dashboard) => dashboard.id === "overview").layout.profiles.desktop;
+      return stored.dashboards.find((dashboard) => dashboard.id === "dashboard-home").layout.profiles.desktop;
     });
     assert.deepEqual(order, desktop.order);
     assert.deepEqual(local.positions, desktop.positions);
@@ -1180,7 +1266,7 @@ test("a new client adopts the daemon dashboard layout", { skip: chromium ? false
   }
 });
 
-test("module page requests survive a late iframe load event", { skip: chromium ? false : "playwright is not installed" }, async () => {
+test("module page requests survive a late iframe load event", { skip: domSkip }, async () => {
   await withPage(async (page, errors) => {
     // Some WebViews fire the iframe load event after the page has announced
     // frame-ready. Reproduce that ordering and make sure the page's first
@@ -1192,16 +1278,25 @@ test("module page requests survive a late iframe load event", { skip: chromium ?
         if (event.source === frame.contentWindow) frame.dispatchEvent(new Event("load"));
       });
     });
+    const frameReady = page.waitForEvent("framenavigated", {
+      predicate: (candidate) => {
+        try {
+          return new URL(candidate.url()).pathname === "/m/demo-page/";
+        } catch {
+          return false;
+        }
+      },
+      timeout: 5000,
+    });
     await page.click("[data-module='demo-page']");
-    await page.waitForFunction(() => document.getElementById("moduleFrame")?.src.includes("/m/demo-page/"));
-    const frame = page.frames().find((candidate) => new URL(candidate.url()).pathname === "/m/demo-page/");
+    const frame = await frameReady;
     assert.ok(frame, "module page frame should exist");
     await frame.waitForFunction(() => document.getElementById("status")?.textContent === "Page ready", null, { timeout: 5000 });
     assert.deepEqual(errors, []);
   }, { modules: [demoModule, demoPage] });
 });
 
-test("returning to a launcher module reloads its page", { skip: chromium ? false : "playwright is not installed" }, async () => {
+test("returning to a launcher module reloads its page", { skip: domSkip }, async () => {
   await withPage(async (page, errors) => {
     const loads = [];
     page.on("request", (request) => {
@@ -1220,7 +1315,7 @@ test("returning to a launcher module reloads its page", { skip: chromium ? false
   }, { modules: [demoModule, demoLauncher] });
 });
 
-test("leaving an app unloads its hidden frame", { skip: chromium ? false : "playwright is not installed" }, async () => {
+test("leaving an app unloads its hidden frame", { skip: domSkip }, async () => {
   await withPage(async (page, errors) => {
     await page.click("[data-module='demo-launcher']");
     await page.waitForFunction(() => {

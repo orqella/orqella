@@ -94,6 +94,70 @@ pub(super) async fn list_builds(State(state): State<Arc<AppState>>) -> Response 
     .into_response()
 }
 
+pub(super) async fn remove_build(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<String>,
+) -> Response {
+    if util::validate_module_id(&id).is_err() {
+        return (StatusCode::BAD_REQUEST, "invalid build job id").into_response();
+    }
+    match state.builder.remove_build(&id) {
+        Ok(job) => {
+            state.audit(
+                "build.remove",
+                json!({ "job": job.id, "kind": job.kind, "module": job.module_id }),
+            );
+            Json(json!({ "ok": true, "removed": job.id })).into_response()
+        }
+        Err(crate::agent::RemoveBuildError::NotFound) => {
+            (StatusCode::NOT_FOUND, "build job not found").into_response()
+        }
+        Err(crate::agent::RemoveBuildError::Active) => (
+            StatusCode::CONFLICT,
+            "finish or stop the agent before removing this build session",
+        )
+            .into_response(),
+    }
+}
+
+pub(super) async fn clear_builds(State(state): State<Arc<AppState>>) -> Response {
+    let removed = state.builder.clear_finished_builds();
+    if removed > 0 {
+        state.audit("build.clear", json!({ "removed": removed }));
+    }
+    Json(json!({ "ok": true, "removed": removed })).into_response()
+}
+
+pub(super) async fn recover_build(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<String>,
+) -> Response {
+    if util::validate_module_id(&id).is_err() {
+        return (StatusCode::BAD_REQUEST, "invalid build job id").into_response();
+    }
+    let Some(job) = state.builder.get(&id) else {
+        return (StatusCode::NOT_FOUND, "build job not found").into_response();
+    };
+    if !matches!(job.kind.as_str(), "module" | "edit") {
+        return (StatusCode::NOT_FOUND, "build job not found").into_response();
+    }
+    match state
+        .builder
+        .clone()
+        .recover_build(&id, Arc::clone(&state.modules))
+        .await
+    {
+        Ok(job) => {
+            state.audit(
+                "build.recover",
+                json!({ "job": job.id, "module": job.module_id }),
+            );
+            Json(json!({ "ok": true, "job": job })).into_response()
+        }
+        Err(error) => (StatusCode::CONFLICT, format!("{error:#}")).into_response(),
+    }
+}
+
 pub(super) async fn get_build(
     State(state): State<Arc<AppState>>,
     Path(id): Path<String>,
@@ -156,6 +220,70 @@ pub(super) async fn build_peer(
     Ok(peer)
 }
 
+/// Forward a build-history request to the peer that owns the job.
+async fn forward_peer_build_request(
+    state: &Arc<AppState>,
+    node: &str,
+    method: Method,
+    suffix: &str,
+) -> Response {
+    let peer = match build_peer(state, node).await {
+        Ok(peer) => peer,
+        Err((status, message)) => return (status, message).into_response(),
+    };
+    let Some(url) = state.peer_url(&peer) else {
+        return (StatusCode::BAD_GATEWAY, "peer has no reachable URL").into_response();
+    };
+    let response = state
+        .client
+        .request(
+            method,
+            format!("{}/api/v1/peer/build{}", url.trim_end_matches('/'), suffix),
+        )
+        .header("X-Orqella-Peer-Token", &peer.token)
+        .timeout(std::time::Duration::from_secs(15))
+        .send()
+        .await;
+    let response = match response {
+        Ok(response) => response,
+        Err(error) => {
+            return (
+                StatusCode::BAD_GATEWAY,
+                format!("could not reach {}: {error}", peer.name),
+            )
+                .into_response();
+        }
+    };
+    let status = response.status();
+    let text = response.text().await.unwrap_or_default();
+    if status == StatusCode::NOT_FOUND && text.trim().is_empty() {
+        return (
+            StatusCode::BAD_GATEWAY,
+            format!(
+                "{} does not support remote build changes yet; update Orqella on that machine",
+                peer.name
+            ),
+        )
+            .into_response();
+    }
+    if !status.is_success() {
+        let code = if status.is_client_error() && status != StatusCode::UNAUTHORIZED {
+            status
+        } else {
+            StatusCode::BAD_GATEWAY
+        };
+        return (code, format!("{}: {text}", peer.name)).into_response();
+    }
+    match serde_json::from_str::<Value>(&text) {
+        Ok(value) => Json(value).into_response(),
+        Err(error) => (
+            StatusCode::BAD_GATEWAY,
+            format!("{} returned an invalid build response: {error}", peer.name),
+        )
+            .into_response(),
+    }
+}
+
 pub(super) fn rewrite_open_node(value: &mut Value, node: &str) {
     let Some(open) = value.get_mut("open").and_then(Value::as_object_mut) else {
         return;
@@ -197,6 +325,42 @@ pub(super) async fn node_list_builds(
         )
             .into_response(),
     }
+}
+
+pub(super) async fn node_clear_builds(
+    State(state): State<Arc<AppState>>,
+    Path(node): Path<String>,
+) -> Response {
+    if node == "local" {
+        return clear_builds(State(state)).await;
+    }
+    forward_peer_build_request(&state, &node, Method::DELETE, "").await
+}
+
+pub(super) async fn node_remove_build(
+    State(state): State<Arc<AppState>>,
+    Path((node, id)): Path<(String, String)>,
+) -> Response {
+    if util::validate_module_id(&id).is_err() {
+        return (StatusCode::BAD_REQUEST, "invalid build job id").into_response();
+    }
+    if node == "local" {
+        return remove_build(State(state), Path(id)).await;
+    }
+    forward_peer_build_request(&state, &node, Method::DELETE, &format!("/{id}")).await
+}
+
+pub(super) async fn node_recover_build(
+    State(state): State<Arc<AppState>>,
+    Path((node, id)): Path<(String, String)>,
+) -> Response {
+    if util::validate_module_id(&id).is_err() {
+        return (StatusCode::BAD_REQUEST, "invalid build job id").into_response();
+    }
+    if node == "local" {
+        return recover_build(State(state), Path(id)).await;
+    }
+    forward_peer_build_request(&state, &node, Method::POST, &format!("/{id}/recover")).await
 }
 
 pub(super) async fn node_start_build(
@@ -346,6 +510,47 @@ pub(super) async fn peer_list_builds(
         return (StatusCode::UNAUTHORIZED, "invalid peer token").into_response();
     }
     list_builds(State(state)).await
+}
+
+pub(super) async fn peer_clear_builds(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+) -> Response {
+    if !peer_authorized(&state, &headers) {
+        return (StatusCode::UNAUTHORIZED, "invalid peer token").into_response();
+    }
+    state.audit("peer.build.clear", json!({ "remote": true }));
+    clear_builds(State(state)).await
+}
+
+pub(super) async fn peer_remove_build(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+) -> Response {
+    if !peer_authorized(&state, &headers) {
+        return (StatusCode::UNAUTHORIZED, "invalid peer token").into_response();
+    }
+    state.audit(
+        "peer.build.remove",
+        json!({ "job": id.clone(), "remote": true }),
+    );
+    remove_build(State(state), Path(id)).await
+}
+
+pub(super) async fn peer_recover_build(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+) -> Response {
+    if !peer_authorized(&state, &headers) {
+        return (StatusCode::UNAUTHORIZED, "invalid peer token").into_response();
+    }
+    state.audit(
+        "peer.build.recover",
+        json!({ "job": id.clone(), "remote": true }),
+    );
+    recover_build(State(state), Path(id)).await
 }
 
 pub(super) async fn peer_start_build(

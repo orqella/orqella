@@ -70,12 +70,26 @@ browser session before the bridge proxies any loopback HTTP or WebSocket
 request. Browser relay tokens and the hub relay token are bearer credentials
 and must not be logged.
 
-The browser client's service worker no longer rewrites module iframe sandboxes
-or relaxes the shell's origin check. A module frame is therefore an opaque
-origin and is not service-worker controlled; module surfaces are **not
-supported** through the browser client until transport authority is moved to a
-dedicated worker or an isolated module origin. Full applications remain on
-separate, origin-isolated app origins and are supported.
+Module surfaces in the browser client run on a dedicated origin per module (for
+example `m-<hash>-<tab>-<node>.modules.orqella.io`, derived from the module ID,
+the browser tab's transport instance, and the selected hub) and never on the
+shell origin. The service worker does not rewrite module iframe sandboxes or
+relax the shell's origin check. A module frame gets `allow-same-origin` only
+because its origin is unique to that module; the shell remains cross-origin and
+the module receives no Link token, device token, relay credentials, shell
+cookie, or shell storage.
+
+Module HTML, CSS, JavaScript, images, HTTP, and WebSockets are relayed through
+the shell-owned broker over the direct WebRTC transport. The broker forwards
+only the module's own `/m/<id>/...` (or `/n/<node>/m/<id>/...`) paths and a
+small shared-asset allowlist; it rejects `/api`, `/v1`, `/p`, and other
+modules, drops module-supplied credentials, refuses redirects and `Set-Cookie`,
+caps request/response size and per-surface sockets, and injects the per-module
+`ws_token` shell-side. Host API calls still go through the daemon's
+permission-checked RPC. `moduleOrigins=0` is the fail-closed kill switch: the
+client requires an isolated module origin and does not fall back to an opaque
+module frame. Full applications remain on separate, origin-isolated app origins
+and are supported.
 
 ## Proxy
 

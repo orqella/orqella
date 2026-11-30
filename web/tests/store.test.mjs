@@ -62,3 +62,31 @@ test("marking the same layout twice keeps one current entry", () => {
   Store.markPendingLayout("overview", "desktop");
   assert.equal(entries(Store).length, 1);
 });
+
+test("home is the ecosystem, not a dashboard view", () => {
+  const { Store } = load();
+  assert.equal(Store.dashboardIdFromView("home"), null);
+  assert.equal(Store.dashboardView("studio"), "dashboard:studio");
+  assert.equal(Store.dashboardIdFromView("dashboard:studio"), "studio");
+});
+
+test("the seeded default dashboard auto-shows overview cards", () => {
+  const { Store, values } = load();
+  values.set("orqella.dashboards.v1", JSON.stringify({
+    version: 1,
+    dashboards: [
+      { id: "dashboard-default", name: "Dashboard", visible: {} },
+      { id: "dashboard-ops", name: "Ops", visible: {} },
+    ],
+  }));
+  const dashboards = JSON.parse(JSON.stringify(Store.loadDashboards()));
+  assert.equal(dashboards[0].defaultVisible, true);
+  assert.equal(dashboards[1].defaultVisible, false);
+
+  const merged = JSON.parse(JSON.stringify(Store.mergeSharedDashboards([], [
+    { id: "dashboard-default", name: "Dashboard", visible: {} },
+    { id: "dashboard-ops", name: "Ops", visible: {} },
+  ])));
+  assert.equal(merged[0].defaultVisible, true);
+  assert.equal(merged[1].defaultVisible, false);
+});

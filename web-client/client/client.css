@@ -119,15 +119,6 @@ p { margin: 0 0 10px; }
 .sub::before { content: "> "; color: var(--btop-cpu-start); }
 .lede { margin: 0 0 18px; color: var(--muted); }
 
-.trust-warning {
-  margin: 0 0 20px;
-  padding: 10px 12px;
-  border: 1px solid var(--btop-cpu-mid);
-  background: var(--panel-2);
-  color: var(--ink);
-  font-size: 11px;
-}
-
 .setup-card section { border-top: 1px solid var(--line-soft); padding: 15px 0; }
 .setup-card section:first-of-type { border-top: 0; padding-top: 0; }
 .setup-card h2 {

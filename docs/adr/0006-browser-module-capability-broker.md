@@ -1,12 +1,13 @@
 # ADR 0006: Browser module surfaces through a capability broker
 
-Status: proposed.
+Status: accepted.
 
 ## Context
 
-The browser WebRTC client can load the hub shell, but deliberately disables
-module pages. The shell is served same-origin inside the browser client and is
-controlled by the client service worker. Module pages are different:
+When this decision was written, the browser WebRTC client could load the hub
+shell but deliberately disabled module pages. The shell is served same-origin
+inside the browser client and is controlled by the client service worker.
+Module pages are different:
 
 - they run in an iframe sandbox without `allow-same-origin`, so their origin is
   opaque and the service worker does not control their requests;
@@ -49,6 +50,22 @@ integrations keep working through separate planes; see
 [Interaction planes](#interaction-planes). Only direct module network access is
 restricted.
 
+## Implementation status
+
+This design is implemented and shipped in the browser client. Module pages load
+on per-module origins (`m-<hash>-<tab>-<node>.modules.orqella.io` and the
+staging/local equivalents) and use a shell-owned broker channel that relays
+HTML, CSS, JavaScript, images, HTTP, and WebSockets over the direct WebRTC
+transport. The shell injects the module `ws_token`; host APIs stay on the
+daemon's permission-checked RPC. Remote modules (`/n/<node>/m/<id>/...`),
+overview and settings surfaces, the bundled fallback for browsers that do not
+control a cross-origin iframe with a service worker, and the fail-closed
+`moduleOrigins=0` switch are in use.
+
+Known gaps: EventSource streaming is not supported on module origins, and the
+bundled fallback does not cover dynamic imports, workers, or EventSource. The
+hardening follow-ups are listed under Phase 4.
+
 ### Origin scheme
 
 Production:
@@ -63,9 +80,12 @@ Staging:
 https://<module-origin-id>.modules.staging.orqella.io
 ```
 
-`<module-origin-id>` is a stable URL-safe hash of the module ID, for example
-`m-<first 16 hex characters of sha256(module_id)>`. Using a hash avoids module
-IDs containing dots or characters that are invalid in a hostname.
+`<module-origin-id>` is `m-<hash>-<tab>-<node>`: a stable URL-safe hash of the
+module ID (for example the first 16 hex characters of sha256(module_id)), a
+hash of the browser tab's transport instance, and a hash of the selected hub.
+Using hashes avoids module IDs containing dots or characters that are invalid
+in a hostname, and keeps module storage and broker traffic from bleeding
+between tabs or machines.
 
 This requires wildcard DNS and a wildcard certificate for the module host. The
 same static bootstrap and service-worker files are served on every module
@@ -83,7 +103,7 @@ The shell loads:
 ```html
 <iframe
   sandbox="allow-scripts allow-same-origin allow-forms allow-popups"
-  src="https://m-abc123.modules.orqella.io/m/<module-id>/"
+  src="https://<module-origin-id>.modules.orqella.io/m/<module-id>/"
 ></iframe>
 ```
 
@@ -102,7 +122,7 @@ Every module origin serves the same static bootstrap:
 /module-bootstrap.html
 /module-bootstrap.js
 /module-sw.js
-/module-sdk.js
+/module-bridge.js
 ```
 
 The sequence is:
@@ -119,12 +139,13 @@ The sequence is:
 4. The shell verifies `event.source` is the exact module iframe, the frame
    nonce matches, and the module origin is the expected origin for that module.
 5. The shell stores the port in a per-module broker and sends the module
-   document HTML and a module-scoped `ws_token` over it.
+   document HTML over it. The module-scoped `ws_token` stays in the shell and
+   is injected when the broker opens a module socket.
 6. The bootstrap writes the module document into its own document with a
    `<base>` pointing at the module origin, so relative URLs and the service
    worker keep the module on its isolated origin.
-7. The bootstrap injects `module-sdk.js` and the module bridge before the
-   module's own scripts run.
+7. The daemon inlines the module SDK into the module document. The bootstrap
+   injects `module-bridge.js` before the module's own scripts run.
 
 The module frame's `window.parent` remains the shell, so the existing
 `window.orqella` host API handshake can continue to use `postMessage` plus the
@@ -134,10 +155,12 @@ private context port.
 
 `module-sw.js` is generic and contains no module credentials. It handles:
 
-- bootstrap/static files: network or cache;
+- bootstrap/static files: network or browser cache;
 - module navigation and subresources: relay through the module page bridge;
-- GET caching keyed by module ID and module version/hash;
-- `Clear-Site-Data`/cache invalidation on module update or removal.
+- nested module documents: inject `module-bridge.js` and the module CSP.
+
+Versioned GET caching and `Clear-Site-Data` invalidation are not implemented
+yet (see [Lifecycle and caching](#lifecycle-and-caching)).
 
 For a module request that needs the hub, the service worker:
 
@@ -157,21 +180,20 @@ The broker lives in the shell and is keyed by module ID plus frame nonce.
 Protocol messages:
 
 ```text
-http.request   { id, method, path, headers, body }
-http.response  { id, status, headers, body }
+http.request      { id, method, path, headers, body }
+http.response     { id, status, headers, body }
 
-ws.open        { id, path, protocols }
-ws.send        { id, kind, data }
-ws.close       { id, code, reason }
-ws.event       { id, type, data }
+ws.open           { id, path, protocols }
+ws.send           { id, kind, data }
+ws.close          { id, code, reason }
+ws.event          { id, type, data }
 
-sse.open       { id, path }
-sse.event      { id, event, data }
-sse.close      { id }
-
-host.call      { id, method, params }
-host.result    { id, ok, result, error }
+bundle.request    { id, path }
+bundle.response   { id, html, error }
 ```
+
+Host API calls do not use this port; the SDK sends them over the frame's private
+context port and the shell forwards them to module RPC.
 
 The broker enforces:
 
@@ -185,13 +207,12 @@ The broker enforces:
   with the wrong nonce;
 - stripping `Cookie`, `Authorization`, `Proxy-Authorization`, and
   `X-Orqella-*` headers from module-originated requests;
-- response-size, request-rate, header-count, and WebSocket-count limits per
-  module;
+- request/response size caps and a per-surface WebSocket count limit; request
+  rate and header-count limits are not implemented yet;
 - no `Set-Cookie` propagation to the module origin.
 
-The module's existing `ws_token` is module-scoped and may be injected into the
-module WebSocket path by the bridge. The Link token is never placed in module
-context or module storage.
+The shell injects the module-scoped `ws_token` into the module WebSocket path.
+The Link token is never placed in module context or module storage.
 
 ### Interaction planes
 
@@ -200,19 +221,18 @@ split into four planes, and only the module data plane is path-allowlisted:
 
 | Plane | Examples | Path through the browser |
 | --- | --- | --- |
-| Capability | `backend.request`, `agent.start`, `hooks.run`, `storage`, `proxy.status` | Broker `host.call` → shell → daemon RPC |
-| Module data | `/m/<id>/...` pages, assets, HTTP, WS, SSE | Module origin → module SW → broker → transport |
+| Capability | `backend.request`, `agent.start`, `hooks.run`, `storage`, `proxy.status` | SDK context port → shell → daemon RPC |
+| Module data | `/m/<id>/...` pages, assets, HTTP, WS | Module origin → module SW → broker → transport |
 | Shell transition | `app.open`, `module.open`, `fs.pick`, `media.record` | Shell handles it directly |
 | Hub-local integration | Home Assistant ↔ Voice Assistant, Agent Harness ↔ OpenCode | Sidecar to sidecar; never enters the browser |
 
 #### Capability plane
 
 `window.orqella.call(...)` continues to work unchanged from the module's point
-of view, but its wire format moves onto the broker port as `host.call`. The
-shell forwards each call to the existing
-`/api/v1/modules/<id>/rpc` endpoint using the module ID bound to that broker
-port, never a module-supplied ID. The daemon keeps enforcing the manifest
-permissions and `granted_permissions`.
+of view. The SDK sends each call over the frame's private context port, and the
+shell forwards it to the existing `/api/v1/modules/<id>/rpc` endpoint using the
+module ID bound to that frame, never a module-supplied ID. The daemon keeps
+enforcing the manifest permissions and `granted_permissions`.
 
 This preserves the whole current host API surface:
 
@@ -235,7 +255,7 @@ through `agent.prompt`, `agent.start`, `agent.status`, or
 `conversation.open`. Build uses the same daemon-side builder without a module
 frame. None of those run in the browser: the daemon starts the configured agent
 command on the hub, and the module only receives a job id and status. That
-continues to work over the broker.
+continues to work through the shell bridge.
 
 `conversation.open` returns a viewer payload. The shell resolves it as it does
 today:
@@ -249,22 +269,22 @@ Only the daemon may select a different module as a conversation viewer.
 `module.open` remains caller-only, so a module cannot use it to navigate another
 module's frame.
 
-Two browser-specific adjustments are required:
+Two browser-specific adjustments were identified:
 
 - `agent.status` is poll-based. Crossing a WebRTC link makes aggressive polling
-  wasteful, so add an `agent.subscribe`-style event stream over the broker
-  before relying on it for live progress. The Agent Harness module already
-  streams over its module WebSocket and is unaffected.
-- `app.open` payloads must be rewritten by the browser shell to configured app
+  wasteful; an `agent.subscribe`-style event stream over the broker is still a
+  follow-up. The Agent Harness module already streams over its module WebSocket
+  and is unaffected.
+- `app.open` payloads are rewritten by the browser shell to configured app
   origins, exactly like local app surfaces. Otherwise an agent viewer or Home
-  Assistant dashboard resolves to an `*.orqella.localhost` host that the phone
-  cannot reach.
+  Assistant dashboard would resolve to an `*.orqella.localhost` host that the
+  phone cannot reach.
 
 #### Voice and microphones
 
 `media.record.start` and `media.record.stop` are shell capabilities, not module
 network calls. The shell tab owns `getUserMedia` and `MediaRecorder`; the module
-receives the encoded clip over the broker. Module origins never receive
+receives the encoded clip over the shell bridge. Module origins never receive
 microphone permission and never call `getUserMedia` themselves.
 
 This is required on iOS, where microphone access inside a cross-origin iframe
@@ -293,30 +313,28 @@ Some interactions do not fit a short request/response:
 - Voice Assistant returns base64 audio that can be several megabytes;
 - agent transcripts stream continuously.
 
-The broker therefore needs:
+Open gaps for long-running and binary calls:
 
 - a per-call timeout override or background job handle for setup actions;
-- binary payloads over `MessagePort` and explicit size limits;
-- streaming events for agent progress, module WebSocket, and SSE;
+- streaming agent progress and SSE;
 - backpressure instead of unbounded buffering.
 
-Phase 1 can ship the capability plane with a raised timeout and base64 JSON.
-Phase 2 adds binary frames and event streams alongside module HTTP/WS.
+Module HTTP bodies and WebSocket frames already move as binary over the broker
+with explicit size and socket caps; host API calls remain JSON.
 
 #### WebSocket token exposure
 
-Today the per-module `ws_token` is placed in module context and in the module
-document URL. Once the broker owns module WebSockets, remove it from context:
-the module asks the broker to open `/m/<id>/ws/...`, the shell injects the
-module token, and module JavaScript never sees it. Workers that open sockets
-directly must go through the SDK shim, or keep the token as a documented
-exception until workers are brokered.
+The broker owns module WebSockets. The shell injects the per-module `ws_token`
+when it opens `/m/<id>/ws/...`, so the token is absent from the module context
+and module JavaScript never sees it. Worker sockets are not brokered yet and
+remain a follow-up.
 
 ### Module SDK and network shims
 
-`module-sdk.js` keeps the existing `window.orqella` host API surface. Host API
-calls go through `host.call` on the broker port and then the shell's existing
-permission-checked RPC path, not through the module `fetch` shim:
+The daemon inlines the existing SDK (`web/sdk.js`) into every module document,
+so `window.orqella` keeps its host API surface. Host API calls use the frame
+context port and then the shell's existing permission-checked RPC path, not the
+module HTTP relay:
 
 - `window.orqella.call(...)`
 - `window.orqella.ready(...)`
@@ -325,9 +343,12 @@ permission-checked RPC path, not through the module `fetch` shim:
 
 The module origin additionally installs:
 
-- `fetch`/XHR shims for same-module paths, backed by the broker;
-- `WebSocket` and `EventSource` shims backed by the broker;
+- a `WebSocket` shim backed by the broker port;
+- an HTTP relay through the module service worker (there is no separate
+  `fetch`/XHR shim);
 - a small `MessagePort` bridge to the bootstrap page.
+
+EventSource is not shimmed yet.
 
 External network access is denied by default. A module that needs a third-party
 API must use a host API or a future declared external-network permission. Do
@@ -335,21 +356,21 @@ not silently allow arbitrary `connect-src` network from a module origin.
 
 Static assets are handled by the module-origin service worker, so normal
 `<script>`, `<link>`, `<img>`, `<font>`, dynamic imports, and workers continue
-to work without HTML rewriting. This is the main reason to use a real
-per-module origin instead of trying to inline an entire module into a sandboxed
-`srcdoc`.
+to work without HTML rewriting in service-worker-controlled frames. The bundled
+fallback does not cover dynamic imports or workers. This origin-based approach
+is the main reason not to inline an entire module into a sandboxed `srcdoc`.
 
 ### Shell changes
 
-`web/js/frames.js` currently accepts module messages only from the opaque
-`null` origin. It will need to:
+Before this change, `web/js/frames.js` accepted module messages only from the
+opaque `null` origin. The implementation now:
 
-- accept the expected module origin for a given frame;
-- keep the existing `event.source` and nonce checks;
-- bind the broker port to the module frame and nonce;
-- reject a module frame that navigates to an unexpected origin;
-- pass the module context over the existing private context port;
-- route `host.call` through the existing frame-request handler, so
+- accepts the expected module origin for a given frame;
+- keeps the existing `event.source` and nonce checks;
+- binds the broker port to the module frame and nonce;
+- rejects a module frame that navigates to an unexpected origin;
+- passes the module context over the existing private context port;
+- routes host API messages through the existing frame-request handler, so
   `media.record`, `system.pick_directory`, `module.open`, and `app.open` keep
   their shell-side handling while everything else goes to module RPC.
 
@@ -360,15 +381,16 @@ The shell remains responsible for:
 - owning the WebRTC transport;
 - brokering only allowlisted module traffic;
 - applying app-origin mapping to `app.open` results in the browser client;
-- clearing caches when a module is updated or removed.
+- clearing caches when a module is updated or removed (versioned cache
+  invalidation is still pending).
 
-Two non-RPC protocols need the same audit:
+Two non-RPC protocols use the same origin discipline:
 
 - The Agent Harness settings surface reports its agent registry with
   `orqella:agent-registry` and accepts `orqella:set-agent-default` directly
-  from the shell. `settings.js` must check the expected module origin instead
-  of the opaque `null` origin. Prefer moving this protocol onto `host.call` or
-  a broker event stream.
+  from the shell. `settings.js` now checks the expected module origin instead
+  of the opaque `null` origin. Moving this protocol onto `host.call` or a
+  broker event stream is still preferred.
 - Nested frames inside a module (the VM Lab console and terminal, for example)
   remain same-origin with that module and keep using the module SDK or the
   module page as their relay. They are inside the same trust boundary and
@@ -376,12 +398,11 @@ Two non-RPC protocols need the same audit:
 
 ### Lifecycle and caching
 
-- Module version/hash is part of the cache key.
-- Update/uninstall sends a broker message and a service-worker message to
-  clear the module origin's cache and, if necessary, `Clear-Site-Data`.
-- The browser can evict inactive module caches under storage pressure.
-- A failed SW registration or a missing module origin disables that module
-  surface only; the shell and other modules remain usable.
+Version-keyed caching and update/uninstall cache invalidation are not
+implemented yet; module requests are network-first. If a module origin is
+missing or unusable, that module surface is disabled and the rest of the shell
+stays usable. If the browser does not control a cross-origin iframe with a
+service worker, the bundled fallback loads the module instead.
 
 ## Alternatives considered
 
@@ -408,33 +429,40 @@ traffic uses the same direct transport as the shell.
 
 ## Rollout plan
 
-### Phase 0: Spike
+### Phase 0: Spike (complete)
 
 - Choose the wildcard module host and certificate path.
-- Serve generic bootstrap, service worker, and SDK files on one test origin.
+- Serve generic bootstrap, service worker, and bridge files on one test origin.
 - Load a trivial module and prove the shell frame, bridge, and SW work on
   desktop and iOS.
 
-### Phase 1: Static module pages and capabilities
+### Phase 1: Static module pages and capabilities (complete)
 
 - Per-module origin mapping and frame creation.
 - Bootstrap handshake, shell broker port, nonce validation.
 - Module HTML/CSS/JS/images/fonts through the SW relay.
-- `host.call` for the existing `window.orqella` host APIs.
+- Host API calls for the existing `window.orqella` surface.
 - Shell-side `media.record`, `fs.pick`, `module.open`, and `app.open` with
   browser app-origin mapping.
 - Prove Voice Assistant recording and an agent prompt from a browser module.
 - No module HTTP/WebSocket yet.
 
-### Phase 2: Module HTTP and WebSocket
+### Phase 2: Module HTTP and WebSocket (partial)
 
-- `fetch`/XHR/WebSocket/EventSource shims.
+- Module `fetch`/XHR relay through the module service worker, and WebSocket
+  relay through the module bridge; EventSource is not implemented yet.
 - Shell-side module `ws_token` injection (removed from context).
 - Terminal and log-style modules.
 - Binary payloads and agent progress event streams.
-- Request/response size, timeout, and rate limits.
+- Request/response size and socket limits (timeouts and rate limits are not
+  implemented yet).
 
-### Phase 3: Compatibility
+### Phase 3: Compatibility (partial)
+
+Remote modules, overview and settings surfaces, and the bundled fallback are in
+use. Dynamic imports and workers work only when the module origin is
+service-worker controlled. Module assets are not version-cached yet, and there
+are no storage quotas or eviction beyond the browser's own.
 
 - Remote modules under `/n/<node>/m/<id>/`.
 - Dynamic imports and workers.
@@ -442,13 +470,16 @@ traffic uses the same direct transport as the shell.
 - Overview and settings surfaces.
 - Storage quotas and eviction.
 
-### Phase 4: Hardening
+### Phase 4: Hardening (in progress)
 
-- Security tests for cross-module access, `/api`, Link-token access, nonce
-  replay, origin confusion, and worker/import escapes.
-- CSP and frame-ancestors headers per environment.
-- Penetration test against a malicious module fixture.
-- Remove the browser-client module warning only after this passes.
+- Security tests for cross-module access, `/api`, path traversal, origin
+  confusion, and WebSocket path allowlisting are covered in
+  `web/tests/module-origins.test.mjs` and `web-client/tests/module-sw.test.mjs`.
+  Nonce replay, worker/import escapes, and a malicious-module fixture remain
+  follow-ups.
+- CSP and frame-ancestors headers are set per environment in
+  `web-client/nginx.conf` and `web-client/module-sw.js`.
+- The browser-client module warning was removed once isolated origins shipped.
 
 ## Acceptance criteria
 
@@ -458,7 +489,8 @@ traffic uses the same direct transport as the shell.
 - A module cannot fetch `/api`, `/v1`, `/p`, another module, or a remote node's
   private paths.
 - A module cannot open a top-level navigation or escape its frame sandbox.
-- Module WebSocket and EventSource traffic works for the module's own routes.
+- Module WebSocket traffic works for the module's own routes; EventSource
+  remains a gap.
 - Module host APIs still enforce daemon permissions.
 - `backend.request` reaches the module's own sidecar from a browser module.
 - `agent.prompt` starts a hub-side agent job, and `conversation.open` opens the
@@ -469,22 +501,28 @@ traffic uses the same direct transport as the shell.
   dashboard on a configured app origin.
 - The module `ws_token`, sidecar token, Link token, device token, and relay
   token never appear in module context, storage, or network requests.
-- Module update invalidates old cached assets.
+- Module update invalidates old cached assets (versioned cache invalidation is
+  still pending).
 - The shell and other modules remain usable if one module origin fails.
 - The design works in iOS Safari, iOS Chrome, desktop Chrome, Firefox, and
   Safari.
 
 ## Open questions
 
-- Which wildcard host and certificate provider should be the long-term home:
-  Cloudflare, Fly custom domains, or the future public website?
-- Should module origins be scoped per hub (`<module>.<hub>.modules...`) or only
-  per module? Per-module is sufficient for browser isolation; per-hub would
-  further isolate the same module across accounts but is not needed for the
-  current threat model.
-- Do we support remote module pages in the first release, or local modules
-  only?
-- Which shared assets are allowlisted versus inlined by the bootstrap?
-- What are the module cache and per-module request quotas?
-- Should third-party module network access ever be a declared permission, or
-  should all external access go through host APIs?
+Resolved by the implementation:
+
+- Wildcard hosts and certificates are deployed on Fly
+  (`*.modules.orqella.io` and the staging equivalent), with `.localhost` for
+  local development.
+- Origins are per module, with a per-tab transport instance and the selected
+  node in the host. Per-hub scoping is not needed for the current threat model.
+- Remote module pages are supported under `/n/<node>/m/<id>/...`.
+- Shared assets are allowlisted in `web/js/module-origins.js` and
+  `web-client/module-sw.js`; the bundled fallback inlines module assets.
+
+Still open:
+
+- Module cache and per-module request quotas. Size and socket caps exist;
+  versioned caching and quotas do not.
+- Whether third-party module network access should ever be a declared
+  permission, or should stay limited to host APIs.

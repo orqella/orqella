@@ -45,13 +45,6 @@ fn unsandboxed_sidecars_warn_in_the_backend_permission() {
 }
 
 #[test]
-fn web_client_warns_that_module_frames_are_trusted() {
-    let html = include_str!("../web-client/client/index.html");
-    assert!(html.contains("trust-warning"));
-    assert!(html.contains("Module surfaces are disabled"));
-}
-
-#[test]
 fn web_client_escapes_link_device_fields() {
     let app = include_str!("../web-client/client/app.js");
     assert!(app.contains("${esc(device.web_endpoint_id)}"));

@@ -16,12 +16,20 @@ cargo fmt --all --check
 cargo clippy --workspace --all-targets -- -D warnings
 ```
 
-`cargo audit` currently has one documented advisory ignore:
+`cargo audit` currently has two documented advisory ignores:
 
 - `RUSTSEC-2023-0071` (RSA timing side channel). `russh` pins the pre-release
   `rsa 0.10.0-rc.18`; Orqella uses Ed25519 host/device keys and does not use the
   vulnerable RSA decryption path. Remove the ignore when `russh` moves to a
   fixed release.
+- `RUSTSEC-2026-0620` (curve25519-dalek AVX-512 scalar multiplication). The
+  affected backend is only compiled when a build explicitly enables AVX-512;
+  official release builds use the stable baseline. `curve25519-dalek` 5.1.0 is
+  selected where possible, but `ed25519-dalek 2.2` and `dtls`'s
+  `x25519-dalek 2.0` pin 4.1.x, which has no patched 4.x release. Upstream:
+  <https://github.com/dalek-cryptography/curve25519-dalek/issues/934>. Owner:
+  Orqella core maintainers. Remove the ignore when the 4.x consumers can move
+  to 5.1.0 or a patched 4.x.
 
 Unmaintained-crate warnings are allowed only when the crate is transitive and no
 maintained alternative is available. Each allowed warning must have a comment in
@@ -56,5 +64,5 @@ For the desktop workspace from `client/`, pass the shared config explicitly:
 cargo deny --config ../deny.toml check --hide-inclusion-graph
 ```
 
-Keep the `RUSTSEC-2023-0071` ignore in `.cargo/audit.toml` and `deny.toml` in
-sync, and remove both when `russh` moves to a fixed `rsa` release.
+Keep the advisory ignores in `.cargo/audit.toml` and `deny.toml` in sync.
+Remove each ignore when its dependency can move to a fixed release.

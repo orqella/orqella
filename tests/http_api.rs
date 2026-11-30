@@ -28,6 +28,10 @@ impl Harness {
         let root = tempfile::tempdir().unwrap();
         let paths = test_paths(root.path());
         paths.ensure().unwrap();
+        Self::from_paths(root, paths).await
+    }
+
+    async fn from_paths(root: tempfile::TempDir, paths: Paths) -> Self {
         let config = Config {
             peer_token: Some("peer-secret".into()),
             audit: orqella::config::AuditConfig { enabled: true },
@@ -1076,12 +1080,82 @@ async fn module_management_follows_the_selected_machine() {
 }
 
 #[tokio::test]
-async fn overview_layout_seeds_an_empty_daemon() {
+async fn fresh_daemon_seeds_a_deletable_default_dashboard() {
+    let harness = Harness::new().await;
+    let source = tempfile::tempdir().unwrap();
+    write_module(source.path());
+    harness
+        .state
+        .modules
+        .install_from_path(source.path())
+        .unwrap();
+
+    let response = harness
+        .request(
+            Method::GET,
+            "/api/v1/dashboards",
+            harness.admin_headers(),
+            None,
+        )
+        .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let value = body_json(response).await;
+    assert_eq!(value["initialized"], true);
+    assert_eq!(value["dashboards"].as_array().unwrap().len(), 1);
+    assert_eq!(value["dashboards"][0]["id"], "dashboard-default");
+    assert_eq!(value["dashboards"][0]["name"], "Dashboard");
+    assert_eq!(value["dashboards"][0]["visible"]["test.http"], true);
+    assert_eq!(value["layoutsInitialized"], false);
+
+    // A second read must not duplicate the seeded dashboard.
+    let response = harness
+        .request(
+            Method::GET,
+            "/api/v1/dashboards",
+            harness.admin_headers(),
+            None,
+        )
+        .await;
+    let value = body_json(response).await;
+    assert_eq!(value["dashboards"].as_array().unwrap().len(), 1);
+
+    // Deleting it is remembered: an existing empty document is not reseeded.
+    let response = harness
+        .json(
+            Method::PUT,
+            "/api/v1/dashboards",
+            json!({ "dashboards": [] }),
+        )
+        .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let response = harness
+        .request(
+            Method::GET,
+            "/api/v1/dashboards",
+            harness.admin_headers(),
+            None,
+        )
+        .await;
+    let value = body_json(response).await;
+    assert_eq!(value["initialized"], true);
+    assert_eq!(value["dashboards"].as_array().unwrap().len(), 0);
+}
+
+#[tokio::test]
+async fn dashboard_layouts_require_a_known_dashboard() {
     let harness = Harness::new().await;
     let response = harness
         .json(
             Method::PUT,
-            "/api/v1/dashboards/overview/layout/desktop",
+            "/api/v1/dashboards",
+            json!({ "dashboards": [{ "id": "ops", "name": "Ops" }] }),
+        )
+        .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let response = harness
+        .json(
+            Method::PUT,
+            "/api/v1/dashboards/ops/layout/desktop",
             json!({
                 "layout": {
                     "columns": 4,
@@ -1095,7 +1169,16 @@ async fn overview_layout_seeds_an_empty_daemon() {
     assert_eq!(response.status(), StatusCode::OK);
     let saved = body_json(response).await;
     assert_eq!(saved["layoutsInitialized"], true);
-    assert_eq!(saved["layouts"]["overview"]["desktop"]["columns"], 4);
+    assert_eq!(saved["layouts"]["ops"]["desktop"]["columns"], 4);
+
+    let response = harness
+        .json(
+            Method::PUT,
+            "/api/v1/dashboards/missing/layout/desktop",
+            json!({ "layout": {} }),
+        )
+        .await;
+    assert_eq!(response.status(), StatusCode::NOT_FOUND);
 
     let response = harness
         .request(
@@ -1107,12 +1190,12 @@ async fn overview_layout_seeds_an_empty_daemon() {
         .await;
     let value = body_json(response).await;
     assert_eq!(value["initialized"], true);
-    assert_eq!(value["overview"]["initialized"], false);
-    assert_eq!(value["layouts"]["overview"]["desktop"]["order"][0], "demo");
+    assert!(value.get("overview").is_none());
+    assert_eq!(value["layouts"]["ops"]["desktop"]["order"][0], "demo");
 }
 
 #[tokio::test]
-async fn shared_dashboards_round_trip_validate_layouts_and_overview() {
+async fn shared_dashboards_round_trip_validate_layouts() {
     let harness = Harness::new().await;
     let response = harness
         .request(
@@ -1124,10 +1207,12 @@ async fn shared_dashboards_round_trip_validate_layouts_and_overview() {
         .await;
     assert_eq!(response.status(), StatusCode::OK);
     let value = body_json(response).await;
-    assert_eq!(value["initialized"], false);
+    assert_eq!(value["initialized"], true);
     assert_eq!(value["revision"], 0);
-    assert_eq!(value["overview"]["initialized"], false);
+    assert_eq!(value["dashboards"].as_array().unwrap().len(), 1);
+    assert_eq!(value["dashboards"][0]["id"], "dashboard-default");
     assert_eq!(value["layoutsInitialized"], false);
+    assert!(value.get("overview").is_none());
 
     let response = harness
         .json(
@@ -1142,6 +1227,8 @@ async fn shared_dashboards_round_trip_validate_layouts_and_overview() {
                         "layout": { "columns": 9 }
                     }
                 ],
+                // Older clients still send the retired overview block; the
+                // daemon ignores it instead of rejecting the save.
                 "overview": { "visible": { "demo": true } }
             }),
         )
@@ -1156,8 +1243,7 @@ async fn shared_dashboards_round_trip_validate_layouts_and_overview() {
         saved["dashboards"][0].get("layout").is_none(),
         "per-dashboard layout must stay out of dashboard definitions"
     );
-    assert_eq!(saved["overview"]["initialized"], true);
-    assert_eq!(saved["overview"]["visible"]["demo"], true);
+    assert!(saved.get("overview").is_none());
     assert_eq!(saved["layouts"].as_object().unwrap().len(), 0);
     assert_eq!(saved["layoutsInitialized"], false);
 
@@ -1209,33 +1295,6 @@ async fn shared_dashboards_round_trip_validate_layouts_and_overview() {
         "mobile writes must not replace the desktop profile"
     );
 
-    let response = harness
-        .json(
-            Method::PUT,
-            "/api/v1/dashboards/overview/layout/desktop",
-            json!({
-                "layout": {
-                    "columns": 8,
-                    "order": ["demo"],
-                    "sizes": {},
-                    "positions": {}
-                }
-            }),
-        )
-        .await;
-    assert_eq!(response.status(), StatusCode::OK);
-    let saved = body_json(response).await;
-    assert_eq!(saved["layouts"]["overview"]["desktop"]["columns"], 8);
-
-    let response = harness
-        .json(
-            Method::PUT,
-            "/api/v1/dashboards/missing/layout/desktop",
-            json!({ "layout": {} }),
-        )
-        .await;
-    assert_eq!(response.status(), StatusCode::NOT_FOUND);
-
     for (profile, layout) in [
         ("tablet", json!({})),
         ("desktop", json!([])),
@@ -1266,14 +1325,7 @@ async fn shared_dashboards_round_trip_validate_layouts_and_overview() {
     assert_eq!(response.status(), StatusCode::OK);
     let saved = body_json(response).await;
     assert!(saved["layouts"]["dashboard-work"].is_null());
-    assert_eq!(
-        saved["layouts"]["overview"]["desktop"]["columns"], 8,
-        "overview layout survives custom dashboard edits"
-    );
-    assert_eq!(
-        saved["overview"]["visible"]["demo"], true,
-        "overview visibility is preserved when the body omits it"
-    );
+    assert!(saved.get("overview").is_none());
 
     let response = harness
         .request(
@@ -1284,10 +1336,9 @@ async fn shared_dashboards_round_trip_validate_layouts_and_overview() {
         )
         .await;
     let value = body_json(response).await;
-    assert_eq!(value["revision"], 5);
+    assert_eq!(value["revision"], 4);
 
     for body in [
-        json!({"dashboards": [{"id": "overview", "name": "Overview"}]}),
         json!({"dashboards": [{"id": "a", "name": "Same"}, {"id": "b", "name": "same"}]}),
         json!({"dashboards": [{"id": "bad id", "name": "Bad"}]}),
         json!({"dashboards": [{"id": "a", "name": " "}]}),
@@ -1334,6 +1385,99 @@ async fn module_surfaces_and_missing_modules_return_expected_statuses() {
 }
 
 #[tokio::test]
+async fn build_history_can_be_cleared_and_removed() {
+    let harness = Harness::new().await;
+    let response = harness
+        .request(
+            Method::DELETE,
+            "/api/v1/build",
+            harness.admin_headers(),
+            None,
+        )
+        .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(
+        body_json(response).await,
+        json!({ "ok": true, "removed": 0 })
+    );
+
+    let response = harness
+        .request(
+            Method::DELETE,
+            "/api/v1/nodes/local/build",
+            harness.admin_headers(),
+            None,
+        )
+        .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(body_json(response).await["removed"], 0);
+
+    let response = harness
+        .request(
+            Method::DELETE,
+            "/api/v1/build/does-not-exist",
+            harness.admin_headers(),
+            None,
+        )
+        .await;
+    assert_eq!(response.status(), StatusCode::NOT_FOUND);
+
+    let response = harness
+        .request(
+            Method::DELETE,
+            "/api/v1/nodes/local/build/does-not-exist",
+            harness.admin_headers(),
+            None,
+        )
+        .await;
+    assert_eq!(response.status(), StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn interrupted_build_results_can_be_recovered() {
+    let root = tempfile::tempdir().unwrap();
+    let paths = test_paths(root.path());
+    paths.ensure().unwrap();
+    let workspace = paths.workshop_dir.join("jobs/recover-me");
+    write_module(&workspace);
+    let jobs_dir = paths.workshop_dir.join("agent-jobs");
+    std::fs::create_dir_all(&jobs_dir).unwrap();
+    let job = json!({
+        "id": "recover-me",
+        "prompt": "build it",
+        "status": "interrupted",
+        "error": null,
+        "module_id": null,
+        "workspace": workspace.to_string_lossy().to_string(),
+        "kind": "module",
+        "started_at": "2026-11-11T20:00:00.000Z",
+        "finished_at": "2026-11-11T20:10:00.000Z",
+        "session_id": null
+    });
+    std::fs::write(
+        jobs_dir.join("recover-me.json"),
+        serde_json::to_vec(&job).unwrap(),
+    )
+    .unwrap();
+
+    let harness = Harness::from_paths(root, paths).await;
+    let response = harness
+        .request(
+            Method::POST,
+            "/api/v1/build/recover-me/recover",
+            harness.admin_headers(),
+            None,
+        )
+        .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = body_json(response).await;
+    assert_eq!(body["job"]["status"], "succeeded");
+    assert_eq!(body["job"]["recovered"], true);
+    assert_eq!(body["job"]["module_id"], "test.http");
+    assert!(harness.state.modules.get("test.http").is_some());
+}
+
+#[tokio::test]
 async fn peer_endpoints_require_the_peer_token_and_expose_safe_inventory() {
     let harness = Harness::new().await;
     let source = tempfile::tempdir().unwrap();
@@ -1360,6 +1504,29 @@ async fn peer_endpoints_require_the_peer_token_and_expose_safe_inventory() {
         "x-orqella-peer-token",
         HeaderValue::from_static("peer-secret"),
     );
+    let response = harness
+        .request(Method::DELETE, "/api/v1/peer/build", headers.clone(), None)
+        .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(body_json(response).await["removed"], 0);
+    let response = harness
+        .request(
+            Method::DELETE,
+            "/api/v1/peer/build/does-not-exist",
+            headers.clone(),
+            None,
+        )
+        .await;
+    assert_eq!(response.status(), StatusCode::NOT_FOUND);
+    let response = harness
+        .request(
+            Method::POST,
+            "/api/v1/peer/build/does-not-exist/recover",
+            headers.clone(),
+            None,
+        )
+        .await;
+    assert_eq!(response.status(), StatusCode::NOT_FOUND);
     let response = harness
         .request(Method::POST, "/api/v1/peer/ssh/cert", headers.clone(), None)
         .await;

@@ -26,49 +26,59 @@ class MemoryStorage {
   }
 }
 
-test("legacy overview storage becomes an Overview dashboard and is deleted", () => {
+test("the legacy Overview dashboard and overview keys are removed", () => {
   const storage = new MemoryStorage({
+    "orqella.dashboards.v1": JSON.stringify({
+      version: 1,
+      dashboards: [
+        { id: "overview", name: "Overview", visible: { system: true } },
+        { id: "studio", name: "Studio", visible: { terminal: true } },
+      ],
+    }),
     "orqella.overview.visible": JSON.stringify({ system: true }),
     "orqella.overview.layout": JSON.stringify({ columns: 2 }),
   });
-  assert.equal(
-    migrations().migrateDashboardStorage(storage, { system: true }, { columns: 2 }),
-    true,
-  );
+  assert.equal(migrations().migrateDashboardStorage(storage), true);
   const dashboards = JSON.parse(storage.getItem("orqella.dashboards.v1"));
   assert.equal(dashboards.dashboards.length, 1);
-  assert.equal(dashboards.dashboards[0].id, "overview");
-  assert.deepEqual(dashboards.dashboards[0].visible, { system: true });
-  assert.deepEqual(dashboards.dashboards[0].layout, { columns: 2 });
+  assert.equal(dashboards.dashboards[0].id, "studio");
   assert.equal(storage.getItem("orqella.overview.visible"), null);
   assert.equal(storage.getItem("orqella.overview.layout"), null);
-  assert.equal(
-    JSON.parse(storage.getItem("orqella.migrations.v1")).dashboardStorage,
-    true,
-  );
+  const applied = JSON.parse(storage.getItem("orqella.migrations.v1"));
+  assert.equal(applied.ecosystemHome, true);
+  assert.equal(applied.dashboardStorage, true);
 });
 
-test("the migration marker prevents a second write", () => {
+test("the migration marker prevents a second pass", () => {
   const storage = new MemoryStorage({
-    "orqella.overview.visible": JSON.stringify({ system: false }),
+    "orqella.dashboards.v1": JSON.stringify({
+      version: 1,
+      dashboards: [{ id: "overview", name: "Overview" }],
+    }),
   });
   const migration = migrations();
-  assert.equal(migration.migrateDashboardStorage(storage, { system: false }, {}), true);
+  assert.equal(migration.migrateDashboardStorage(storage), true);
   const first = storage.getItem("orqella.dashboards.v1");
-  assert.equal(migration.migrateDashboardStorage(storage, { system: true }, { columns: 6 }), false);
+  assert.equal(migration.migrateDashboardStorage(storage), false);
   assert.equal(storage.getItem("orqella.dashboards.v1"), first);
 });
 
-test("an existing dashboards record wins and legacy keys are still removed", () => {
+test("a fresh install gets the marker without inventing a dashboard", () => {
+  const storage = new MemoryStorage();
+  assert.equal(migrations().migrateDashboardStorage(storage), true);
+  assert.equal(storage.getItem("orqella.dashboards.v1"), null);
+  assert.equal(
+    JSON.parse(storage.getItem("orqella.migrations.v1")).ecosystemHome,
+    true,
+  );
+});
+
+test("dashboards without a legacy overview record are left untouched", () => {
   const existing = JSON.stringify({
     version: 1,
-    dashboards: [{ id: "overview", name: "Overview", visible: { terminal: true } }],
+    dashboards: [{ id: "studio", name: "Studio" }],
   });
-  const storage = new MemoryStorage({
-    "orqella.dashboards.v1": existing,
-    "orqella.overview.visible": JSON.stringify({ system: true }),
-  });
-  assert.equal(migrations().migrateDashboardStorage(storage, { system: true }, {}), true);
+  const storage = new MemoryStorage({ "orqella.dashboards.v1": existing });
+  assert.equal(migrations().migrateDashboardStorage(storage), true);
   assert.equal(storage.getItem("orqella.dashboards.v1"), existing);
-  assert.equal(storage.getItem("orqella.overview.visible"), null);
 });

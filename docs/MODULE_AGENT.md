@@ -17,7 +17,7 @@ module.toml
 ui/index.html
 ```
 
-A module may instead provide `ui/overview.html` as an overview card, or both a page and a card. The page gets a navigation entry; the card can appear on the protected Overview dashboard or any custom dashboard. The page may load local CSS and JavaScript from `ui/`. A sidecar backend is optional and should be used when the page needs real server-side work that the host APIs do not provide.
+A module may instead provide `ui/overview.html` as an overview card, or both a page and a card. The page gets a navigation entry; the card can appear on any custom dashboard. The shell's home page is the built-in Ecosystem launcher, not a dashboard. The page may load local CSS and JavaScript from `ui/`. A sidecar backend is optional and should be used when the page needs real server-side work that the host APIs do not provide.
 
 ## Rules
 
@@ -85,7 +85,7 @@ step = 500
 
 Module settings are declared with `[[config.fields]]` and render automatically on the Settings page. Read the saved values from `context.config`; do not hard-code user preferences. A module must define `entry`, `overview`, or both.
 
-Overview cards should declare a preferred size with `ui.overview_width` and `ui.overview_height` in dashboard grid cells (default `2x3`). Size the card for its normal content so it does not need an internal scrollbar; a dashboard uses this as the starting size, and users can move and resize cards from **Edit** on the Overview or any custom dashboard. Cards keep their positions; dropping one over occupied cells pushes the displaced cards to the next free slots, and empty cells stay empty. Page and dashboard tabs are reordered by dragging their grips in the sidebar (or the mobile menu) while editing. Custom dashboard definitions, visible cards, and layouts are shared by every client of the daemon. Each dashboard keeps a desktop layout and a separate mobile order, and the desktop grid folds down to fit narrow windows without horizontal scrolling. Custom dashboards are created in **Settings → Dashboards**; they use the same cards and are not modules.
+Overview cards should declare a preferred size with `ui.overview_width` and `ui.overview_height` in dashboard grid cells (default `2x3`). Size the card for its normal content so it does not need an internal scrollbar; a dashboard uses this as the starting size, and users can move and resize cards from **Edit** on any custom dashboard. Cards keep their positions; dropping one over occupied cells pushes the displaced cards to the next free slots, and empty cells stay empty. Page and dashboard tabs are reordered by dragging their grips in the sidebar (or the mobile menu) while editing. Custom dashboard definitions, visible cards, and layouts are shared by every client of the daemon. Each dashboard keeps a desktop layout and a separate mobile order, and the desktop grid folds down to fit narrow windows without horizontal scrolling. Custom dashboards are created in **Settings → Dashboards**; they use the same cards and are not modules. A fresh daemon seeds a deletable **Dashboard** that shows installed overview cards, and later module installs appear there automatically while `overview_default` is true. Deleting that dashboard stops the automatic population.
 
 ### Node scope
 

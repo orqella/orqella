@@ -13,12 +13,11 @@
   let saveViewState;
   let moduleId;
   let frameKey;
-  let renderHome;
+  let renderDashboard;
   let saveSharedDashboards;
   let savePageOrder;
   let dashboardIdFromView;
   let selectDashboard;
-  let activateDashboard;
   let selectView;
   let setPageVisible;
   let dashboardPageKey;
@@ -32,9 +31,9 @@
   let ensureSelectedSettingsModule;
   let nativeDisconnect;
   let nativeKeepScreenOn;
+  let nativeBackgroundKeepAlive;
   let newFrameNonce;
   let frameHash;
-  let OVERVIEW_DASHBOARD_ID;
   let moduleKey;
   let pageVisible;
   let openPermissions;
@@ -73,12 +72,13 @@
   function install(ctx) {
     ({
       state, $, esc, api, toast, render, renderNav, refresh, selectModule,
-      saveViewState, moduleId, frameKey, renderHome, saveSharedDashboards,
-      savePageOrder, dashboardIdFromView, selectDashboard, activateDashboard,
+      saveViewState, moduleId, frameKey, renderDashboard, saveSharedDashboards,
+      savePageOrder, dashboardIdFromView, selectDashboard,
       selectView, setPageVisible, dashboardPageKey, newDashboardId,
       defaultDashboardLayout, sendContext, sendSettingsContext, sendThemeContext,
       toggleModule, sortedSettingsModules, ensureSelectedSettingsModule,
-      nativeDisconnect, nativeKeepScreenOn, newFrameNonce, frameHash, OVERVIEW_DASHBOARD_ID,
+      nativeDisconnect, nativeKeepScreenOn, nativeBackgroundKeepAlive,
+      newFrameNonce, frameHash,
       moduleKey, pageVisible, openPermissions,
       moduleFrameSrc, moduleFrameSandbox, moduleUsable, moduleOriginFor, closeModuleBroker,
     } = ctx);
@@ -86,6 +86,10 @@
     // back into the open Mobile card so the checkbox cannot go stale.
     window.addEventListener("orqella-keep-screen-on", (event) => {
       const toggle = document.getElementById("keepScreenOnToggle");
+      if (toggle) toggle.checked = event.detail === true;
+    });
+    window.addEventListener("orqella-background-keep-alive", (event) => {
+      const toggle = document.getElementById("backgroundKeepAliveToggle");
       if (toggle) toggle.checked = event.detail === true;
     });
   }
@@ -599,7 +603,7 @@
   function renderSettingsDashboards() {
     const panel = $("settingsPanel");
     if (!panel) return;
-    const dashboards = state.dashboards.filter((dashboard) => dashboard.id !== OVERVIEW_DASHBOARD_ID);
+    const dashboards = state.dashboards.slice();
     const rows = dashboards.map((dashboard) => `
       <div class="dashboard-settings-row" data-dashboard-row="${esc(dashboard.id)}">
         <input class="field" data-dashboard-name="${esc(dashboard.id)}" value="${esc(dashboard.name)}" maxlength="60" aria-label="Dashboard name">
@@ -610,8 +614,8 @@
     panel.innerHTML = `<div class="stack">
       <article class="card">
         <div class="row spread"><h2>Dashboards</h2><span class="small muted">${dashboards.length}</span></div>
-        <p class="small muted" style="margin:8px 0 14px">Dashboards, their cards, and their layouts are shared with every client connected to this machine. The desktop grid and the phone card order are saved separately, and each screen resolves the grid to its own width. Overview opens from the Orqella brand in the top-left.</p>
-        <div class="dashboard-settings-list">${rows || `<div class="empty small">No custom dashboards yet.</div>`}</div>
+        <p class="small muted" style="margin:8px 0 14px">Dashboards are extra card grids for the modules that provide an overview card. They are shared with every client connected to this machine. The desktop grid and the phone card order are saved separately, and each screen resolves the grid to its own width. The Ecosystem home page opens from the Orqella brand in the top-left.</p>
+        <div class="dashboard-settings-list">${rows || `<div class="empty small">No dashboards yet.</div>`}</div>
         <div class="dashboard-settings-create">
           <input class="field" id="newDashboardName" maxlength="60" placeholder="New dashboard name" autocomplete="off">
           <button class="button" type="button" id="createDashboard">Create dashboard</button>
@@ -634,7 +638,7 @@
       dashboard.name = name.slice(0, 60);
       saveSharedDashboards();
       renderNav();
-      if (dashboardIdFromView(state.view) === dashboard.id) renderHome();
+      if (dashboardIdFromView(state.view) === dashboard.id) renderDashboard();
       renderSettings();
       toast("Dashboard renamed", dashboard.name, "ok");
     });
@@ -649,7 +653,6 @@
         state.view = "home";
         state.module = null;
         state.modulePath = "";
-        activateDashboard(OVERVIEW_DASHBOARD_ID);
         saveViewState();
       }
       saveSharedDashboards();
@@ -965,9 +968,11 @@
     const selectedTheme = themes.find((theme) => theme.id === config.theme) || themes[0];
     const disconnectTunnel = nativeDisconnect();
     const keepScreenOn = nativeKeepScreenOn();
-    const mobileSettings = (disconnectTunnel || keepScreenOn)
+    const backgroundKeepAlive = nativeBackgroundKeepAlive();
+    const mobileSettings = (disconnectTunnel || keepScreenOn || backgroundKeepAlive)
       ? `<article class="card flat settings-section" id="mobileSettings"><div class="card-title settings-section-head"><h2>Mobile</h2></div><div class="settings-section-body">
         ${keepScreenOn ? `<label class="row small" style="margin:0 0 8px"><input type="checkbox" id="keepScreenOnToggle" ${keepScreenOn.get() ? "checked" : ""}> Keep screen on</label><p class="small muted" style="margin:0 0 14px">Prevents the screen from sleeping while Orqella is in the foreground. The system screen timeout is unchanged.</p>` : ""}
+        ${backgroundKeepAlive ? `<label class="row small" style="margin:0 0 8px"><input type="checkbox" id="backgroundKeepAliveToggle" ${backgroundKeepAlive.get() ? "checked" : ""}> Keep connection alive in the background</label><p class="small muted" style="margin:0 0 14px">Keeps the tunnel open when you switch apps. Android shows an ongoing notification; iOS uses background location and records the place in the connection journal.</p>` : ""}
         ${disconnectTunnel ? `<p class="small muted" style="margin:0 0 10px">Close the foreground SSH tunnel, return to the connection form, and stop reconnecting when the app opens.</p><button class="button ghost" id="disconnectTunnel">Disconnect tunnel</button>` : ""}
         </div></article>`
       : "";
@@ -1047,6 +1052,19 @@
           enabled
             ? "Orqella will keep the screen awake while it is in the foreground."
             : "The system screen timeout applies again.",
+          "ok",
+        );
+      };
+    }
+    if (backgroundKeepAlive) {
+      $("backgroundKeepAliveToggle").onchange = (event) => {
+        const enabled = event.target.checked;
+        backgroundKeepAlive.set(enabled);
+        toast(
+          enabled ? "Background connection on" : "Background connection off",
+          enabled
+            ? "The tunnel can stay open when you switch apps. The shell may ask for a permission."
+            : "The tunnel returns to foreground-only behavior.",
           "ok",
         );
       };

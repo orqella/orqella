@@ -737,10 +737,7 @@ impl OrqellaMcp {
         let args: DashboardEditArgs = parse_args(args)?;
         let mut document = self.client.get("/api/v1/dashboards").await?;
         apply_dashboard_action(&mut document, &args)?;
-        let body = json!({
-            "dashboards": document["dashboards"],
-            "overview": { "visible": document["overview"]["visible"] },
-        });
+        let body = json!({ "dashboards": document["dashboards"] });
         self.client.put("/api/v1/dashboards", body).await
     }
 
@@ -1634,12 +1631,6 @@ fn truncate_chars(text: &str, max: usize) -> String {
 
 fn apply_dashboard_action(document: &mut Value, args: &DashboardEditArgs) -> Result<(), String> {
     let action = args.action.trim().to_ascii_lowercase();
-    if !document["overview"].is_object() {
-        document["overview"] = json!({ "visible": {} });
-    }
-    if !document["overview"]["visible"].is_object() {
-        document["overview"]["visible"] = json!({});
-    }
     let dashboards = document["dashboards"]
         .as_array_mut()
         .ok_or_else(|| "dashboard document is missing its dashboard list".to_string())?;
@@ -1658,9 +1649,6 @@ fn apply_dashboard_action(document: &mut Value, args: &DashboardEditArgs) -> Res
                 .filter(|value| !value.is_empty())
                 .map(str::to_string)
                 .unwrap_or_else(|| slugify(name));
-            if id.eq_ignore_ascii_case("overview") {
-                return Err("dashboard id `overview` is reserved".into());
-            }
             if dashboards
                 .iter()
                 .any(|dashboard| dashboard["id"].as_str() == Some(id.as_str()))
@@ -1713,19 +1701,15 @@ fn apply_dashboard_action(document: &mut Value, args: &DashboardEditArgs) -> Res
                 .dashboard
                 .as_deref()
                 .filter(|value| !value.is_empty())
-                .unwrap_or("overview");
-            if dashboard == "overview" {
-                document["overview"]["visible"][card] = json!(visible);
-            } else {
-                let dashboard = dashboards
-                    .iter_mut()
-                    .find(|entry| entry["id"].as_str() == Some(dashboard))
-                    .ok_or_else(|| format!("dashboard `{dashboard}` was not found"))?;
-                if !dashboard["visible"].is_object() {
-                    dashboard["visible"] = json!({});
-                }
-                dashboard["visible"][card] = json!(visible);
+                .ok_or_else(|| "show_card/hide_card requires `dashboard`".to_string())?;
+            let dashboard = dashboards
+                .iter_mut()
+                .find(|entry| entry["id"].as_str() == Some(dashboard))
+                .ok_or_else(|| format!("dashboard `{dashboard}` was not found"))?;
+            if !dashboard["visible"].is_object() {
+                dashboard["visible"] = json!({});
             }
+            dashboard["visible"][card] = json!(visible);
         }
         other => {
             return Err(format!(
@@ -2085,7 +2069,7 @@ fn tool_specs() -> Vec<ToolSpec> {
         ToolSpec {
             name: "orqella_dashboards".into(),
             title: "Read dashboards".into(),
-            description: "Read shared dashboards, overview card visibility, and layouts.".into(),
+            description: "Read shared dashboards, card visibility, and layouts. The Ecosystem home page is not a dashboard.".into(),
             profile: McpProfile::Read,
             schema: schema(json!({}), &[]),
             read_only: true,
@@ -2160,13 +2144,13 @@ fn tool_specs() -> Vec<ToolSpec> {
         ToolSpec {
             name: "orqella_dashboard_edit".into(),
             title: "Edit dashboards".into(),
-            description: "Create or rename a dashboard, or show/hide a module card on the overview or a custom dashboard. Layout geometry is left to the dashboard UI.".into(),
+            description: "Create or rename a custom dashboard, or show/hide a module card on one. Layout geometry is left to the dashboard UI.".into(),
             profile: McpProfile::Dev,
             schema: schema(json!({
                 "action": { "type": "string", "enum": ["create", "rename", "show_card", "hide_card"] },
                 "id": { "type": "string", "description": "Dashboard id for rename." },
                 "name": { "type": "string", "description": "Dashboard name for create/rename." },
-                "dashboard": { "type": "string", "description": "Dashboard id for show/hide; defaults to `overview`." },
+                "dashboard": { "type": "string", "description": "Dashboard id for show/hide." },
                 "card": { "type": "string", "description": "Module id for show/hide." },
                 "visible": { "type": "boolean", "description": "Optional explicit visibility for show/hide." }
             }), &["action"]),
@@ -2386,7 +2370,6 @@ mod tests {
             }),
             ("GET", "/api/v1/dashboards") => json!({
                 "dashboards": [],
-                "overview": {"visible": {}},
                 "layouts": {}
             }),
             ("POST", "/api/v1/modules/install") => json!({
@@ -2767,10 +2750,7 @@ mod tests {
 
     #[test]
     fn dashboard_actions_create_and_toggle_cards() {
-        let mut document = json!({
-            "dashboards": [],
-            "overview": { "visible": {} }
-        });
+        let mut document = json!({ "dashboards": [] });
         apply_dashboard_action(
             &mut document,
             &DashboardEditArgs {
@@ -2803,18 +2783,18 @@ mod tests {
                 action: "hide_card".into(),
                 id: None,
                 name: None,
-                dashboard: None,
+                dashboard: Some("ops-board".into()),
                 card: Some("system".into()),
                 visible: None,
             },
         )
         .unwrap();
-        assert_eq!(document["overview"]["visible"]["system"], false);
+        assert_eq!(document["dashboards"][0]["visible"]["system"], false);
     }
 
     #[test]
-    fn dashboards_reject_removal_and_reserved_ids() {
-        let mut document = json!({"dashboards": [], "overview": {"visible": {}}});
+    fn dashboards_reject_unknown_actions() {
+        let mut document = json!({ "dashboards": [] });
         let remove = apply_dashboard_action(
             &mut document,
             &DashboardEditArgs {
@@ -2827,17 +2807,34 @@ mod tests {
             },
         );
         assert!(remove.is_err());
-        let reserved = apply_dashboard_action(
+    }
+
+    #[test]
+    fn dashboards_require_a_dashboard_for_card_visibility() {
+        let mut document = json!({ "dashboards": [] });
+        let missing = apply_dashboard_action(
             &mut document,
             &DashboardEditArgs {
-                action: "create".into(),
-                id: Some("overview".into()),
-                name: Some("Overview".into()),
+                action: "show_card".into(),
+                id: None,
+                name: None,
                 dashboard: None,
-                card: None,
+                card: Some("system".into()),
                 visible: None,
             },
         );
-        assert!(reserved.is_err());
+        assert!(missing.is_err());
+        let unknown = apply_dashboard_action(
+            &mut document,
+            &DashboardEditArgs {
+                action: "show_card".into(),
+                id: None,
+                name: None,
+                dashboard: Some("missing".into()),
+                card: Some("system".into()),
+                visible: None,
+            },
+        );
+        assert!(unknown.is_err());
     }
 }

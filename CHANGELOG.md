@@ -3,6 +3,36 @@
 All notable changes to the open-source Orqella core, dashboard, browser client,
 and desktop client are recorded here.
 
+## 0.11.0 — 2026-11-30
+
+- The home view is now the Ecosystem launcher built into the shell. It lists
+  every online machine and the module pages installed there, keeps per-machine
+  pins and an offline snapshot cache in local storage, and opens a page on its
+  machine through the existing wake flow. The Ecosystem module is no longer
+  required and has been removed from the module index.
+- Removed the protected Overview dashboard. Custom dashboards are now purely
+  additional card grids created in **Settings → Dashboards**; the daemon no
+  longer stores an `overview` visibility map or reserves the `overview`
+  dashboard id. Existing dashboard records keep their custom dashboards, and
+  stale overview data is ignored.
+- Fresh daemons seed one deletable **Dashboard** containing the installed
+  modules that provide an overview card. Modules installed later appear there
+  automatically when they set `overview_default = true`; hiding a card keeps
+  that choice, and deleting the dashboard stops the automatic population.
+- Build sessions now have durable history controls: refresh the list, remove a
+  finished session, clear all finished sessions, and recover an interrupted
+  job from its workshop copy. The same actions work for jobs on Link machines.
+- The browser client now runs module surfaces on per-module isolated origins
+  and no longer shows the old opaque-origin warning.
+- Updated `curve25519-dalek` to 5.1.0 where the graph permits and documented
+  the remaining AVX-512 advisory ignore for the stable-baseline release build.
+- Native mobile shells can expose a **Keep connection alive in the background**
+  switch in the Mobile settings card; the shell shows it only when the native
+  bridge supports the feature.
+- Unsandboxed sidecars no longer require bubblewrap. The sandbox tool is
+  checked only when both the global policy and the module manifest request
+  sandboxing, and the error names the module.
+
 ## 0.10.2 — 2026-11-28
 
 - Added on-demand machine probing. `POST /api/v1/nodes/refresh` probes every

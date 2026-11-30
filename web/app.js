@@ -73,18 +73,14 @@
     OVERVIEW_ROW_UNIT,
     OVERVIEW_MIN_COLUMN_WIDTH,
     OVERVIEW_MOBILE_QUERY,
-    OVERVIEW_DASHBOARD_ID,
     clampInt,
     defaultDesktopLayout,
     defaultMobileLayout,
     defaultDashboardLayout,
-    loadOverviewPrefs,
     loadPagePrefs,
     loadPageOrder,
-    loadOverviewLayout,
     normalizeDesktopLayout,
     normalizeMobileLayout,
-    normalizeDashboardVisible,
     markPendingLayout,
     clearPendingLayout,
     pendingLayoutEntries,
@@ -105,19 +101,15 @@
 
   // The migration lives in js/migrations.js so it can be unit tested.
   if (window.OrqellaMigrations) {
-    window.OrqellaMigrations.migrateDashboardStorage(
-      localStorage,
-      loadOverviewPrefs(),
-      loadOverviewLayout(),
-    );
+    window.OrqellaMigrations.migrateDashboardStorage(localStorage);
   }
 
   const initialDashboards = loadDashboards();
   const initialView = loadViewState();
   const initialViewDashboardId = dashboardIdFromView(initialView.view);
   const initialDashboard = (initialViewDashboardId && initialDashboards.find((dashboard) => dashboard.id === initialViewDashboardId))
-    || initialDashboards.find((dashboard) => dashboard.id === OVERVIEW_DASHBOARD_ID)
-    || initialDashboards[0];
+    || initialDashboards[0]
+    || null;
 
   const state = {
     info: null,
@@ -138,11 +130,11 @@
     buildPollTimer: null,
     app: null,
     dashboards: initialDashboards,
-    dashboardId: initialDashboard.id,
-    overviewPrefs: initialDashboard.visible,
+    dashboardId: initialDashboard?.id || null,
+    overviewPrefs: initialDashboard?.visible || {},
     pagePrefs: loadPagePrefs(),
     pageOrder: loadPageOrder(),
-    overviewLayout: initialDashboard.layout,
+    overviewLayout: initialDashboard?.layout || defaultDashboardLayout(),
     overviewEditing: false,
     overviewFrames: new Map(),
     settingsFrames: new Map(),
@@ -170,7 +162,6 @@
   let layoutsInitialized = false;
   let layoutsLoaded = false;
   let layoutSeedPending = false;
-  let overviewSeedPending = false;
   let layoutPushRunning = false;
   const pendingLayoutPushes = new Map();
 
@@ -190,14 +181,6 @@
     Store.savePagePrefs(state);
   }
 
-  function overviewDashboard() {
-    return state.dashboards.find((dashboard) => dashboard.id === OVERVIEW_DASHBOARD_ID);
-  }
-
-  function overviewVisibility() {
-    return overviewDashboard()?.visible || {};
-  }
-
   function saveSharedDashboards() {
     saveDashboards();
     void pushSharedDashboards();
@@ -210,16 +193,9 @@
     }
     dashboardsPushInFlight = true;
     try {
-      const visible = overviewVisibility();
-      const payload = { dashboards };
-      // An empty map means "no overview overrides yet". Leaving the field out
-      // lets a client that actually customized visibility seed it later.
-      if (overviewSeedPending || Object.keys(visible).length) {
-        payload.overview = { visible };
-      }
       const saved = await api("/api/v1/dashboards", {
         method: "PUT",
-        body: JSON.stringify(payload),
+        body: JSON.stringify({ dashboards }),
       });
       dashboardsLoaded = true;
       const revision = Number(saved?.revision);
@@ -227,7 +203,6 @@
         dashboardsRevision = revision;
         layoutsRevision = revision;
       }
-      overviewSeedPending = false;
       if (migrate) markSharedDashboardsMigrated();
       return true;
     } catch (error) {
@@ -358,7 +333,7 @@
     queueDashboardLayoutPush(id, profile);
   }
 
-  function dashboardLayoutsChanged(layouts, overview) {
+  function dashboardLayoutsChanged(layouts) {
     if (!layouts || typeof layouts !== "object" || Array.isArray(layouts)) return false;
     for (const dashboard of state.dashboards) {
       const entry = layouts[dashboard.id];
@@ -372,14 +347,10 @@
         return true;
       }
     }
-    if (overview?.initialized) {
-      const visible = normalizeDashboardVisible(overview.visible);
-      if (stableJson(visible) !== stableJson(overviewDashboard()?.visible)) return true;
-    }
     return false;
   }
 
-  function applyDashboardLayouts(layouts, overview) {
+  function applyDashboardLayouts(layouts) {
     if (!layouts || typeof layouts !== "object" || Array.isArray(layouts)) return false;
     let changed = false;
     for (const dashboard of state.dashboards) {
@@ -396,16 +367,6 @@
         const next = normalizeMobileLayout(entry.mobile, dashboard.layout.profiles.desktop.order);
         if (stableJson(next) !== stableJson(dashboard.layout.profiles.mobile)) {
           dashboard.layout.profiles.mobile = next;
-          changed = true;
-        }
-      }
-    }
-    if (overview?.initialized) {
-      const dashboard = overviewDashboard();
-      if (dashboard) {
-        const visible = normalizeDashboardVisible(overview.visible);
-        if (stableJson(visible) !== stableJson(dashboard.visible)) {
-          dashboard.visible = visible;
           changed = true;
         }
       }
@@ -435,14 +396,6 @@
         queueDashboardLayoutPush(dashboard.id, "desktop", { quiet: true });
         queueDashboardLayoutPush(dashboard.id, "mobile", { quiet: true });
       }
-    }
-    if (remote.initialized
-      && !remote.overview?.initialized
-      && !overviewSeedPending
-      && Object.keys(overviewVisibility()).length) {
-      overviewSeedPending = true;
-      void putSharedDashboards(sharedDashboards(state.dashboards), { quiet: true })
-        .then((saved) => { if (!saved) overviewSeedPending = false; });
     }
   }
 
@@ -500,7 +453,6 @@
         applySharedDashboards(merged, {
           rerender,
           layouts: hasPendingLayouts ? null : remote.layouts,
-          overview: hasPendingLayouts ? null : remote.overview,
         });
         layoutsRevision = hasPendingLayouts ? revision : dashboardsRevision;
         if (hasPendingLayouts) queuePendingLayoutTargets(pendingTargets);
@@ -514,7 +466,7 @@
     // A layout write bumps the shared revision, so our own push can hide a
     // profile another device saved just before it. Compare the actual payloads
     // as well as the revision instead of trusting the counter alone.
-    const remoteLayoutsChanged = dashboardLayoutsChanged(remote.layouts, remote.overview);
+    const remoteLayoutsChanged = dashboardLayoutsChanged(remote.layouts);
     const applyLayouts = !state.overviewEditing
       && !localLayoutPending
       && (revision !== layoutsRevision || remoteLayoutsChanged);
@@ -535,7 +487,6 @@
     applySharedDashboards(server, {
       rerender: rerender && !(state.overviewEditing && dashboardIdFromView(state.view)),
       layouts: applyLayouts ? remote.layouts : null,
-      overview: applyLayouts ? remote.overview : null,
     });
     if (applyLayouts) saveDashboards();
     if (hasPendingLayouts) queuePendingLayoutTargets(pendingTargets);
@@ -545,7 +496,7 @@
 
   function mergeSharedDashboardOrder(shared) {
     const keys = (Array.isArray(shared) ? shared : [])
-      .filter((dashboard) => dashboard && typeof dashboard.id === "string" && dashboard.id && dashboard.id !== OVERVIEW_DASHBOARD_ID)
+      .filter((dashboard) => dashboard && typeof dashboard.id === "string" && dashboard.id)
       .map((dashboard) => dashboardPageKey(dashboard.id));
     const wanted = new Set(keys);
     const next = state.pageOrder.filter((key) => !key.startsWith("dashboard:") || wanted.has(key));
@@ -570,9 +521,9 @@
     }
   }
 
-  function applySharedDashboards(shared, { rerender = true, layouts = null, overview = null } = {}) {
+  function applySharedDashboards(shared, { rerender = true, layouts = null } = {}) {
     state.dashboards = mergeSharedDashboards(state.dashboards, shared);
-    applyDashboardLayouts(layouts, overview);
+    applyDashboardLayouts(layouts);
     mergeSharedDashboardOrder(shared);
     const viewDashboardId = dashboardIdFromView(state.view);
     if (viewDashboardId && state.dashboards.some((dashboard) => dashboard.id === viewDashboardId)) {
@@ -581,47 +532,43 @@
       state.view = "home";
       state.module = null;
       state.modulePath = "";
-      activateDashboard(OVERVIEW_DASHBOARD_ID);
       saveViewState();
-    } else if (!state.dashboards.some((dashboard) => dashboard.id === state.dashboardId)) {
-      state.dashboardId = OVERVIEW_DASHBOARD_ID;
-      activateDashboard(OVERVIEW_DASHBOARD_ID);
-    } else {
+    } else if (state.dashboardId && !state.dashboards.some((dashboard) => dashboard.id === state.dashboardId)) {
+      state.dashboardId = state.dashboards[0]?.id || null;
+      if (state.dashboardId) activateDashboard(state.dashboardId);
+    } else if (state.dashboardId) {
       activateDashboard(state.dashboardId);
     }
     ensureDashboardPageOrder();
     saveDashboards();
     if (rerender) {
       renderNav();
-      if (dashboardIdFromView(state.view)) renderHome();
+      if (dashboardIdFromView(state.view)) renderDashboard();
       else if (state.view === "settings" && state.settingsTab === "dashboards") renderSettingsDashboards();
+      else if (state.view === "home") Ecosystem.render();
     }
   }
 
   function saveSharedDashboardOrder() {
     if (!dashboardsLoaded) return;
     const rank = new Map(state.pageOrder.map((key, index) => [key, index]));
-    const overview = state.dashboards.find((dashboard) => dashboard.id === OVERVIEW_DASHBOARD_ID);
-    const custom = state.dashboards
-      .filter((dashboard) => dashboard.id !== OVERVIEW_DASHBOARD_ID)
-      .map((dashboard, index) => ({
-        dashboard,
-        index,
-        rank: rank.has(dashboardPageKey(dashboard.id)) ? rank.get(dashboardPageKey(dashboard.id)) : Number.POSITIVE_INFINITY,
-      }));
-    const before = custom.map((entry) => entry.dashboard.id).join("\u0000");
-    custom.sort((a, b) => a.rank - b.rank || a.index - b.index);
-    state.dashboards = overview
-      ? [overview, ...custom.map((entry) => entry.dashboard)]
-      : custom.map((entry) => entry.dashboard);
-    if (before !== custom.map((entry) => entry.dashboard.id).join("\u0000")) {
+    const ordered = state.dashboards.map((dashboard, index) => ({
+      dashboard,
+      index,
+      rank: rank.has(dashboardPageKey(dashboard.id)) ? rank.get(dashboardPageKey(dashboard.id)) : Number.POSITIVE_INFINITY,
+    }));
+    const before = ordered.map((entry) => entry.dashboard.id).join("\u0000");
+    ordered.sort((a, b) => a.rank - b.rank || a.index - b.index);
+    state.dashboards = ordered.map((entry) => entry.dashboard);
+    if (before !== state.dashboards.map((dashboard) => dashboard.id).join("\u0000")) {
       saveSharedDashboards();
     }
   }
 
   function activeDashboard() {
     return state.dashboards.find((dashboard) => dashboard.id === state.dashboardId)
-      || state.dashboards[0];
+      || state.dashboards[0]
+      || null;
   }
 
   function validateViewState() {
@@ -630,7 +577,6 @@
       state.view = "home";
       state.module = null;
       state.modulePath = "";
-      activateDashboard(OVERVIEW_DASHBOARD_ID);
       return;
     }
     if (state.view.startsWith("module:")) {
@@ -648,7 +594,6 @@
 
   function ensureDashboardPageOrder() {
     const missing = state.dashboards
-      .filter((dashboard) => dashboard.id !== OVERVIEW_DASHBOARD_ID)
       .map((dashboard) => dashboardPageKey(dashboard.id))
       .filter((key) => !state.pageOrder.includes(key));
     if (!missing.length) return;
@@ -696,6 +641,21 @@
     return {
       get: () => native.keepScreenOn === true,
       set: (enabled) => native.setKeepScreenOn(enabled === true),
+    };
+  }
+
+  // Optional background tunnel keep-alive. Android uses a foreground service;
+  // iOS uses background location. Older shells do not expose it.
+  function nativeBackgroundKeepAlive() {
+    const native = window.OrqellaNative;
+    if (!native
+      || typeof native.setBackgroundKeepAlive !== "function"
+      || typeof native.backgroundKeepAlive !== "boolean") {
+      return null;
+    }
+    return {
+      get: () => native.backgroundKeepAlive === true,
+      set: (enabled) => native.setBackgroundKeepAlive(enabled === true),
     };
   }
 
@@ -825,10 +785,9 @@
     loadSharedDashboards,
     OVERVIEW_DEFAULT_COLUMNS, OVERVIEW_MIN_COLUMN_WIDTH, OVERVIEW_MOBILE_QUERY,
     OVERVIEW_MAX_COLUMNS, OVERVIEW_MAX_ROWS, OVERVIEW_ROW_UNIT,
-    OVERVIEW_DASHBOARD_ID,
   });
   const {
-    renderHome,
+    renderDashboard,
     bindOverviewEditing,
     bindPageReorder,
     toggleModule,
@@ -852,15 +811,19 @@
     moduleSurfaceUrl,
   } = Dashboard;
 
+  const Ecosystem = window.OrqellaEcosystem;
+  Ecosystem.install({ $, esc, api, openModuleOnNode });
+
   const Settings = window.OrqellaSettings;
   Settings.install({
     state, $, esc, api, toast, render, renderNav, refresh, selectModule,
-    saveViewState, moduleId, frameKey, renderHome, saveSharedDashboards,
-    savePageOrder, dashboardIdFromView, selectDashboard, activateDashboard,
+    saveViewState, moduleId, frameKey, renderDashboard, saveSharedDashboards,
+    savePageOrder, dashboardIdFromView, selectDashboard,
     selectView, setPageVisible, dashboardPageKey, newDashboardId,
     defaultDashboardLayout, sendContext, sendSettingsContext, sendThemeContext,
     toggleModule, sortedSettingsModules, ensureSelectedSettingsModule,
-    nativeDisconnect, nativeKeepScreenOn, newFrameNonce, frameHash, OVERVIEW_DASHBOARD_ID,
+    nativeDisconnect, nativeKeepScreenOn, nativeBackgroundKeepAlive,
+    newFrameNonce, frameHash,
     moduleKey, pageVisible, openPermissions,
     moduleFrameSrc, moduleFrameSandbox, moduleUsable, moduleOriginFor, closeModuleBroker,
   });
@@ -978,7 +941,8 @@
       if (!state.nodes.some((node) => node.id === state.node)) {
         state.node = "local";
         renderNodeSelect();
-        if (dashboardIdFromView(state.view)) renderHome();
+        if (dashboardIdFromView(state.view)) renderDashboard();
+        else if (state.view === "home") Ecosystem.render();
         else sendContext();
       }
     } catch {}
@@ -1056,7 +1020,7 @@
         const active = state.view === dashboardView(entry.dashboard.id) && !state.app;
         return navItem(
           `data-mobile-dashboard="${esc(entry.dashboard.id)}" data-page-key="${esc(entry.key)}" title="${esc(entry.dashboard.name)}"`,
-          entry.dashboard.id === OVERVIEW_DASHBOARD_ID ? "⌂" : "▦",
+          "▦",
           entry.dashboard.name,
           active,
           pageDragHandle(entry.key)
@@ -1109,10 +1073,10 @@
         activateDashboard(viewDashboardId);
       } else {
         state.view = "home";
-        activateDashboard(OVERVIEW_DASHBOARD_ID);
         saveViewState();
       }
     }
+    $("coreView").classList.toggle("is-ecosystem", state.view === "home" && !state.app);
     renderNav();
     renderNodeSelect();
 
@@ -1188,8 +1152,7 @@
     const items = orderedPageEntries().map((entry) => {
       if (entry.kind === "dashboard") {
         const active = state.view === dashboardView(entry.dashboard.id) && !state.app ? " active" : "";
-        const glyph = entry.dashboard.id === OVERVIEW_DASHBOARD_ID ? "⌂" : "▦";
-        return `<button class="nav-item${active}" data-dashboard="${esc(entry.dashboard.id)}" data-page-key="${esc(entry.key)}" title="${esc(entry.dashboard.name)}"><span class="nav-glyph">${glyph}</span><span class="nav-label">${esc(entry.dashboard.name)}</span>${pageDragHandle(entry.key)}</button>`;
+        return `<button class="nav-item${active}" data-dashboard="${esc(entry.dashboard.id)}" data-page-key="${esc(entry.key)}" title="${esc(entry.dashboard.name)}"><span class="nav-glyph">▦</span><span class="nav-label">${esc(entry.dashboard.name)}</span>${pageDragHandle(entry.key)}</button>`;
       }
       const module = entry.module;
       const active = state.view === `module:${module.id}` && !state.app ? " active" : "";
@@ -1329,6 +1292,7 @@
     state.node = nodeId;
     localStorage.setItem("orqella.node", state.node);
     state.jobs = [];
+    state.jobsUpdatedAt = null;
     state.buildEditModule = null;
     await refresh();
     return state.node === nodeId;
@@ -1634,6 +1598,7 @@
     state.node = nodeId;
     localStorage.setItem("orqella.node", state.node);
     state.jobs = [];
+    state.jobsUpdatedAt = null;
     state.buildEditModule = null;
     if (!preserveModule) {
       state.view = "home";
@@ -1832,7 +1797,8 @@
     const view = state.view;
     if (view === "build") return renderBuild();
     if (view === "settings") return renderSettings();
-    return renderHome();
+    if (dashboardIdFromView(view)) return renderDashboard();
+    return Ecosystem.render();
   }
 
   function permissionTitle(permission) {
@@ -2041,7 +2007,7 @@
       return active.tagName === "INPUT"
         && textInputTypes.has(String(active.type || "text").toLowerCase());
     };
-    // Module pages are just as refreshable as the Overview: the page frame
+    // Module pages are just as refreshable as the home page: the page frame
     // reports its scroll position (web/sdk.js), and the shell reloads whatever
     // surface is active.
     const moduleHost = $("moduleHost");

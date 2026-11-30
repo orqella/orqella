@@ -7,7 +7,9 @@
   const OVERVIEW_ROW_UNIT = 90;
   const OVERVIEW_MIN_COLUMN_WIDTH = 96;
   const OVERVIEW_MOBILE_QUERY = "(max-width: 680px)";
-  const OVERVIEW_DASHBOARD_ID = "overview";
+  // The fresh-install dashboard seeded by the daemon. Its cards follow the
+  // module's overview_default until the user hides them explicitly.
+  const DEFAULT_DASHBOARD_ID = "dashboard-default";
   const DASHBOARDS_KEY = "orqella.dashboards.v1";
   const DASHBOARDS_SHARED_KEY = "orqella.dashboards.shared.v1";
   const LAYOUT_PENDING_KEY = "orqella.layout.pending.v1";
@@ -15,11 +17,6 @@
 
   function storage() {
     return global.localStorage;
-  }
-
-  function loadOverviewPrefs() {
-    try { return JSON.parse(storage().getItem("orqella.overview.visible") || "{}") || {}; }
-    catch { return {}; }
   }
 
   function loadPagePrefs() {
@@ -125,14 +122,6 @@
     return clampInt(Math.round((Number(value) || 0) * to / from), min, to, min);
   }
 
-  function loadOverviewLayout() {
-    try {
-      return normalizeDashboardLayout(JSON.parse(storage().getItem("orqella.overview.layout") || "{}"));
-    } catch {
-      return defaultDashboardLayout();
-    }
-  }
-
   function normalizeDashboardVisible(value) {
     if (!value || typeof value !== "object" || Array.isArray(value)) return {};
     return Object.fromEntries(Object.entries(value).filter(([, visible]) => typeof visible === "boolean"));
@@ -142,12 +131,12 @@
     return `dashboard:${id}`;
   }
 
+  // The shell's `home` view is the built-in Ecosystem page, not a dashboard.
   function dashboardView(id) {
-    return id === OVERVIEW_DASHBOARD_ID ? "home" : dashboardPageKey(id);
+    return dashboardPageKey(id);
   }
 
   function dashboardIdFromView(view) {
-    if (view === "home") return OVERVIEW_DASHBOARD_ID;
     return view.startsWith("dashboard:") ? view.slice("dashboard:".length) : null;
   }
 
@@ -192,46 +181,23 @@
       const stored = JSON.parse(storage().getItem(DASHBOARDS_KEY) || "null");
       if (stored && Array.isArray(stored.dashboards)) {
         const seen = new Set();
-        const dashboards = stored.dashboards.flatMap((dashboard, index) => {
+        return stored.dashboards.flatMap((dashboard, index) => {
           if (!dashboard || typeof dashboard.id !== "string" || !dashboard.id || seen.has(dashboard.id)) return [];
           seen.add(dashboard.id);
-          const isOverview = dashboard.id === OVERVIEW_DASHBOARD_ID;
           return [{
             id: dashboard.id,
             name: typeof dashboard.name === "string" && dashboard.name.trim()
               ? dashboard.name.trim().slice(0, 60)
               : `Dashboard ${index + 1}`,
-            protected: isOverview || dashboard.protected === true,
-            defaultVisible: isOverview,
+            protected: false,
+            defaultVisible: dashboard.id === DEFAULT_DASHBOARD_ID,
             layout: normalizeDashboardLayout(dashboard.layout),
             visible: normalizeDashboardVisible(dashboard.visible),
           }];
         });
-        const overview = dashboards.find((dashboard) => dashboard.id === OVERVIEW_DASHBOARD_ID);
-        if (overview) {
-          overview.protected = true;
-          overview.defaultVisible = true;
-          return dashboards;
-        }
-        dashboards.unshift({
-          id: OVERVIEW_DASHBOARD_ID,
-          name: "Overview",
-          protected: true,
-          defaultVisible: true,
-          layout: loadOverviewLayout(),
-          visible: loadOverviewPrefs(),
-        });
-        return dashboards;
       }
     } catch {}
-    return [{
-      id: OVERVIEW_DASHBOARD_ID,
-      name: "Overview",
-      protected: true,
-      defaultVisible: true,
-      layout: loadOverviewLayout(),
-      visible: loadOverviewPrefs(),
-    }];
+    return [];
   }
 
   function saveDashboards(state) {
@@ -245,7 +211,7 @@
   // endpoint so a phone write cannot replace the desktop profile.
   function sharedDashboards(dashboards) {
     return (Array.isArray(dashboards) ? dashboards : [])
-      .filter((dashboard) => dashboard && typeof dashboard.id === "string" && dashboard.id && dashboard.id !== OVERVIEW_DASHBOARD_ID)
+      .filter((dashboard) => dashboard && typeof dashboard.id === "string" && dashboard.id)
       .map((dashboard) => ({
         id: dashboard.id,
         name: String(dashboard.name || "").trim().slice(0, 60),
@@ -262,35 +228,29 @@
   }
 
   function mergeSharedDashboards(local, shared) {
-    const localList = Array.isArray(local) ? local : [];
-    const overview = localList.find((dashboard) => dashboard?.id === OVERVIEW_DASHBOARD_ID)
-      || {
-        id: OVERVIEW_DASHBOARD_ID,
-        name: "Overview",
-        protected: true,
-        defaultVisible: true,
-        layout: loadOverviewLayout(),
-        visible: loadOverviewPrefs(),
-      };
-    const localById = new Map(localList.filter((dashboard) => dashboard?.id).map((dashboard) => [dashboard.id, dashboard]));
-    const seen = new Set([OVERVIEW_DASHBOARD_ID]);
-    const custom = [];
+    const localById = new Map(
+      (Array.isArray(local) ? local : [])
+        .filter((dashboard) => dashboard?.id)
+        .map((dashboard) => [dashboard.id, dashboard]),
+    );
+    const seen = new Set();
+    const dashboards = [];
     for (const entry of Array.isArray(shared) ? shared : []) {
       if (!entry || typeof entry.id !== "string" || !entry.id || seen.has(entry.id)) continue;
       seen.add(entry.id);
       const name = typeof entry.name === "string" && entry.name.trim()
         ? entry.name.trim().slice(0, 60)
-        : `Dashboard ${custom.length + 1}`;
-      custom.push({
+        : `Dashboard ${dashboards.length + 1}`;
+      dashboards.push({
         id: entry.id,
         name,
         protected: false,
-        defaultVisible: false,
+        defaultVisible: entry.id === DEFAULT_DASHBOARD_ID,
         layout: normalizeDashboardLayout(localById.get(entry.id)?.layout),
         visible: normalizeDashboardVisible(entry.visible),
       });
     }
-    return [{ ...overview, protected: true, defaultVisible: true }, ...custom];
+    return dashboards;
   }
 
   function savePageOrder(state) {
@@ -354,15 +314,13 @@
     OVERVIEW_ROW_UNIT,
     OVERVIEW_MIN_COLUMN_WIDTH,
     OVERVIEW_MOBILE_QUERY,
-    OVERVIEW_DASHBOARD_ID,
+    DEFAULT_DASHBOARD_ID,
     DASHBOARDS_KEY,
     LAYOUT_PENDING_KEY,
     VIEW_KEY,
     clampInt,
-    loadOverviewPrefs,
     loadPagePrefs,
     loadPageOrder,
-    loadOverviewLayout,
     defaultDesktopLayout,
     defaultMobileLayout,
     defaultDashboardLayout,

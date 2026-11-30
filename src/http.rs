@@ -337,13 +337,29 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/api/v1/modules/{id}/export", get(modules::export_module))
         .route(
             "/api/v1/build",
-            get(build::list_builds).post(build::start_build),
+            get(build::list_builds)
+                .post(build::start_build)
+                .delete(build::clear_builds),
         )
-        .route("/api/v1/build/{id}", get(build::get_build))
+        .route(
+            "/api/v1/build/{id}",
+            get(build::get_build).delete(build::remove_build),
+        )
+        .route("/api/v1/build/{id}/recover", post(build::recover_build))
         .route("/api/v1/build/{id}/open", get(build::open_build_session))
         .route(
             "/api/v1/nodes/{node}/build",
-            get(build::node_list_builds).post(build::node_start_build),
+            get(build::node_list_builds)
+                .post(build::node_start_build)
+                .delete(build::node_clear_builds),
+        )
+        .route(
+            "/api/v1/nodes/{node}/build/{id}",
+            delete(build::node_remove_build),
+        )
+        .route(
+            "/api/v1/nodes/{node}/build/{id}/recover",
+            post(build::node_recover_build),
         )
         .route(
             "/api/v1/nodes/{node}/build/{id}/open",
@@ -447,7 +463,14 @@ pub fn router(state: Arc<AppState>) -> Router {
         )
         .route(
             "/api/v1/peer/build",
-            get(build::peer_list_builds).post(build::peer_start_build),
+            get(build::peer_list_builds)
+                .post(build::peer_start_build)
+                .delete(build::peer_clear_builds),
+        )
+        .route("/api/v1/peer/build/{id}", delete(build::peer_remove_build))
+        .route(
+            "/api/v1/peer/build/{id}/recover",
+            post(build::peer_recover_build),
         )
         .route("/api/v1/peer/build/{id}/open", get(build::peer_open_build))
         .route(
