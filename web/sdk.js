@@ -185,15 +185,54 @@
   // The module document owns its scroll position, and the shell cannot read it
   // across the sandbox boundary. Report whether it is at the top so the native
   // shell can offer pull-to-refresh on module pages, not just the Overview.
+  // Many modules (including Files/Chonky) scroll an inner container instead of
+  // the document, so track the element that actually scrolled and check its
+  // scrollable ancestors too. Scroll events do not bubble, but they are visible
+  // to a capture-phase listener on the window.
   let lastReportedAtTop = null;
-  const reportScrollState = () => {
+  let lastScroller = null;
+
+  const scrollable = (element) => {
+    if (!element || element.nodeType !== 1) return false;
+    if (element.scrollHeight <= element.clientHeight + 1) return false;
+    try {
+      if (typeof window.getComputedStyle === "function") {
+        const overflow = window.getComputedStyle(element).overflowY;
+        return overflow === "auto" || overflow === "scroll" || overflow === "overlay";
+      }
+    } catch (_) {}
+    return true;
+  };
+
+  const elementAtTop = (element) => {
+    let node = element;
+    while (node && node.nodeType === 1) {
+      if (scrollable(node) && node.scrollTop > 1) return false;
+      node = node.parentElement;
+    }
+    const scrolling = document.scrollingElement || document.documentElement;
+    const pageOffset = typeof window.scrollY === "number"
+      ? window.scrollY
+      : (scrolling ? scrolling.scrollTop : 0);
+    return pageOffset <= 1;
+  };
+
+  const reportScrollState = (target) => {
     let atTop = true;
     try {
-      const scroller = document.scrollingElement || document.documentElement;
-      const offset = typeof window.scrollY === "number"
-        ? window.scrollY
-        : (scroller ? scroller.scrollTop : 0);
-      atTop = offset <= 1;
+      if (target && target.nodeType === 1) lastScroller = target;
+      const scroller = lastScroller && lastScroller.isConnected !== false
+        ? lastScroller
+        : null;
+      atTop = scroller
+        ? elementAtTop(scroller)
+        : (() => {
+          const scrolling = document.scrollingElement || document.documentElement;
+          const offset = typeof window.scrollY === "number"
+            ? window.scrollY
+            : (scrolling ? scrolling.scrollTop : 0);
+          return offset <= 1;
+        })();
     } catch (_) {}
     if (atTop === lastReportedAtTop) return;
     lastReportedAtTop = atTop;
@@ -201,11 +240,16 @@
       parent.postMessage({ type: "orqella:scroll", nonce: frameNonce, atTop }, "*");
     } catch (_) {}
   };
-  window.addEventListener("scroll", reportScrollState, { passive: true });
-  window.addEventListener("resize", reportScrollState);
-  document.addEventListener("visibilitychange", reportScrollState);
-  setTimeout(reportScrollState, 0);
-  setTimeout(reportScrollState, 500);
+  const onScroll = (event) => {
+    const target = event && event.target;
+    if (target && target.nodeType === 1) lastScroller = target;
+    reportScrollState(target);
+  };
+  window.addEventListener("scroll", onScroll, { capture: true, passive: true });
+  window.addEventListener("resize", () => reportScrollState(lastScroller));
+  document.addEventListener("visibilitychange", () => reportScrollState(lastScroller));
+  setTimeout(() => reportScrollState(lastScroller), 0);
+  setTimeout(() => reportScrollState(lastScroller), 500);
   // DOMContentLoaded is enough to hand over the context. Waiting for every
   // image and stylesheet makes host APIs arrive late on slow links.
   if (document.readyState !== "loading") {

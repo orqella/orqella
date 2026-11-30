@@ -44,6 +44,7 @@ function harness({ hash = "", websocket = true } = {}) {
       href: `http://orqella.localhost:9477/m/demo/index.html${hash}`,
       host: "orqella.localhost:9477",
     },
+    scrollY: 0,
     addEventListener(type, callback) {
       listeners.push({ type, callback });
     },
@@ -52,6 +53,7 @@ function harness({ hash = "", websocket = true } = {}) {
   const document = {
     readyState: "complete",
     documentElement: { dataset: {} },
+    scrollingElement: { scrollTop: 0 },
     querySelectorAll(selector) {
       assert.equal(selector, 'link[rel="stylesheet"]');
       return documents.slice();
@@ -89,12 +91,20 @@ function harness({ hash = "", websocket = true } = {}) {
       }
     }
   };
+  const scroll = (target) => {
+    for (const listener of listeners) {
+      if (listener.type === "scroll") {
+        listener.callback({ target });
+      }
+    }
+  };
   return {
     window,
     document,
     parent,
     sent,
     dispatch,
+    scroll,
     appended,
     prepended,
     removed,
@@ -222,4 +232,34 @@ test("context updates refresh the theme stylesheet in place with a cache bust", 
   assert.match(h.prepended[0].node.href, /^\/assets\/theme\.css\?v=\d+$/);
   h.prepended[0].node.onload();
   assert.deepEqual(h.removed, [oldLink]);
+});
+
+test("scroll state follows an inner scroller and the document", () => {
+  const h = harness();
+  h.sent.length = 0;
+  const scroller = {
+    nodeType: 1,
+    scrollTop: 0,
+    scrollHeight: 800,
+    clientHeight: 400,
+    isConnected: true,
+    parentElement: null,
+  };
+
+  scroller.scrollTop = 120;
+  h.scroll(scroller);
+  assert.equal(h.sent.at(-1)?.message.type, "orqella:scroll");
+  assert.equal(h.sent.at(-1)?.message.atTop, false);
+
+  scroller.scrollTop = 0;
+  h.scroll(scroller);
+  assert.equal(h.sent.at(-1)?.message.atTop, true);
+
+  h.window.scrollY = 120;
+  h.scroll(h.document);
+  assert.equal(h.sent.at(-1)?.message.atTop, false);
+
+  h.window.scrollY = 0;
+  h.scroll(h.document);
+  assert.equal(h.sent.at(-1)?.message.atTop, true);
 });
