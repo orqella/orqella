@@ -54,7 +54,10 @@ class Handler(http.server.SimpleHTTPRequestHandler):
         elif path == "/app-client" or path.startswith("/app-client/"):
             self.send_header(
                 "Content-Security-Policy",
-                "frame-ancestors 'self' http://*.orqella.localhost:* http://127.0.0.1:*",
+                "frame-ancestors 'self' https://web.orqella.io "
+                "https://orqella-web.fly.dev https://orqella-web-staging.fly.dev "
+                "http://orqella.localhost:* http://*.orqella.localhost:* "
+                "http://localhost:* http://*.localhost:* http://127.0.0.1:*",
             )
         elif path == "/module-bootstrap.html":
             self.send_header(

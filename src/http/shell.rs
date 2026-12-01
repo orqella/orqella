@@ -1,13 +1,15 @@
 use super::*;
 
-const SHELL_CSP_FALLBACK: &str = "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self' ws: wss:; frame-src 'self' http://*.orqella.localhost:*; base-uri 'none'; form-action 'self'; frame-ancestors 'self'";
+const SHELL_CSP_FALLBACK: &str = "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self' ws: wss:; frame-src 'self' http://*.orqella.localhost:* http://127.0.0.1:* http://localhost:*; base-uri 'none'; form-action 'self'; frame-ancestors 'self'";
 
 /// The shell may be reached through the desktop gateway or a mobile tunnel on
 /// a different loopback port. Its app iframes use isolated 127.0.0.x origins
-/// on that same port, so the CSP has to enumerate that small range.
+/// on that same port, or a unique `localhost` port on iOS, so the CSP has to
+/// allow both forms.
 fn shell_csp(port: u16) -> String {
     let mut frame_src = String::from(
         "'self' http://*.orqella.localhost:* http://*.modules.orqella.localhost:* \
+         http://127.0.0.1:* http://localhost:* \
          https://*.modules.orqella.io https://*.apps.orqella.io",
     );
     if cfg!(debug_assertions) {
@@ -104,6 +106,8 @@ mod tests {
         assert!(csp.contains("http://127.0.0.2:19477"));
         assert!(csp.contains("http://127.0.0.127:19477"));
         assert!(!csp.contains("http://127.0.0.128:19477"));
+        assert!(csp.contains("http://127.0.0.1:*"));
+        assert!(csp.contains("http://localhost:*"));
         assert!(csp.contains("http://*.modules.orqella.localhost:*"));
         assert!(csp.contains("https://*.modules.orqella.io"));
         assert!(csp.contains("https://*.modules.staging.orqella.io"));

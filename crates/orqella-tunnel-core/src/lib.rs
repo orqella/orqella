@@ -298,7 +298,7 @@ impl TunnelGateway {
     ///
     /// The listener speaks plain HTTP to the WebView and rewrites the Host
     /// header to the app's canonical host before forwarding over the current
-    /// SSH direct-tcpip channel. Each app gets its own 127.0.0.x address, so
+    /// SSH direct-tcpip channel. Each app gets its own loopback origin, so
     /// cookies and origin storage cannot bleed between apps or into the shell.
     /// The same tunnel cookie is still required on the app listener.
     pub(crate) async fn open_app_origin(&self, host: &str) -> Result<SocketAddr> {
@@ -319,24 +319,7 @@ impl TunnelGateway {
             }
         }
 
-        let slots = u16::from(APP_ORIGIN_LAST - APP_ORIGIN_FIRST) + 1;
-        let start = (stable_hash(&host) % u64::from(slots)) as u8;
-        let mut bound = None;
-        for offset in 0..slots {
-            let last = APP_ORIGIN_FIRST + (start + offset as u8) % (slots as u8);
-            let addr = SocketAddr::new(
-                IpAddr::V4(Ipv4Addr::new(127, 0, 0, last)),
-                self.local_addr.port(),
-            );
-            if let Ok(listener) = TcpListener::bind(addr).await {
-                bound = Some((addr, listener));
-                break;
-            }
-        }
-        let (_requested_addr, listener) = bound.context(
-            "could not allocate an isolated loopback origin for the app; \
-             127.0.0.2-127 are unavailable",
-        )?;
+        let listener = bind_app_listener(self.local_addr.port(), &host).await?;
         let local_addr = listener.local_addr()?;
 
         let (stop_tx, mut stop_rx) = oneshot::channel();
@@ -521,6 +504,58 @@ fn stable_hash(value: &str) -> u64 {
         hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
     }
     hash
+}
+
+/// Bind one app listener.
+///
+/// Other platforms use a distinct address in the loopback /8 for every app,
+/// which keeps cookies host-scoped. iOS only exposes `127.0.0.1` on `lo0`, and
+/// iOS 26 WebKit stalls WebSocket handshakes to literal IP origins, so use a
+/// unique loopback port instead and let the native client load it as
+/// `localhost`.
+async fn bind_app_listener(port: u16, host: &str) -> Result<TcpListener> {
+    bind_app_listener_mode(port, host, cfg!(target_os = "ios")).await
+}
+
+async fn bind_app_listener_mode(
+    port: u16,
+    host: &str,
+    localhost_only: bool,
+) -> Result<TcpListener> {
+    if localhost_only {
+        // Keep the port stable for a given app host so origin-scoped storage
+        // (localStorage, IndexedDB) survives an app relaunch. Fall back to an
+        // ephemeral port only when the deterministic range is unavailable.
+        const BASE: u16 = 20_000;
+        const SPAN: u16 = 10_000;
+        let start = (stable_hash(host) % u64::from(SPAN)) as u16;
+        for offset in 0..256u16 {
+            let candidate = BASE + (start + offset) % SPAN;
+            if candidate == port {
+                continue;
+            }
+            let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), candidate);
+            if let Ok(listener) = TcpListener::bind(addr).await {
+                return Ok(listener);
+            }
+        }
+        return TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .context("could not bind an isolated localhost port for the app");
+    }
+    let slots = u16::from(APP_ORIGIN_LAST - APP_ORIGIN_FIRST) + 1;
+    let start = (stable_hash(host) % u64::from(slots)) as u8;
+    for offset in 0..slots {
+        let last = APP_ORIGIN_FIRST + (start + offset as u8) % (slots as u8);
+        let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(127, 0, 0, last)), port);
+        if let Ok(listener) = TcpListener::bind(addr).await {
+            return Ok(listener);
+        }
+    }
+    bail!(
+        "could not allocate an isolated loopback origin for the app; \
+         127.0.0.2-127 are unavailable"
+    )
 }
 
 pub(crate) fn app_host_for_request(node: &str, mount: &str, host: &str) -> Result<String> {
@@ -825,7 +860,10 @@ fn rewrite_shell_response_csp(head: &[u8], port: u16) -> Result<Vec<u8>> {
 }
 
 fn add_app_origins_to_csp(value: &str, port: u16) -> String {
-    let mut sources = Vec::new();
+    let mut sources = vec![
+        "http://127.0.0.1:*".to_string(),
+        "http://localhost:*".to_string(),
+    ];
     for last in 2..=APP_ORIGIN_LAST {
         sources.push(format!("http://127.0.0.{last}:{port}"));
     }
@@ -1390,6 +1428,29 @@ mod coverage_tests {
         assert_eq!(first.len(), 64);
     }
 
+    #[tokio::test]
+    async fn localhost_app_origins_use_unique_ports() {
+        let first = bind_app_listener_mode(0, "demo.orqella.localhost", true)
+            .await
+            .expect("first listener");
+        let second = bind_app_listener_mode(0, "other.orqella.localhost", true)
+            .await
+            .expect("second listener");
+        let first_addr = first.local_addr().expect("first address");
+        let second_addr = second.local_addr().expect("second address");
+        assert_eq!(first_addr.ip(), IpAddr::V4(Ipv4Addr::LOCALHOST));
+        assert_ne!(first_addr.port(), 0);
+        assert_ne!(first_addr.port(), second_addr.port());
+        drop(first);
+        let again = bind_app_listener_mode(0, "demo.orqella.localhost", true)
+            .await
+            .expect("stable listener");
+        assert_eq!(
+            again.local_addr().expect("stable address").port(),
+            first_addr.port()
+        );
+    }
+
     #[test]
     fn app_request_rewrites_host_and_strips_tunnel_credentials() {
         let request = b"POST /session/1 HTTP/1.1\r\nHost: 127.0.0.2:29477\r\nOrigin: http://127.0.0.2:29477\r\nCookie: orqella_tunnel=secret; app_session=keep\r\nContent-Length: 4\r\n\r\nbody";
@@ -1549,6 +1610,8 @@ mod coverage_tests {
         let text = String::from_utf8(rewritten).expect("utf8");
         assert!(text.contains("http://127.0.0.2:29477"));
         assert!(text.contains("http://127.0.0.127:29477"));
+        assert!(text.contains("http://127.0.0.1:*"));
+        assert!(text.contains("http://localhost:*"));
         assert!(text.contains("frame-src 'self' http://*.orqella.localhost:*"));
         assert!(is_shell_document_request(
             b"GET / HTTP/1.1\r\nHost: 127.0.0.1:29477\r\n\r\n"
