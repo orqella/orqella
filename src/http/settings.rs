@@ -144,18 +144,7 @@ pub(super) async fn link_devices(State(state): State<Arc<AppState>>) -> Response
     match link.devices().await {
         Ok(devices) => {
             link.refresh_peers().await;
-            let peers = link.peers();
-            if let Err(error) = state.update_config(|config| {
-                config.peers.clear();
-                for peer in peers {
-                    config.peers.push(crate::config::PeerConfig {
-                        id: format!("link-{}", peer.id),
-                        name: peer.name,
-                        url: Some(peer.url),
-                        token: peer.token,
-                    });
-                }
-            }) {
+            if let Err(error) = crate::state::persist_link_peers(&state, &link) {
                 return (StatusCode::INTERNAL_SERVER_ERROR, error.to_string()).into_response();
             }
             Json(json!({ "devices": devices })).into_response()

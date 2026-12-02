@@ -11,6 +11,9 @@ use std::time::{Duration, Instant, SystemTime};
 const PEER_LOOP_TICK: Duration = Duration::from_secs(20);
 const PEER_ONLINE_INTERVAL: Duration = Duration::from_secs(60);
 const PEER_OFFLINE_BACKOFF: Duration = Duration::from_secs(300);
+/// Pick up machines that were asleep when Link started, without polling the
+/// account on every peer tick.
+const LINK_PEER_REFRESH_INTERVAL: Duration = Duration::from_secs(300);
 
 const LINK_RESUME_POLL: Duration = Duration::from_secs(5);
 /// `Instant` stops while the machine is suspended; `SystemTime` does not. A
@@ -316,9 +319,20 @@ async fn refresh_due_peers(
 pub async fn peer_refresh_loop(state: Arc<AppState>) {
     tokio::spawn(link_resume_watchdog(Arc::clone(&state)));
     let mut next_probe = HashMap::new();
+    let mut next_link_refresh = Instant::now() + LINK_PEER_REFRESH_INTERVAL;
     loop {
         refresh_due_peers(Arc::clone(&state), &mut next_probe).await;
         refresh_wake_cache(Arc::clone(&state)).await;
+        if Instant::now() >= next_link_refresh {
+            let link = state.link.read().expect("link lock").clone();
+            if let Some(link) = link {
+                link.refresh_peers().await;
+                if let Err(error) = crate::state::persist_link_peers(&state, &link) {
+                    tracing::warn!(%error, "could not persist Link peers");
+                }
+            }
+            next_link_refresh = Instant::now() + LINK_PEER_REFRESH_INTERVAL;
+        }
         tokio::time::sleep(PEER_LOOP_TICK).await;
     }
 }

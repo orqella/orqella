@@ -68,7 +68,7 @@ test("reuses a cached device token after the sign-in freshness window", async ()
   };
   let minted = false;
   const linkApi = async (path) => {
-    if (path === "/v1/devices") return { devices: [{ id: "dev-1", kind: "browser" }] };
+    if (path === "/v1/devices?view=web") return { devices: [{ id: "dev-1", kind: "browser" }] };
     minted = true;
     throw new Error("should not mint a device token");
   };
@@ -96,7 +96,7 @@ test("mints and caches a new token when the cached token is rejected", async () 
     throw new Error(`unexpected fetch ${url}`);
   };
   const linkApi = async (path, options = {}) => {
-    if (path === "/v1/devices") return { devices: [{ id: "dev-1", kind: "browser" }] };
+    if (path === "/v1/devices?view=web") return { devices: [{ id: "dev-1", kind: "browser" }] };
     assert.equal(path, "/v1/device-token");
     assert.equal(JSON.parse(options.body).device_id, "dev-1");
     return { token: "tok-2" };
@@ -115,7 +115,7 @@ test("mints and caches a new token when the cached token is rejected", async () 
 test("registers a browser device and caches its first device token", async () => {
   const storage = createStorage();
   const linkApi = async (path, options = {}) => {
-    if (path === "/v1/devices" && !options.method) return { devices: [] };
+    if (path === "/v1/devices?view=web" && !options.method) return { devices: [] };
     if (path === "/v1/devices" && options.method === "POST") {
       assert.deepEqual(JSON.parse(options.body), {
         name: "Orqella Web",
@@ -164,7 +164,7 @@ test("picks up a replacement token written by another tab", async () => {
     throw new Error(`unexpected fetch ${url}`);
   };
   const linkApi = async (path) => {
-    if (path === "/v1/devices") return { devices: [{ id: "dev-1", kind: "browser" }] };
+    if (path === "/v1/devices?view=web") return { devices: [{ id: "dev-1", kind: "browser" }] };
     throw new Error("should not mint a device token");
   };
 
@@ -185,7 +185,7 @@ test("does not reuse a token from a different account", async () => {
     throw new Error(`unexpected fetch ${url}`);
   };
   const linkApi = async (path, options = {}) => {
-    if (path === "/v1/devices" && !options.method) return { devices: [] };
+    if (path === "/v1/devices?view=web" && !options.method) return { devices: [] };
     if (path === "/v1/devices" && options.method === "POST") {
       assert.equal(JSON.parse(options.body).iroh_endpoint_id, "endpoint-6");
       return { device: { id: "dev-new" } };
@@ -219,7 +219,7 @@ test("surfaces a transient heartbeat failure instead of registering a duplicate"
   let listed = false;
   const linkApi = async (path) => {
     if (path === "/v1/device-token") return { token: "tok-5" };
-    if (path === "/v1/devices") listed = true;
+    if (path === "/v1/devices?view=web") listed = true;
     throw new Error(`unexpected linkApi ${path}`);
   };
 

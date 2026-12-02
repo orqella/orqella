@@ -602,6 +602,23 @@ pub async fn restart_link(state: Arc<AppState>) -> Result<()> {
     Ok(())
 }
 
+/// Replace the persisted peer list with the current Link forwards. Used after
+/// a manual refresh and by the periodic peer refresh.
+pub fn persist_link_peers(state: &AppState, link: &LinkManager) -> Result<()> {
+    let peers = link.peers();
+    state.update_config(|config| {
+        config.peers.clear();
+        for peer in peers {
+            config.peers.push(crate::config::PeerConfig {
+                id: format!("link-{}", peer.id),
+                name: peer.name,
+                url: Some(peer.url),
+                token: peer.token,
+            });
+        }
+    })
+}
+
 pub async fn stop_link(state: Arc<AppState>) {
     let _restart = state.link_restart_lock.lock().await;
     // Release the bridge's hold on the manager so the endpoint and its fixed

@@ -47,6 +47,11 @@ const FORWARD_IDLE: Duration = Duration::from_secs(120);
 const PEER_RESPONSE_TIMEOUT: Duration = Duration::from_secs(10);
 /// Interactive SSH sessions may legitimately sit idle for a long time.
 pub const SSH_FORWARD_IDLE: Duration = Duration::from_secs(30 * 60);
+/// Presence heartbeat cadence. Address changes are rare; one minute keeps
+/// device lists fresh without generating a database round trip every 20s.
+const LINK_HEARTBEAT_INTERVAL: Duration = Duration::from_secs(60);
+/// Signing keys change rarely; do not refetch them on every heartbeat.
+const LINK_CONFIG_REFRESH_INTERVAL: Duration = Duration::from_secs(5 * 60);
 /// Maximum number of concurrently forwarded streams per local forward listener.
 const MAX_STREAMS_PER_FORWARD: usize = 32;
 
@@ -517,6 +522,8 @@ pub struct AccountConfig {
     #[serde(default)]
     pub signing_public_keys: Vec<SigningPublicKey>,
     pub ticket_ttl_seconds: u64,
+    #[serde(default = "default_heartbeat_interval_seconds")]
+    pub heartbeat_interval_seconds: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -555,6 +562,10 @@ pub struct Device {
     pub last_seen_at: String,
     #[serde(default)]
     pub created_at: String,
+    /// Whether the control plane saw a heartbeat inside its presence window.
+    /// Default true for compatibility with servers that predate the field.
+    #[serde(default = "default_online")]
+    pub online: bool,
 }
 
 /// Device metadata that is safe to hand to the browser.
@@ -603,6 +614,14 @@ impl From<&Device> for DeviceView {
 
 fn default_ssh_port() -> u16 {
     22
+}
+
+fn default_heartbeat_interval_seconds() -> u64 {
+    60
+}
+
+fn default_online() -> bool {
+    true
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -970,7 +989,7 @@ impl AccountClient {
         }
         let response: Response = self
             .http
-            .get(format!("{}/v1/devices", self.base))
+            .get(format!("{}/v1/devices?view=minimal", self.base))
             .bearer_auth(token)
             .send()
             .await?
@@ -978,6 +997,51 @@ impl AccountClient {
             .json()
             .await?;
         Ok(response.devices)
+    }
+
+    /// List devices with their direct and relay addresses. Used by the local
+    /// dashboard, not by the per-request client paths.
+    pub async fn list_devices_full(&self, token: &str) -> Result<Vec<Device>> {
+        #[derive(Deserialize)]
+        struct Response {
+            devices: Vec<Device>,
+        }
+        let response: Response = self
+            .http
+            .get(format!("{}/v1/devices?view=full", self.base))
+            .bearer_auth(token)
+            .send()
+            .await?
+            .error_for_status()?
+            .json()
+            .await?;
+        Ok(response.devices)
+    }
+
+    /// Fetch one device row, including the SSH public key needed to sign a
+    /// peer certificate. Returns `None` when the account does not own it.
+    pub async fn device(&self, token: &str, device_id: &str) -> Result<Option<Device>> {
+        #[derive(Deserialize)]
+        struct Response {
+            device: Device,
+        }
+        let response = self
+            .http
+            .get(format!("{}/v1/devices/{}", self.base, device_id))
+            .bearer_auth(token)
+            .send()
+            .await?;
+        if response.status() == reqwest::StatusCode::NOT_FOUND {
+            // Control planes that predate the single-device route still
+            // return the full row from the list endpoint.
+            return Ok(self
+                .list_devices(token)
+                .await?
+                .into_iter()
+                .find(|device| device.id == device_id));
+        }
+        let response: Response = response.error_for_status()?.json().await?;
+        Ok(Some(response.device))
     }
 
     pub async fn device_token(&self, token: &str, device_id: &str) -> Result<DeviceTokenResponse> {
@@ -1289,6 +1353,7 @@ pub fn ticket_endpoint_addr(payload: &TicketPayload) -> Result<EndpointAddr> {
         peer_port: 9477,
         last_seen_at: String::new(),
         created_at: String::new(),
+        online: false,
     };
     device_endpoint_addr(&device)
 }
@@ -1611,22 +1676,22 @@ async fn copy_ssh_stream(
 pub struct LinkGuard {
     account: AccountClient,
     token: String,
-    device_id: String,
 }
 
 impl LinkGuard {
-    pub fn new(account: AccountClient, token: String, device_id: String) -> Self {
-        Self {
-            account,
-            token,
-            device_id,
-        }
+    pub fn new(account: AccountClient, token: String) -> Self {
+        Self { account, token }
     }
 
     async fn allow(&self, source_device_id: &str) -> Result<bool> {
-        let devices = self.account.list_devices(&self.token).await?;
-        Ok(devices.iter().any(|device| device.id == source_device_id)
-            && devices.iter().any(|device| device.id == self.device_id))
+        // The token is scoped to a device on this account, so a successful
+        // lookup proves both devices belong to the same account without
+        // pulling the whole device list on every peer connection.
+        Ok(self
+            .account
+            .device(&self.token, source_device_id)
+            .await?
+            .is_some())
     }
 }
 
@@ -2272,6 +2337,7 @@ pub async fn start_local_forward_with_endpoint(
                         }
                         tracing::warn!(
                             error = %format!("{error:#}"),
+                            target = %context.target.id,
                             "local Link forward failed"
                         );
                     } else {
@@ -2520,13 +2586,17 @@ impl LinkManager {
         let heartbeat_entitlement = Arc::clone(&entitlement);
         let heartbeat = tokio::spawn(async move {
             let mut last_key_refresh = std::time::Instant::now();
+            let mut heartbeat_interval = LINK_HEARTBEAT_INTERVAL;
             loop {
-                if last_key_refresh.elapsed() >= Duration::from_secs(60) {
+                if last_key_refresh.elapsed() >= LINK_CONFIG_REFRESH_INTERVAL {
                     if let Ok(refreshed) = account_for_heartbeat.config().await {
                         let keys = collect_signing_keys(&refreshed);
                         if !keys.is_empty() {
                             *heartbeat_keys.write().expect("ticket key lock") = keys;
                         }
+                        heartbeat_interval = Duration::from_secs(
+                            refreshed.heartbeat_interval_seconds.clamp(15, 900),
+                        );
                     }
                     last_key_refresh = std::time::Instant::now();
                 }
@@ -2563,7 +2633,7 @@ impl LinkManager {
                         tracing::warn!(%error, "could not publish Link heartbeat");
                     }
                 }
-                tokio::time::sleep(Duration::from_secs(20)).await;
+                tokio::time::sleep(heartbeat_interval).await;
             }
         });
         let relay_refresh = {
@@ -2572,7 +2642,9 @@ impl LinkManager {
             let endpoint = endpoint.clone();
             let endpoint_id = endpoint_id.clone();
             let relay_urls = relay_urls.clone();
-            let interval = Duration::from_secs((relay_ttl_seconds / 2).max(15));
+            // Refresh with enough margin to survive one failed attempt, but
+            // not at half-TTL: the credentials are valid for 15 minutes.
+            let interval = Duration::from_secs((relay_ttl_seconds * 3 / 4).max(60));
             tokio::spawn(async move {
                 loop {
                     tokio::time::sleep(interval).await;
@@ -2614,7 +2686,7 @@ impl LinkManager {
                 }
             })
         };
-        let guard = LinkGuard::new(account.clone(), token.clone(), device_id.clone());
+        let guard = LinkGuard::new(account.clone(), token.clone());
         let manager_endpoint = endpoint.clone();
         let node = LinkNode::start_with_keys(
             endpoint,
@@ -2702,7 +2774,7 @@ impl LinkManager {
     pub async fn devices(&self) -> Result<Vec<DeviceView>> {
         Ok(self
             .account
-            .list_devices(&self.token)
+            .list_devices_full(&self.token)
             .await?
             .iter()
             .map(DeviceView::from)
@@ -2717,10 +2789,8 @@ impl LinkManager {
     pub async fn source_ssh_public_key(&self, device_id: &str) -> Result<Option<String>> {
         Ok(self
             .account
-            .list_devices(&self.token)
+            .device(&self.token, device_id)
             .await?
-            .into_iter()
-            .find(|device| device.id == device_id)
             .map(|device| device.ssh_public_key)
             .filter(|key| !key.trim().is_empty()))
     }
@@ -2755,6 +2825,14 @@ impl LinkManager {
         };
         for device in devices {
             if device.id == self.device.id || !is_hub_kind(&device.kind) {
+                continue;
+            }
+            // Do not create a loopback forward for a machine that is asleep or
+            // offline. The control plane marks presence from heartbeats; a
+            // stale peer otherwise turns every local probe into a 25-second
+            // direct-connect timeout. The ticket below carries the current
+            // direct/relay addresses.
+            if !device.online {
                 continue;
             }
             if self
@@ -2964,6 +3042,7 @@ mod tests {
             peer_port: 9477,
             last_seen_at: String::new(),
             created_at: String::new(),
+            online: true,
         };
         let value = serde_json::to_value(DeviceView::from(&device)).unwrap();
         assert!(value.get("peer_token").is_none());
@@ -2991,6 +3070,7 @@ mod tests {
             peer_port: 9477,
             last_seen_at: String::new(),
             created_at: String::new(),
+            online: true,
         };
         let addr = device_endpoint_addr(&device).unwrap();
         let urls: Vec<String> = addr.relay_urls().map(|url| url.to_string()).collect();
@@ -3261,6 +3341,7 @@ mod tests {
             peer_port: 9477,
             last_seen_at: String::new(),
             created_at: String::new(),
+            online: false,
         };
         assert!(device_endpoint_addr(&device).is_err());
         device.direct_addresses = vec!["not-an-address".into()];

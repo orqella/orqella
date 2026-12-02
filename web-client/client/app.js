@@ -595,7 +595,7 @@ async function loadLinkDevices() {
     return;
   }
   setLinkStatus('Loading machines…');
-  const result = await linkApi('/v1/devices');
+  const result = await linkApi('/v1/devices?view=web');
   linkDevices = (result.devices || []).filter((device) => device.web_endpoint_id);
   const select = $('machine');
   let selected = select.value;
@@ -707,7 +707,7 @@ async function browserDeviceToken(identity) {
   if (cached) {
     // The cached token can outlive the Link session that created it. Confirm
     // the current account still owns the device before using it.
-    listed = await linkApi('/v1/devices');
+    listed = await linkApi('/v1/devices?view=web');
     const owned = (listed.devices || []).some((device) => device.id === cached.id);
     if (owned) {
       const token = await reuseBrowserDevice(cached, identity);
@@ -745,7 +745,7 @@ async function browserDeviceToken(identity) {
       }
     }
   }
-  const existing = listed || await linkApi('/v1/devices');
+  const existing = listed || await linkApi('/v1/devices?view=web');
   const known = (existing.devices || []).find((device) =>
     device.kind === 'browser' && device.iroh_endpoint_id === identity.endpoint_id
   );
