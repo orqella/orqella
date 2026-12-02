@@ -3,7 +3,7 @@
 All notable changes to the open-source Orqella core, dashboard, browser client,
 and desktop client are recorded here.
 
-## 0.11.1 — 2026-12-02
+## 0.11.2 — 2026-12-02
 
 - Reduced Link control-plane traffic. Daemons heartbeat every 60 seconds (the
   interval is advertised by Link and tunable server-side), device lists and
@@ -31,6 +31,9 @@ and desktop client are recorded here.
 - Allowed the browser client's production shell origins in the app-client
   `frame-ancestors` CSP, fixing blank full-app surfaces in the hosted browser
   client.
+- Pinned `wmi` to 0.18.1 so the Windows daemon resolves a single
+  `windows-core` version. The previous lockfile mixed `windows-core` 0.61 and
+  0.62 and failed the Windows build.
 
 ## 0.11.0 — 2026-11-30
 
