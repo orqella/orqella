@@ -933,8 +933,9 @@
   async function openApp(payload) {
     // Native clients can place full apps on a transport-owned origin. The
     // resolver is optional, so browsers keep the canonical host behavior.
+    const hasOriginResolver = typeof window.__ORQELLA_APP_ORIGIN_RESOLVER === "function";
     let resolvedBase = "";
-    if (typeof window.__ORQELLA_APP_ORIGIN_RESOLVER === "function") {
+    if (hasOriginResolver) {
       try {
         const value = await window.__ORQELLA_APP_ORIGIN_RESOLVER(payload);
         if (value) resolvedBase = new URL("/", value).toString();
@@ -942,13 +943,15 @@
         console.warn("Orqella app origin resolver failed", error);
       }
     }
+    // A browser has no resolver. A native shell that has one must never fall
+    // back to the shell origin or a hub URL: both share the shell cookie jar
+    // and defeat app isolation (and hub hostnames do not resolve on a phone).
     const nativeClient = Boolean(
       window.__ORQELLA_NATIVE_TOKEN
+      || hasOriginResolver
       || document.getElementById("__orqella_native_marker"),
     );
     if (nativeClient) {
-      // A native shell must never fall back to the shell origin or to a hub
-      // URL: both share the shell cookie jar and defeat app isolation.
       if (!resolvedBase) {
         throw new Error("Orqella could not resolve an isolated app origin for this app.");
       }
@@ -959,9 +962,25 @@
     const baseUrl = resolvedBase || (payload.host
       ? `${location.protocol}//${payload.host}:${location.port}/`
       : new URL(payload.url, location.origin).toString());
+    let path = typeof payload.path === "string" ? payload.path : "";
+    // OpenCode encodes the app origin in the route as the server key. The
+    // key must follow the origin the app is actually loaded from: a native
+    // client uses its isolated loopback origin, not the hub's canonical host.
+    if (path.startsWith("/") && !path.startsWith("//")) {
+      const encoded = path.match(/^\/server\/[^/]+\/session\/(.+)$/);
+      if (encoded) {
+        try {
+          const key = btoa(new URL(baseUrl).origin)
+            .replace(/\+/g, "-")
+            .replace(/\//g, "_")
+            .replace(/=+$/, "");
+          path = `/server/${key}/session/${encoded[1]}`;
+        } catch (_) {}
+      }
+    }
     let appUrl = baseUrl;
-    if (typeof payload.path === "string" && payload.path.startsWith("/") && !payload.path.startsWith("//")) {
-      try { appUrl = new URL(payload.path, baseUrl).toString(); } catch {}
+    if (path.startsWith("/") && !path.startsWith("//")) {
+      try { appUrl = new URL(path, baseUrl).toString(); } catch {}
     }
     // Same-origin app frames still use the browser transport service worker.
     // Keep their requests bound to this tab; dedicated app hosts do not pass

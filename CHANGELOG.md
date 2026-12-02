@@ -3,6 +3,22 @@
 All notable changes to the open-source Orqella core, dashboard, browser client,
 and desktop client are recorded here.
 
+## Unreleased
+
+- Fixed blank full-app surfaces in the iOS shell. iOS only binds `127.0.0.1`
+  on `lo0`, and iOS 26 WebKit stalls WebSocket handshakes on literal IP
+  origins, so the tunnel now gives each iOS app a stable `localhost` port
+  instead of a `127.0.0.x` address. The iOS app partitions cookies and origin
+  storage with a per-app `WKWebsiteDataStore`.
+- A native shell with an app-origin resolver now refuses to fall back to the
+  canonical app host when resolution fails, showing an error instead of a
+  blank frame. OpenCode session routes now derive their server key from the
+  resolved app origin, so the native workspace connects to the origin it is
+  actually loaded from.
+- Allowed the browser client's production shell origins in the app-client
+  `frame-ancestors` CSP, fixing blank full-app surfaces in the hosted browser
+  client.
+
 ## 0.11.0 — 2026-11-30
 
 - The home view is now the Ecosystem launcher built into the shell. It lists

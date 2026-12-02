@@ -292,8 +292,11 @@ Native clients may define `window.__ORQELLA_NATIVE_APP_OPEN`. When present, the
 shell passes `{url, handoff, title}` after resolving the app origin and skips
 the `appFrame` iframe. Returning `false` falls back to the iframe. The mobile
 shells use this to open full apps in a top-level WebView on an isolated
-`127.0.0.x` origin, which preserves first-party app cookies and avoids frame
-restrictions. This hook is optional; browser and desktop clients do not need it.
+loopback origin, which preserves first-party app cookies and avoids frame
+restrictions. Android uses a distinct `127.0.0.x` address; iOS uses a unique
+`localhost` port because only `127.0.0.1` is available on `lo0` and iOS 26
+WebKit stalls WebSockets on literal IP origins. This hook is optional; browser
+and desktop clients do not need it.
 
 The browser client uses a separate origin per app and maps that origin’s HTTP,
 WebSocket, and SSE traffic through one authenticated WebRTC transport. App data
