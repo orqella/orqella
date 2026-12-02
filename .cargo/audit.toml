@@ -1,11 +1,5 @@
 # Dependency audit policy.
 #
-# RUSTSEC-2023-0071 (Marvin timing attack) affects the RSA private-key
-# decryption path. russh 0.65.1 pins rsa = "=0.10.0-rc.18"; stable rsa 0.10.0
-# exists but cannot be selected until russh relaxes that pin. Orqella's Link SSH
-# server uses an Ed25519 host key, so the vulnerable decryption path is not
-# reachable. Revisit this ignore whenever russh is upgraded.
-#
 # RUSTSEC-2026-0620 (curve25519-dalek AVX-512 scalar multiplication) is limited
 # to builds that explicitly enable the AVX-512 backend (for example
 # -C target-cpu=native on an AVX-512 host). Official release builds use the
@@ -17,6 +11,5 @@
 # curve25519-dalek 5.1.0 or a patched 4.x.
 [advisories]
 ignore = [
-  "RUSTSEC-2023-0071",
   "RUSTSEC-2026-0620",
 ]
