@@ -3,8 +3,13 @@
 All notable changes to the open-source Orqella core, dashboard, browser client,
 and desktop client are recorded here.
 
-## Unreleased
+## 0.11.1 — 2026-12-02
 
+- Reduced Link control-plane traffic. Daemons heartbeat every 60 seconds (the
+  interval is advertised by Link and tunable server-side), device lists and
+  tickets use compact payloads, peer authorization uses a single-device lookup,
+  offline peers are skipped when building local forwards, and peers refresh
+  every five minutes.
 - Desktop 0.3.8 upgrades the desktop client to Tauri 2.13.0 and
   `tauri-build` 2.8.0. This moves the Linux build to the current GTK/WebKit
   bindings (clearing the unsound `glib` 0.18 advisory), picks up patched
