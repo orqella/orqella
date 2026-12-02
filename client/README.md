@@ -18,8 +18,8 @@ signing or hardware.
 - Linux: WebKitGTK 4.1, GTK 3, and libayatana-appindicator runtime libraries.
 - macOS: 11 or newer.
 - Windows: 10/11 with WebView2 (the installer embeds the bootstrapper).
-- For source builds: a recent Rust stable toolchain (tested with 1.99) and the
-  platform build tools.
+- For source builds: Rust 1.92 or newer (Tauri 2.13's minimum; tested with
+  1.100) and the platform build tools.
 
 The client does not bundle the daemon.
 
@@ -70,7 +70,7 @@ Check the layout before building:
 Install the Tauri CLI once:
 
 ```bash
-cargo install tauri-cli --version 2.12.4 --locked
+cargo install tauri-cli --version 2.13.0 --locked
 ```
 
 On Debian/Ubuntu, install the Tauri build dependencies:
@@ -108,7 +108,7 @@ GL video sink renders black frames there, while disabling only the video sink
 keeps the DMA-BUF page renderer active. You can still override either variable
 explicitly if needed.
 
-Build installers (requires `cargo-tauri` 2.12+):
+Build installers (requires `cargo-tauri` 2.13+):
 
 ```bash
 cd desktop/src-tauri

@@ -5,6 +5,14 @@ and desktop client are recorded here.
 
 ## Unreleased
 
+- Desktop 0.3.8 upgrades the desktop client to Tauri 2.13.0 and
+  `tauri-build` 2.8.0. This moves the Linux build to the current GTK/WebKit
+  bindings (clearing the unsound `glib` 0.18 advisory), picks up patched
+  `cookie` handling, and requires Rust 1.92 or newer to build.
+- Refreshed the daemon lockfile to `russh` 0.65.4, `rsa` 0.10.0, and
+  `ssh-key` 0.7.0-rc.12, clearing RUSTSEC-2023-0071. The documented
+  `curve25519-dalek` 4.1 ignore remains because `ed25519-dalek` 2.2 has no
+  patched 4.x release.
 - Fixed blank full-app surfaces in the iOS shell. iOS only binds `127.0.0.1`
   on `lo0`, and iOS 26 WebKit stalls WebSocket handshakes on literal IP
   origins, so the tunnel now gives each iOS app a stable `localhost` port

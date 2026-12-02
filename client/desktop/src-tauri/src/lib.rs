@@ -3215,7 +3215,7 @@ mod tests {
                 value
                     .as_str()
                     .expect("url pattern")
-                    .parse::<tauri::utils::acl::RemoteUrlPattern>()
+                    .parse::<tauri::utils::url::UrlPattern>()
                     .expect("valid url pattern")
             })
             .collect::<Vec<_>>();

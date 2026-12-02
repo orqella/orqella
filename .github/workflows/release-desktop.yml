@@ -138,7 +138,7 @@ jobs:
         with:
           node-version: "22"
       - name: Install Tauri CLI
-        run: npm install -g @tauri-apps/cli@2.12.6
+        run: npm install -g @tauri-apps/cli@2.13.0
       - name: Sign in to Azure
         if: matrix.os == 'windows-2022'
         uses: azure/login@a641126d1b8aa4d1fa005f4f92df94a3a4c4c906 # v3.1.0
