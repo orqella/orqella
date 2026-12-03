@@ -938,7 +938,11 @@
     if (hasOriginResolver) {
       try {
         const value = await window.__ORQELLA_APP_ORIGIN_RESOLVER(payload);
-        if (value) resolvedBase = new URL("/", value).toString();
+        if (value) {
+          const parsed = new URL(value);
+          parsed.pathname = "/";
+          resolvedBase = parsed.toString();
+        }
       } catch (error) {
         console.warn("Orqella app origin resolver failed", error);
       }
@@ -978,9 +982,16 @@
         } catch (_) {}
       }
     }
+    const tunnelToken = (() => {
+      try { return new URL(baseUrl).searchParams.get("__orqella_tunnel") || ""; } catch (_) { return ""; }
+    })();
     let appUrl = baseUrl;
     if (path.startsWith("/") && !path.startsWith("//")) {
-      try { appUrl = new URL(path, baseUrl).toString(); } catch {}
+      try {
+        const target = new URL(path, baseUrl);
+        if (tunnelToken) target.searchParams.set("__orqella_tunnel", tunnelToken);
+        appUrl = target.toString();
+      } catch {}
     }
     // Same-origin app frames still use the browser transport service worker.
     // Keep their requests bound to this tab; dedicated app hosts do not pass
@@ -1005,7 +1016,11 @@
           && payload.handoff.startsWith("/")
           && !payload.handoff.startsWith("//")
         ) {
-          try { handoffUrl = new URL(payload.handoff, baseUrl).toString(); } catch (_) {}
+          try {
+            const target = new URL(payload.handoff, baseUrl);
+            if (tunnelToken) target.searchParams.set("__orqella_tunnel", tunnelToken);
+            handoffUrl = target.toString();
+          } catch (_) {}
         }
         const handled = await window.__ORQELLA_NATIVE_APP_OPEN({
           url: appUrl,
