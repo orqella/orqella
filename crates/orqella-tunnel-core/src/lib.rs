@@ -294,6 +294,10 @@ impl TunnelGateway {
         format!("http://{}", self.local_addr)
     }
 
+    pub(crate) fn local_token(&self) -> Option<&str> {
+        self.local_token.as_deref()
+    }
+
     /// Allocate an isolated loopback origin for one full app mount.
     ///
     /// The listener speaks plain HTTP to the WebView and rewrites the Host
@@ -327,6 +331,7 @@ impl TunnelGateway {
         let local_token = self.local_token.clone();
         let backend_wait = self.backend_wait;
         let app_host = host.clone();
+        let authenticated = Arc::new(AtomicBool::new(false));
         let task = tokio::spawn(async move {
             let mut connections = JoinSet::new();
             loop {
@@ -344,6 +349,7 @@ impl TunnelGateway {
                         let backend = Arc::clone(&backend);
                         let local_token = local_token.clone();
                         let app_host = app_host.clone();
+                        let authenticated = Arc::clone(&authenticated);
                         connections.spawn(async move {
                             if let Err(error) = forward_app(
                                 backend,
@@ -352,6 +358,7 @@ impl TunnelGateway {
                                 local_token,
                                 app_host,
                                 backend_wait,
+                                authenticated,
                             )
                             .await
                             {
@@ -896,6 +903,11 @@ fn add_app_origins_to_csp(value: &str, port: u16) -> String {
     directives.join("; ")
 }
 
+enum AppAuth {
+    Authorized,
+    Bootstrap(String),
+}
+
 /// Forward one connection from an isolated app origin.
 ///
 /// The WebView sees `http://127.0.0.x:<port>/` and the app's own relative
@@ -911,10 +923,28 @@ async fn forward_app(
     local_token: Option<String>,
     app_host: String,
     backend_wait: Duration,
+    authenticated: Arc<AtomicBool>,
 ) -> Result<()> {
-    let Some(buffered) = read_request_head(&mut stream, local_token.as_deref()).await? else {
+    let Some((buffered, auth)) =
+        read_app_request_head(&mut stream, local_token.as_deref(), &authenticated).await?
+    else {
         return Ok(());
     };
+    if let AppAuth::Bootstrap(location) = auth {
+        use tokio::io::AsyncWriteExt;
+        authenticated.store(true, Ordering::Release);
+        let cookie = local_token.as_deref().unwrap_or_default();
+        let head = format!(
+            "HTTP/1.1 302 Found\r\n\
+             Location: {location}\r\n\
+             Set-Cookie: orqella_tunnel={cookie}; Path=/; HttpOnly; SameSite=Lax\r\n\
+             Content-Length: 0\r\n\
+             Connection: close\r\n\r\n"
+        );
+        let _ = stream.write_all(head.as_bytes()).await;
+        let _ = stream.shutdown().await;
+        return Ok(());
+    }
     let Some(channel) = open_gateway_channel(&slot, origin, backend_wait).await? else {
         respond_tunnel_unavailable(&mut stream).await;
         return Ok(());
@@ -1246,10 +1276,7 @@ fn allows_cookie_less_request(request: &[u8]) -> bool {
         )
 }
 
-async fn read_request_head(
-    stream: &mut TcpStream,
-    local_token: Option<&str>,
-) -> Result<Option<Vec<u8>>> {
+async fn read_head(stream: &mut TcpStream) -> Result<Option<Vec<u8>>> {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     const MAX_HEADER_BYTES: usize = 16 * 1024;
@@ -1271,21 +1298,130 @@ async fn read_request_head(
             return Ok(None);
         }
     }
+    Ok(Some(buffered))
+}
+
+async fn read_request_head(
+    stream: &mut TcpStream,
+    local_token: Option<&str>,
+) -> Result<Option<Vec<u8>>> {
+    let Some(buffered) = read_head(stream).await? else {
+        return Ok(None);
+    };
     if let Some(expected) = local_token {
         let supplied = cookie_value(&buffered, "orqella_tunnel");
         let authorized = supplied
             .as_deref()
             .is_some_and(|value| constant_time_eq(value.as_bytes(), expected.as_bytes()));
         if !authorized && !allows_cookie_less_request(&buffered) {
-            let _ = stream
-                .write_all(
-                    b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
-                )
-                .await;
+            reject_request(stream).await;
             return Ok(None);
         }
     }
     Ok(Some(buffered))
+}
+
+async fn reject_request(stream: &mut TcpStream) {
+    use tokio::io::AsyncWriteExt;
+    let _ = stream
+        .write_all(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+        .await;
+}
+
+/// Authenticate an app-origin request. The first request may carry a
+/// short-lived `__orqella_tunnel` query token; it is answered with a redirect
+/// that strips the token and sets a cookie, and the listener remains
+/// authenticated for the app's subresources. This avoids depending on
+/// WebKit's cross-port cookie handling for the app's localhost origin.
+async fn read_app_request_head(
+    stream: &mut TcpStream,
+    local_token: Option<&str>,
+    authenticated: &AtomicBool,
+) -> Result<Option<(Vec<u8>, AppAuth)>> {
+    let Some(buffered) = read_head(stream).await? else {
+        return Ok(None);
+    };
+    if let Some(expected) = local_token {
+        if let Some(location) = app_bootstrap_location(&buffered, expected) {
+            return Ok(Some((buffered, AppAuth::Bootstrap(location))));
+        }
+        if app_has_bootstrap_param(&buffered) {
+            reject_request(stream).await;
+            return Ok(None);
+        }
+        let supplied = cookie_value(&buffered, "orqella_tunnel");
+        let cookie_ok = supplied
+            .as_deref()
+            .is_some_and(|value| constant_time_eq(value.as_bytes(), expected.as_bytes()));
+        if !cookie_ok
+            && !authenticated.load(Ordering::Acquire)
+            && !allows_cookie_less_request(&buffered)
+        {
+            reject_request(stream).await;
+            return Ok(None);
+        }
+    }
+    Ok(Some((buffered, AppAuth::Authorized)))
+}
+
+fn app_request_target(request: &[u8]) -> Option<(&str, &str, &str)> {
+    let text = std::str::from_utf8(request).ok()?;
+    let line = text.split("\r\n").next()?;
+    let mut parts = line.split_whitespace();
+    let method = parts.next()?;
+    if method != "GET" && method != "HEAD" {
+        return None;
+    }
+    let target = parts.next()?;
+    if !target.starts_with('/') {
+        return None;
+    }
+    let (path, query) = target.split_once('?').unwrap_or((target, ""));
+    Some((method, path, query))
+}
+
+fn app_bootstrap_location(request: &[u8], expected: &str) -> Option<String> {
+    let (_, path, query) = app_request_target(request)?;
+    let mut found = false;
+    let mut kept = Vec::new();
+    for part in query.split('&') {
+        if part.is_empty() {
+            continue;
+        }
+        let (key, value) = part.split_once('=').unwrap_or((part, ""));
+        if key == "__orqella_tunnel" {
+            if value != expected {
+                return None;
+            }
+            found = true;
+        } else {
+            kept.push(part);
+        }
+    }
+    if !found {
+        return None;
+    }
+    let location = if kept.is_empty() {
+        path.to_string()
+    } else {
+        format!("{path}?{}", kept.join("&"))
+    };
+    if location.contains('\r') || location.contains('\n') {
+        return None;
+    }
+    Some(location)
+}
+
+fn app_has_bootstrap_param(request: &[u8]) -> bool {
+    let Some((_, _, query)) = app_request_target(request) else {
+        return false;
+    };
+    query.split('&').any(|part| {
+        part.split_once('=')
+            .map(|(key, _)| key)
+            .unwrap_or(part)
+            .eq("__orqella_tunnel")
+    })
 }
 
 fn rewrite_app_request(request: &[u8], app_host: &str) -> Result<Vec<u8>> {
@@ -1449,6 +1585,21 @@ mod coverage_tests {
             again.local_addr().expect("stable address").port(),
             first_addr.port()
         );
+    }
+
+    #[test]
+    fn app_bootstrap_token_redirects_and_strips_itself() {
+        let request =
+            b"GET /lovelace/0?__orqella_tunnel=secret&edit=1 HTTP/1.1\r\nHost: localhost:1\r\n\r\n";
+        assert_eq!(
+            app_bootstrap_location(request, "secret").as_deref(),
+            Some("/lovelace/0?edit=1")
+        );
+        assert_eq!(app_bootstrap_location(request, "wrong"), None);
+        assert!(app_has_bootstrap_param(request));
+        let clean = b"GET /lovelace/0 HTTP/1.1\r\nHost: localhost:1\r\n\r\n";
+        assert_eq!(app_bootstrap_location(clean, "secret"), None);
+        assert!(!app_has_bootstrap_param(clean));
     }
 
     #[test]

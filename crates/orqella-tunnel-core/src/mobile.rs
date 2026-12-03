@@ -474,7 +474,11 @@ impl MobileTunnel {
             .map_err(|error| crate::MobileLinkError::Connection {
                 detail: format!("{error:#}"),
             })?;
-        Ok(format!("http://{addr}/"))
+        let token = gateway
+            .local_token()
+            .map(|token| format!("?__orqella_tunnel={token}"))
+            .unwrap_or_default();
+        Ok(format!("http://{addr}/{token}"))
     }
 }
 
@@ -599,6 +603,7 @@ mod tests {
             .app_origin("local".into(), "demo".into(), String::new())
             .expect("app origin during reconnect");
         assert!(origin.starts_with("http://127.0.0."));
+        assert!(origin.contains("__orqella_tunnel=token"), "{origin}");
 
         assert!(tunnel.shutdown().is_ok());
         assert!(!tunnel.is_running());
