@@ -3,6 +3,24 @@
 All notable changes to the open-source Orqella core, dashboard, browser client,
 and desktop client are recorded here.
 
+## 0.11.3 — 2026-12-03
+
+- Fixed full apps opened through Link. Link forwards dashboard traffic over the
+  daemon's Unix socket, and that listener skipped the Host-header rewrite used
+  by the TCP listener, so app paths such as `/lovelace/0` fell through to the
+  shell router and returned 404. Both listeners now share the same app-host
+  routing.
+- App origins now accept a one-time `__orqella_tunnel` query token and answer
+  it with a redirect that strips the token and sets a cookie. Native shells
+  preserve the token when they append the app path or handoff, so the first
+  navigation unlocks the app listener even when the WebView withholds
+  cross-port cookies. Bumped the shell `frames.js` asset version so cached
+  clients fetch the token-preserving script.
+- The app proxy strips `x-orqella-bootstrap` before forwarding, so proxied
+  apps never receive the hub's privileged shell capability.
+- Updated the Orqella skill documentation for the current dashboard and module
+  model.
+
 ## 0.11.2 — 2026-12-02
 
 - Reduced Link control-plane traffic. Daemons heartbeat every 60 seconds (the
