@@ -543,6 +543,7 @@ fn skip_request_header(name: &str) -> bool {
             | "upgrade"
             | "content-length"
             | "x-orqella-admin-token"
+            | "x-orqella-bootstrap"
             | "x-orqella-bridge-token"
             | "x-orqella-peer-token"
             | "x-orqella-app-mode"
@@ -632,6 +633,8 @@ mod tests {
         assert!(skip_request_header("X-Orqella-Peer-Token"));
         assert!(skip_request_header("x-orqella-admin-token"));
         assert!(skip_request_header("X-Orqella-Admin-Token"));
+        assert!(skip_request_header("x-orqella-bootstrap"));
+        assert!(skip_request_header("X-Orqella-Bootstrap"));
     }
 
     #[test]
