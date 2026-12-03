@@ -72,10 +72,7 @@ pub async fn serve(
     tokio::spawn(supervisors::peer_refresh_loop(Arc::clone(&state)));
 
     let app = router(Arc::clone(&state));
-    let trusted_app = app.clone();
     let trusted_token = state.bootstrap_token.clone();
-    #[cfg(not(unix))]
-    let _ = (&trusted_app, &trusted_token);
     let host_state = Arc::clone(&state);
     let service = tower::service_fn(move |mut request: Request<Body>| {
         let app = app.clone();
@@ -102,6 +99,10 @@ pub async fn serve(
             }))
         }
     });
+    #[cfg(not(unix))]
+    let _ = (&service, &trusted_token);
+    #[cfg(unix)]
+    let trusted_service = service.clone();
     let addr: SocketAddr = format!("{}:{}", config.server.bind, config.server.port)
         .parse()
         .context("invalid bind address")?;
@@ -131,14 +132,14 @@ pub async fn serve(
                 let _ =
                     std::fs::set_permissions(&socket_path, std::fs::Permissions::from_mode(0o600));
                 let trusted = tower::service_fn(move |mut request: Request<Body>| {
-                    let app = trusted_app.clone();
+                    let service = trusted_service.clone();
                     let token = trusted_token.clone();
                     async move {
                         if let Ok(value) = HeaderValue::from_str(&token) {
                             request.headers_mut().insert("x-orqella-bootstrap", value);
                         }
                         Ok::<_, std::convert::Infallible>(
-                            app.oneshot(request).await.unwrap_or_else(|_| {
+                            service.oneshot(request).await.unwrap_or_else(|_| {
                                 (StatusCode::INTERNAL_SERVER_ERROR, "router failed").into_response()
                             }),
                         )
