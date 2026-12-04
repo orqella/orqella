@@ -32,6 +32,7 @@ use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::Notify;
 use tokio::task::JoinHandle;
 
 pub const SSH_ALPN: &[u8] = b"orqella/ssh/1";
@@ -2473,6 +2474,7 @@ pub struct LinkManager {
     direct_addresses: Vec<String>,
     relay_urls: Arc<Mutex<Vec<String>>>,
     hub_origin: Arc<RwLock<String>>,
+    heartbeat_notify: Arc<Notify>,
     entitlement: Arc<RwLock<Entitlement>>,
     node: Mutex<Option<LinkNode>>,
     peers: Arc<Mutex<Vec<LinkPeer>>>,
@@ -2629,6 +2631,7 @@ impl LinkManager {
         }
         let relay_urls = Arc::new(Mutex::new(advertised_urls.clone()));
         let hub_origin = Arc::new(RwLock::new(hub_origin));
+        let heartbeat_notify = Arc::new(Notify::new());
         let endpoint_for_heartbeat = endpoint_id.clone();
         let addresses_for_heartbeat = addresses.clone();
         let account_for_heartbeat = account.clone();
@@ -2637,6 +2640,7 @@ impl LinkManager {
         let heartbeat_addresses = addresses_for_heartbeat.clone();
         let heartbeat_relays = relay_urls.clone();
         let heartbeat_hub_origin = Arc::clone(&hub_origin);
+        let heartbeat_wake = Arc::clone(&heartbeat_notify);
         let heartbeat_keys = Arc::clone(&ticket_keys);
         let heartbeat_entitlement = Arc::clone(&entitlement);
         let heartbeat = tokio::spawn(async move {
@@ -2693,7 +2697,10 @@ impl LinkManager {
                         tracing::warn!(%error, "could not publish Link heartbeat");
                     }
                 }
-                tokio::time::sleep(heartbeat_interval).await;
+                tokio::select! {
+                    _ = tokio::time::sleep(heartbeat_interval) => {}
+                    _ = heartbeat_wake.notified() => {}
+                }
             }
         });
         let relay_refresh = {
@@ -2770,6 +2777,7 @@ impl LinkManager {
             direct_addresses: addresses_for_heartbeat,
             relay_urls,
             hub_origin,
+            heartbeat_notify,
             entitlement,
             node: Mutex::new(Some(node)),
             peers: Arc::new(Mutex::new(Vec::new())),
@@ -2822,6 +2830,7 @@ impl LinkManager {
         let mut current = self.hub_origin.write().expect("link hub origin lock");
         if *current != origin {
             *current = origin;
+            self.heartbeat_notify.notify_one();
         }
     }
 
