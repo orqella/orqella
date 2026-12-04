@@ -322,6 +322,9 @@ impl AppState {
             .map(|tailnet| tailnet.status())
             .unwrap_or_else(|| crate::tailnet::TailnetStatus {
                 enabled: config.tailnet.enabled,
+                // The manager is still starting; do not report Tailscale as
+                // missing before the first probe finishes.
+                installed: config.tailnet.enabled,
                 serve_port: config.tailnet.serve_port,
                 ..Default::default()
             })
