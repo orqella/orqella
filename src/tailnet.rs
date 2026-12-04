@@ -152,13 +152,24 @@ impl TailnetManager {
             (!status.serve_url.is_empty()).then_some(status.serve_url.as_str()),
         );
         if let Some(link) = state.link.read().expect("link lock").clone() {
-            link.set_hub_origin(status.serve_url.clone());
+            link.set_hub_origin(if status.serve_configured {
+                status.serve_url.clone()
+            } else {
+                String::new()
+            });
         }
     }
 
     pub async fn enable_serve(&self, state: &AppState) -> Result<()> {
         let port = self.config.serve_port;
         let daemon_port = state.config().server.port;
+        let output = run_tailscale(&["serve", "status", "--json"]).await?;
+        if serve_port_configured(&output, port) && !serve_port_owned_by(&output, port, daemon_port)
+        {
+            bail!(
+                "Tailscale Serve port {port} is already used by another service; choose a different serve_port"
+            );
+        }
         run_tailscale(&[
             "serve",
             "--bg",
@@ -173,6 +184,13 @@ impl TailnetManager {
 
     pub async fn disable_serve(&self, state: &AppState) -> Result<()> {
         let port = self.config.serve_port;
+        let daemon_port = state.config().server.port;
+        let output = run_tailscale(&["serve", "status", "--json"]).await?;
+        if serve_port_configured(&output, port) && !serve_port_owned_by(&output, port, daemon_port)
+        {
+            tracing::warn!(port, "leaving another app's Tailscale Serve entry in place");
+            return Ok(());
+        }
         run_tailscale(&["serve", "--yes", &format!("--https={port}"), "off"]).await?;
         self.refresh(state).await;
         Ok(())
@@ -210,6 +228,29 @@ fn serve_port_configured(output: &str, port: u16) -> bool {
                 })
             })
     })
+}
+
+fn serve_port_owned_by(output: &str, port: u16, daemon_port: u16) -> bool {
+    if !serve_port_configured(output, port) {
+        return false;
+    }
+    let Ok(value) = serde_json::from_str::<Value>(output) else {
+        return false;
+    };
+    json_contains_string(&value, &format!("127.0.0.1:{daemon_port}"))
+}
+
+fn json_contains_string(value: &Value, needle: &str) -> bool {
+    match value {
+        Value::String(text) => text.contains(needle),
+        Value::Array(values) => values
+            .iter()
+            .any(|value| json_contains_string(value, needle)),
+        Value::Object(values) => values
+            .values()
+            .any(|value| json_contains_string(value, needle)),
+        _ => false,
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -548,6 +589,15 @@ mod tests {
         ));
         assert!(!serve_port_configured("{}", 9443));
         assert!(!serve_port_configured("not json", 9443));
+    }
+
+    #[test]
+    fn detects_another_app_on_the_orqella_serve_port() {
+        let ours = r#"{"TCP":{"9443":{"HTTPS":true}},"Web":{"eoludesk.tail2be64f.ts.net:9443":{"Handlers":{"/":{"Proxy":"http://127.0.0.1:9477"}}}}}"#;
+        assert!(serve_port_owned_by(ours, 9443, 9477));
+        let other = r#"{"TCP":{"9443":{"HTTPS":true}},"Web":{"eoludesk.tail2be64f.ts.net:9443":{"Handlers":{"/":{"Proxy":"http://127.0.0.1:8080"}}}}}"#;
+        assert!(!serve_port_owned_by(other, 9443, 9477));
+        assert!(!serve_port_owned_by("{}", 9443, 9477));
     }
 
     #[test]
