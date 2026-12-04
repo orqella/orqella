@@ -15,6 +15,27 @@
 
   async function bootstrapSession() {
     const params = new URLSearchParams(location.hash.replace(/^#/, ""));
+    const nativeCode = params.get("orqella_native") || "";
+    if (nativeCode) {
+      // A paired native gateway mints a one-time code and passes it in the
+      // fragment. Remove it immediately so it never appears in history, then
+      // exchange it for a privileged session cookie.
+      history.replaceState(null, "", location.pathname + location.search);
+      try {
+        const response = await fetch("/__orqella/native-session", {
+          method: "POST",
+          cache: "no-store",
+          headers: { "Content-Type": "application/json", "X-Orqella": "1" },
+          body: JSON.stringify({ code: nativeCode }),
+        });
+        if (response.ok) {
+          sessionReady = true;
+          window.__orqellaSessionReady = true;
+          return true;
+        }
+      } catch (_) {}
+      return false;
+    }
     const token = params.get("orqella_bootstrap") || "";
     if (!token) return false;
     try {
@@ -1878,18 +1899,22 @@
   const linkAccountOrigin = window.__ORQELLA_LINK_ACCOUNT_URL || "https://link.orqella.io";
   let linkRuntime = null;
   let linkCanonicalOrigin = "http://orqella.localhost:9477";
+  let linkTailnetOrigin = "";
 
   async function updateSessionBanner() {
     try {
-      const [sessionResponse, linkResponse, infoResponse] = await Promise.all([
+      const [sessionResponse, linkResponse, infoResponse, tailnetResponse] = await Promise.all([
         fetch("/__orqella/session", { cache: "no-store" }),
         fetch("/api/v1/link", { cache: "no-store" }),
         fetch("/api/v1/info", { cache: "no-store" }),
+        fetch("/api/v1/tailnet", { cache: "no-store" }),
       ]);
       const status = sessionResponse.ok ? await sessionResponse.json() : {};
       linkRuntime = linkResponse.ok ? await linkResponse.json() : null;
       const info = infoResponse.ok ? await infoResponse.json() : null;
+      const tailnet = tailnetResponse.ok ? await tailnetResponse.json() : null;
       linkCanonicalOrigin = String(info?.config?.origin || linkCanonicalOrigin).replace(/\/+$/, "");
+      linkTailnetOrigin = String(tailnet?.serve_url || "").replace(/\/+$/, "");
       $("sessionBanner").hidden = Boolean(status.privileged) || !status.authenticated;
       const linked = Boolean(linkRuntime?.status?.enabled);
       const linkActivation = String(
@@ -1898,6 +1923,7 @@
       const linkNeedsAction =
         linkActivation === "unentitled" || linkActivation === "lapsed";
       const onCanonical = location.origin === linkCanonicalOrigin;
+      const onTailnet = Boolean(linkTailnetOrigin) && location.origin === linkTailnetOrigin;
       const currentUrl = new URL(location.origin);
       let canonicalUrl = null;
       try { canonicalUrl = new URL(linkCanonicalOrigin); } catch (_) {}
@@ -1912,12 +1938,14 @@
         text.innerHTML = linkNeedsAction
           ? `<b>Read-only session.</b> The Link account is signed in but Link is not active. Open Settings → General on the machine to manage Link.`
           : `<b>Read-only session.</b> This machine isn't linked to Orqella Link yet. Run <span class="mono">orqella open</span> and sign in from Settings → General.`;
-      } else if (onCanonical || localHandoff) {
+      } else if (onCanonical || onTailnet || localHandoff) {
         button.hidden = false;
         button.textContent = onCanonical ? "Sign in with Link" : "Open linked dashboard";
         text.innerHTML = onCanonical
           ? `<b>Read-only session.</b> Sign in with Orqella Link or run <span class="mono">orqella open</span> to manage this machine.`
-          : `<b>Read-only session.</b> Sign in with Link on the canonical origin <a href="${esc(linkCanonicalOrigin)}/">${esc(linkCanonicalOrigin)}</a>.`;
+          : onTailnet
+            ? `<b>Read-only session.</b> Sign in with Orqella Link for full control on this tailnet origin.`
+            : `<b>Read-only session.</b> Sign in with Link on the canonical origin <a href="${esc(linkCanonicalOrigin)}/">${esc(linkCanonicalOrigin)}</a>.`;
       } else {
         button.hidden = true;
         text.innerHTML = `<b>Read-only session.</b> Manage Link from this machine's own Settings → General, or run <span class="mono">orqella open</span> on the machine.`;
@@ -1932,7 +1960,8 @@
       toast("Link is not connected", "Run `orqella open` and sign in from Settings → General.", "bad");
       return;
     }
-    if (location.origin !== linkCanonicalOrigin) {
+    const onTailnet = Boolean(linkTailnetOrigin) && location.origin === linkTailnetOrigin;
+    if (location.origin !== linkCanonicalOrigin && !onTailnet) {
       let samePort = false;
       let localAlias = false;
       try {
@@ -1948,7 +1977,8 @@
       location.href = `${linkCanonicalOrigin}/`;
       return;
     }
-    const url = `${linkAccountOrigin}/login?origin=${encodeURIComponent(linkCanonicalOrigin)}`;
+    const handoffOrigin = onTailnet ? location.origin : linkCanonicalOrigin;
+    const url = `${linkAccountOrigin}/login?origin=${encodeURIComponent(handoffOrigin)}`;
     window.open(url, "orqella-link-login", "popup,width=520,height=760");
   };
   const unlockLink = async (code) => {

@@ -118,11 +118,14 @@ pub(super) async fn pairing_claim(
         "pairing.claim",
         json!({ "source_machine_id": source.machine_id, "kind": source.kind }),
     );
+    let tailnet = state.tailnet_status();
     Json(json!({
         "target": {
             "machine_id": claim.target_machine_id,
             "name": claim.target_name,
             "transport": source.transport,
+            "tailnet_node_id": tailnet.node_id,
+            "serve_url": tailnet.serve_url,
         },
         "token": claim.token,
     }))

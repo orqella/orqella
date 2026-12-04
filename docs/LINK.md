@@ -41,6 +41,18 @@ guest/zero-install access. A paired native desktop can request a privileged
 session with its device token, and Link remains the fallback path for entitled
 accounts.
 
+The desktop app has the same **Direct over Tailscale** pairing flow: paste the
+hub's tailnet URL and pairing code, then Connect. The app keeps its WebView on a
+loopback origin, reaches the hub over HTTPS, and exchanges a one-time native
+code for a privileged session. Paired tokens are stored in the OS keychain when
+available (otherwise the `0600` desktop profile). Signing out of Link does not
+remove paired Direct machines.
+
+When an entitled hub publishes Direct, it registers its Serve origin with Link
+so a browser on that tailnet origin can use Link sign-in. The handoff code is
+bound to the hub's device token, so a tailnet browser cannot mint a privileged
+session without the hub. A browser on the tailnet without Link stays read-only.
+
 Direct settings live in `config.toml`:
 
 ```toml

@@ -543,6 +543,10 @@ pub struct Device {
     #[serde(default)]
     pub web_endpoint_id: String,
     #[serde(default)]
+    pub machine_id: String,
+    #[serde(default)]
+    pub hub_origin: String,
+    #[serde(default)]
     pub ssh_user: String,
     #[serde(default = "default_ssh_port")]
     pub ssh_port: u16,
@@ -580,6 +584,8 @@ pub struct DeviceView {
     pub kind: String,
     pub iroh_endpoint_id: String,
     pub web_endpoint_id: String,
+    pub machine_id: String,
+    pub hub_origin: String,
     pub ssh_user: String,
     pub ssh_port: u16,
     pub ssh_host_key_fingerprint: String,
@@ -599,6 +605,8 @@ impl From<&Device> for DeviceView {
             kind: device.kind.clone(),
             iroh_endpoint_id: device.iroh_endpoint_id.clone(),
             web_endpoint_id: device.web_endpoint_id.clone(),
+            machine_id: device.machine_id.clone(),
+            hub_origin: device.hub_origin.clone(),
             ssh_user: device.ssh_user.clone(),
             ssh_port: device.ssh_port,
             ssh_host_key_fingerprint: device.ssh_host_key_fingerprint.clone(),
@@ -631,6 +639,10 @@ pub struct RegisterDevice {
     pub iroh_endpoint_id: String,
     #[serde(default)]
     pub web_endpoint_id: String,
+    #[serde(default)]
+    pub machine_id: String,
+    #[serde(default)]
+    pub hub_origin: String,
     pub ssh_user: String,
     pub ssh_port: u16,
     pub ssh_public_key: String,
@@ -1186,6 +1198,7 @@ impl AccountClient {
         Ok(response.ok)
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub async fn heartbeat(
         &self,
         token: &str,
@@ -1194,6 +1207,7 @@ impl AccountClient {
         addresses: &[String],
         relay_url: &str,
         relay_urls: &[String],
+        hub_origin: &str,
     ) -> Result<HeartbeatResponse> {
         let response: HeartbeatResponse = self
             .http
@@ -1204,6 +1218,7 @@ impl AccountClient {
                 "direct_addresses": addresses,
                 "relay_url": relay_url,
                 "relay_urls": relay_urls,
+                "hub_origin": hub_origin,
             }))
             .send()
             .await?
@@ -1368,6 +1383,8 @@ pub fn ticket_endpoint_addr(payload: &TicketPayload) -> Result<EndpointAddr> {
         kind: String::new(),
         iroh_endpoint_id: payload.target_endpoint_id.clone(),
         web_endpoint_id: String::new(),
+        machine_id: String::new(),
+        hub_origin: String::new(),
         ssh_user: payload.target_ssh_user.clone(),
         ssh_port: payload.target_ssh_port,
         ssh_public_key: String::new(),
@@ -2455,6 +2472,7 @@ pub struct LinkManager {
     endpoint: Mutex<Option<Endpoint>>,
     direct_addresses: Vec<String>,
     relay_urls: Arc<Mutex<Vec<String>>>,
+    hub_origin: Arc<RwLock<String>>,
     entitlement: Arc<RwLock<Entitlement>>,
     node: Mutex<Option<LinkNode>>,
     peers: Arc<Mutex<Vec<LinkPeer>>>,
@@ -2510,6 +2528,8 @@ impl LinkManager {
         peer_secret: String,
         peer_port: u16,
         web_endpoint_id: String,
+        machine_id: String,
+        hub_origin: String,
         link_port: u16,
         entitlement: Entitlement,
         secret_path: &Path,
@@ -2547,6 +2567,8 @@ impl LinkManager {
                     kind: "desktop".into(),
                     iroh_endpoint_id: endpoint_id.clone(),
                     web_endpoint_id,
+                    machine_id,
+                    hub_origin: hub_origin.clone(),
                     ssh_user,
                     ssh_port,
                     ssh_public_key: String::new(),
@@ -2606,6 +2628,7 @@ impl LinkManager {
             }
         }
         let relay_urls = Arc::new(Mutex::new(advertised_urls.clone()));
+        let hub_origin = Arc::new(RwLock::new(hub_origin));
         let endpoint_for_heartbeat = endpoint_id.clone();
         let addresses_for_heartbeat = addresses.clone();
         let account_for_heartbeat = account.clone();
@@ -2613,6 +2636,7 @@ impl LinkManager {
         let heartbeat_device = device_id.clone();
         let heartbeat_addresses = addresses_for_heartbeat.clone();
         let heartbeat_relays = relay_urls.clone();
+        let heartbeat_hub_origin = Arc::clone(&hub_origin);
         let heartbeat_keys = Arc::clone(&ticket_keys);
         let heartbeat_entitlement = Arc::clone(&entitlement);
         let heartbeat = tokio::spawn(async move {
@@ -2633,6 +2657,10 @@ impl LinkManager {
                 }
                 let relays = heartbeat_relays.lock().expect("link relay lock").clone();
                 let relay = relays.first().cloned().unwrap_or_default();
+                let origin = heartbeat_hub_origin
+                    .read()
+                    .expect("link hub origin lock")
+                    .clone();
                 match account_for_heartbeat
                     .heartbeat(
                         &token_for_heartbeat,
@@ -2641,6 +2669,7 @@ impl LinkManager {
                         &heartbeat_addresses,
                         &relay,
                         &relays,
+                        &origin,
                     )
                     .await
                 {
@@ -2740,6 +2769,7 @@ impl LinkManager {
             endpoint: Mutex::new(Some(manager_endpoint)),
             direct_addresses: addresses_for_heartbeat,
             relay_urls,
+            hub_origin,
             entitlement,
             node: Mutex::new(Some(node)),
             peers: Arc::new(Mutex::new(Vec::new())),
@@ -2783,6 +2813,16 @@ impl LinkManager {
 
     pub fn token(&self) -> &str {
         &self.token
+    }
+
+    /// Publish the hub's current Direct origin on the next heartbeat. An empty
+    /// value leaves Link registration without a browser-handoff origin.
+    pub fn set_hub_origin(&self, origin: impl Into<String>) {
+        let origin = origin.into();
+        let mut current = self.hub_origin.write().expect("link hub origin lock");
+        if *current != origin {
+            *current = origin;
+        }
     }
 
     /// Mint managed relay credentials for a paired browser endpoint.
@@ -3025,6 +3065,36 @@ mod tests {
     }
 
     #[test]
+    fn device_registration_carries_machine_and_hub_origin() {
+        let registration = RegisterDevice {
+            name: "hub".into(),
+            kind: "desktop".into(),
+            iroh_endpoint_id: "a".repeat(64),
+            web_endpoint_id: String::new(),
+            machine_id: "machine-1".into(),
+            hub_origin: "https://hub.tail2be64f.ts.net:9443".into(),
+            ssh_user: String::new(),
+            ssh_port: 22,
+            ssh_public_key: String::new(),
+            ssh_host_key_fingerprint: String::new(),
+            direct_addresses: Vec::new(),
+            relay_url: String::new(),
+            relay_urls: Vec::new(),
+            peer_port: 9477,
+        };
+        let value = serde_json::to_value(&registration).unwrap();
+        assert_eq!(value["machine_id"], "machine-1");
+        assert_eq!(value["hub_origin"], "https://hub.tail2be64f.ts.net:9443");
+
+        let device: Device = serde_json::from_str(
+            r#"{"id":"hub","name":"hub","iroh_endpoint_id":"a","machine_id":"machine-1","hub_origin":"https://hub.tail2be64f.ts.net:9443"}"#,
+        )
+        .unwrap();
+        assert_eq!(device.machine_id, "machine-1");
+        assert_eq!(device.hub_origin, "https://hub.tail2be64f.ts.net:9443");
+    }
+
+    #[test]
     fn only_hub_kinds_become_peers() {
         assert!(is_hub_kind("desktop"));
         assert!(!is_hub_kind("mobile"));
@@ -3064,6 +3134,8 @@ mod tests {
             kind: "desktop".into(),
             iroh_endpoint_id: "a".repeat(64),
             web_endpoint_id: "b".repeat(64),
+            machine_id: "machine".into(),
+            hub_origin: String::new(),
             ssh_user: "user".into(),
             ssh_port: 22,
             ssh_public_key: "ssh-ed25519 AAAA".into(),
@@ -3089,6 +3161,8 @@ mod tests {
             kind: "desktop".into(),
             iroh_endpoint_id: SecretKey::generate().public().to_string(),
             web_endpoint_id: String::new(),
+            machine_id: String::new(),
+            hub_origin: String::new(),
             ssh_user: String::new(),
             ssh_port: 22,
             ssh_public_key: String::new(),
@@ -3363,6 +3437,8 @@ mod tests {
             kind: "desktop".into(),
             iroh_endpoint_id: SecretKey::generate().public().to_string(),
             web_endpoint_id: String::new(),
+            machine_id: String::new(),
+            hub_origin: String::new(),
             ssh_user: String::new(),
             ssh_port: 22,
             ssh_public_key: String::new(),
@@ -3532,6 +3608,8 @@ mod tests {
             String::new(),
             "peer-secret".into(),
             9477,
+            String::new(),
+            String::new(),
             String::new(),
             0,
             Entitlement::default(),

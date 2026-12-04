@@ -919,6 +919,13 @@ pub async fn restart_link(state: Arc<AppState>) -> Result<()> {
     } else {
         String::new()
     };
+    let machine_id = state.config().machine_id.clone();
+    let tailnet = state.tailnet_status();
+    let hub_origin = if tailnet.enabled && tailnet.serve_configured {
+        tailnet.serve_url
+    } else {
+        String::new()
+    };
     let manager = match LinkManager::start(
         token,
         config.device_id,
@@ -929,6 +936,8 @@ pub async fn restart_link(state: Arc<AppState>) -> Result<()> {
         peer_token,
         state.config().server.port,
         web_endpoint_id,
+        machine_id,
+        hub_origin,
         config.port,
         entitlement,
         &secret_path,

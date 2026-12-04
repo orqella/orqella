@@ -151,6 +151,9 @@ impl TailnetManager {
             (!status.dns_name.is_empty()).then_some(status.dns_name.as_str()),
             (!status.serve_url.is_empty()).then_some(status.serve_url.as_str()),
         );
+        if let Some(link) = state.link.read().expect("link lock").clone() {
+            link.set_hub_origin(status.serve_url.clone());
+        }
     }
 
     pub async fn enable_serve(&self, state: &AppState) -> Result<()> {
