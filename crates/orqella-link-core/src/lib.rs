@@ -2401,6 +2401,10 @@ pub struct LinkPeer {
 
 #[derive(Debug, Clone, Serialize)]
 pub struct LinkStatus {
+    /// Daemon activation state: dormant, signing_in, unentitled, starting,
+    /// running, lapsed, or error. Older clients can ignore this field.
+    #[serde(default)]
+    pub activation: String,
     pub enabled: bool,
     pub device_id: String,
     pub device_name: String,
@@ -2482,8 +2486,12 @@ impl LinkManager {
         peer_port: u16,
         web_endpoint_id: String,
         link_port: u16,
+        entitlement: Entitlement,
         secret_path: &Path,
     ) -> Result<Self> {
+        if !entitlement.link_entitled {
+            bail!("Link entitlement is not active");
+        }
         let account = AccountClient::production()?;
         let config = account.config().await?;
         let ticket_keys = Arc::new(RwLock::new(collect_signing_keys(&config)));
@@ -2542,9 +2550,7 @@ impl LinkManager {
         if let Err(error) = account.refresh_device_token(&token).await {
             tracing::warn!(%error, "could not refresh Link device token");
         }
-        let entitlement = Arc::new(RwLock::new(
-            account.entitlement(&token).await.unwrap_or_default(),
-        ));
+        let entitlement = Arc::new(RwLock::new(entitlement));
         let mut relay_ttl_seconds = 300;
         match account.relay_credentials(&token, &endpoint_id).await {
             Ok(credentials) => {
@@ -2729,6 +2735,7 @@ impl LinkManager {
             .expect("link entitlement lock")
             .clone();
         LinkStatus {
+            activation: "running".into(),
             enabled: true,
             device_id: self.device.id.clone(),
             device_name: self.device.name.clone(),
@@ -3488,5 +3495,29 @@ mod tests {
         let signature = new_key.sign(encoded.as_bytes());
         let mislabeled = format!("{encoded}.{}", URL_SAFE_NO_PAD.encode(signature.to_bytes()));
         assert!(verify_ticket_with_keys(&mislabeled, &keys, "target", None).is_err());
+    }
+    #[tokio::test]
+    async fn link_manager_refuses_unentitled_start_before_network_or_iroh() {
+        let error = LinkManager::start(
+            "token".into(),
+            None,
+            "test".into(),
+            "user".into(),
+            2222,
+            String::new(),
+            "peer-secret".into(),
+            9477,
+            String::new(),
+            0,
+            Entitlement::default(),
+            Path::new("/nonexistent/orqella-link-state"),
+        )
+        .await
+        .err()
+        .expect("unentitled start must fail");
+        assert!(
+            error.to_string().contains("not active"),
+            "unexpected error: {error:#}"
+        );
     }
 }

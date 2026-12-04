@@ -1,6 +1,9 @@
 use crate::modules::manifest::BackendKind;
 use crate::peers;
-use crate::state::{AppState, link_error_message, link_error_should_retry, restart_link};
+use crate::state::{
+    AppState, LinkActivation, LinkRuntimeState, link_error_message, link_error_should_retry,
+    restart_link,
+};
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
@@ -323,11 +326,38 @@ async fn refresh_due_peers(
     updates
 }
 
+/// Stop an active Link runtime when the entitlement disappears. This is the
+/// important cost boundary: no Iroh endpoint, relay refresh, WebRTC bridge, or
+/// Link route may survive a lapse.
+async fn enforce_link_entitlement(state: Arc<AppState>) {
+    let link = state.link.read().expect("link lock").clone();
+    let Some(link) = link else {
+        return;
+    };
+    let status = link.status();
+    if status.link_entitled {
+        return;
+    }
+    tracing::info!(
+        plan = %status.link_plan,
+        "Link entitlement is no longer active; stopping Link"
+    );
+    crate::state::stop_link(Arc::clone(&state)).await;
+    state.set_link_runtime(LinkRuntimeState {
+        activation: LinkActivation::Lapsed,
+        plan: status.link_plan,
+        billing_url: status.billing_url,
+        trial_end: status.trial_end,
+        error: None,
+    });
+}
+
 pub async fn peer_refresh_loop(state: Arc<AppState>) {
     tokio::spawn(link_resume_watchdog(Arc::clone(&state)));
     let mut next_probe = HashMap::new();
     let mut next_link_refresh = Instant::now() + LINK_PEER_REFRESH_INTERVAL;
     loop {
+        enforce_link_entitlement(Arc::clone(&state)).await;
         refresh_due_peers(Arc::clone(&state), &mut next_probe).await;
         refresh_wake_cache(Arc::clone(&state)).await;
         if Instant::now() >= next_link_refresh {

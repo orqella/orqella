@@ -1,7 +1,7 @@
 use crate::agent::BuildManager;
 use crate::config::{Config, Paths, PeerConfig, PeerTransport};
 use crate::downloads::DownloadStore;
-use crate::link::{LinkManager, LinkStatus};
+use crate::link::{Entitlement, LinkManager, LinkStatus};
 use crate::link_ssh::LinkSshServer;
 use crate::modules::SidecarManager;
 use crate::modules::signing;
@@ -10,6 +10,7 @@ use crate::peers::{MachineView, PeerHealth};
 use crate::util;
 use crate::web::WebBridge;
 use anyhow::Result;
+use serde::Serialize;
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, Mutex, RwLock};
@@ -19,6 +20,56 @@ use std::time::{Duration, Instant};
 struct SessionRecord {
     expires: Instant,
     privileged: bool,
+}
+
+/// Link is dormant in the same binary until an entitled account activates it.
+/// A free/idle install must never bind Iroh or call Link in the background.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum LinkActivation {
+    #[default]
+    Dormant,
+    SigningIn,
+    Unentitled,
+    Starting,
+    Running,
+    Lapsed,
+    Error,
+}
+
+impl LinkActivation {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Dormant => "dormant",
+            Self::SigningIn => "signing_in",
+            Self::Unentitled => "unentitled",
+            Self::Starting => "starting",
+            Self::Running => "running",
+            Self::Lapsed => "lapsed",
+            Self::Error => "error",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Default)]
+pub struct LinkRuntimeState {
+    pub activation: LinkActivation,
+    pub plan: String,
+    pub billing_url: String,
+    pub trial_end: Option<String>,
+    pub error: Option<String>,
+}
+
+impl LinkRuntimeState {
+    fn from_entitlement(activation: LinkActivation, entitlement: &Entitlement) -> Self {
+        Self {
+            activation,
+            plan: entitlement.link_plan.clone(),
+            billing_url: entitlement.billing_url.clone(),
+            trial_end: entitlement.trial_end.clone(),
+            error: None,
+        }
+    }
 }
 
 pub struct AppState {
@@ -32,6 +83,7 @@ pub struct AppState {
     pub link_ssh: RwLock<Option<Arc<LinkSshServer>>>,
     pub web: RwLock<Option<Arc<WebBridge>>>,
     pub link_error: RwLock<Option<String>>,
+    pub link_runtime: RwLock<LinkRuntimeState>,
     pub peer_health: RwLock<HashMap<String, PeerHealth>>,
     pub wake_cache: RwLock<crate::wake::WakeCache>,
     /// Last user-driven wake attempt per peer. Asset requests for an offline
@@ -133,6 +185,7 @@ impl AppState {
             link_ssh: RwLock::new(None),
             web: RwLock::new(None),
             link_error: RwLock::new(None),
+            link_runtime: RwLock::new(LinkRuntimeState::default()),
             peer_health: RwLock::new(HashMap::new()),
             wake_cache: RwLock::new(wake_cache),
             wake_attempts: Mutex::new(HashMap::new()),
@@ -164,83 +217,20 @@ impl AppState {
                 }
             }
         }
-        if state.config().web.enabled {
-            let web_secret =
-                crate::link::load_or_create_secret(&state.paths.data_dir.join("web/iroh.key"))?;
-            let web_endpoint_id = web_secret.public().to_string();
-            let link = state.link.read().expect("link lock").clone();
-            let relay = if let Some(link) = link {
-                match link.web_relay_credentials(&web_endpoint_id, None).await {
-                    Ok(credentials) => Some(credentials),
-                    Err(error) => {
-                        tracing::warn!(%error, "could not fetch managed relays for browser WebRTC bridge");
-                        None
-                    }
-                }
-            } else {
-                None
-            };
-            match WebBridge::start(
-                &state.paths,
-                &state.config().web,
-                state.config().server.port,
-                web_secret,
-                relay.as_ref(),
-                state.bridge_token.clone(),
-            )
-            .await
-            {
-                Ok(web) => {
-                    let web = Arc::new(web);
-                    *state.web.write().expect("web bridge lock") = Some(web.clone());
-                    let link = state.link.read().expect("link lock").clone();
-                    if let Some(link) = link {
-                        web.set_link_manager(link).await;
-                    }
-                    let refresh_state = Arc::clone(&state);
-                    let refresh_web = web.clone();
-                    tokio::spawn(async move {
-                        loop {
-                            tokio::time::sleep(std::time::Duration::from_secs(300)).await;
-                            let link = refresh_state.link.read().expect("link lock").clone();
-                            let Some(link) = link else {
-                                continue;
-                            };
-                            match link
-                                .web_relay_credentials(refresh_web.endpoint_id(), None)
-                                .await
-                            {
-                                Ok(credentials) => {
-                                    if let Err(error) =
-                                        refresh_web.install_relay_credentials(&credentials).await
-                                    {
-                                        tracing::warn!(%error, "could not refresh browser bridge relay credentials");
-                                    }
-                                }
-                                Err(error) => {
-                                    tracing::warn!(%error, "could not refresh browser bridge relay credentials");
-                                }
-                            }
-                        }
-                    });
-                }
-                Err(error) => {
-                    tracing::warn!(%error, "could not start browser WebRTC bridge");
-                }
-            }
-        }
         Ok(state)
     }
 
     pub fn link_status(&self) -> LinkStatus {
         let config = self.config();
+        let runtime = self.link_runtime.read().expect("link runtime lock").clone();
         self.link
             .read()
             .expect("link lock")
             .as_ref()
             .map(|link| link.status())
             .unwrap_or_else(|| LinkStatus {
-                enabled: false,
+                activation: runtime.activation.as_str().to_string(),
+                enabled: runtime.activation == LinkActivation::Running,
                 device_id: config.link.device_id.clone().unwrap_or_default(),
                 device_name: config.link.device_name.clone().unwrap_or_default(),
                 endpoint_id: String::new(),
@@ -251,11 +241,23 @@ impl AppState {
                 relay_active: false,
                 active_forward_streams: 0,
                 ssh_ca_configured: false,
-                link_entitled: false,
-                link_plan: "free".into(),
-                trial_end: None,
-                billing_url: String::new(),
+                link_entitled: runtime.activation == LinkActivation::Running,
+                link_plan: if runtime.plan.is_empty() {
+                    "free".into()
+                } else {
+                    runtime.plan.clone()
+                },
+                trial_end: runtime.trial_end.clone(),
+                billing_url: runtime.billing_url.clone(),
             })
+    }
+
+    pub fn link_runtime(&self) -> LinkRuntimeState {
+        self.link_runtime.read().expect("link runtime lock").clone()
+    }
+
+    pub fn set_link_runtime(&self, runtime: LinkRuntimeState) {
+        *self.link_runtime.write().expect("link runtime lock") = runtime;
     }
 
     pub fn config(&self) -> Arc<Config> {
@@ -643,27 +645,159 @@ fn spawn_link_retry(state: Arc<AppState>) {
     });
 }
 
+/// Start the browser WebRTC bridge only while an entitled Link manager is
+/// running. The bridge is an Iroh endpoint, so a dormant/unentitled install
+/// must never create it.
+async fn ensure_web_bridge(state: Arc<AppState>) -> Result<()> {
+    if !state.config().web.enabled {
+        return Ok(());
+    }
+    if state.web.read().expect("web bridge lock").is_some() {
+        return Ok(());
+    }
+    let link = state.link.read().expect("link lock").clone();
+    let Some(link) = link else {
+        return Ok(());
+    };
+    let web_secret =
+        crate::link::load_or_create_secret(&state.paths.data_dir.join("web/iroh.key"))?;
+    let web_endpoint_id = web_secret.public().to_string();
+    let relay = match link.web_relay_credentials(&web_endpoint_id, None).await {
+        Ok(credentials) => Some(credentials),
+        Err(error) => {
+            tracing::warn!(%error, "could not fetch managed relays for browser WebRTC bridge");
+            None
+        }
+    };
+    let web = Arc::new(
+        WebBridge::start(
+            &state.paths,
+            &state.config().web,
+            state.config().server.port,
+            web_secret,
+            relay.as_ref(),
+            state.bridge_token.clone(),
+        )
+        .await?,
+    );
+    web.set_link_manager(link).await;
+    *state.web.write().expect("web bridge lock") = Some(web.clone());
+    let refresh_state = Arc::clone(&state);
+    let refresh_web = Arc::downgrade(&web);
+    tokio::spawn(async move {
+        loop {
+            tokio::time::sleep(std::time::Duration::from_secs(300)).await;
+            let Some(web) = refresh_web.upgrade() else {
+                break;
+            };
+            let link = refresh_state.link.read().expect("link lock").clone();
+            let Some(link) = link else {
+                continue;
+            };
+            match link.web_relay_credentials(web.endpoint_id(), None).await {
+                Ok(credentials) => {
+                    if let Err(error) = web.install_relay_credentials(&credentials).await {
+                        tracing::warn!(%error, "could not refresh browser bridge relay credentials");
+                    }
+                }
+                Err(error) => {
+                    tracing::warn!(%error, "could not refresh browser bridge relay credentials");
+                }
+            }
+        }
+    });
+    Ok(())
+}
+
 pub async fn restart_link(state: Arc<AppState>) -> Result<()> {
     // A resume watchdog and the settings/account handlers can all request a
     // restart. Keep them from tearing down and rebuilding Link concurrently.
     let _restart = state.link_restart_lock.lock().await;
-    // Drop the bridge's reference first so the old iroh endpoint can release
-    // its fixed UDP port before the replacement binds it.
-    let web = state.web.read().expect("web bridge lock").clone();
-    if let Some(web) = &web {
+    // Drop the browser bridge completely before preflight. An unentitled or
+    // dormant Link must not leave an Iroh endpoint running.
+    let web = state.web.write().expect("web bridge lock").take();
+    if let Some(web) = web {
         web.clear_link_manager().await;
+        web.stop();
     }
     let old = state.link.write().expect("link lock").take();
     if let Some(link) = old {
         link.shutdown().await;
     }
+    let old_ssh = state.link_ssh.write().expect("link ssh lock").take();
+    if let Some(old) = old_ssh {
+        old.stop();
+    }
+
     let config = state.config().link.clone();
     if !config.enabled {
+        state.set_link_runtime(LinkRuntimeState::default());
+        remove_link_routes(&state);
+        *state.link_error.write().expect("link error lock") = None;
         return Ok(());
     }
     let Some(token) = config.token.filter(|token| !token.is_empty()) else {
-        anyhow::bail!("Link account token is missing");
+        let message = "Link account token is missing";
+        state.set_link_runtime(LinkRuntimeState {
+            activation: LinkActivation::Error,
+            error: Some(message.into()),
+            ..LinkRuntimeState::default()
+        });
+        anyhow::bail!("{message}");
     };
+
+    state.set_link_runtime(LinkRuntimeState {
+        activation: LinkActivation::Starting,
+        ..LinkRuntimeState::default()
+    });
+
+    // Entitlement preflight is deliberately before any Iroh bind, device
+    // registration, SSH server, or relay request. A free/unentitled account
+    // must never create Link transport cost.
+    let account = match crate::link::AccountClient::production() {
+        Ok(account) => account,
+        Err(error) => {
+            state.set_link_runtime(LinkRuntimeState {
+                activation: LinkActivation::Error,
+                error: Some(link_error_message(&error)),
+                ..LinkRuntimeState::default()
+            });
+            return Err(error);
+        }
+    };
+    let entitlement = match account.entitlement(&token).await {
+        Ok(entitlement) => entitlement,
+        Err(error) => {
+            if link_error_status(&error) == Some(reqwest::StatusCode::UNAUTHORIZED) {
+                clear_link_credentials(&state);
+            }
+            state.set_link_runtime(LinkRuntimeState {
+                activation: if link_error_status(&error) == Some(reqwest::StatusCode::UNAUTHORIZED)
+                {
+                    LinkActivation::Dormant
+                } else {
+                    LinkActivation::Error
+                },
+                error: Some(link_error_message(&error)),
+                ..LinkRuntimeState::default()
+            });
+            return Err(error);
+        }
+    };
+    if !entitlement.link_entitled {
+        state.set_link_runtime(LinkRuntimeState::from_entitlement(
+            LinkActivation::Unentitled,
+            &entitlement,
+        ));
+        remove_link_routes(&state);
+        *state.link_error.write().expect("link error lock") = None;
+        return Ok(());
+    }
+    state.set_link_runtime(LinkRuntimeState::from_entitlement(
+        LinkActivation::Starting,
+        &entitlement,
+    ));
+
     let name = config.device_name.unwrap_or_else(|| {
         hostname::get()
             .ok()
@@ -677,20 +811,27 @@ pub async fn restart_link(state: Arc<AppState>) -> Result<()> {
         .unwrap_or_else(|| "orqella".into());
     let secret_path = state.paths.data_dir.join("link/iroh.key");
     let peer_token = state.config().peer_token.clone().unwrap_or_default();
-    let old_ssh = state.link_ssh.write().expect("link ssh lock").take();
-    if let Some(old) = old_ssh {
-        old.stop();
-    }
     #[cfg(unix)]
     let dashboard_socket = Some(state.paths.runtime_dir.join("orqella.sock"));
     #[cfg(not(unix))]
     let dashboard_socket = None;
-    let link_ssh = LinkSshServer::start(
+    let link_ssh = match LinkSshServer::start(
         &state.paths.data_dir,
         dashboard_socket,
         state.config().server.port,
     )
-    .await?;
+    .await
+    {
+        Ok(link_ssh) => link_ssh,
+        Err(error) => {
+            state.set_link_runtime(LinkRuntimeState {
+                activation: LinkActivation::Error,
+                error: Some(link_error_message(&error)),
+                ..LinkRuntimeState::default()
+            });
+            return Err(error);
+        }
+    };
     let embedded_ssh_port = link_ssh.port();
     let embedded_ssh_fingerprint = link_ssh.fingerprint().to_string();
     let web_endpoint_id = if state.config().web.enabled {
@@ -709,6 +850,7 @@ pub async fn restart_link(state: Arc<AppState>) -> Result<()> {
         state.config().server.port,
         web_endpoint_id,
         config.port,
+        entitlement,
         &secret_path,
     )
     .await
@@ -718,10 +860,16 @@ pub async fn restart_link(state: Arc<AppState>) -> Result<()> {
             if link_error_status(&error) == Some(reqwest::StatusCode::UNAUTHORIZED) {
                 clear_link_credentials(&state);
             }
+            state.set_link_runtime(LinkRuntimeState {
+                activation: LinkActivation::Error,
+                error: Some(link_error_message(&error)),
+                ..LinkRuntimeState::default()
+            });
             return Err(error);
         }
     };
-    let device_id = manager.status().device_id;
+    let status = manager.status();
+    let device_id = status.device_id.clone();
     link_ssh.set_target_device_id(device_id.clone());
     *state.link_ssh.write().expect("link ssh lock") = Some(Arc::new(link_ssh));
     let device_token = manager.token().to_string();
@@ -733,15 +881,33 @@ pub async fn restart_link(state: Arc<AppState>) -> Result<()> {
     })?;
     *state.link.write().expect("link lock") = Some(Arc::new(manager));
     *state.link_error.write().expect("link error lock") = None;
-    let web = state.web.read().expect("web bridge lock").clone();
-    let link = state.link.read().expect("link lock").clone();
-    if let (Some(web), Some(link)) = (web, link) {
-        web.set_link_manager(link.clone()).await;
-        if let Err(error) = web.install_managed_relay(&link).await {
-            tracing::warn!(%error, "could not install managed relay on browser WebRTC bridge");
-        }
+    state.set_link_runtime(LinkRuntimeState {
+        activation: LinkActivation::Running,
+        plan: status.link_plan,
+        billing_url: status.billing_url,
+        trial_end: status.trial_end,
+        error: None,
+    });
+    if let Err(error) = ensure_web_bridge(Arc::clone(&state)).await {
+        tracing::warn!(%error, "could not start browser WebRTC bridge");
     }
     Ok(())
+}
+
+/// Remove persisted Link routes without touching Direct/Tailnet routes.
+fn remove_link_routes(state: &AppState) {
+    if state
+        .config()
+        .peers
+        .iter()
+        .any(|peer| peer.transport == PeerTransport::Link)
+    {
+        let _ = state.update_config(|config| {
+            config
+                .peers
+                .retain(|peer| peer.transport != PeerTransport::Link);
+        });
+    }
 }
 
 /// Replace only Link routes, preserving Direct/Tailnet routes.
@@ -774,10 +940,12 @@ pub fn persist_link_peers(state: &AppState, link: &LinkManager) -> Result<()> {
 pub async fn stop_link(state: Arc<AppState>) {
     let _restart = state.link_restart_lock.lock().await;
     // Release the bridge's hold on the manager so the endpoint and its fixed
-    // UDP port are actually dropped.
-    let web = state.web.read().expect("web bridge lock").clone();
-    if let Some(web) = &web {
+    // UDP port are actually dropped. This is also what makes a lapse stop the
+    // Iroh/WebRTC endpoint, not just Link authentication.
+    let web = state.web.write().expect("web bridge lock").take();
+    if let Some(web) = web {
         web.clear_link_manager().await;
+        web.stop();
     }
     let old = state.link.write().expect("link lock").take();
     if let Some(link) = old {
@@ -786,18 +954,8 @@ pub async fn stop_link(state: Arc<AppState>) {
     if let Some(ssh) = state.link_ssh.write().expect("link ssh lock").take() {
         ssh.stop();
     }
-    if state
-        .config()
-        .peers
-        .iter()
-        .any(|peer| peer.transport == PeerTransport::Link)
-    {
-        let _ = state.update_config(|config| {
-            config
-                .peers
-                .retain(|peer| peer.transport != PeerTransport::Link);
-        });
-    }
+    remove_link_routes(&state);
+    state.set_link_runtime(LinkRuntimeState::default());
 }
 
 fn load_or_create_admin_token(paths: &Paths) -> Result<String> {
@@ -1041,6 +1199,7 @@ mod coverage_tests {
         stop_link(Arc::clone(&state)).await;
         assert!(state.config().peers.is_empty());
         assert!(!state.link_status().relay_active);
+        assert_eq!(state.link_runtime().activation, LinkActivation::Dormant);
     }
 
     fn route(
@@ -1225,5 +1384,89 @@ mod coverage_tests {
         assert_eq!(link.id, "link-device-1");
         assert_eq!(link.machine_id, "link-device-1");
         assert_eq!(link.priority, 100);
+    }
+
+    #[tokio::test]
+    async fn dormant_link_does_not_start_link_web_or_ssh() {
+        let root = tempfile::tempdir().unwrap();
+        let paths = paths(root.path());
+        paths.ensure().unwrap();
+        let config = Config {
+            web: crate::config::WebConfig {
+                enabled: true,
+                ..crate::config::WebConfig::default()
+            },
+            ..Config::default()
+        };
+        let state = AppState::new(paths, config).await.unwrap();
+        assert!(state.link.read().expect("link lock").is_none());
+        assert!(state.link_ssh.read().expect("link ssh lock").is_none());
+        assert!(state.web.read().expect("web bridge lock").is_none());
+        assert_eq!(state.link_runtime().activation, LinkActivation::Dormant);
+        assert_eq!(state.link_status().activation, "dormant");
+        assert!(!state.link_status().enabled);
+    }
+
+    #[tokio::test]
+    async fn restarting_a_disabled_link_removes_only_link_routes() {
+        let root = tempfile::tempdir().unwrap();
+        let paths = paths(root.path());
+        paths.ensure().unwrap();
+        let link = route(
+            "link-peer",
+            "machine-1",
+            "Peer",
+            PeerTransport::Link,
+            100,
+            "http://127.0.0.1:41000",
+        );
+        let tailnet = route(
+            "tailnet-peer",
+            "machine-1",
+            "Peer",
+            PeerTransport::Tailnet,
+            10,
+            "https://peer.example.ts.net:9443",
+        );
+        let config = Config {
+            machine_id: "local-machine".into(),
+            peers: vec![link, tailnet.clone()],
+            ..Config::default()
+        };
+        let state = AppState::new(paths, config).await.unwrap();
+        restart_link(Arc::clone(&state)).await.unwrap();
+        let peers = state.config().peers.clone();
+        assert_eq!(peers.len(), 1);
+        assert_eq!(peers[0].transport, PeerTransport::Tailnet);
+        assert_eq!(state.link_runtime().activation, LinkActivation::Dormant);
+    }
+
+    #[tokio::test]
+    async fn unentitled_runtime_reports_billing_and_no_running_link() {
+        let root = tempfile::tempdir().unwrap();
+        let paths = paths(root.path());
+        paths.ensure().unwrap();
+        let state = AppState::new(paths, Config::default()).await.unwrap();
+        let entitlement = Entitlement {
+            link_entitled: false,
+            link_plan: "link_pro".into(),
+            relay_enabled: false,
+            max_devices: 0,
+            billing_url: "https://link.orqella.io/account/billing".into(),
+            trial_end: None,
+        };
+        state.set_link_runtime(LinkRuntimeState::from_entitlement(
+            LinkActivation::Unentitled,
+            &entitlement,
+        ));
+        let status = state.link_status();
+        assert_eq!(status.activation, "unentitled");
+        assert!(!status.enabled);
+        assert!(!status.link_entitled);
+        assert_eq!(status.link_plan, "link_pro");
+        assert_eq!(
+            status.billing_url,
+            "https://link.orqella.io/account/billing"
+        );
     }
 }

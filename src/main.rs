@@ -1312,12 +1312,22 @@ async fn doctor(paths: Paths, config: Config) -> Result<()> {
                     let status = &value["status"];
                     let running = status["enabled"].as_bool().unwrap_or(false);
                     let configured = value["config"]["enabled"].as_bool().unwrap_or(false);
+                    let activation = status["activation"].as_str().unwrap_or(if running {
+                        "running"
+                    } else {
+                        "dormant"
+                    });
                     let error = value["error"].as_str().unwrap_or("").trim();
                     if running {
                         println!(
                             "link        connected as {} · {}",
                             status["device_name"].as_str().unwrap_or("this machine"),
                             status["link_plan"].as_str().unwrap_or("free")
+                        );
+                    } else if activation == "unentitled" || activation == "lapsed" {
+                        println!("link        account signed in, Link not active");
+                        println!(
+                            "hint        open Settings → General → Manage Link to subscribe or reactivate"
                         );
                     } else if !error.is_empty() {
                         println!("link        not connected: {error}");
@@ -1326,7 +1336,7 @@ async fn doctor(paths: Paths, config: Config) -> Result<()> {
                         println!("link        configured but not running");
                         println!("hint        open Settings → General and sign in again");
                     } else {
-                        println!("link        not signed in (local dashboard still works)");
+                        println!("link        dormant (local dashboard still works)");
                     }
                 }
                 Ok(response) => println!(

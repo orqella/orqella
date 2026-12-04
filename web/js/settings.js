@@ -985,7 +985,7 @@
         <div class="settings-section-body">
         <div class="stack-sm small muted"><span>Origin <b class="mono">${esc(config.origin || location.origin)}</b></span><span>Version <b class="mono">${esc(version)}</b></span><span>Build <b class="mono">${esc(build)}</b></span></div>
         <label class="row small" style="margin-top:14px;color:var(--muted)"><input type="checkbox" id="auditToggle" ${config.audit?.enabled ? "checked" : ""}> Log Events</label>
-        <div class="row wrap" style="margin-top:12px"><button class="button ghost small-button" id="linkRefresh">Refresh</button><button class="button" id="linkSignIn" ${linkEnabled ? "hidden" : ""}>Sign In</button><button class="button ghost small-button" id="linkRestart" ${linkEnabled ? "" : "hidden"}>Restart Link</button><button class="button ghost small-button" id="linkSignOut" ${linkEnabled ? "" : "hidden"}>Sign Out</button></div>
+        <div class="row wrap" style="margin-top:12px"><button class="button ghost small-button" id="linkRefresh">Refresh</button><button class="button" id="linkSignIn" ${linkEnabled ? "hidden" : ""}>Sign In</button><button class="button ghost small-button" id="linkRestart" ${linkEnabled ? "" : "hidden"}>Restart Link</button><button class="button ghost small-button" id="linkBilling" hidden>Manage Link</button><button class="button ghost small-button" id="linkSignOut" ${linkEnabled ? "" : "hidden"}>Sign Out</button></div>
         <div class="small muted" id="linkStatusLine" style="margin-top:9px">Checking Link…</div>
         <div class="small muted" id="linkHint" style="margin-top:4px"></div>
         <div class="small" id="linkError" style="margin-top:6px;color:var(--red)" hidden></div>
@@ -1072,6 +1072,7 @@
     $("linkRefresh").onclick = refreshLinkedDevices;
     $("linkSignIn").onclick = signInLink;
     $("linkRestart").onclick = restartLink;
+    $("linkBilling").onclick = openLinkBilling;
     $("linkSignOut").onclick = signOutLink;
     $("newModule").onclick = () => selectView("build");
     $("moduleIndexRefresh").onclick = () => void loadModuleIndex();
@@ -1575,22 +1576,29 @@
     const config = view.config || state.info?.config?.link || {};
     const running = Boolean(status.enabled);
     const configured = Boolean(config.enabled);
+    const activation = String(status.activation || (running ? "running" : "dormant"));
+    const unentitled = activation === "unentitled" || activation === "lapsed";
     const error = String(view.error || "");
-    const needsAttention = Boolean(error) || configured;
+    const needsAttention = Boolean(error) || activation === "error";
     const readOnly = /read-only|privileged|HTTP 401/i.test(error);
     const signIn = $("linkSignIn");
     const restart = $("linkRestart");
+    const billing = $("linkBilling");
     const signOut = $("linkSignOut");
     const refresh = $("linkRefresh");
     if (signIn) {
       signIn.hidden = running;
       signIn.disabled = false;
-      signIn.textContent = needsAttention ? "Sign In Again" : "Sign In";
+      signIn.textContent = needsAttention || unentitled ? "Sign In Again" : "Sign In";
     }
     if (restart) {
-      restart.hidden = !(configured || running);
-      restart.disabled = !(configured || running);
-      restart.textContent = "Restart Link";
+      restart.hidden = !(configured || running || unentitled);
+      restart.disabled = !(configured || running || unentitled);
+      restart.textContent = unentitled ? "Activate Link" : "Restart Link";
+    }
+    if (billing) {
+      billing.hidden = !(unentitled && status.billing_url);
+      billing.disabled = !(unentitled && status.billing_url);
     }
     if (signOut) {
       signOut.hidden = !(configured || running);
@@ -1609,17 +1617,25 @@
         : "";
       line.textContent = running
         ? `Connected${status.device_name ? ` as ${status.device_name}` : ""} · ${plan}${trial}`
-        : needsAttention ? "Sign-in needs attention" : "Not signed in";
+        : unentitled
+          ? `Link account signed in · ${plan} · not active`
+          : needsAttention
+            ? "Sign-in needs attention"
+            : activation === "dormant"
+              ? "Not signed in"
+              : "Link is stopped";
     }
     const hint = $("linkHint");
     if (hint) {
       hint.textContent = running
         ? "This machine is registered with Orqella Link."
-        : readOnly
-          ? "Run `orqella open` on the hub to manage Link."
-          : needsAttention
-            ? "Link rejected this machine's saved credentials. Sign in again to re-enroll it."
-            : "Sign in to Link to reach this machine from your phone, browser, or another computer.";
+        : unentitled
+          ? "Your Link account is signed in but Link is not active. Open Manage Link or activate after subscribing."
+          : readOnly
+            ? "Run `orqella open` on the hub to manage Link."
+            : needsAttention
+              ? "Link rejected this machine's saved credentials. Sign in again to re-enroll it."
+              : "Sign in to Link to reach this machine from your phone, browser, or another computer.";
     }
     const errorNode = $("linkError");
     if (errorNode) {
@@ -1681,7 +1697,16 @@
           }
           if (state.info?.config?.link) state.info.config.link.enabled = true;
           await refreshLinkStatus();
-          toast("Link signed in", "This machine is registered.", "ok");
+          const activation = state.linkView?.status?.activation;
+          if (activation === "unentitled" || activation === "lapsed") {
+            toast(
+              "Link account signed in",
+              "Link is not active yet. Open Manage Link to subscribe, then activate.",
+              "ok",
+            );
+          } else {
+            toast("Link signed in", "This machine is registered.", "ok");
+          }
           if (status) {
             status.textContent = "Signed in.";
             setTimeout(() => {
@@ -1757,11 +1782,22 @@
       toast("Could not restart Link", error.message, "bad");
       return;
     }
-    toast("Link restarted", "This device is re-registered.", "ok");
     await refreshLinkStatus();
+    const activation = state.linkView?.status?.activation;
+    if (activation === "unentitled" || activation === "lapsed") {
+      toast(
+        "Link is not active",
+        "Your account is signed in but Link is not active. Open Manage Link to subscribe.",
+        "ok",
+      );
+    } else {
+      toast("Link restarted", "This device is re-registered.", "ok");
+    }
     await reloadMachines().catch(() => {});
     button.disabled = false;
-    button.textContent = "Restart Link";
+    button.textContent = activation === "unentitled" || activation === "lapsed"
+      ? "Activate Link"
+      : "Restart Link";
   }
 
   async function signOutLink(event) {
@@ -1787,6 +1823,15 @@
     if (status) status.hidden = true;
     toast("Link signed out", "Account credentials removed.", "ok");
     await reloadMachines().catch(() => {});
+  }
+
+  function openLinkBilling() {
+    const url = String(state.linkView?.status?.billing_url || "");
+    if (!/^https?:\/\//i.test(url)) {
+      toast("Billing unavailable", "No billing link is available for this account.", "bad");
+      return;
+    }
+    window.open(url, "orqella-link-billing", "noopener,noreferrer");
   }
 
   async function machineAction(nodeId, button) {

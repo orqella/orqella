@@ -1892,6 +1892,11 @@
       linkCanonicalOrigin = String(info?.config?.origin || linkCanonicalOrigin).replace(/\/+$/, "");
       $("sessionBanner").hidden = Boolean(status.privileged) || !status.authenticated;
       const linked = Boolean(linkRuntime?.status?.enabled);
+      const linkActivation = String(
+        linkRuntime?.status?.activation || (linked ? "running" : "dormant"),
+      );
+      const linkNeedsAction =
+        linkActivation === "unentitled" || linkActivation === "lapsed";
       const onCanonical = location.origin === linkCanonicalOrigin;
       const currentUrl = new URL(location.origin);
       let canonicalUrl = null;
@@ -1904,7 +1909,9 @@
       if (!text || !button) return;
       if (!linked) {
         button.hidden = true;
-        text.innerHTML = `<b>Read-only session.</b> This machine isn't linked to Orqella Link yet. Run <span class="mono">orqella open</span> and sign in from Settings → General.`;
+        text.innerHTML = linkNeedsAction
+          ? `<b>Read-only session.</b> The Link account is signed in but Link is not active. Open Settings → General on the machine to manage Link.`
+          : `<b>Read-only session.</b> This machine isn't linked to Orqella Link yet. Run <span class="mono">orqella open</span> and sign in from Settings → General.`;
       } else if (onCanonical || localHandoff) {
         button.hidden = false;
         button.textContent = onCanonical ? "Sign in with Link" : "Open linked dashboard";
