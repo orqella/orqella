@@ -1886,6 +1886,24 @@ async fn nodes_expose_checked_at_and_support_on_demand_probes() {
 }
 
 #[tokio::test]
+async fn link_activation_requires_a_code_and_device_login_routes_are_gone() {
+    let harness = Harness::new().await;
+    let response = harness
+        .json(
+            Method::POST,
+            "/api/v1/link/activate",
+            json!({"code": "   "}),
+        )
+        .await;
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+
+    let response = harness
+        .json(Method::POST, "/api/v1/link/device/start", json!({}))
+        .await;
+    assert_eq!(response.status(), StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
 async fn nodes_merge_multiple_routes_for_one_machine() {
     let harness = Harness::new().await;
     harness

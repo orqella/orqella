@@ -794,21 +794,26 @@ when direct WebRTC is unavailable.
 ## Machines and Link
 
 Orqella is local-first; local use is free and does not need an account. To
-reach another machine, sign in to **Orqella Link** from Settings → General →
-Sign In and enroll the machine. Link is the paid managed service; Link-managed
-machines appear in the machine selector automatically.
+reach another machine, subscribe or sign in at
+<https://link.orqella.io/account/billing>, generate a one-time **Activate a
+device** code, then paste it into **Settings → General → Activate Link**. Link
+is the paid managed service; Link-managed machines appear in the machine
+selector automatically. A free install makes no Link auth or transport calls
+until an activation code is entered.
 
-Each hub is enrolled separately. Signing in on a phone, in a browser, or in the
-desktop app registers that client; it does not enroll the computer. A fresh
+Each hub is activated separately. Signing in on a phone, in a browser, or in
+the desktop app registers that client; it does not enroll the computer. A fresh
 Link database invalidates every saved machine token, so the daemon shows
-**Sign-in needs attention** and every hub must sign in again. `orqella doctor`
-reports the live Link state and the next action. The dashboard's **Sign in with
-Link** banner is a one-time unlock for an already-linked machine, not an
-enrollment flow; run `orqella open` and use Settings to link the machine first.
+**Activation needs attention** and every hub must activate again with a new
+code. `orqella doctor` reports the live Link state and the next action. The
+dashboard's **Sign in with Link** banner is a one-time unlock for an
+already-activated machine, not an enrollment flow; run `orqella open` and use
+Settings to activate the machine first.
 
 - Manual direct-URL and static SSH peer configuration is not supported; Link is
-  the only managed transport for reaching another Orqella daemon. Browsers,
-  desktop clients, and mobile apps use their own direct client paths.
+  the managed transport for reaching another Orqella daemon. Free Direct over
+  Tailscale is the no-account transport. Browsers, desktop clients, and mobile
+  apps use their own direct client paths.
 - Peer tokens never reach module pages or embedded applications.
 - `orqella rotate-peer` rotates this machine's peer secret and refreshes its
   Link registration.
@@ -826,11 +831,11 @@ enrollment flow; run `orqella open` and use Settings to link the machine first.
   canonical origin before using **Sign in with Link**.
 - **Daemon not responding:** run `orqella doctor`, then
   `orqella service status`; restart the service if needed.
-- **Link says sign-in needs attention, or other machines cannot see this one:**
+- **Link says activation needs attention, or other machines cannot see this one:**
   the saved Link credential was rejected, usually after a Link database reset.
-  Open Settings → General, select **Sign In Again**, and approve the code at
-  `https://link.orqella.io/login/cli`. Restart Link will keep retrying a dead
-  token; use Sign In Again instead.
+  Open the Link billing page, generate a new **Activate a device** code, and
+  paste it into Settings → General → Activate Link. Restart Link will keep
+  retrying a dead token; use a new activation code instead.
 - **Port already in use:** `orqella serve --port 9478`.
 - **Link direct connection fails:** run `orqella firewall install` (the platform
   installers ask once and do this automatically). Link uses UDP 7843 by

@@ -595,7 +595,7 @@ pub(crate) fn link_error_should_retry(error: &anyhow::Error) -> bool {
     link_error_status(error).is_none_or(|status| status.is_server_error())
 }
 
-fn clear_link_credentials(state: &AppState) {
+pub(crate) fn clear_link_credentials(state: &AppState) {
     if let Err(error) = state.update_config(|config| {
         config.link.enabled = false;
         config.link.token = None;

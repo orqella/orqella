@@ -343,6 +343,9 @@ async fn enforce_link_entitlement(state: Arc<AppState>) {
         "Link entitlement is no longer active; stopping Link"
     );
     crate::state::stop_link(Arc::clone(&state)).await;
+    // Clear the token so the next daemon start makes no Link auth call. The
+    // user re-activates with a fresh website code after re-subscribing.
+    crate::state::clear_link_credentials(&state);
     state.set_link_runtime(LinkRuntimeState {
         activation: LinkActivation::Lapsed,
         plan: status.link_plan,

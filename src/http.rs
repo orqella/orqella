@@ -522,11 +522,7 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/api/v1/config/agent", post(settings::set_agent))
         .route("/api/v1/setup/opencode", post(setup::install_opencode))
         .route("/api/v1/link", get(settings::link_view))
-        .route(
-            "/api/v1/link/device/start",
-            post(settings::link_device_start),
-        )
-        .route("/api/v1/link/device/poll", post(settings::link_device_poll))
+        .route("/api/v1/link/activate", post(settings::link_activate))
         .route("/api/v1/link/start", post(settings::link_start))
         .route("/api/v1/link/logout", post(settings::link_logout))
         .route("/api/v1/link/peer/rotate", post(settings::rotate_peer))
@@ -757,8 +753,7 @@ fn privileged_api_path(method: &Method, path: &str) -> bool {
                 | "/api/v1/config/audit"
                 | "/api/v1/config/theme/agent"
                 | "/api/v1/update/apply"
-                | "/api/v1/link/device/start"
-                | "/api/v1/link/device/poll"
+                | "/api/v1/link/activate"
                 | "/api/v1/link/logout"
                 | "/api/v1/link/peer/rotate"
                 | "/api/v1/trusted-keys"

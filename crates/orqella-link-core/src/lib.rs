@@ -959,6 +959,31 @@ impl AccountClient {
         Ok(response)
     }
 
+    /// Exchange a paid Link activation code for a session token. This is the
+    /// only Link auth call a fresh install makes, and it requires a code that
+    /// the paying account generated after checkout.
+    pub async fn exchange_activation(
+        &self,
+        code: &str,
+        machine_id: &str,
+        name: &str,
+    ) -> Result<AuthResponse> {
+        let response = self
+            .http
+            .post(format!("{}/v1/activation/exchange", self.base))
+            .json(&serde_json::json!({
+                "code": code,
+                "machine_id": machine_id,
+                "name": name,
+            }))
+            .send()
+            .await?
+            .error_for_status()?
+            .json()
+            .await?;
+        Ok(response)
+    }
+
     /// Exchange a one-time local handoff code using this hub's device token.
     pub async fn exchange_web_handoff(
         &self,
