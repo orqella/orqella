@@ -71,6 +71,13 @@ pub(super) async fn pairing_claim(
     State(state): State<Arc<AppState>>,
     Json(body): Json<PairingClaimRequest>,
 ) -> Response {
+    if !state.pairing.allow_claim_attempt() {
+        return (
+            StatusCode::TOO_MANY_REQUESTS,
+            "too many pairing attempts; wait a minute and try again",
+        )
+            .into_response();
+    }
     let source = PairingSource {
         machine_id: body.source.machine_id.trim().to_string(),
         name: body.source.name.trim().to_string(),

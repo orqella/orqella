@@ -10,7 +10,7 @@ use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
 use std::sync::RwLock;
 use std::time::{Duration, Instant};
@@ -18,6 +18,8 @@ use std::time::{Duration, Instant};
 const PAIR_CODE_TTL: Duration = Duration::from_secs(300);
 const NATIVE_CODE_TTL: Duration = Duration::from_secs(60);
 const MAX_PAIRED_DEVICES: usize = 256;
+const CLAIM_ATTEMPT_WINDOW: Duration = Duration::from_secs(60);
+const MAX_CLAIM_ATTEMPTS: usize = 30;
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 struct PairingData {
@@ -99,6 +101,7 @@ pub struct PairingStore {
     data: RwLock<PairingData>,
     pending: RwLock<HashMap<String, PendingPair>>,
     native: RwLock<HashMap<String, PendingNative>>,
+    claim_attempts: RwLock<VecDeque<Instant>>,
 }
 
 impl PairingStore {
@@ -123,7 +126,26 @@ impl PairingStore {
             data: RwLock::new(data),
             pending: RwLock::new(HashMap::new()),
             native: RwLock::new(HashMap::new()),
+            claim_attempts: RwLock::new(VecDeque::new()),
         }
+    }
+
+    /// Bound public claim attempts per process. Pair codes are 80-bit random,
+    /// so this is defense in depth rather than the primary authorization.
+    pub fn allow_claim_attempt(&self) -> bool {
+        let now = Instant::now();
+        let mut attempts = self.claim_attempts.write().expect("claim attempts lock");
+        while attempts
+            .front()
+            .is_some_and(|attempt| now.duration_since(*attempt) >= CLAIM_ATTEMPT_WINDOW)
+        {
+            attempts.pop_front();
+        }
+        if attempts.len() >= MAX_CLAIM_ATTEMPTS {
+            return false;
+        }
+        attempts.push_back(now);
+        true
     }
 
     /// Start a target-side pairing code.
@@ -357,6 +379,24 @@ mod tests {
                 .claim(&code.code, &source("source-1", "hub"))
                 .is_none()
         );
+    }
+
+    #[test]
+    fn claim_attempts_are_rate_limited_per_process() {
+        let (_root, store) = store();
+        for _ in 0..MAX_CLAIM_ATTEMPTS {
+            assert!(store.allow_claim_attempt());
+        }
+        assert!(!store.allow_claim_attempt());
+        if let Some(attempt) = store
+            .claim_attempts
+            .write()
+            .expect("claim attempts")
+            .front_mut()
+        {
+            *attempt = Instant::now() - CLAIM_ATTEMPT_WINDOW;
+        }
+        assert!(store.allow_claim_attempt());
     }
 
     #[test]
