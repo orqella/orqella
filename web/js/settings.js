@@ -1743,7 +1743,6 @@
         body: JSON.stringify({
           code,
           target_url: targetUrl,
-          source_url: state.info?.config?.origin || location.origin,
           transport,
         }),
       });

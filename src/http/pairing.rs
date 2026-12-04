@@ -150,8 +150,7 @@ pub(super) async fn pairing_connect(
         .as_deref()
         .map(str::trim)
         .filter(|url| !url.is_empty())
-        .map(str::to_string)
-        .or_else(|| Some(config.origin()));
+        .map(str::to_string);
     let source = PairingSource {
         machine_id: config.machine_id.clone(),
         name: local_name(),
