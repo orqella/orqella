@@ -120,6 +120,12 @@ pub fn create_backup(paths: &Paths, destination: &Path) -> Result<PathBuf> {
         add_file(
             zip,
             options,
+            "paired-devices.json",
+            &paths.data_dir.join("paired-devices.json"),
+        )?;
+        add_file(
+            zip,
+            options,
             "audit.jsonl",
             &paths.data_dir.join("audit.jsonl"),
         )?;
@@ -568,6 +574,11 @@ pub fn restore_backup(paths: &Paths, source: &Path) -> Result<RestoreReport> {
     install_file(
         &staging_root.join("audit.jsonl"),
         &paths.data_dir.join("audit.jsonl"),
+        false,
+    )?;
+    install_file(
+        &staging_root.join("paired-devices.json"),
+        &paths.data_dir.join("paired-devices.json"),
         false,
     )?;
 

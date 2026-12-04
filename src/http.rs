@@ -41,6 +41,7 @@ mod downloads;
 mod mcp;
 mod module_pages;
 mod modules;
+mod pairing;
 mod paths;
 mod peer_routes;
 
@@ -527,6 +528,16 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/api/v1/link/logout", post(settings::link_logout))
         .route("/api/v1/link/peer/rotate", post(settings::rotate_peer))
         .route("/api/v1/link/devices", get(settings::link_devices))
+        .route("/api/v1/pairing/start", post(pairing::pairing_start))
+        .route("/api/v1/pairing/claim", post(pairing::pairing_claim))
+        .route("/api/v1/pairing/connect", post(pairing::pairing_connect))
+        .route("/api/v1/pairing", get(pairing::pairing_list))
+        .route("/api/v1/pairing/revoke", post(pairing::pairing_revoke))
+        .route(
+            "/api/v1/pairing/native/start",
+            post(pairing::pairing_native_start),
+        )
+        .route("/__orqella/native-session", post(shell::native_session))
         .route(
             "/api/v1/onboarding/complete",
             post(settings::complete_onboarding),
@@ -650,7 +661,11 @@ async fn host_and_csrf(
     // under /api requires either this browser's session cookie or the private
     // CLI admin token. X-Orqella is only CSRF protection.
     let auth = api_auth_level(&state, request.headers());
-    if path.starts_with("/api/") && !path.starts_with("/api/v1/peer/") && auth == AuthLevel::None {
+    if path.starts_with("/api/")
+        && !path.starts_with("/api/v1/peer/")
+        && !pairing_public_path(path)
+        && auth == AuthLevel::None
+    {
         return (
             StatusCode::UNAUTHORIZED,
             "a local Orqella session is required",
@@ -734,10 +749,18 @@ pub(super) fn api_auth_level(state: &AppState, headers: &HeaderMap) -> AuthLevel
     AuthLevel::None
 }
 
+fn pairing_public_path(path: &str) -> bool {
+    matches!(
+        path,
+        "/api/v1/pairing/claim" | "/api/v1/pairing/native/start"
+    )
+}
+
 fn privileged_api_path(method: &Method, path: &str) -> bool {
     if method == Method::GET
         && (path == "/api/v1/fs/dirs"
             || path == "/api/v1/mcp/tools"
+            || path == "/api/v1/pairing"
             || (path.starts_with("/api/v1/nodes/") && path.ends_with("/fs/dirs")))
     {
         return true;
@@ -756,6 +779,9 @@ fn privileged_api_path(method: &Method, path: &str) -> bool {
                 | "/api/v1/link/activate"
                 | "/api/v1/link/logout"
                 | "/api/v1/link/peer/rotate"
+                | "/api/v1/pairing/start"
+                | "/api/v1/pairing/connect"
+                | "/api/v1/pairing/revoke"
                 | "/api/v1/trusted-keys"
         ) {
             return true;

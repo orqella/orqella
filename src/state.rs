@@ -6,6 +6,7 @@ use crate::link_ssh::LinkSshServer;
 use crate::modules::SidecarManager;
 use crate::modules::signing;
 use crate::modules::store::ModuleStore;
+use crate::pairing::PairingStore;
 use crate::peers::{MachineView, PeerHealth};
 use crate::util;
 use crate::web::WebBridge;
@@ -84,6 +85,7 @@ pub struct AppState {
     pub web: RwLock<Option<Arc<WebBridge>>>,
     pub link_error: RwLock<Option<String>>,
     pub link_runtime: RwLock<LinkRuntimeState>,
+    pub pairing: Arc<PairingStore>,
     pub peer_health: RwLock<HashMap<String, PeerHealth>>,
     pub wake_cache: RwLock<crate::wake::WakeCache>,
     /// Last user-driven wake attempt per peer. Asset requests for an offline
@@ -174,6 +176,9 @@ impl AppState {
             None
         };
         let bridge_token = uuid::Uuid::new_v4().simple().to_string();
+        let pairing = Arc::new(PairingStore::load(
+            paths.data_dir.join("paired-devices.json"),
+        ));
         let state = Arc::new(Self {
             paths,
             config: RwLock::new(Arc::new(config)),
@@ -186,6 +191,7 @@ impl AppState {
             web: RwLock::new(None),
             link_error: RwLock::new(None),
             link_runtime: RwLock::new(LinkRuntimeState::default()),
+            pairing,
             peer_health: RwLock::new(HashMap::new()),
             wake_cache: RwLock::new(wake_cache),
             wake_attempts: Mutex::new(HashMap::new()),

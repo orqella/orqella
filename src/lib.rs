@@ -14,6 +14,7 @@ pub mod mcp;
 pub mod media;
 pub mod metrics;
 pub mod modules;
+pub mod pairing;
 pub mod peers;
 pub mod proxy;
 pub mod setup;

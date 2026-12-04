@@ -990,6 +990,10 @@
         <div class="small" id="linkError" style="margin-top:6px;color:var(--red)" hidden></div>
         <div class="small muted" id="linkActivationStatus" style="margin-top:9px" hidden></div>
         <div class="peer-list" id="machineList"></div>
+        <div class="row wrap" style="margin-top:12px"><button class="button ghost small-button" id="pairThisMachine">Pair this machine</button></div>
+        <div class="small muted" id="pairCodeBox" style="margin-top:8px" hidden></div>
+        <div class="row wrap" style="margin-top:8px"><input class="field" id="pairTargetUrl" placeholder="Target URL (http://host:9477)" autocomplete="off" spellcheck="false"><input class="field" id="pairCodeInput" placeholder="Pairing code" autocomplete="off" spellcheck="false"><select class="field" id="pairTransport" aria-label="Pair transport"><option value="direct">Direct</option><option value="tailnet">Tailnet</option></select><button class="button ghost small-button" id="pairConnect">Add machine</button></div>
+        <div class="small muted" id="pairStatus" style="margin-top:6px" hidden></div>
         </div>
       </article>
       <article class="card flat settings-section" id="themeSettings">
@@ -1074,6 +1078,8 @@
     $("linkRestart").onclick = restartLink;
     $("linkBilling").onclick = openLinkBilling;
     $("linkSignOut").onclick = signOutLink;
+    $("pairThisMachine").onclick = pairThisMachine;
+    $("pairConnect").onclick = pairConnect;
     $("newModule").onclick = () => selectView("build");
     $("moduleIndexRefresh").onclick = () => void loadModuleIndex();
     $("moduleSearch").oninput = () => renderModuleIndex();
@@ -1691,6 +1697,69 @@
       button.textContent = "Activate";
     }
   }
+
+  async function pairThisMachine(event) {
+    const button = event.currentTarget;
+    const box = $("pairCodeBox");
+    button.disabled = true;
+    button.textContent = "Creating code…";
+    try {
+      const result = await api("/api/v1/pairing/start", {
+        method: "POST",
+        body: "{}",
+      });
+      if (box) {
+        box.hidden = false;
+        box.textContent = `Code ${result.code} · expires in ${Math.round(result.expires_in_secs / 60)} min. On the other machine: Add machine, target URL ${state.info?.config?.origin || location.origin}, transport Direct/Tailnet.`;
+      }
+      toast("Pairing code ready", "Enter it on the other machine.", "ok");
+    } catch (error) {
+      toast("Could not create a pairing code", error.message, "bad");
+    } finally {
+      button.disabled = false;
+      button.textContent = "Pair this machine";
+    }
+  }
+
+  async function pairConnect(event) {
+    const button = event.currentTarget;
+    const code = String($("pairCodeInput")?.value || "").trim();
+    const targetUrl = String($("pairTargetUrl")?.value || "").trim();
+    const transport = String($("pairTransport")?.value || "direct");
+    const status = $("pairStatus");
+    if (!code || !targetUrl) {
+      toast("Pairing details required", "Enter the target URL and pairing code.", "bad");
+      return;
+    }
+    button.disabled = true;
+    button.textContent = "Adding…";
+    if (status) {
+      status.hidden = false;
+      status.textContent = "Claiming the code…";
+    }
+    try {
+      const result = await api("/api/v1/pairing/connect", {
+        method: "POST",
+        body: JSON.stringify({
+          code,
+          target_url: targetUrl,
+          source_url: state.info?.config?.origin || location.origin,
+          transport,
+        }),
+      });
+      if (status) status.textContent = `Added ${result.target?.name || result.target?.machine_id || "machine"}.`;
+      $("pairCodeInput").value = "";
+      await reloadMachines();
+      toast("Machine paired", "The machine is available in the selector.", "ok");
+    } catch (error) {
+      if (status) status.textContent = error.message;
+      toast("Could not pair machine", error.message, "bad");
+    } finally {
+      button.disabled = false;
+      button.textContent = "Add machine";
+    }
+  }
+
 
   async function refreshLinkedDevices(event) {
     const button = event.currentTarget;

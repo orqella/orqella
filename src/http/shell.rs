@@ -159,6 +159,51 @@ pub(super) async fn bootstrap(State(state): State<Arc<AppState>>, headers: Heade
 }
 
 #[derive(Deserialize)]
+pub(super) struct NativeSessionRequest {
+    code: String,
+}
+
+/// Exchange a one-time native-client code for a privileged local shell
+/// session. The code is minted by `/api/v1/pairing/native/start`, which
+/// requires a paired desktop token; browsers never have that token.
+pub(super) async fn native_session(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(body): Json<NativeSessionRequest>,
+) -> Response {
+    if headers
+        .get("x-orqella")
+        .and_then(|value| value.to_str().ok())
+        != Some("1")
+    {
+        return (StatusCode::FORBIDDEN, "missing X-Orqella header").into_response();
+    }
+    let code = body.code.trim();
+    if code.is_empty() {
+        return (StatusCode::BAD_REQUEST, "an activation code is required").into_response();
+    }
+    let Some(machine_id) = state.pairing.claim_native(code) else {
+        return (
+            StatusCode::UNAUTHORIZED,
+            "native activation code is invalid or expired",
+        )
+            .into_response();
+    };
+    let session = state.issue_session(true);
+    let secure = request_is_https(&headers);
+    let cookie = format!(
+        "orqella_session={session}; Path=/; HttpOnly; SameSite=Strict; Max-Age=86400{}",
+        if secure { "; Secure" } else { "" }
+    );
+    let mut response = Json(json!({ "ok": true, "machine_id": machine_id })).into_response();
+    if let Ok(value) = HeaderValue::from_str(&cookie) {
+        response.headers_mut().insert(header::SET_COOKIE, value);
+    }
+    state.audit("session.native_unlock", json!({ "machine_id": machine_id }));
+    response
+}
+
+#[derive(Deserialize)]
 pub(super) struct LinkSessionRequest {
     code: String,
 }
