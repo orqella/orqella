@@ -226,10 +226,27 @@ pub(super) async fn link_session(
     if code.is_empty() {
         return (StatusCode::BAD_REQUEST, "a Link handoff code is required").into_response();
     }
-    if state.link.read().expect("link lock").is_none() {
+    let link_manager = state.link.read().expect("link lock").clone();
+    let Some(link_manager) = link_manager else {
         return (
             StatusCode::SERVICE_UNAVAILABLE,
             "this machine is not connected to Orqella Link; sign in from Settings → General first",
+        )
+            .into_response();
+    };
+    let link_status = link_manager.status();
+    if !link_status.link_entitled {
+        let billing_url = if link_status.billing_url.trim().is_empty() {
+            "https://link.orqella.io/account/billing".to_string()
+        } else {
+            link_status.billing_url.clone()
+        };
+        return (
+            StatusCode::PAYMENT_REQUIRED,
+            Json(json!({
+                "error": "Orqella Link is not active; subscribe or reactivate to unlock this browser.",
+                "billing_url": billing_url,
+            })),
         )
             .into_response();
     }

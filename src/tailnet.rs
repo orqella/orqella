@@ -152,11 +152,14 @@ impl TailnetManager {
             (!status.serve_url.is_empty()).then_some(status.serve_url.as_str()),
         );
         if let Some(link) = state.link.read().expect("link lock").clone() {
-            link.set_hub_origin(if status.serve_configured {
-                status.serve_url.clone()
-            } else {
-                String::new()
-            });
+            link.set_hub_origin(
+                if status.serve_configured {
+                    status.serve_url.clone()
+                } else {
+                    String::new()
+                },
+                status.enabled,
+            );
         }
     }
 

@@ -1209,6 +1209,7 @@ impl AccountClient {
         relay_url: &str,
         relay_urls: &[String],
         hub_origin: &str,
+        direct_enabled: bool,
     ) -> Result<HeartbeatResponse> {
         let response: HeartbeatResponse = self
             .http
@@ -1220,6 +1221,7 @@ impl AccountClient {
                 "relay_url": relay_url,
                 "relay_urls": relay_urls,
                 "hub_origin": hub_origin,
+                "direct_enabled": direct_enabled,
             }))
             .send()
             .await?
@@ -2437,6 +2439,9 @@ pub fn detect_ssh_host_fingerprint() -> Option<String> {
 #[derive(Debug, Clone, Serialize)]
 pub struct LinkPeer {
     pub id: String,
+    /// Canonical machine identity from Link registration; empty for devices
+    /// that predate `machine_id`.
+    pub machine_id: String,
     pub name: String,
     pub url: String,
     pub token: String,
@@ -2474,6 +2479,7 @@ pub struct LinkManager {
     direct_addresses: Vec<String>,
     relay_urls: Arc<Mutex<Vec<String>>>,
     hub_origin: Arc<RwLock<String>>,
+    hub_direct_enabled: Arc<RwLock<bool>>,
     heartbeat_notify: Arc<Notify>,
     entitlement: Arc<RwLock<Entitlement>>,
     node: Mutex<Option<LinkNode>>,
@@ -2532,6 +2538,7 @@ impl LinkManager {
         web_endpoint_id: String,
         machine_id: String,
         hub_origin: String,
+        direct_enabled: bool,
         link_port: u16,
         entitlement: Entitlement,
         secret_path: &Path,
@@ -2631,6 +2638,7 @@ impl LinkManager {
         }
         let relay_urls = Arc::new(Mutex::new(advertised_urls.clone()));
         let hub_origin = Arc::new(RwLock::new(hub_origin));
+        let hub_direct_enabled = Arc::new(RwLock::new(direct_enabled));
         let heartbeat_notify = Arc::new(Notify::new());
         let endpoint_for_heartbeat = endpoint_id.clone();
         let addresses_for_heartbeat = addresses.clone();
@@ -2640,6 +2648,7 @@ impl LinkManager {
         let heartbeat_addresses = addresses_for_heartbeat.clone();
         let heartbeat_relays = relay_urls.clone();
         let heartbeat_hub_origin = Arc::clone(&hub_origin);
+        let heartbeat_direct_enabled = Arc::clone(&hub_direct_enabled);
         let heartbeat_wake = Arc::clone(&heartbeat_notify);
         let heartbeat_keys = Arc::clone(&ticket_keys);
         let heartbeat_entitlement = Arc::clone(&entitlement);
@@ -2665,6 +2674,9 @@ impl LinkManager {
                     .read()
                     .expect("link hub origin lock")
                     .clone();
+                let direct_enabled = *heartbeat_direct_enabled
+                    .read()
+                    .expect("link hub direct lock");
                 match account_for_heartbeat
                     .heartbeat(
                         &token_for_heartbeat,
@@ -2674,6 +2686,7 @@ impl LinkManager {
                         &relay,
                         &relays,
                         &origin,
+                        direct_enabled,
                     )
                     .await
                 {
@@ -2777,6 +2790,7 @@ impl LinkManager {
             direct_addresses: addresses_for_heartbeat,
             relay_urls,
             hub_origin,
+            hub_direct_enabled,
             heartbeat_notify,
             entitlement,
             node: Mutex::new(Some(node)),
@@ -2825,13 +2839,42 @@ impl LinkManager {
 
     /// Publish the hub's current Direct origin on the next heartbeat. An empty
     /// value leaves Link registration without a browser-handoff origin.
-    pub fn set_hub_origin(&self, origin: impl Into<String>) {
+    pub fn set_hub_origin(&self, origin: impl Into<String>, enabled: bool) {
         let origin = origin.into();
         let mut current = self.hub_origin.write().expect("link hub origin lock");
-        if *current != origin {
-            *current = origin;
+        let mut direct = self
+            .hub_direct_enabled
+            .write()
+            .expect("link hub direct lock");
+        let changed = *current != origin || *direct != enabled;
+        *current = origin;
+        *direct = enabled;
+        drop(current);
+        drop(direct);
+        if changed {
             self.heartbeat_notify.notify_one();
         }
+    }
+
+    /// Explicitly clear the browser handoff origin and publish the shutdown
+    /// before Link credentials or the Tailscale Serve entry are removed.
+    pub async fn clear_hub_origin(&self) -> Result<()> {
+        self.set_hub_origin("", false);
+        let relays = self.relay_urls.lock().expect("link relay lock").clone();
+        let relay = relays.first().cloned().unwrap_or_default();
+        self.account
+            .heartbeat(
+                &self.token,
+                &self.device.id,
+                &self.endpoint_id,
+                &self.direct_addresses,
+                &relay,
+                &relays,
+                "",
+                false,
+            )
+            .await?;
+        Ok(())
     }
 
     /// Mint managed relay credentials for a paired browser endpoint.
@@ -2967,6 +3010,7 @@ impl LinkManager {
                 Ok(forward) => {
                     self.peers.lock().expect("link peers lock").push(LinkPeer {
                         id: device.id.clone(),
+                        machine_id: device.machine_id.clone(),
                         name: device.name.clone(),
                         url: format!("http://{}", forward.local_addr),
                         token: local_token,
@@ -3620,6 +3664,7 @@ mod tests {
             String::new(),
             String::new(),
             String::new(),
+            false,
             0,
             Entitlement::default(),
             Path::new("/nonexistent/orqella-link-state"),

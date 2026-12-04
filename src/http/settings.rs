@@ -126,6 +126,12 @@ pub(super) async fn link_activate(
 }
 
 pub(super) async fn link_logout(State(state): State<Arc<AppState>>) -> Response {
+    let link = state.link.read().expect("link lock").clone();
+    if let Some(link) = link
+        && let Err(error) = link.clear_hub_origin().await
+    {
+        tracing::warn!(%error, "could not clear the Link hub origin before signing out");
+    }
     stop_link(Arc::clone(&state)).await;
     if let Err(error) = state.update_config(|config| {
         config.link.enabled = false;

@@ -504,6 +504,7 @@ pub fn link_register_device(
                     &relay_url,
                     &credentials.relay_urls,
                     "",
+                    false,
                 )
                 .await;
         }
@@ -748,6 +749,7 @@ pub(crate) async fn start_link_with_cache_gateway(
                 &relay_url,
                 &relay_urls,
                 "",
+                false,
             ),
         )
         .await;

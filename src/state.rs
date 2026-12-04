@@ -941,6 +941,7 @@ pub async fn restart_link(state: Arc<AppState>) -> Result<()> {
         web_endpoint_id,
         machine_id,
         hub_origin,
+        state.config().tailnet.enabled,
         config.port,
         entitlement,
         &secret_path,
@@ -1009,9 +1010,14 @@ fn replace_link_routes(config: &mut Config, peers: &[crate::link::LinkPeer]) {
         .retain(|peer| peer.transport != PeerTransport::Link);
     for peer in peers {
         let route_id = format!("link-{}", peer.id);
+        let machine_id = if peer.machine_id.trim().is_empty() {
+            route_id.clone()
+        } else {
+            peer.machine_id.clone()
+        };
         config.peers.push(PeerConfig {
-            id: route_id.clone(),
-            machine_id: route_id,
+            id: route_id,
+            machine_id,
             name: peer.name.clone(),
             transport: PeerTransport::Link,
             url: Some(peer.url.clone()),
@@ -1476,6 +1482,7 @@ mod coverage_tests {
             &mut config,
             &[crate::link::LinkPeer {
                 id: "device-1".into(),
+                machine_id: "machine-1".into(),
                 name: "Peer".into(),
                 url: "http://127.0.0.1:41000".into(),
                 token: "link-token".into(),
@@ -1494,8 +1501,32 @@ mod coverage_tests {
             .find(|peer| peer.transport == PeerTransport::Link)
             .expect("link route");
         assert_eq!(link.id, "link-device-1");
-        assert_eq!(link.machine_id, "link-device-1");
+        assert_eq!(link.machine_id, "machine-1");
         assert_eq!(link.priority, 100);
+        assert_eq!(
+            config
+                .peers
+                .iter()
+                .filter(|peer| peer.effective_machine_id() == "machine-1")
+                .count(),
+            2
+        );
+    }
+
+    #[test]
+    fn legacy_link_peers_without_machine_id_keep_the_link_route_id() {
+        let mut config = Config::default();
+        replace_link_routes(
+            &mut config,
+            &[crate::link::LinkPeer {
+                id: "device-2".into(),
+                machine_id: String::new(),
+                name: "Old peer".into(),
+                url: "http://127.0.0.1:41001".into(),
+                token: "link-token".into(),
+            }],
+        );
+        assert_eq!(config.peers[0].machine_id, "link-device-2");
     }
 
     #[tokio::test]
