@@ -4,30 +4,33 @@ use serde::Serialize;
 
 #[derive(Debug, Clone, Serialize)]
 pub struct PeerHealth {
+    /// Route id; this is the key used in the runtime health map.
     pub id: String,
+    pub machine_id: String,
     pub name: String,
     pub online: bool,
     pub latency_ms: u128,
     pub error: Option<String>,
     pub url: Option<String>,
     pub checked_at: String,
+    pub transport: String,
+    pub priority: u8,
 }
 
+/// One machine as presented to the shell. A machine may have several routes
+/// (for example Tailscale and Link); the view selects the best healthy one.
 #[derive(Debug, Clone, Serialize)]
-pub struct PeerView {
+pub struct MachineView {
     pub id: String,
     pub name: String,
-    pub transport: &'static str,
-}
-
-impl From<&PeerConfig> for PeerView {
-    fn from(peer: &PeerConfig) -> Self {
-        Self {
-            id: peer.id.clone(),
-            name: peer.name.clone(),
-            transport: "link",
-        }
-    }
+    pub online: bool,
+    pub local: bool,
+    pub transports: Vec<String>,
+    pub active_transport: Option<String>,
+    pub latency_ms: u128,
+    pub error: Option<String>,
+    pub checked_at: String,
+    pub link_id: Option<String>,
 }
 
 pub async fn probe(
@@ -39,12 +42,15 @@ pub async fn probe(
     let Some(url) = resolved_url else {
         return PeerHealth {
             id: peer.id.clone(),
+            machine_id: peer.effective_machine_id().to_string(),
             name: peer.name.clone(),
             online: false,
             latency_ms: 0,
             error: Some("peer has no reachable URL yet".into()),
             url: resolved_url.map(str::to_string),
             checked_at: crate::util::now_iso(),
+            transport: peer.transport.as_str().to_string(),
+            priority: peer.priority,
         };
     };
     let result = client
@@ -60,6 +66,7 @@ pub async fn probe(
             let online = status.is_success();
             PeerHealth {
                 id: peer.id.clone(),
+                machine_id: peer.effective_machine_id().to_string(),
                 name: peer.name.clone(),
                 online,
                 latency_ms: started.elapsed().as_millis(),
@@ -73,16 +80,21 @@ pub async fn probe(
                 },
                 url: resolved_url.map(str::to_string),
                 checked_at: crate::util::now_iso(),
+                transport: peer.transport.as_str().to_string(),
+                priority: peer.priority,
             }
         }
         Err(error) => PeerHealth {
             id: peer.id.clone(),
+            machine_id: peer.effective_machine_id().to_string(),
             name: peer.name.clone(),
             online: false,
             latency_ms: started.elapsed().as_millis(),
             error: Some(error.to_string()),
             url: resolved_url.map(str::to_string),
             checked_at: crate::util::now_iso(),
+            transport: peer.transport.as_str().to_string(),
+            priority: peer.priority,
         },
     }
 }
@@ -118,9 +130,13 @@ mod coverage_tests {
     fn peer(id: &str) -> PeerConfig {
         PeerConfig {
             id: id.into(),
+            machine_id: id.into(),
             name: format!("Peer {id}"),
+            transport: crate::config::PeerTransport::Link,
             url: None,
             token: "peer-secret".into(),
+            priority: 100,
+            tailnet_node_id: String::new(),
         }
     }
 
@@ -142,12 +158,13 @@ mod coverage_tests {
         format!("http://{address}")
     }
 
-    #[test]
-    fn peer_view_always_uses_the_link_transport() {
-        let view = PeerView::from(&peer("link-abc"));
-        assert_eq!(view.id, "link-abc");
-        assert_eq!(view.name, "Peer link-abc");
-        assert_eq!(view.transport, "link");
+    #[tokio::test]
+    async fn probe_records_route_identity_and_transport() {
+        let health = probe(&reqwest::Client::new(), &peer("link-abc"), None).await;
+        assert_eq!(health.id, "link-abc");
+        assert_eq!(health.machine_id, "link-abc");
+        assert_eq!(health.transport, "link");
+        assert_eq!(health.priority, 100);
     }
 
     #[tokio::test]

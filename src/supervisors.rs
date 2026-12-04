@@ -73,6 +73,7 @@ pub async fn sidecar_supervisor(state: Arc<AppState>) {
 
 fn annotate_probe_error(health: &mut peers::PeerHealth) {
     if !health.online
+        && health.transport == "link"
         && let Some(error) = health.error.as_mut()
         && !error.contains("direct-only")
     {
@@ -98,43 +99,49 @@ pub async fn refresh_all_peers(state: Arc<AppState>) {
     *state.peer_health.write().expect("peer health lock") = health;
 }
 
-/// Probe one configured peer immediately and publish the result. Returns
-/// `None` when the machine is not configured.
+/// Probe every route for one machine immediately and publish the results.
+/// Returns `None` when the machine is not configured.
 pub async fn probe_peer(state: Arc<AppState>, id: &str) -> Option<peers::PeerHealth> {
-    let peer = state
-        .config()
-        .peers
-        .iter()
-        .find(|peer| peer.id == id)
-        .cloned()?;
-    let mut health = peers::probe(&state.client, &peer, peer.url.as_deref()).await;
-    annotate_probe_error(&mut health);
-    state
-        .peer_health
-        .write()
-        .expect("peer health lock")
-        .insert(health.id.clone(), health.clone());
-    Some(health)
+    let routes = state.routes_for_machine(id);
+    if routes.is_empty() {
+        return None;
+    }
+    let mut fallback = None;
+    let mut online = None;
+    for peer in routes {
+        let mut health = peers::probe(&state.client, &peer, peer.url.as_deref()).await;
+        annotate_probe_error(&mut health);
+        state
+            .peer_health
+            .write()
+            .expect("peer health lock")
+            .insert(health.id.clone(), health.clone());
+        if fallback.is_none() {
+            fallback = Some(health.clone());
+        }
+        if health.online && online.is_none() {
+            online = Some(health);
+        }
+    }
+    let mut result = online.or(fallback)?;
+    result.id = id.to_string();
+    result.machine_id = id.to_string();
+    Some(result)
 }
 
 /// Cache the LAN interfaces reported by online peers. The cache lets the hub
 /// send a wake-on-LAN packet after the peer has gone to sleep.
 pub async fn refresh_wake_cache(state: Arc<AppState>) {
-    let peers = state.config().peers.clone();
-    for peer in peers {
-        if state.wake_cache_fresh(&peer.id) {
+    for machine in state.machine_views() {
+        if state.wake_cache_fresh(&machine.id) {
             continue;
         }
-        let online = state
-            .peer_health
-            .read()
-            .expect("peer health lock")
-            .get(&peer.id)
-            .map(|health| health.online)
-            .unwrap_or(false);
-        if !online {
+        if !machine.online {
             continue;
         }
+        let Some(peer) = state.resolve_peer(&machine.id) else {
+            continue;
+        };
         let Some(url) = state.peer_url(&peer) else {
             continue;
         };
@@ -453,9 +460,13 @@ mod coverage_tests {
             peer_token: Some("local-token".into()),
             peers: vec![PeerConfig {
                 id: "link-test".into(),
+                machine_id: "link-test".into(),
                 name: "Test peer".into(),
+                transport: crate::config::PeerTransport::Link,
                 url: Some(url),
                 token: "peer-token".into(),
+                priority: 100,
+                tailnet_node_id: String::new(),
             }],
             ..Config::default()
         };
@@ -493,9 +504,13 @@ mod coverage_tests {
         let config = Config {
             peers: vec![PeerConfig {
                 id: "link-test".into(),
+                machine_id: "link-test".into(),
                 name: "Test peer".into(),
+                transport: crate::config::PeerTransport::Link,
                 url: Some(url),
                 token: "peer-token".into(),
+                priority: 100,
+                tailnet_node_id: String::new(),
             }],
             ..Config::default()
         };

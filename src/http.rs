@@ -929,7 +929,11 @@ fn app_route_for_host(headers: &HeaderMap, config: &Config) -> Option<(String, O
     if !valid_host_label(mount) || !valid_host_label(node) {
         return None;
     }
-    if !config.peers.iter().any(|peer| peer.id == node) {
+    if !config
+        .peers
+        .iter()
+        .any(|peer| peer.effective_machine_id() == node || peer.id == node)
+    {
         return None;
     }
     Some((mount.to_string(), Some(node.to_string())))
@@ -1043,18 +1047,22 @@ async fn nodes(State(state): State<Arc<AppState>>) -> Response {
         "latency_ms": 0,
         "link_id": link_id,
     })];
-    for peer in state.peer_health.read().expect("peer health lock").values() {
-        let wake = !crate::wake::matching_targets(&cache.interfaces(&peer.id, &peer.name), &local)
-            .is_empty();
+    for machine in state.machine_views() {
+        let wake =
+            !crate::wake::matching_targets(&cache.interfaces(&machine.id, &machine.name), &local)
+                .is_empty();
         nodes.push(json!({
-            "id": peer.id,
-            "name": peer.name,
-            "online": peer.online,
+            "id": machine.id,
+            "name": machine.name,
+            "online": machine.online,
             "local": false,
-            "latency_ms": peer.latency_ms,
-            "error": peer.error,
-            "checked_at": peer.checked_at,
+            "latency_ms": machine.latency_ms,
+            "error": machine.error,
+            "checked_at": machine.checked_at,
+            "transports": machine.transports,
+            "active_transport": machine.active_transport,
             "wake": wake,
+            "link_id": machine.link_id,
         }));
     }
     Json(nodes).into_response()
@@ -1082,8 +1090,7 @@ async fn node_system(State(state): State<Arc<AppState>>, Path(node): Path<String
 }
 
 async fn wake_node(State(state): State<Arc<AppState>>, Path(node): Path<String>) -> Response {
-    let config = state.config();
-    let Some(peer) = config.peers.iter().find(|peer| peer.id == node).cloned() else {
+    let Some(peer) = state.resolve_peer(&node) else {
         return (StatusCode::NOT_FOUND, format!("unknown machine: {node}")).into_response();
     };
     let targets = state.wake_targets(&peer.id, &peer.name);
@@ -1183,23 +1190,7 @@ async fn services(State(state): State<Arc<AppState>>) -> Response {
 }
 
 async fn list_peers(State(state): State<Arc<AppState>>) -> Response {
-    let config = state.config();
-    let health = state.peer_health.read().expect("peer health lock");
-    let peers: Vec<_> = config
-        .peers
-        .iter()
-        .map(|peer| {
-            let mut value = serde_json::to_value(peers::PeerView::from(peer)).unwrap_or_default();
-            if let Some(status) = health.get(&peer.id) {
-                value["online"] = json!(status.online);
-                value["latency_ms"] = json!(status.latency_ms);
-                value["error"] = json!(status.error);
-                value["checked_at"] = json!(status.checked_at);
-            }
-            value
-        })
-        .collect();
-    Json(peers).into_response()
+    Json(state.machine_views()).into_response()
 }
 
 fn app_url_for_node(state: &AppState, mount: &str, node: &str) -> Option<String> {
@@ -1211,7 +1202,11 @@ fn app_url_for_node(state: &AppState, mount: &str, node: &str) -> Option<String>
             .as_ref()
             .map(|host| format!("http://{host}:{}/", config.server.port));
     }
-    if !config.peers.iter().any(|peer| peer.id == node) {
+    if !config
+        .peers
+        .iter()
+        .any(|peer| peer.effective_machine_id() == node || peer.id == node)
+    {
         return None;
     }
     let canonical = config.canonical_host();
@@ -1357,11 +1352,7 @@ fn node_from_params(params: &Value) -> String {
 
 async fn peer_by_id(state: &AppState, id: &str) -> Result<crate::config::PeerConfig> {
     let peer = state
-        .config()
-        .peers
-        .iter()
-        .find(|peer| peer.id == id)
-        .cloned()
+        .resolve_peer(id)
         .with_context(|| format!("unknown node {id}"))?;
     // A user-visible request for an offline machine is a good moment to wake
     // it. This is best-effort: the request does not wait for the machine to come

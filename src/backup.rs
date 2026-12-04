@@ -187,7 +187,11 @@ pub fn create_support_bundle(
         }
     ));
     doctor.push_str(&format!("proxy mounts: {}\n", config.proxy.len()));
-    doctor.push_str(&format!("link peers: {}\n", config.peers.len()));
+    doctor.push_str(&format!(
+        "machines: {} ({} routes)\n",
+        config.machine_ids().len(),
+        config.peers.len()
+    ));
     create_archive(destination, |zip| {
         let options = deflated();
         write_bytes(zip, options, "config.redacted.toml", config_text.as_bytes())?;

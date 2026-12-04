@@ -36,9 +36,9 @@ pub fn hostnames(config: &Config) -> Vec<String> {
         {
             hosts.insert(host.trim_end_matches('.').to_string());
         }
-        for peer in &config.peers {
-            if !canonical.is_empty() && !mount.id.is_empty() && !peer.id.is_empty() {
-                hosts.insert(format!("{}.{}.{}", mount.id, peer.id, canonical));
+        if !canonical.is_empty() && !mount.id.is_empty() {
+            for machine_id in config.machine_ids() {
+                hosts.insert(format!("{}.{}.{}", mount.id, machine_id, canonical));
             }
         }
     }
@@ -251,9 +251,13 @@ mod tests {
         });
         config.peers.push(PeerConfig {
             id: "link-laptop".into(),
+            machine_id: "link-laptop".into(),
             name: "Laptop".into(),
+            transport: crate::config::PeerTransport::Link,
             url: None,
             token: "test".into(),
+            priority: 100,
+            tailnet_node_id: String::new(),
         });
         config
     }
@@ -274,6 +278,24 @@ mod tests {
         assert!(hosts.contains(&"orqella.localhost".to_string()));
         assert!(hosts.contains(&"opencode.orqella.localhost".to_string()));
         assert!(hosts.contains(&"opencode.link-laptop.orqella.localhost".to_string()));
+    }
+
+    #[test]
+    fn remote_hosts_are_deduped_by_machine_id() {
+        let mut config = config();
+        config.peers.push(PeerConfig {
+            id: "tailnet-laptop".into(),
+            machine_id: "link-laptop".into(),
+            name: "Laptop".into(),
+            transport: crate::config::PeerTransport::Tailnet,
+            url: Some("https://laptop.example.ts.net:9443".into()),
+            token: "tailnet".into(),
+            priority: 10,
+            tailnet_node_id: "n123".into(),
+        });
+        let hosts = hostnames(&config);
+        let expected = "opencode.link-laptop.orqella.localhost";
+        assert_eq!(hosts.iter().filter(|host| *host == expected).count(), 1);
     }
 
     #[test]

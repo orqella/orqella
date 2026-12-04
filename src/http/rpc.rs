@@ -125,15 +125,17 @@ pub(super) async fn rpc(
                 "latency_ms": 0,
                 "link_id": link_id,
             })];
-            for peer in state.peer_health.read().expect("peer health lock").values() {
+            for machine in state.machine_views() {
                 values.push(json!({
-                    "id": peer.id,
-                    "name": peer.name,
-                    "online": peer.online,
+                    "id": machine.id,
+                    "name": machine.name,
+                    "online": machine.online,
                     "local": false,
-                    "latency_ms": peer.latency_ms,
-                    "error": peer.error,
-                    "checked_at": peer.checked_at,
+                    "latency_ms": machine.latency_ms,
+                    "error": machine.error,
+                    "checked_at": machine.checked_at,
+                    "transports": machine.transports,
+                    "active_transport": machine.active_transport,
                 }));
             }
             Ok(json!(values))
@@ -692,8 +694,6 @@ impl ModuleInventoryEntry {
 /// `nodes.list` and can show a cached snapshot. A peer inventory failure is
 /// reported per node rather than failing the whole call.
 async fn module_inventory(state: &Arc<AppState>) -> Result<Value> {
-    let health = state.peer_health.read().expect("peer health lock").clone();
-    let config = state.config();
     let local_name = local_name();
     let mut entries = Vec::new();
     for module in state.modules.installed() {
@@ -707,11 +707,11 @@ async fn module_inventory(state: &Arc<AppState>) -> Result<Value> {
         ));
     }
 
-    let peers = config
-        .peers
-        .iter()
-        .filter(|peer| health.get(&peer.id).is_some_and(|health| health.online))
-        .cloned()
+    let peers = state
+        .machine_views()
+        .into_iter()
+        .filter(|machine| machine.online)
+        .filter_map(|machine| state.resolve_peer(&machine.id))
         .collect::<Vec<_>>();
     let results = stream::iter(peers.into_iter().map(|peer| {
         let client = state.client.clone();

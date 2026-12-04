@@ -795,9 +795,13 @@ async fn module_index_and_install_follow_the_selected_machine() {
             config.modules.index_url = format!("{base}/index.json");
             config.peers = vec![orqella::config::PeerConfig {
                 id: "peer1".into(),
+                machine_id: "peer1".into(),
                 name: "Peer One".into(),
+                transport: orqella::config::PeerTransport::Link,
                 url: Some(base.clone()),
                 token: "peer-secret".into(),
+                priority: 100,
+                tailnet_node_id: String::new(),
             }];
         })
         .unwrap();
@@ -960,9 +964,13 @@ async fn module_management_follows_the_selected_machine() {
         .update_config(|config| {
             config.peers = vec![orqella::config::PeerConfig {
                 id: "peer1".into(),
+                machine_id: "peer1".into(),
                 name: "Peer One".into(),
+                transport: orqella::config::PeerTransport::Link,
                 url: Some(base),
                 token: "peer-secret".into(),
+                priority: 100,
+                tailnet_node_id: String::new(),
             }];
         })
         .unwrap();
@@ -1828,9 +1836,13 @@ async fn nodes_expose_checked_at_and_support_on_demand_probes() {
         .update_config(|config| {
             config.peers = vec![orqella::config::PeerConfig {
                 id: "peer1".into(),
+                machine_id: "peer1".into(),
                 name: "Peer One".into(),
+                transport: orqella::config::PeerTransport::Link,
                 url: Some("http://127.0.0.1:1".into()),
                 token: "peer-secret".into(),
+                priority: 100,
+                tailnet_node_id: String::new(),
             }];
         })
         .unwrap();
@@ -1871,6 +1883,64 @@ async fn nodes_expose_checked_at_and_support_on_demand_probes() {
         .json(Method::POST, "/api/v1/nodes/missing/probe", json!({}))
         .await;
     assert_eq!(response.status(), StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn nodes_merge_multiple_routes_for_one_machine() {
+    let harness = Harness::new().await;
+    harness
+        .state
+        .update_config(|config| {
+            config.machine_id = "local-machine".into();
+            config.peers = vec![
+                orqella::config::PeerConfig {
+                    id: "tailnet-peer".into(),
+                    machine_id: "machine-1".into(),
+                    name: "Peer One".into(),
+                    transport: orqella::config::PeerTransport::Tailnet,
+                    url: Some("http://127.0.0.1:1".into()),
+                    token: "tailnet-secret".into(),
+                    priority: 10,
+                    tailnet_node_id: "n123".into(),
+                },
+                orqella::config::PeerConfig {
+                    id: "link-peer".into(),
+                    machine_id: "machine-1".into(),
+                    name: "Peer One".into(),
+                    transport: orqella::config::PeerTransport::Link,
+                    url: Some("http://127.0.0.1:2".into()),
+                    token: "link-secret".into(),
+                    priority: 100,
+                    tailnet_node_id: String::new(),
+                },
+            ];
+        })
+        .unwrap();
+
+    let response = harness
+        .json(Method::POST, "/api/v1/nodes/refresh", json!({}))
+        .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let nodes = body_json(response).await;
+    let remote = nodes
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|node| node["id"] == "machine-1")
+        .collect::<Vec<_>>();
+    assert_eq!(remote.len(), 1, "{nodes}");
+    assert_eq!(remote[0]["name"], "Peer One");
+    assert_eq!(remote[0]["transports"], json!(["tailnet", "link"]));
+    assert_eq!(remote[0]["active_transport"], "tailnet");
+
+    let response = harness
+        .request(Method::GET, "/api/v1/peers", harness.admin_headers(), None)
+        .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let peers = body_json(response).await;
+    assert_eq!(peers.as_array().unwrap().len(), 1);
+    assert_eq!(peers[0]["id"], "machine-1");
+    assert_eq!(peers[0]["transports"], json!(["tailnet", "link"]));
 }
 
 #[tokio::test]
