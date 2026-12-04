@@ -127,10 +127,15 @@ pub(super) async fn link_activate(
 
 pub(super) async fn link_logout(State(state): State<Arc<AppState>>) -> Response {
     let link = state.link.read().expect("link lock").clone();
-    if let Some(link) = link
-        && let Err(error) = link.clear_hub_origin().await
-    {
-        tracing::warn!(%error, "could not clear the Link hub origin before signing out");
+    if let Some(link) = link {
+        match tokio::time::timeout(std::time::Duration::from_secs(3), link.clear_hub_origin()).await
+        {
+            Ok(Ok(())) => {}
+            Ok(Err(error)) => {
+                tracing::warn!(%error, "could not clear the Link hub origin before signing out")
+            }
+            Err(_) => tracing::warn!("timed out clearing the Link hub origin before signing out"),
+        }
     }
     stop_link(Arc::clone(&state)).await;
     if let Err(error) = state.update_config(|config| {
