@@ -67,6 +67,23 @@ local dashboard untouched. Finish the Tailscale admin setup, then select
 **Retry setup**. Disabling Direct removes only Orqella's Serve entry and leaves
 Tailnet routes in the machine list; Link routes are managed separately.
 
+The same flows are available from the CLI:
+
+```bash
+orqella tailnet status
+orqella tailnet peers
+orqella tailnet enable
+orqella tailnet disable
+
+orqella pair                       # create a one-time code on this machine
+orqella pair --connect <code> --url <tailnet-url> --transport tailnet
+
+orqella machines list
+orqella machines remove <machine_id>
+```
+
+`orqella doctor` also reports Direct/Tailscale state and the next setup action.
+
 ## Link a machine
 
 An account owns devices. A **hub** is a computer running the Orqella daemon; a
