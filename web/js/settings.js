@@ -994,6 +994,12 @@
         <div class="small muted" id="pairCodeBox" style="margin-top:8px" hidden></div>
         <div class="row wrap" style="margin-top:8px"><input class="field" id="pairTargetUrl" placeholder="Target URL (http://host:9477)" autocomplete="off" spellcheck="false"><input class="field" id="pairCodeInput" placeholder="Pairing code" autocomplete="off" spellcheck="false"><select class="field" id="pairTransport" aria-label="Pair transport"><option value="direct">Direct</option><option value="tailnet">Tailnet</option></select><button class="button ghost small-button" id="pairConnect">Add machine</button></div>
         <div class="small muted" id="pairStatus" style="margin-top:6px" hidden></div>
+        <div style="margin-top:16px;padding-top:14px;border-top:1px solid var(--line)"><div class="row wrap"><b class="small">Direct over Tailscale</b><span class="small muted" id="tailnetStatusLine" style="margin-left:8px">Checking…</span></div>
+        <div class="small muted" id="tailnetHint" style="margin-top:4px"></div>
+        <div class="row wrap" style="margin-top:8px"><button class="button ghost small-button" id="tailnetRefresh">Refresh</button><button class="button" id="tailnetToggle">Enable Direct</button><button class="button ghost small-button" id="tailnetRepair" hidden>Retry setup</button><button class="button ghost small-button" id="tailnetAdmin" hidden>Finish setup</button></div>
+        <div class="small" id="tailnetError" style="margin-top:6px;color:var(--red)" hidden></div>
+        <div class="peer-list" id="tailnetPeerList"></div>
+        </div>
         </div>
       </article>
       <article class="card flat settings-section" id="themeSettings">
@@ -1080,12 +1086,17 @@
     $("linkSignOut").onclick = signOutLink;
     $("pairThisMachine").onclick = pairThisMachine;
     $("pairConnect").onclick = pairConnect;
+    $("tailnetRefresh").onclick = refreshTailnetStatus;
+    $("tailnetToggle").onclick = toggleTailnet;
+    $("tailnetRepair").onclick = repairTailnet;
+    $("tailnetAdmin").onclick = openTailscaleAdmin;
     $("newModule").onclick = () => selectView("build");
     $("moduleIndexRefresh").onclick = () => void loadModuleIndex();
     $("moduleSearch").oninput = () => renderModuleIndex();
     void loadModuleIndex();
     renderMachineList();
     void refreshLinkStatus();
+    void refreshTailnetStatus();
     $("installButton").onclick = async () => {
       const source = $("installPath").value.trim();
       const branch = $("installBranch").value.trim();
@@ -1710,7 +1721,11 @@
       });
       if (box) {
         box.hidden = false;
-        box.textContent = `Code ${result.code} · expires in ${Math.round(result.expires_in_secs / 60)} min. On the other machine: Add machine, target URL ${state.info?.config?.origin || location.origin}, transport Direct/Tailnet.`;
+        const tailnet = state.tailnetStatus || {};
+        const url = tailnet.serve_configured && tailnet.serve_url
+          ? `${tailnet.serve_url} · transport Tailnet`
+          : `${state.info?.config?.origin || location.origin} · transport Direct`;
+        box.textContent = `Code ${result.code} · expires in ${Math.round(result.expires_in_secs / 60)} min. On the other machine: Add machine, target URL ${url}.`;
       }
       toast("Pairing code ready", "Enter it on the other machine.", "ok");
     } catch (error) {
@@ -1757,6 +1772,135 @@
       button.disabled = false;
       button.textContent = "Add machine";
     }
+  }
+
+
+  async function refreshTailnetStatus() {
+    try {
+      state.tailnetStatus = await api("/api/v1/tailnet");
+    } catch (error) {
+      state.tailnetStatus = { enabled: false, error: error.message };
+    }
+    renderTailnetStatus();
+  }
+
+  function renderTailnetStatus() {
+    const status = state.tailnetStatus || {};
+    const line = $("tailnetStatusLine");
+    const hint = $("tailnetHint");
+    const errorNode = $("tailnetError");
+    const toggle = $("tailnetToggle");
+    const repair = $("tailnetRepair");
+    const admin = $("tailnetAdmin");
+    const list = $("tailnetPeerList");
+    if (!line) return;
+    const serving = Boolean(status.enabled && status.running && status.serve_configured);
+    const missing = Boolean(status.enabled && status.installed === false);
+    line.textContent = missing
+      ? "Tailscale not installed"
+      : !status.enabled
+        ? "Off"
+        : !status.running
+          ? "Tailscale is not connected"
+          : serving
+            ? "Serving this dashboard on your tailnet"
+            : "Enabled, but Serve is not configured";
+    if (hint) {
+      hint.textContent = missing
+        ? "Install Tailscale, sign in, then enable Direct."
+        : !status.enabled
+          ? "Free transport for your own devices. Remote browsers stay read-only; Link adds privileged browser and mobile access."
+          : serving
+            ? `${status.dns_name || "This machine"} · ${status.serve_url || ""}`
+            : status.https_enabled
+              ? "Tailscale is running. Enable Direct to configure Orqella's Serve entry on port " + (status.serve_port || 9443) + "."
+              : "HTTPS certificates are not enabled for this tailnet. Finish Tailscale setup, then refresh.";
+    }
+    if (errorNode) {
+      const error = String(status.error || "");
+      errorNode.hidden = !error;
+      errorNode.textContent = error;
+    }
+    if (toggle) {
+      toggle.disabled = missing;
+      toggle.textContent = status.enabled ? "Disable Direct" : "Enable Direct";
+    }
+    if (repair) {
+      repair.hidden = !status.enabled || serving;
+    }
+    if (admin) {
+      admin.hidden = !status.enabled || Boolean(status.https_enabled);
+    }
+    if (!list) return;
+    const peers = Array.isArray(status.peers) ? status.peers : [];
+    if (!peers.length) {
+      list.innerHTML = status.enabled && status.running
+        ? `<p class="small muted" style="padding:8px 0">No other Tailscale devices are online. Pair this machine from the other device, then use its Tailscale URL here.</p>`
+        : "";
+      return;
+    }
+    list.innerHTML = peers.map((peer) => {
+      const url = peer.dns_name ? `https://${peer.dns_name}:${status.serve_port || 9443}` : "";
+      return `<article class="peer-card machine-row"><div class="peer-main"><b>${esc(peer.hostname || peer.dns_name || peer.node_id)}</b><small>${esc(peer.dns_name || peer.node_id)}</small></div><div class="machine-actions"><span class="chip ${peer.online ? "ok" : "bad"}">${peer.online ? "online" : "offline"}</span>${peer.paired ? `<span class="chip ok">paired</span>` : ""}${url ? `<button class="button ghost small-button" data-tailnet-url="${esc(url)}">Use URL</button>` : ""}</div></article>`;
+    }).join("");
+    list.querySelectorAll("[data-tailnet-url]").forEach((button) => {
+      button.onclick = () => {
+        const target = $("pairTargetUrl");
+        const transport = $("pairTransport");
+        if (target) target.value = button.dataset.tailnetUrl;
+        if (transport) transport.value = "tailnet";
+        toast("Target URL filled", "Enter the pairing code from the other machine, then Add machine.", "ok");
+      };
+    });
+  }
+
+  async function toggleTailnet(event) {
+    const button = event.currentTarget;
+    const enabled = Boolean(state.tailnetStatus?.enabled);
+    if (enabled && !confirm("Disable Direct and remove Orqella's Tailscale Serve entry? Link and local access are unaffected.")) return;
+    button.disabled = true;
+    button.textContent = enabled ? "Disabling…" : "Enabling…";
+    try {
+      const status = await api(`/api/v1/tailnet/${enabled ? "disable" : "enable"}`, {
+        method: "POST",
+        body: "{}",
+      });
+      state.tailnetStatus = status;
+      renderTailnetStatus();
+      toast(enabled ? "Direct disabled" : "Direct enabled", enabled ? "The Serve entry was removed." : "Machines on your tailnet can reach this dashboard.", "ok");
+    } catch (error) {
+      toast(enabled ? "Could not disable Direct" : "Could not enable Direct", error.message, "bad");
+      await refreshTailnetStatus();
+    } finally {
+      button.disabled = false;
+      renderTailnetStatus();
+    }
+  }
+
+  async function repairTailnet(event) {
+    const button = event.currentTarget;
+    button.disabled = true;
+    button.textContent = "Configuring…";
+    try {
+      state.tailnetStatus = await api("/api/v1/tailnet/enable", {
+        method: "POST",
+        body: "{}",
+      });
+      renderTailnetStatus();
+      const error = state.tailnetStatus?.error;
+      toast(error ? "Tailscale setup still needs attention" : "Direct configured", error || "Orqella's Serve entry is active.", error ? "bad" : "ok");
+    } catch (error) {
+      toast("Could not configure Direct", error.message, "bad");
+      await refreshTailnetStatus();
+    } finally {
+      button.disabled = false;
+      button.textContent = "Retry setup";
+      renderTailnetStatus();
+    }
+  }
+
+  function openTailscaleAdmin() {
+    window.open("https://login.tailscale.com/admin/dns", "orqella-tailscale-admin", "noopener,noreferrer");
   }
 
 

@@ -2126,6 +2126,85 @@ async fn nodes_merge_multiple_routes_for_one_machine() {
 }
 
 #[tokio::test]
+async fn tailnet_hosts_and_origins_are_allowed_only_while_published() {
+    let harness = Harness::new().await;
+    let tailnet_host = "eoludesk.tail2be64f.ts.net:9443";
+    let tailnet_origin = "https://eoludesk.tail2be64f.ts.net:9443";
+
+    let response = harness
+        .request(
+            Method::GET,
+            "/api/v1/tailnet",
+            harness.admin_headers(),
+            None,
+        )
+        .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let status = body_json(response).await;
+    assert_eq!(status["enabled"], false);
+
+    let mut headers = harness.admin_headers();
+    headers.insert(header::HOST, HeaderValue::from_static(tailnet_host));
+    let response = harness
+        .request(Method::GET, "/api/v1/info", headers.clone(), None)
+        .await;
+    assert_eq!(response.status(), StatusCode::MISDIRECTED_REQUEST);
+
+    harness
+        .state
+        .set_tailnet_endpoints(Some("eoludesk.tail2be64f.ts.net"), Some(tailnet_origin));
+    let response = harness
+        .request(Method::GET, "/api/v1/info", headers, None)
+        .await;
+    assert_eq!(response.status(), StatusCode::OK);
+
+    let mut write_headers = harness.admin_headers();
+    write_headers.insert(header::HOST, HeaderValue::from_static(tailnet_host));
+    write_headers.insert(header::ORIGIN, HeaderValue::from_static(tailnet_origin));
+    write_headers.insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("application/json"),
+    );
+    let response = harness
+        .request(
+            Method::POST,
+            "/api/v1/config/audit",
+            write_headers,
+            Some(Body::from(json!({"enabled": false}).to_string())),
+        )
+        .await;
+    assert_eq!(response.status(), StatusCode::OK);
+
+    let mut evil_headers = harness.admin_headers();
+    evil_headers.insert(header::HOST, HeaderValue::from_static(tailnet_host));
+    evil_headers.insert(
+        header::ORIGIN,
+        HeaderValue::from_static("https://evil.tail2be64f.ts.net:9443"),
+    );
+    evil_headers.insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("application/json"),
+    );
+    let response = harness
+        .request(
+            Method::POST,
+            "/api/v1/config/audit",
+            evil_headers,
+            Some(Body::from(json!({"enabled": false}).to_string())),
+        )
+        .await;
+    assert_eq!(response.status(), StatusCode::FORBIDDEN);
+
+    harness.state.set_tailnet_endpoints(None, None);
+    let mut headers = harness.admin_headers();
+    headers.insert(header::HOST, HeaderValue::from_static(tailnet_host));
+    let response = harness
+        .request(Method::GET, "/api/v1/info", headers, None)
+        .await;
+    assert_eq!(response.status(), StatusCode::MISDIRECTED_REQUEST);
+}
+
+#[tokio::test]
 async fn targeted_update_routes_reject_unknown_machines() {
     let harness = Harness::new().await;
 

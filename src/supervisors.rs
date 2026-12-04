@@ -216,6 +216,14 @@ pub async fn link_resume_watchdog(state: Arc<AppState>) {
         tokio::time::sleep(LINK_RESUME_POLL).await;
 
         if let Some(paused) = clock.observe(ClockSample::now()) {
+            let tailnet = state.tailnet.read().expect("tailnet lock").clone();
+            if let Some(tailnet) = tailnet {
+                tracing::info!(
+                    paused_secs = paused.as_secs(),
+                    "system resume detected; refreshing Tailscale Direct"
+                );
+                tailnet.refresh(&state).await;
+            }
             let config = state.config().link.clone();
             let has_token = config
                 .token

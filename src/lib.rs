@@ -21,6 +21,7 @@ pub mod setup;
 pub mod skill;
 pub mod state;
 pub mod supervisors;
+pub mod tailnet;
 pub mod theme;
 pub mod update;
 pub mod util;

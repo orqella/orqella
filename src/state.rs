@@ -8,12 +8,13 @@ use crate::modules::signing;
 use crate::modules::store::ModuleStore;
 use crate::pairing::PairingStore;
 use crate::peers::{MachineView, PeerHealth};
+use crate::tailnet::TailnetManager;
 use crate::util;
 use crate::web::WebBridge;
 use anyhow::Result;
 use serde::Serialize;
 use serde_json::{Value, json};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
@@ -86,6 +87,9 @@ pub struct AppState {
     pub link_error: RwLock<Option<String>>,
     pub link_runtime: RwLock<LinkRuntimeState>,
     pub pairing: Arc<PairingStore>,
+    pub tailnet: RwLock<Option<Arc<TailnetManager>>>,
+    pub tailnet_hosts: RwLock<HashSet<String>>,
+    pub tailnet_origins: RwLock<HashSet<String>>,
     pub peer_health: RwLock<HashMap<String, PeerHealth>>,
     pub wake_cache: RwLock<crate::wake::WakeCache>,
     /// Last user-driven wake attempt per peer. Asset requests for an offline
@@ -192,6 +196,9 @@ impl AppState {
             link_error: RwLock::new(None),
             link_runtime: RwLock::new(LinkRuntimeState::default()),
             pairing,
+            tailnet: RwLock::new(None),
+            tailnet_hosts: RwLock::new(HashSet::new()),
+            tailnet_origins: RwLock::new(HashSet::new()),
             peer_health: RwLock::new(HashMap::new()),
             wake_cache: RwLock::new(wake_cache),
             wake_attempts: Mutex::new(HashMap::new()),
@@ -210,6 +217,14 @@ impl AppState {
             mcp_token,
         });
         let link_config = state.config().link.clone();
+        if state.config().tailnet.enabled {
+            // Tailscale detection and Serve setup can block on the admin
+            // console or a slow daemon. Link startup must not wait for it.
+            let tailnet_state = Arc::clone(&state);
+            tokio::spawn(async move {
+                tailnet_state.start_tailnet().await;
+            });
+        }
         if link_config.enabled && link_config.token.is_some() {
             match restart_link(Arc::clone(&state)).await {
                 Ok(()) => {}
@@ -264,6 +279,65 @@ impl AppState {
 
     pub fn set_link_runtime(&self, runtime: LinkRuntimeState) {
         *self.link_runtime.write().expect("link runtime lock") = runtime;
+    }
+
+    pub fn set_tailnet_endpoints(&self, dns_name: Option<&str>, serve_url: Option<&str>) {
+        let mut hosts = HashSet::new();
+        let mut origins = HashSet::new();
+        if let Some(dns_name) = dns_name.map(str::trim).filter(|name| !name.is_empty()) {
+            hosts.insert(dns_name.trim_end_matches('.').to_ascii_lowercase());
+        }
+        if let Some(serve_url) = serve_url.map(str::trim).filter(|url| !url.is_empty()) {
+            origins.insert(serve_url.trim_end_matches('/').to_ascii_lowercase());
+            if let Ok(url) = url::Url::parse(serve_url)
+                && let Some(host) = url.host_str()
+            {
+                hosts.insert(host.to_ascii_lowercase());
+            }
+        }
+        *self.tailnet_hosts.write().expect("tailnet hosts lock") = hosts;
+        *self.tailnet_origins.write().expect("tailnet origins lock") = origins;
+    }
+
+    pub fn tailnet_host_allowed(&self, host: &str) -> bool {
+        self.tailnet_hosts
+            .read()
+            .expect("tailnet hosts lock")
+            .contains(&host.trim_end_matches('.').to_ascii_lowercase())
+    }
+
+    pub fn tailnet_origin_allowed(&self, origin: &str) -> bool {
+        self.tailnet_origins
+            .read()
+            .expect("tailnet origins lock")
+            .contains(&origin.trim_end_matches('/').to_ascii_lowercase())
+    }
+
+    pub fn tailnet_status(&self) -> crate::tailnet::TailnetStatus {
+        let config = self.config();
+        self.tailnet
+            .read()
+            .expect("tailnet lock")
+            .as_ref()
+            .map(|tailnet| tailnet.status())
+            .unwrap_or_else(|| crate::tailnet::TailnetStatus {
+                enabled: config.tailnet.enabled,
+                serve_port: config.tailnet.serve_port,
+                ..Default::default()
+            })
+    }
+
+    pub async fn start_tailnet(self: &Arc<Self>) {
+        if !self.config().tailnet.enabled {
+            return;
+        }
+        let manager = crate::tailnet::TailnetManager::start(Arc::clone(self)).await;
+        *self.tailnet.write().expect("tailnet lock") = Some(manager);
+    }
+
+    pub fn stop_tailnet(&self) {
+        self.tailnet.write().expect("tailnet lock").take();
+        self.set_tailnet_endpoints(None, None);
     }
 
     pub fn config(&self) -> Arc<Config> {
@@ -1350,6 +1424,26 @@ mod coverage_tests {
         assert_eq!(peers.len(), 1);
         assert_eq!(peers[0].id, tailnet.id);
         assert_eq!(peers[0].transport, PeerTransport::Tailnet);
+    }
+
+    #[tokio::test]
+    async fn tailnet_endpoints_allow_the_active_dns_name_and_origin() {
+        let root = tempfile::tempdir().unwrap();
+        let paths = paths(root.path());
+        paths.ensure().unwrap();
+        let state = AppState::new(paths, Config::default()).await.unwrap();
+        state.set_tailnet_endpoints(
+            Some("eoludesk.tail2be64f.ts.net."),
+            Some("https://eoludesk.tail2be64f.ts.net:9443/"),
+        );
+        assert!(state.tailnet_host_allowed("eoludesk.tail2be64f.ts.net"));
+        assert!(state.tailnet_host_allowed("EOLUDESK.tail2be64f.ts.net."));
+        assert!(state.tailnet_origin_allowed("https://eoludesk.tail2be64f.ts.net:9443"));
+        assert!(!state.tailnet_origin_allowed("https://evil.tail2be64f.ts.net:9443"));
+        assert!(!state.tailnet_host_allowed("eoluserv.tail2be64f.ts.net"));
+        state.stop_tailnet();
+        assert!(!state.tailnet_host_allowed("eoludesk.tail2be64f.ts.net"));
+        assert!(!state.tailnet_origin_allowed("https://eoludesk.tail2be64f.ts.net:9443"));
     }
 
     #[test]

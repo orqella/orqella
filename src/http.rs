@@ -51,6 +51,7 @@ mod rpc;
 mod settings;
 mod setup;
 mod shell;
+mod tailnet;
 mod updates;
 
 pub use crate::state::AppState;
@@ -538,6 +539,10 @@ pub fn router(state: Arc<AppState>) -> Router {
             post(pairing::pairing_native_start),
         )
         .route("/__orqella/native-session", post(shell::native_session))
+        .route("/api/v1/tailnet", get(tailnet::tailnet_status))
+        .route("/api/v1/tailnet/peers", get(tailnet::tailnet_peers))
+        .route("/api/v1/tailnet/enable", post(tailnet::tailnet_enable))
+        .route("/api/v1/tailnet/disable", post(tailnet::tailnet_disable))
         .route(
             "/api/v1/onboarding/complete",
             post(settings::complete_onboarding),
@@ -607,10 +612,9 @@ async fn host_and_csrf(
     request: Request<Body>,
     next: Next,
 ) -> Response {
-    let config = state.config();
     let method = request.method().clone();
     let path = request.uri().path();
-    if !host_allowed(request.headers(), &config, path) {
+    if !host_allowed_state(&state, request.headers(), path) {
         return (StatusCode::MISDIRECTED_REQUEST, "unrecognized Host header").into_response();
     }
     if matches!(
@@ -650,10 +654,11 @@ async fn host_and_csrf(
         .get(header::ORIGIN)
         .and_then(|v| v.to_str().ok())
     {
-        if module_websocket_path(path) && origin != "null" && !shell_origin(origin, &config) {
+        if module_websocket_path(path) && origin != "null" && !shell_origin_state(&state, origin) {
             return (StatusCode::FORBIDDEN, "origin is not allowed").into_response();
         }
-        if !origin_allowed(origin, &config) && !(origin == "null" && module_sandbox_path(path)) {
+        if !origin_allowed_state(&state, origin) && !(origin == "null" && module_sandbox_path(path))
+        {
             return (StatusCode::FORBIDDEN, "origin is not allowed").into_response();
         }
     }
@@ -686,6 +691,7 @@ async fn host_and_csrf(
     // routes) are exempt. Local /p app surfaces are allowed only on their
     // configured app host; the shell's app frame and the browser bridge use
     // that path.
+    let config = state.config();
     let app_host = app_route_for_host(request.headers(), &config).is_some();
     let local_app_path =
         path.starts_with("/p/") || (path.starts_with("/n/") && path.split('/').nth(3) == Some("p"));
@@ -782,6 +788,8 @@ fn privileged_api_path(method: &Method, path: &str) -> bool {
                 | "/api/v1/pairing/start"
                 | "/api/v1/pairing/connect"
                 | "/api/v1/pairing/revoke"
+                | "/api/v1/tailnet/enable"
+                | "/api/v1/tailnet/disable"
                 | "/api/v1/trusted-keys"
         ) {
             return true;
@@ -878,6 +886,13 @@ fn is_loopback_host(host: &str) -> bool {
         .unwrap_or(host);
     host.parse::<std::net::IpAddr>()
         .is_ok_and(|address| address.is_loopback())
+}
+
+fn host_allowed_state(state: &AppState, headers: &HeaderMap, path: &str) -> bool {
+    if host_allowed(headers, &state.config(), path) {
+        return true;
+    }
+    host_name(headers).is_some_and(|host| state.tailnet_host_allowed(host))
 }
 
 fn host_allowed(headers: &HeaderMap, config: &Config, path: &str) -> bool {
@@ -1002,6 +1017,10 @@ fn module_websocket_path(path: &str) -> bool {
     module_sandbox_path(path) && (path.ends_with("/ws") || path.contains("/ws/"))
 }
 
+fn shell_origin_state(state: &AppState, origin: &str) -> bool {
+    shell_origin(origin, &state.config()) || state.tailnet_origin_allowed(origin)
+}
+
 fn shell_origin(origin: &str, config: &Config) -> bool {
     let Ok(url) = url::Url::parse(origin) else {
         return false;
@@ -1010,6 +1029,10 @@ fn shell_origin(origin: &str, config: &Config) -> bool {
         return false;
     };
     is_loopback_host(host) || host.eq_ignore_ascii_case(config.canonical_host())
+}
+
+fn origin_allowed_state(state: &AppState, origin: &str) -> bool {
+    origin_allowed(origin, &state.config()) || state.tailnet_origin_allowed(origin)
 }
 
 fn origin_allowed(origin: &str, config: &Config) -> bool {

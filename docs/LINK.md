@@ -19,6 +19,42 @@ mobile app. The browser bridge is opt-in; the native clients use the shared
 tunnel; peer daemons use the peer API. All of them keep application data off
 the relay.
 
+## Direct over Tailscale (free)
+
+Machines that share your own Tailscale tailnet can connect without Link. This
+is the free transport: no Orqella account, relay, or cloud call is involved.
+You need Tailscale installed and signed in on both machines, with MagicDNS and
+HTTPS certificates enabled for the tailnet.
+
+1. Open **Settings → General → Direct over Tailscale** and select **Enable
+   Direct**. Orqella adds its own Serve entry on port `9443`; it never replaces
+   your other Serve entries or uses Funnel.
+2. On the other machine, select **Pair this machine** to create a one-time
+   code.
+3. On this machine, choose the other machine's `https://<name>.<tailnet>.ts.net:9443`
+   URL, select **Tailnet**, and enter the code. The machine then appears once
+   in the machine selector with Tailnet as the preferred route.
+
+A browser that loads the dashboard through the tailnet URL is read-only. Link
+is still required for privileged browser access, browser handoff, mobile, and
+guest/zero-install access. A paired native desktop can request a privileged
+session with its device token, and Link remains the fallback path for entitled
+accounts.
+
+Direct settings live in `config.toml`:
+
+```toml
+[tailnet]
+enabled = true
+serve_port = 9443
+auto_serve = true
+```
+
+If Serve or HTTPS is not enabled, Orqella reports the error and leaves the
+local dashboard untouched. Finish the Tailscale admin setup, then select
+**Retry setup**. Disabling Direct removes only Orqella's Serve entry and leaves
+Tailnet routes in the machine list; Link routes are managed separately.
+
 ## Link a machine
 
 An account owns devices. A **hub** is a computer running the Orqella daemon; a
