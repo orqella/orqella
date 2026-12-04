@@ -3,8 +3,8 @@ use orqella_desktop_gateway::{
     AppOriginConfig, FullscreenSetter, Gateway, GatewayConfig, SettingsOpener, Upstream,
 };
 use orqella_desktop_transport::{
-    ClientIdentity, LoginChallenge, RemoteTunnel, begin_login, connect_remote, list_devices,
-    poll_login_status, register_client,
+    ClientIdentity, LoginChallenge, RemoteTunnel, TailnetHub, begin_login, connect_remote,
+    list_devices, native_unlock_code, pair_tailnet, poll_login_status, register_client,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
@@ -729,6 +729,8 @@ pub fn run() {
             poll_link_login,
             list_machines,
             connect_link_machine,
+            pair_tailnet_machine,
+            connect_tailnet_machine,
             disconnect_session,
             test_notification,
             diagnostics,
@@ -762,19 +764,27 @@ pub fn run() {
                 let profile = state.profile.lock().await.clone();
                 let mut connected = false;
                 if profile.auto_connect
-                    && profile.mode == "remote"
+                    && matches!(profile.mode.as_str(), "remote" | "tailnet")
                     && let Some(target) = profile.last_target.clone()
-                    && let Err(error) = connect_link_inner(
-                        &handle,
-                        state.clone(),
-                        target,
-                        !settings_requested,
-                    )
-                    .await
                 {
-                    tracing::warn!(error = %format!("{error:#}"), "could not restore remote Orqella session");
-                } else if profile.auto_connect && profile.mode == "remote" {
-                    connected = true;
+                    let result = if profile.mode == "tailnet" {
+                        connect_tailnet_inner(
+                            &handle,
+                            state.clone(),
+                            target,
+                            !settings_requested,
+                        )
+                        .await
+                    } else {
+                        connect_link_inner(&handle, state.clone(), target, !settings_requested)
+                            .await
+                    };
+                    match result {
+                        Ok(_) => connected = true,
+                        Err(error) => {
+                            tracing::warn!(error = %format!("{error:#}"), "could not restore remote Orqella session")
+                        }
+                    }
                 }
                 if !connected
                     && let Err(error) =
@@ -1322,6 +1332,9 @@ struct DownloadRecord {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct Profile {
+    /// Stable identity for this desktop installation when pairing with hubs.
+    #[serde(default)]
+    machine_id: String,
     #[serde(default = "default_shell_port")]
     shell_port: u16,
     /// Stable loopback shell port per hub profile. A distinct origin per hub
@@ -1360,11 +1373,42 @@ struct SavedHub {
     name: String,
     #[serde(default)]
     last_connected_at: String,
+    /// `link` or `tailnet`.
+    #[serde(default = "default_hub_transport")]
+    transport: String,
+    #[serde(default)]
+    machine_id: String,
+    #[serde(default)]
+    tailnet_url: String,
+    #[serde(default)]
+    tailnet_node_id: String,
+    /// Fallback when the OS keychain is unavailable; the profile file is 0600.
+    #[serde(default)]
+    tailnet_token: String,
+}
+
+fn default_hub_transport() -> String {
+    "link".into()
+}
+
+impl SavedHub {
+    fn is_tailnet(&self) -> bool {
+        self.transport == "tailnet"
+    }
+
+    fn token(&self) -> String {
+        if self.tailnet_token.trim().is_empty() {
+            load_tailnet_token(&self.machine_id).unwrap_or_default()
+        } else {
+            self.tailnet_token.clone()
+        }
+    }
 }
 
 impl Default for Profile {
     fn default() -> Self {
         Self {
+            machine_id: uuid::Uuid::new_v4().to_string(),
             shell_port: default_shell_port(),
             shell_ports: BTreeMap::new(),
             mode: "local".into(),
@@ -1405,7 +1449,11 @@ fn load_profile(app: &tauri::AppHandle) -> Result<Profile> {
     }
     let _ = set_private_file(&path);
     let value = std::fs::read_to_string(path)?;
-    let profile: Profile = serde_json::from_str(&value)?;
+    let mut profile: Profile = serde_json::from_str(&value)?;
+    if profile.machine_id.trim().is_empty() {
+        profile.machine_id = uuid::Uuid::new_v4().to_string();
+        save_profile(app, &profile)?;
+    }
     Ok(profile)
 }
 
@@ -1682,6 +1730,92 @@ async fn connect_link_machine(
         .map_err(|error| error.to_string())
 }
 
+fn desktop_name() -> String {
+    hostname::get()
+        .ok()
+        .and_then(|name| name.into_string().ok())
+        .filter(|name| !name.trim().is_empty())
+        .unwrap_or_else(|| "Orqella Desktop".into())
+}
+
+#[tauri::command]
+async fn pair_tailnet_machine(
+    app: tauri::AppHandle,
+    state: tauri::State<'_, Arc<AppState>>,
+    url: String,
+    code: String,
+) -> Result<SavedHubPayload, String> {
+    let machine_id = {
+        let profile = state.profile.lock().await;
+        profile.machine_id.clone()
+    };
+    if machine_id.trim().is_empty() {
+        return Err("this desktop has no pairing identity; reopen Settings and retry".into());
+    }
+    let hub = pair_tailnet(&url, &code, &machine_id, &desktop_name())
+        .await
+        .map_err(|error| error.to_string())?;
+    let token_in_keychain = save_tailnet_token(&hub.machine_id, &hub.token);
+    let id = format!("tailnet-{}", hub.machine_id);
+    let payload = {
+        let mut profile = state.profile.lock().await;
+        let fallback_token = if token_in_keychain {
+            String::new()
+        } else {
+            hub.token.clone()
+        };
+        if let Some(existing) = profile.hubs.iter_mut().find(|saved| saved.id == id) {
+            existing.name = hub.name.clone();
+            existing.transport = "tailnet".into();
+            existing.machine_id = hub.machine_id.clone();
+            existing.tailnet_url = hub.base_url.clone();
+            existing.tailnet_node_id = hub.tailnet_node_id.clone();
+            existing.tailnet_token = fallback_token;
+        } else {
+            profile.hubs.push(SavedHub {
+                id: id.clone(),
+                name: hub.name.clone(),
+                last_connected_at: String::new(),
+                transport: "tailnet".into(),
+                machine_id: hub.machine_id.clone(),
+                tailnet_url: hub.base_url.clone(),
+                tailnet_node_id: hub.tailnet_node_id.clone(),
+                tailnet_token: fallback_token,
+            });
+        }
+        if let Err(error) = save_profile(&app, &profile) {
+            return Err(format!("could not save the paired machine: {error}"));
+        }
+        let saved = profile
+            .hubs
+            .iter()
+            .find(|saved| saved.id == id)
+            .expect("paired hub exists");
+        SavedHubPayload {
+            id: saved.id.clone(),
+            name: saved.name.clone(),
+            last_connected_at: saved.last_connected_at.clone(),
+            transport: saved.transport.clone(),
+            machine_id: saved.machine_id.clone(),
+            tailnet_url: saved.tailnet_url.clone(),
+            tailnet_node_id: saved.tailnet_node_id.clone(),
+            has_tailnet_token: !saved.token().is_empty(),
+        }
+    };
+    Ok(payload)
+}
+
+#[tauri::command]
+async fn connect_tailnet_machine(
+    app: tauri::AppHandle,
+    state: tauri::State<'_, Arc<AppState>>,
+    target_id: String,
+) -> Result<StatusPayload, String> {
+    connect_tailnet_inner(&app, state.inner().clone(), target_id, true)
+        .await
+        .map_err(|error| error.to_string())
+}
+
 #[tauri::command]
 async fn disconnect_session(
     app: tauri::AppHandle,
@@ -1724,6 +1858,11 @@ struct SavedHubPayload {
     id: String,
     name: String,
     last_connected_at: String,
+    transport: String,
+    machine_id: String,
+    tailnet_url: String,
+    tailnet_node_id: String,
+    has_tailnet_token: bool,
 }
 
 #[tauri::command]
@@ -1738,6 +1877,11 @@ async fn saved_hubs(
             id: hub.id.clone(),
             name: hub.name.clone(),
             last_connected_at: hub.last_connected_at.clone(),
+            transport: hub.transport.clone(),
+            machine_id: hub.machine_id.clone(),
+            tailnet_url: hub.tailnet_url.clone(),
+            tailnet_node_id: hub.tailnet_node_id.clone(),
+            has_tailnet_token: !hub.token().is_empty(),
         })
         .collect())
 }
@@ -1902,8 +2046,11 @@ async fn sign_out(
         profile.auto_connect = false;
         profile.last_target = None;
         profile.last_target_name = None;
-        profile.hubs.clear();
-        profile.shell_ports.clear();
+        // Link sign-out must not remove paired Direct/Tailnet machines.
+        profile.hubs.retain(|hub| hub.is_tailnet());
+        profile
+            .shell_ports
+            .retain(|key, _| key == "local" || key.starts_with("tailnet-"));
         if let Err(error) = save_profile(&app, &profile) {
             tracing::warn!(%error, "could not save signed-out profile");
         }
@@ -1949,7 +2096,7 @@ async fn connect_local_inner(
     let local_hub = local_hub();
     let hub = probe_hub(&local_hub).await?;
     ensure_session_current(&state, session)?;
-    start_gateway(app, &state, "local", "127.0.0.1", 9477, &hub).await?;
+    start_gateway(app, &state, "local", "127.0.0.1", 9477, None, &hub).await?;
     if ensure_session_current(&state, session).is_err() {
         stop_gateway(&state).await;
         anyhow::bail!("connection attempt was cancelled");
@@ -2003,6 +2150,7 @@ async fn connect_link_inner(
 
     let identity = ensure_identity(&state).await?;
     ensure_session_current(&state, session)?;
+    let machine_id = state.profile.lock().await.machine_id.clone();
     let client = register_client(
         &token,
         format!(
@@ -2012,6 +2160,7 @@ async fn connect_link_inner(
                 .and_then(|name| name.into_string().ok())
                 .unwrap_or_else(|| "desktop".into())
         ),
+        &machine_id,
         &identity,
     )
     .await?;
@@ -2046,7 +2195,8 @@ async fn connect_link_inner(
         tunnel.stop().await;
         return Err(error);
     }
-    if let Err(error) = start_gateway(app, &state, &target.id, "127.0.0.1", port, &hub).await {
+    if let Err(error) = start_gateway(app, &state, &target.id, "127.0.0.1", port, None, &hub).await
+    {
         tunnel.stop().await;
         return Err(error);
     }
@@ -2067,11 +2217,17 @@ async fn connect_link_inner(
         if let Some(hub) = profile.hubs.iter_mut().find(|hub| hub.id == target.id) {
             hub.name = target.name.clone();
             hub.last_connected_at = chrono_like_now();
+            hub.transport = "link".into();
         } else {
             profile.hubs.push(SavedHub {
                 id: target.id.clone(),
                 name: target.name.clone(),
                 last_connected_at: chrono_like_now(),
+                transport: "link".into(),
+                machine_id: target.id.clone(),
+                tailnet_url: String::new(),
+                tailnet_node_id: String::new(),
+                tailnet_token: String::new(),
             });
         }
         if let Err(error) = save_profile(app, &profile) {
@@ -2089,6 +2245,90 @@ async fn connect_link_inner(
     );
     Ok(StatusPayload {
         mode: "remote".into(),
+        shell_url: state
+            .gateway
+            .lock()
+            .await
+            .as_ref()
+            .map(|gateway| gateway.base_url.clone()),
+        link_signed_in: state.account_token.lock().await.is_some(),
+    })
+}
+
+async fn connect_tailnet_inner(
+    app: &tauri::AppHandle,
+    state: Arc<AppState>,
+    target_id: String,
+    navigate: bool,
+) -> Result<StatusPayload> {
+    let session = state.session.load(Ordering::SeqCst);
+    let saved = {
+        let profile = state.profile.lock().await;
+        profile
+            .hubs
+            .iter()
+            .find(|hub| hub.id == target_id && hub.is_tailnet())
+            .cloned()
+            .context("paired machine is no longer available")?
+    };
+    let token = saved.token();
+    if token.trim().is_empty() {
+        anyhow::bail!("this paired machine has no saved token; pair it again");
+    }
+    let parsed = url::Url::parse(&saved.tailnet_url).context("invalid paired machine URL")?;
+    if parsed.scheme() != "https" {
+        anyhow::bail!("paired machines must use an https tailnet URL");
+    }
+    let host = parsed
+        .host_str()
+        .context("paired machine URL has no host")?
+        .to_string();
+    let port = parsed.port_or_known_default().unwrap_or(443);
+    let hub_info = probe_hub(&saved.tailnet_url).await?;
+    ensure_session_current(&state, session)?;
+    stop_tunnel(&state).await;
+    start_gateway(
+        app,
+        &state,
+        &saved.id,
+        &host,
+        port,
+        Some(&saved.tailnet_url),
+        &hub_info,
+    )
+    .await?;
+    if ensure_session_current(&state, session).is_err() {
+        stop_gateway(&state).await;
+        anyhow::bail!("connection attempt was cancelled");
+    }
+    *state.mode.lock().await = "tailnet".into();
+    {
+        let mut profile = state.profile.lock().await;
+        profile.mode = "tailnet".into();
+        profile.last_target = Some(saved.id.clone());
+        profile.last_target_name = Some(saved.name.clone());
+        profile.auto_connect = true;
+        if let Some(hub) = profile.hubs.iter_mut().find(|hub| hub.id == saved.id) {
+            hub.last_connected_at = chrono_like_now();
+            if hub.token().is_empty() {
+                hub.tailnet_token = token;
+            }
+        }
+        if let Err(error) = save_profile(app, &profile) {
+            tracing::warn!(%error, "could not save tailnet profile");
+        }
+    }
+    if navigate {
+        navigate_main(app, &state).await?;
+    }
+    begin_health_monitor(
+        app.clone(),
+        state.clone(),
+        "tailnet".into(),
+        Some(saved.id.clone()),
+    );
+    Ok(StatusPayload {
+        mode: "tailnet".into(),
         shell_url: state
             .gateway
             .lock()
@@ -2261,6 +2501,7 @@ async fn start_gateway(
     profile_key: &str,
     upstream_host: &str,
     upstream_port: u16,
+    tailnet_url: Option<&str>,
     hub: &HubInfo,
 ) -> Result<()> {
     stop_gateway(state).await;
@@ -2275,6 +2516,16 @@ async fn start_gateway(
     } else {
         tracing::warn!(host = %canonical, "hub canonical host is outside the supported namespace");
         "orqella.localhost".to_string()
+    };
+    let upstream = match tailnet_url {
+        Some(url) => {
+            let parsed = url::Url::parse(url).context("invalid tailnet hub URL")?;
+            let host = parsed.host_str().context("tailnet hub URL has no host")?;
+            let port = parsed.port_or_known_default().unwrap_or(443);
+            Upstream::https(host, port)
+        }
+        None => Upstream::http(canonical.clone(), upstream_host, upstream_port)
+            .with_canonical_port(hub.config.port.unwrap_or(9477)),
     };
     let app_origin_specs = allocate_app_origins(app, state, profile_key, hub, &canonical).await;
     let app_origins = app_origin_specs
@@ -2306,8 +2557,7 @@ async fn start_gateway(
             bind: IpAddr::from([127, 0, 0, 1]),
             port,
             shell_host: canonical.clone(),
-            upstream: Upstream::http(canonical.clone(), upstream_host, upstream_port)
-                .with_canonical_port(hub.config.port.unwrap_or(9477)),
+            upstream: upstream.clone(),
             app_origins: app_origins.clone(),
             origin_namespace: profile_origin_namespace(profile_key),
         })
@@ -2428,10 +2678,39 @@ async fn navigate_main(app: &tauri::AppHandle, state: &Arc<AppState>) -> Result<
         .as_ref()
         .map(|gateway| gateway.base_url.clone())
         .context("gateway is not running")?;
-    let local = state.mode.lock().await.as_str() == "local";
-    if local && let Some(token) = local_bootstrap_token() {
+    let mode = state.mode.lock().await.clone();
+    if mode == "local"
+        && let Some(token) = local_bootstrap_token()
+    {
         url.push_str("#orqella_bootstrap=");
         url.push_str(&token);
+    }
+    if mode == "tailnet" {
+        let saved = {
+            let profile = state.profile.lock().await;
+            profile
+                .hubs
+                .iter()
+                .find(|hub| hub.is_tailnet() && Some(&hub.id) == profile.last_target.as_ref())
+                .cloned()
+                .context("paired machine is no longer available")?
+        };
+        let token = saved.token();
+        if token.trim().is_empty() {
+            anyhow::bail!("this paired machine has no saved token; pair it again");
+        }
+        let hub = TailnetHub {
+            machine_id: saved.machine_id.clone(),
+            name: saved.name.clone(),
+            base_url: saved.tailnet_url.clone(),
+            token,
+            tailnet_node_id: saved.tailnet_node_id.clone(),
+        };
+        let native = native_unlock_code(&hub)
+            .await
+            .context("request a native unlock code")?;
+        url.push_str("#orqella_native=");
+        url.push_str(&native.code);
     }
     let window = app
         .get_webview_window("main")
@@ -2577,6 +2856,14 @@ fn begin_health_monitor(
                             connect_local_inner(&app, state.clone(), reconnect_navigate).await
                         }
                     }
+                    "tailnet" => {
+                        if let Some(target) = target.clone() {
+                            connect_tailnet_inner(&app, state.clone(), target, reconnect_navigate)
+                                .await
+                        } else {
+                            connect_local_inner(&app, state.clone(), reconnect_navigate).await
+                        }
+                    }
                     _ => connect_local_inner(&app, state.clone(), reconnect_navigate).await,
                 };
                 if result.is_ok() {
@@ -2618,7 +2905,7 @@ async fn start_local_session(
             return Ok(());
         }
     };
-    start_gateway(&handle, &state, "local", "127.0.0.1", 9477, &hub).await?;
+    start_gateway(&handle, &state, "local", "127.0.0.1", 9477, None, &hub).await?;
     *state.mode.lock().await = "local".into();
     {
         let mut profile = state.profile.lock().await;
@@ -2851,6 +3138,27 @@ fn save_account_token(token: &str) -> Result<()> {
         .context("store Link token in keychain")
 }
 
+fn save_tailnet_token(machine_id: &str, token: &str) -> bool {
+    keyring_entry(&format!("tailnet-token-{machine_id}"))
+        .and_then(|entry| {
+            entry
+                .set_password(token)
+                .map_err(|error| anyhow::anyhow!(error))
+        })
+        .is_ok()
+}
+
+fn load_tailnet_token(machine_id: &str) -> Option<String> {
+    if machine_id.trim().is_empty() {
+        return None;
+    }
+    keyring_entry(&format!("tailnet-token-{machine_id}"))
+        .ok()?
+        .get_password()
+        .ok()
+        .filter(|token| !token.trim().is_empty())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2902,6 +3210,31 @@ mod tests {
             linux_webkit_transport(true, false, true, true, false, false, false),
             DmaBufWithoutExplicitSync
         );
+    }
+
+    #[test]
+    fn old_profiles_gain_tailnet_defaults_without_breaking() {
+        let profile: Profile = serde_json::from_str(
+            r#"{
+                "shell_port": 19477,
+                "mode": "remote",
+                "hubs": [{"id": "link-1", "name": "Hub", "last_connected_at": "now"}]
+            }"#,
+        )
+        .expect("profile");
+        assert!(profile.machine_id.is_empty());
+        assert!(!profile.hubs[0].is_tailnet());
+        assert!(profile.hubs[0].tailnet_url.is_empty());
+        assert!(profile.hubs[0].tailnet_token.is_empty());
+    }
+
+    #[test]
+    fn default_profiles_get_a_stable_pairing_identity() {
+        let first = Profile::default();
+        let second = Profile::default();
+        assert!(!first.machine_id.is_empty());
+        assert_ne!(first.machine_id, second.machine_id);
+        assert_eq!(first.mode, "local");
     }
 
     #[test]

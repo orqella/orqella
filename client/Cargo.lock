@@ -4515,6 +4515,7 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "url",
+ "uuid",
  "windows-sys 0.60.2",
 ]
 
@@ -4547,6 +4548,7 @@ name = "orqella-desktop-transport"
 version = "0.3.8"
 dependencies = [
  "anyhow",
+ "axum",
  "orqella-link-core",
  "orqella-tunnel-core",
  "reqwest 0.12.28",

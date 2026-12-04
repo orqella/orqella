@@ -16,6 +16,8 @@
     "allow-poll-link-login",
     "allow-list-machines",
     "allow-connect-link-machine",
+    "allow-pair-tailnet-machine",
+    "allow-connect-tailnet-machine",
     "allow-disconnect-session",
     "allow-test-notification",
     "allow-diagnostics",

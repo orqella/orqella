@@ -82,6 +82,19 @@
     </div>
   </section>
 
+  <section id="tailnetSection">
+    <div class="row spread">
+      <div><h2>Direct over Tailscale</h2><p id="tailnetDetail">Pair with a hub on your own tailnet. Free, with no Orqella relay.</p></div>
+    </div>
+    <div class="row" style="align-items:stretch">
+      <input id="tailnetUrl" placeholder="https://hub.tailnet.ts.net:9443" autocomplete="off" spellcheck="false" style="flex:1 1 220px">
+      <input id="tailnetCode" placeholder="Pairing code" autocomplete="off" spellcheck="false" style="flex:0 1 170px">
+      <button id="tailnetPair">Pair machine</button>
+    </div>
+    <p class="status">On the hub, open Settings → General → Direct over Tailscale → Pair this machine.</p>
+    <div id="tailnetMachines"></div>
+  </section>
+
   <section id="linkSection">
     <div class="row spread">
       <div><h2>Orqella Link</h2><p id="linkDetail">Checking…</p></div>
@@ -134,6 +147,7 @@
 
   function isConnected(status) {
     return status?.mode === "local" || status?.mode === "remote"
+      || status?.mode === "tailnet"
       || status?.mode === "reconnecting"
       || (status?.mode === "starting" && Boolean(status?.shell_url));
   }
@@ -163,8 +177,10 @@
       $("localSection").hidden = status.mode === "local";
       $("connection").textContent = status.mode === "local" ? "Local daemon" :
         status.mode === "remote" ? "Link remote connection" :
+        status.mode === "tailnet" ? "Tailscale Direct connection" :
         status.mode === "disconnected" ? "Disconnected" : status.mode;
       await refreshLinkAccount(status);
+      await listTailnetMachines();
       setMode(connected);
       if (status.mode === "starting" || status.mode === "reconnecting") {
         setTimeout(() => refreshStatus().catch(() => {}), 1000);
@@ -252,6 +268,65 @@
     } catch (error) { showError(error); }
   }
 
+  async function listTailnetMachines() {
+    const root = $("tailnetMachines");
+    root.replaceChildren();
+    try {
+      const hubs = (await call("saved_hubs")).filter((hub) => hub.transport === "tailnet");
+      if (!hubs.length) return;
+      for (const hub of hubs) {
+        const row = document.createElement("div");
+        row.className = "machine";
+        const info = document.createElement("div");
+        const name = document.createElement("b");
+        name.textContent = hub.name;
+        const detail = document.createElement("small");
+        detail.textContent = `${hub.tailnet_url}${hub.has_tailnet_token ? "" : " · token missing, pair again"}`;
+        info.append(name, detail);
+        const button = document.createElement("button");
+        button.textContent = "Connect";
+        button.disabled = !hub.has_tailnet_token;
+        button.onclick = () => connectTailnetMachine(hub);
+        row.append(info, button);
+        root.append(row);
+      }
+    } catch (error) { showError(error); }
+  }
+
+  async function connectTailnetMachine(hub) {
+    clearError();
+    const buttons = [...document.querySelectorAll("#tailnetMachines button")];
+    buttons.forEach((button) => { button.disabled = true; });
+    try {
+      await call("connect_tailnet_machine", { targetId: hub.id });
+      // Successful connections navigate the main window to the dashboard.
+    } catch (error) {
+      showError(error);
+      buttons.forEach((button) => { button.disabled = false; });
+    }
+  }
+
+  async function pairTailnetMachine() {
+    clearError();
+    const url = $("tailnetUrl").value.trim();
+    const code = $("tailnetCode").value.trim();
+    if (!url || !code) {
+      showError("Enter the hub's Tailscale URL and its pairing code.");
+      return;
+    }
+    $("tailnetPair").disabled = true;
+    try {
+      await call("pair_tailnet_machine", { url, code });
+      $("tailnetCode").value = "";
+      await listTailnetMachines();
+      $("tailnetDetail").textContent = "Paired. Select Connect to open the hub.";
+    } catch (error) {
+      showError(error);
+    } finally {
+      $("tailnetPair").disabled = false;
+    }
+  }
+
   async function connectMachine(machine) {
     clearError();
     const buttons = [...document.querySelectorAll("#machines button")];
@@ -325,6 +400,7 @@
       $("local").disabled = false;
     }
   };
+  $("tailnetPair").onclick = pairTailnetMachine;
   $("close").onclick = async () => {
     clearError();
     try { await call("close_settings"); }
