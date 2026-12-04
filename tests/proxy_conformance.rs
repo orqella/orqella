@@ -351,9 +351,13 @@ async fn proxies_remote_http_and_websocket_through_peer_api() {
     }];
     hub_config.peers = vec![orqella::config::PeerConfig {
         id: "node".into(),
+        machine_id: "node".into(),
         name: "node".into(),
+        transport: orqella::config::PeerTransport::Link,
         url: Some(format!("http://{node_address}")),
         token: "test-peer-token".into(),
+        priority: 100,
+        tailnet_node_id: String::new(),
     }];
     let hub_state = AppState::new(hub_paths, hub_config).await.unwrap();
     let hub_admin = hub_state.admin_token.clone();

@@ -11,8 +11,10 @@ use axum::response::{IntoResponse, Response};
 use orqella::config::{Config, Paths};
 use orqella::state::AppState;
 use serde_json::{Value, json};
+use std::net::SocketAddr;
 use std::path::Path;
 use std::sync::Arc;
+use tokio::task::JoinHandle;
 use tower::ServiceExt;
 
 const HOST: &str = "orqella.localhost:9477";
@@ -795,9 +797,13 @@ async fn module_index_and_install_follow_the_selected_machine() {
             config.modules.index_url = format!("{base}/index.json");
             config.peers = vec![orqella::config::PeerConfig {
                 id: "peer1".into(),
+                machine_id: "peer1".into(),
                 name: "Peer One".into(),
+                transport: orqella::config::PeerTransport::Link,
                 url: Some(base.clone()),
                 token: "peer-secret".into(),
+                priority: 100,
+                tailnet_node_id: String::new(),
             }];
         })
         .unwrap();
@@ -960,9 +966,13 @@ async fn module_management_follows_the_selected_machine() {
         .update_config(|config| {
             config.peers = vec![orqella::config::PeerConfig {
                 id: "peer1".into(),
+                machine_id: "peer1".into(),
                 name: "Peer One".into(),
+                transport: orqella::config::PeerTransport::Link,
                 url: Some(base),
                 token: "peer-secret".into(),
+                priority: 100,
+                tailnet_node_id: String::new(),
             }];
         })
         .unwrap();
@@ -1828,9 +1838,13 @@ async fn nodes_expose_checked_at_and_support_on_demand_probes() {
         .update_config(|config| {
             config.peers = vec![orqella::config::PeerConfig {
                 id: "peer1".into(),
+                machine_id: "peer1".into(),
                 name: "Peer One".into(),
+                transport: orqella::config::PeerTransport::Link,
                 url: Some("http://127.0.0.1:1".into()),
                 token: "peer-secret".into(),
+                priority: 100,
+                tailnet_node_id: String::new(),
             }];
         })
         .unwrap();
@@ -1871,6 +1885,323 @@ async fn nodes_expose_checked_at_and_support_on_demand_probes() {
         .json(Method::POST, "/api/v1/nodes/missing/probe", json!({}))
         .await;
     assert_eq!(response.status(), StatusCode::NOT_FOUND);
+}
+
+async fn serve_harness(harness: &Harness) -> (SocketAddr, JoinHandle<()>) {
+    let app = orqella::http::router(Arc::clone(&harness.state));
+    let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+        .await
+        .unwrap();
+    let address = listener.local_addr().unwrap();
+    let task = tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+    (address, task)
+}
+
+#[tokio::test]
+async fn pairing_connect_adds_routes_on_both_machines() {
+    let target = Harness::new().await;
+    let source = Harness::new().await;
+    let (target_address, target_task) = serve_harness(&target).await;
+
+    let response = target
+        .json(Method::POST, "/api/v1/pairing/start", json!({}))
+        .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let start = body_json(response).await;
+    let code = start["code"].as_str().expect("pairing code").to_string();
+
+    let response = source
+        .json(
+            Method::POST,
+            "/api/v1/pairing/connect",
+            json!({
+                "code": code,
+                "target_url": format!("http://{target_address}"),
+                "source_url": "http://127.0.0.1:9478",
+                "transport": "direct"
+            }),
+        )
+        .await;
+    assert_eq!(
+        response.status(),
+        StatusCode::OK,
+        "{:?}",
+        body_text(response).await
+    );
+
+    let source_peers = source.state.config().peers.clone();
+    assert_eq!(source_peers.len(), 1);
+    assert_eq!(source_peers[0].machine_id, target.state.config().machine_id);
+    assert_eq!(
+        source_peers[0].transport,
+        orqella::config::PeerTransport::Direct
+    );
+
+    let target_peers = target.state.config().peers.clone();
+    assert_eq!(target_peers.len(), 1);
+    assert_eq!(target_peers[0].machine_id, source.state.config().machine_id);
+    target_task.abort();
+}
+
+#[tokio::test]
+async fn pairing_code_authorizes_peer_and_native_session() {
+    let harness = Harness::new().await;
+    let response = harness
+        .json(Method::POST, "/api/v1/pairing/start", json!({}))
+        .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let start = body_json(response).await;
+    let code = start["code"].as_str().expect("pairing code").to_string();
+
+    let mut headers = HeaderMap::new();
+    headers.insert(header::HOST, HeaderValue::from_static(HOST));
+    headers.insert("x-orqella", HeaderValue::from_static("1"));
+    headers.insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("application/json"),
+    );
+    let claim = harness
+        .request(
+            Method::POST,
+            "/api/v1/pairing/claim",
+            headers.clone(),
+            Some(Body::from(
+                json!({
+                    "code": code,
+                    "source": {
+                        "machine_id": "source-1",
+                        "name": "Source",
+                        "kind": "hub",
+                        "url": "http://127.0.0.1:9478",
+                        "transport": "direct"
+                    }
+                })
+                .to_string(),
+            )),
+        )
+        .await;
+    assert_eq!(claim.status(), StatusCode::OK);
+    let claim = body_json(claim).await;
+    let token = claim["token"].as_str().expect("pair token").to_string();
+
+    let mut peer_headers = HeaderMap::new();
+    peer_headers.insert(header::HOST, HeaderValue::from_static(HOST));
+    peer_headers.insert(
+        "x-orqella-peer-token",
+        HeaderValue::from_str(&token).unwrap(),
+    );
+    let ping = harness
+        .request(Method::GET, "/api/v1/peer/ping", peer_headers, None)
+        .await;
+    assert_eq!(ping.status(), StatusCode::OK);
+
+    let mut native_headers = headers;
+    native_headers.insert(
+        header::AUTHORIZATION,
+        HeaderValue::from_str(&format!("Bearer {token}")).unwrap(),
+    );
+    let native = harness
+        .request(
+            Method::POST,
+            "/api/v1/pairing/native/start",
+            native_headers,
+            Some(Body::from("{}")),
+        )
+        .await;
+    assert_eq!(native.status(), StatusCode::OK);
+    let native = body_json(native).await;
+    let native_code = native["code"].as_str().expect("native code").to_string();
+
+    let mut session_headers = HeaderMap::new();
+    session_headers.insert(header::HOST, HeaderValue::from_static(HOST));
+    session_headers.insert("x-orqella", HeaderValue::from_static("1"));
+    session_headers.insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("application/json"),
+    );
+    let session = harness
+        .request(
+            Method::POST,
+            "/__orqella/native-session",
+            session_headers,
+            Some(Body::from(json!({"code": native_code}).to_string())),
+        )
+        .await;
+    assert_eq!(session.status(), StatusCode::OK);
+    let cookie = session
+        .headers()
+        .get(header::SET_COOKIE)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.split(';').next())
+        .expect("session cookie")
+        .to_string();
+
+    let mut status_headers = HeaderMap::new();
+    status_headers.insert(header::HOST, HeaderValue::from_static(HOST));
+    status_headers.insert(header::COOKIE, HeaderValue::from_str(&cookie).unwrap());
+    let status = harness
+        .request(Method::GET, "/__orqella/session", status_headers, None)
+        .await;
+    assert_eq!(status.status(), StatusCode::OK);
+    let status = body_json(status).await;
+    assert_eq!(status["privileged"], true);
+}
+
+#[tokio::test]
+async fn link_activation_requires_a_code_and_device_login_routes_are_gone() {
+    let harness = Harness::new().await;
+    let response = harness
+        .json(
+            Method::POST,
+            "/api/v1/link/activate",
+            json!({"code": "   "}),
+        )
+        .await;
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+
+    let response = harness
+        .json(Method::POST, "/api/v1/link/device/start", json!({}))
+        .await;
+    assert_eq!(response.status(), StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn nodes_merge_multiple_routes_for_one_machine() {
+    let harness = Harness::new().await;
+    harness
+        .state
+        .update_config(|config| {
+            config.machine_id = "local-machine".into();
+            config.peers = vec![
+                orqella::config::PeerConfig {
+                    id: "tailnet-peer".into(),
+                    machine_id: "machine-1".into(),
+                    name: "Peer One".into(),
+                    transport: orqella::config::PeerTransport::Tailnet,
+                    url: Some("http://127.0.0.1:1".into()),
+                    token: "tailnet-secret".into(),
+                    priority: 10,
+                    tailnet_node_id: "n123".into(),
+                },
+                orqella::config::PeerConfig {
+                    id: "link-peer".into(),
+                    machine_id: "machine-1".into(),
+                    name: "Peer One".into(),
+                    transport: orqella::config::PeerTransport::Link,
+                    url: Some("http://127.0.0.1:2".into()),
+                    token: "link-secret".into(),
+                    priority: 100,
+                    tailnet_node_id: String::new(),
+                },
+            ];
+        })
+        .unwrap();
+
+    let response = harness
+        .json(Method::POST, "/api/v1/nodes/refresh", json!({}))
+        .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let nodes = body_json(response).await;
+    let remote = nodes
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|node| node["id"] == "machine-1")
+        .collect::<Vec<_>>();
+    assert_eq!(remote.len(), 1, "{nodes}");
+    assert_eq!(remote[0]["name"], "Peer One");
+    assert_eq!(remote[0]["transports"], json!(["tailnet", "link"]));
+    assert_eq!(remote[0]["active_transport"], "tailnet");
+
+    let response = harness
+        .request(Method::GET, "/api/v1/peers", harness.admin_headers(), None)
+        .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let peers = body_json(response).await;
+    assert_eq!(peers.as_array().unwrap().len(), 1);
+    assert_eq!(peers[0]["id"], "machine-1");
+    assert_eq!(peers[0]["transports"], json!(["tailnet", "link"]));
+}
+
+#[tokio::test]
+async fn tailnet_hosts_and_origins_are_allowed_only_while_published() {
+    let harness = Harness::new().await;
+    let tailnet_host = "eoludesk.tail2be64f.ts.net:9443";
+    let tailnet_origin = "https://eoludesk.tail2be64f.ts.net:9443";
+
+    let response = harness
+        .request(
+            Method::GET,
+            "/api/v1/tailnet",
+            harness.admin_headers(),
+            None,
+        )
+        .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let status = body_json(response).await;
+    assert_eq!(status["enabled"], false);
+
+    let mut headers = harness.admin_headers();
+    headers.insert(header::HOST, HeaderValue::from_static(tailnet_host));
+    let response = harness
+        .request(Method::GET, "/api/v1/info", headers.clone(), None)
+        .await;
+    assert_eq!(response.status(), StatusCode::MISDIRECTED_REQUEST);
+
+    harness
+        .state
+        .set_tailnet_endpoints(Some("eoludesk.tail2be64f.ts.net"), Some(tailnet_origin));
+    let response = harness
+        .request(Method::GET, "/api/v1/info", headers, None)
+        .await;
+    assert_eq!(response.status(), StatusCode::OK);
+
+    let mut write_headers = harness.admin_headers();
+    write_headers.insert(header::HOST, HeaderValue::from_static(tailnet_host));
+    write_headers.insert(header::ORIGIN, HeaderValue::from_static(tailnet_origin));
+    write_headers.insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("application/json"),
+    );
+    let response = harness
+        .request(
+            Method::POST,
+            "/api/v1/config/audit",
+            write_headers,
+            Some(Body::from(json!({"enabled": false}).to_string())),
+        )
+        .await;
+    assert_eq!(response.status(), StatusCode::OK);
+
+    let mut evil_headers = harness.admin_headers();
+    evil_headers.insert(header::HOST, HeaderValue::from_static(tailnet_host));
+    evil_headers.insert(
+        header::ORIGIN,
+        HeaderValue::from_static("https://evil.tail2be64f.ts.net:9443"),
+    );
+    evil_headers.insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("application/json"),
+    );
+    let response = harness
+        .request(
+            Method::POST,
+            "/api/v1/config/audit",
+            evil_headers,
+            Some(Body::from(json!({"enabled": false}).to_string())),
+        )
+        .await;
+    assert_eq!(response.status(), StatusCode::FORBIDDEN);
+
+    harness.state.set_tailnet_endpoints(None, None);
+    let mut headers = harness.admin_headers();
+    headers.insert(header::HOST, HeaderValue::from_static(tailnet_host));
+    let response = harness
+        .request(Method::GET, "/api/v1/info", headers, None)
+        .await;
+    assert_eq!(response.status(), StatusCode::MISDIRECTED_REQUEST);
 }
 
 #[tokio::test]

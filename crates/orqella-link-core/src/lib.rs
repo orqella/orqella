@@ -32,6 +32,7 @@ use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::Notify;
 use tokio::task::JoinHandle;
 
 pub const SSH_ALPN: &[u8] = b"orqella/ssh/1";
@@ -543,6 +544,10 @@ pub struct Device {
     #[serde(default)]
     pub web_endpoint_id: String,
     #[serde(default)]
+    pub machine_id: String,
+    #[serde(default)]
+    pub hub_origin: String,
+    #[serde(default)]
     pub ssh_user: String,
     #[serde(default = "default_ssh_port")]
     pub ssh_port: u16,
@@ -580,6 +585,8 @@ pub struct DeviceView {
     pub kind: String,
     pub iroh_endpoint_id: String,
     pub web_endpoint_id: String,
+    pub machine_id: String,
+    pub hub_origin: String,
     pub ssh_user: String,
     pub ssh_port: u16,
     pub ssh_host_key_fingerprint: String,
@@ -599,6 +606,8 @@ impl From<&Device> for DeviceView {
             kind: device.kind.clone(),
             iroh_endpoint_id: device.iroh_endpoint_id.clone(),
             web_endpoint_id: device.web_endpoint_id.clone(),
+            machine_id: device.machine_id.clone(),
+            hub_origin: device.hub_origin.clone(),
             ssh_user: device.ssh_user.clone(),
             ssh_port: device.ssh_port,
             ssh_host_key_fingerprint: device.ssh_host_key_fingerprint.clone(),
@@ -631,6 +640,10 @@ pub struct RegisterDevice {
     pub iroh_endpoint_id: String,
     #[serde(default)]
     pub web_endpoint_id: String,
+    #[serde(default)]
+    pub machine_id: String,
+    #[serde(default)]
+    pub hub_origin: String,
     pub ssh_user: String,
     pub ssh_port: u16,
     pub ssh_public_key: String,
@@ -959,6 +972,31 @@ impl AccountClient {
         Ok(response)
     }
 
+    /// Exchange a paid Link activation code for a session token. This is the
+    /// only Link auth call a fresh install makes, and it requires a code that
+    /// the paying account generated after checkout.
+    pub async fn exchange_activation(
+        &self,
+        code: &str,
+        machine_id: &str,
+        name: &str,
+    ) -> Result<AuthResponse> {
+        let response = self
+            .http
+            .post(format!("{}/v1/activation/exchange", self.base))
+            .json(&serde_json::json!({
+                "code": code,
+                "machine_id": machine_id,
+                "name": name,
+            }))
+            .send()
+            .await?
+            .error_for_status()?
+            .json()
+            .await?;
+        Ok(response)
+    }
+
     /// Exchange a one-time local handoff code using this hub's device token.
     pub async fn exchange_web_handoff(
         &self,
@@ -1161,6 +1199,7 @@ impl AccountClient {
         Ok(response.ok)
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub async fn heartbeat(
         &self,
         token: &str,
@@ -1169,6 +1208,8 @@ impl AccountClient {
         addresses: &[String],
         relay_url: &str,
         relay_urls: &[String],
+        hub_origin: &str,
+        direct_enabled: bool,
     ) -> Result<HeartbeatResponse> {
         let response: HeartbeatResponse = self
             .http
@@ -1179,6 +1220,8 @@ impl AccountClient {
                 "direct_addresses": addresses,
                 "relay_url": relay_url,
                 "relay_urls": relay_urls,
+                "hub_origin": hub_origin,
+                "direct_enabled": direct_enabled,
             }))
             .send()
             .await?
@@ -1343,6 +1386,8 @@ pub fn ticket_endpoint_addr(payload: &TicketPayload) -> Result<EndpointAddr> {
         kind: String::new(),
         iroh_endpoint_id: payload.target_endpoint_id.clone(),
         web_endpoint_id: String::new(),
+        machine_id: String::new(),
+        hub_origin: String::new(),
         ssh_user: payload.target_ssh_user.clone(),
         ssh_port: payload.target_ssh_port,
         ssh_public_key: String::new(),
@@ -2394,6 +2439,9 @@ pub fn detect_ssh_host_fingerprint() -> Option<String> {
 #[derive(Debug, Clone, Serialize)]
 pub struct LinkPeer {
     pub id: String,
+    /// Canonical machine identity from Link registration; empty for devices
+    /// that predate `machine_id`.
+    pub machine_id: String,
     pub name: String,
     pub url: String,
     pub token: String,
@@ -2401,6 +2449,10 @@ pub struct LinkPeer {
 
 #[derive(Debug, Clone, Serialize)]
 pub struct LinkStatus {
+    /// Daemon activation state: dormant, signing_in, unentitled, starting,
+    /// running, lapsed, or error. Older clients can ignore this field.
+    #[serde(default)]
+    pub activation: String,
     pub enabled: bool,
     pub device_id: String,
     pub device_name: String,
@@ -2426,6 +2478,9 @@ pub struct LinkManager {
     endpoint: Mutex<Option<Endpoint>>,
     direct_addresses: Vec<String>,
     relay_urls: Arc<Mutex<Vec<String>>>,
+    hub_origin: Arc<RwLock<String>>,
+    hub_direct_enabled: Arc<RwLock<bool>>,
+    heartbeat_notify: Arc<Notify>,
     entitlement: Arc<RwLock<Entitlement>>,
     node: Mutex<Option<LinkNode>>,
     peers: Arc<Mutex<Vec<LinkPeer>>>,
@@ -2481,9 +2536,16 @@ impl LinkManager {
         peer_secret: String,
         peer_port: u16,
         web_endpoint_id: String,
+        machine_id: String,
+        hub_origin: String,
+        direct_enabled: bool,
         link_port: u16,
+        entitlement: Entitlement,
         secret_path: &Path,
     ) -> Result<Self> {
+        if !entitlement.link_entitled {
+            bail!("Link entitlement is not active");
+        }
         let account = AccountClient::production()?;
         let config = account.config().await?;
         let ticket_keys = Arc::new(RwLock::new(collect_signing_keys(&config)));
@@ -2514,6 +2576,8 @@ impl LinkManager {
                     kind: "desktop".into(),
                     iroh_endpoint_id: endpoint_id.clone(),
                     web_endpoint_id,
+                    machine_id,
+                    hub_origin: hub_origin.clone(),
                     ssh_user,
                     ssh_port,
                     ssh_public_key: String::new(),
@@ -2542,9 +2606,7 @@ impl LinkManager {
         if let Err(error) = account.refresh_device_token(&token).await {
             tracing::warn!(%error, "could not refresh Link device token");
         }
-        let entitlement = Arc::new(RwLock::new(
-            account.entitlement(&token).await.unwrap_or_default(),
-        ));
+        let entitlement = Arc::new(RwLock::new(entitlement));
         let mut relay_ttl_seconds = 300;
         match account.relay_credentials(&token, &endpoint_id).await {
             Ok(credentials) => {
@@ -2575,6 +2637,9 @@ impl LinkManager {
             }
         }
         let relay_urls = Arc::new(Mutex::new(advertised_urls.clone()));
+        let hub_origin = Arc::new(RwLock::new(hub_origin));
+        let hub_direct_enabled = Arc::new(RwLock::new(direct_enabled));
+        let heartbeat_notify = Arc::new(Notify::new());
         let endpoint_for_heartbeat = endpoint_id.clone();
         let addresses_for_heartbeat = addresses.clone();
         let account_for_heartbeat = account.clone();
@@ -2582,6 +2647,9 @@ impl LinkManager {
         let heartbeat_device = device_id.clone();
         let heartbeat_addresses = addresses_for_heartbeat.clone();
         let heartbeat_relays = relay_urls.clone();
+        let heartbeat_hub_origin = Arc::clone(&hub_origin);
+        let heartbeat_direct_enabled = Arc::clone(&hub_direct_enabled);
+        let heartbeat_wake = Arc::clone(&heartbeat_notify);
         let heartbeat_keys = Arc::clone(&ticket_keys);
         let heartbeat_entitlement = Arc::clone(&entitlement);
         let heartbeat = tokio::spawn(async move {
@@ -2602,6 +2670,13 @@ impl LinkManager {
                 }
                 let relays = heartbeat_relays.lock().expect("link relay lock").clone();
                 let relay = relays.first().cloned().unwrap_or_default();
+                let origin = heartbeat_hub_origin
+                    .read()
+                    .expect("link hub origin lock")
+                    .clone();
+                let direct_enabled = *heartbeat_direct_enabled
+                    .read()
+                    .expect("link hub direct lock");
                 match account_for_heartbeat
                     .heartbeat(
                         &token_for_heartbeat,
@@ -2610,6 +2685,8 @@ impl LinkManager {
                         &heartbeat_addresses,
                         &relay,
                         &relays,
+                        &origin,
+                        direct_enabled,
                     )
                     .await
                 {
@@ -2633,7 +2710,10 @@ impl LinkManager {
                         tracing::warn!(%error, "could not publish Link heartbeat");
                     }
                 }
-                tokio::time::sleep(heartbeat_interval).await;
+                tokio::select! {
+                    _ = tokio::time::sleep(heartbeat_interval) => {}
+                    _ = heartbeat_wake.notified() => {}
+                }
             }
         });
         let relay_refresh = {
@@ -2709,6 +2789,9 @@ impl LinkManager {
             endpoint: Mutex::new(Some(manager_endpoint)),
             direct_addresses: addresses_for_heartbeat,
             relay_urls,
+            hub_origin,
+            hub_direct_enabled,
+            heartbeat_notify,
             entitlement,
             node: Mutex::new(Some(node)),
             peers: Arc::new(Mutex::new(Vec::new())),
@@ -2729,6 +2812,7 @@ impl LinkManager {
             .expect("link entitlement lock")
             .clone();
         LinkStatus {
+            activation: "running".into(),
             enabled: true,
             device_id: self.device.id.clone(),
             device_name: self.device.name.clone(),
@@ -2751,6 +2835,46 @@ impl LinkManager {
 
     pub fn token(&self) -> &str {
         &self.token
+    }
+
+    /// Publish the hub's current Direct origin on the next heartbeat. An empty
+    /// value leaves Link registration without a browser-handoff origin.
+    pub fn set_hub_origin(&self, origin: impl Into<String>, enabled: bool) {
+        let origin = origin.into();
+        let mut current = self.hub_origin.write().expect("link hub origin lock");
+        let mut direct = self
+            .hub_direct_enabled
+            .write()
+            .expect("link hub direct lock");
+        let changed = *current != origin || *direct != enabled;
+        *current = origin;
+        *direct = enabled;
+        drop(current);
+        drop(direct);
+        if changed {
+            self.heartbeat_notify.notify_one();
+        }
+    }
+
+    /// Explicitly clear the browser handoff origin and publish the shutdown
+    /// before Link credentials or the Tailscale Serve entry are removed.
+    pub async fn clear_hub_origin(&self) -> Result<()> {
+        self.set_hub_origin("", false);
+        let relays = self.relay_urls.lock().expect("link relay lock").clone();
+        let relay = relays.first().cloned().unwrap_or_default();
+        self.account
+            .heartbeat(
+                &self.token,
+                &self.device.id,
+                &self.endpoint_id,
+                &self.direct_addresses,
+                &relay,
+                &relays,
+                "",
+                false,
+            )
+            .await?;
+        Ok(())
     }
 
     /// Mint managed relay credentials for a paired browser endpoint.
@@ -2886,6 +3010,7 @@ impl LinkManager {
                 Ok(forward) => {
                     self.peers.lock().expect("link peers lock").push(LinkPeer {
                         id: device.id.clone(),
+                        machine_id: device.machine_id.clone(),
                         name: device.name.clone(),
                         url: format!("http://{}", forward.local_addr),
                         token: local_token,
@@ -2993,6 +3118,36 @@ mod tests {
     }
 
     #[test]
+    fn device_registration_carries_machine_and_hub_origin() {
+        let registration = RegisterDevice {
+            name: "hub".into(),
+            kind: "desktop".into(),
+            iroh_endpoint_id: "a".repeat(64),
+            web_endpoint_id: String::new(),
+            machine_id: "machine-1".into(),
+            hub_origin: "https://hub.tail2be64f.ts.net:9443".into(),
+            ssh_user: String::new(),
+            ssh_port: 22,
+            ssh_public_key: String::new(),
+            ssh_host_key_fingerprint: String::new(),
+            direct_addresses: Vec::new(),
+            relay_url: String::new(),
+            relay_urls: Vec::new(),
+            peer_port: 9477,
+        };
+        let value = serde_json::to_value(&registration).unwrap();
+        assert_eq!(value["machine_id"], "machine-1");
+        assert_eq!(value["hub_origin"], "https://hub.tail2be64f.ts.net:9443");
+
+        let device: Device = serde_json::from_str(
+            r#"{"id":"hub","name":"hub","iroh_endpoint_id":"a","machine_id":"machine-1","hub_origin":"https://hub.tail2be64f.ts.net:9443"}"#,
+        )
+        .unwrap();
+        assert_eq!(device.machine_id, "machine-1");
+        assert_eq!(device.hub_origin, "https://hub.tail2be64f.ts.net:9443");
+    }
+
+    #[test]
     fn only_hub_kinds_become_peers() {
         assert!(is_hub_kind("desktop"));
         assert!(!is_hub_kind("mobile"));
@@ -3032,6 +3187,8 @@ mod tests {
             kind: "desktop".into(),
             iroh_endpoint_id: "a".repeat(64),
             web_endpoint_id: "b".repeat(64),
+            machine_id: "machine".into(),
+            hub_origin: String::new(),
             ssh_user: "user".into(),
             ssh_port: 22,
             ssh_public_key: "ssh-ed25519 AAAA".into(),
@@ -3057,6 +3214,8 @@ mod tests {
             kind: "desktop".into(),
             iroh_endpoint_id: SecretKey::generate().public().to_string(),
             web_endpoint_id: String::new(),
+            machine_id: String::new(),
+            hub_origin: String::new(),
             ssh_user: String::new(),
             ssh_port: 22,
             ssh_public_key: String::new(),
@@ -3331,6 +3490,8 @@ mod tests {
             kind: "desktop".into(),
             iroh_endpoint_id: SecretKey::generate().public().to_string(),
             web_endpoint_id: String::new(),
+            machine_id: String::new(),
+            hub_origin: String::new(),
             ssh_user: String::new(),
             ssh_port: 22,
             ssh_public_key: String::new(),
@@ -3488,5 +3649,32 @@ mod tests {
         let signature = new_key.sign(encoded.as_bytes());
         let mislabeled = format!("{encoded}.{}", URL_SAFE_NO_PAD.encode(signature.to_bytes()));
         assert!(verify_ticket_with_keys(&mislabeled, &keys, "target", None).is_err());
+    }
+    #[tokio::test]
+    async fn link_manager_refuses_unentitled_start_before_network_or_iroh() {
+        let error = LinkManager::start(
+            "token".into(),
+            None,
+            "test".into(),
+            "user".into(),
+            2222,
+            String::new(),
+            "peer-secret".into(),
+            9477,
+            String::new(),
+            String::new(),
+            String::new(),
+            false,
+            0,
+            Entitlement::default(),
+            Path::new("/nonexistent/orqella-link-state"),
+        )
+        .await
+        .err()
+        .expect("unentitled start must fail");
+        assert!(
+            error.to_string().contains("not active"),
+            "unexpected error: {error:#}"
+        );
     }
 }

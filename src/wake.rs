@@ -620,11 +620,10 @@ mod tests {
 
     #[tokio::test]
     async fn tcp_trigger_reports_a_closed_port() {
-        let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
-            .await
-            .unwrap();
-        let port = listener.local_addr().unwrap().port();
-        drop(listener);
+        // Use a fixed non-ephemeral port. An ephemeral port obtained from a
+        // listener can be reused by another test immediately after the
+        // listener is dropped, making this assertion flaky in a full suite.
+        let port = 1;
         let targets = vec![WakeTarget {
             mac: "b4:8c:9d:07:e9:55".into(),
             ip: Ipv4Addr::LOCALHOST,

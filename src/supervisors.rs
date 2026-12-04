@@ -1,6 +1,9 @@
 use crate::modules::manifest::BackendKind;
 use crate::peers;
-use crate::state::{AppState, link_error_message, link_error_should_retry, restart_link};
+use crate::state::{
+    AppState, LinkActivation, LinkRuntimeState, link_error_message, link_error_should_retry,
+    restart_link,
+};
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
@@ -73,6 +76,7 @@ pub async fn sidecar_supervisor(state: Arc<AppState>) {
 
 fn annotate_probe_error(health: &mut peers::PeerHealth) {
     if !health.online
+        && health.transport == "link"
         && let Some(error) = health.error.as_mut()
         && !error.contains("direct-only")
     {
@@ -98,43 +102,49 @@ pub async fn refresh_all_peers(state: Arc<AppState>) {
     *state.peer_health.write().expect("peer health lock") = health;
 }
 
-/// Probe one configured peer immediately and publish the result. Returns
-/// `None` when the machine is not configured.
+/// Probe every route for one machine immediately and publish the results.
+/// Returns `None` when the machine is not configured.
 pub async fn probe_peer(state: Arc<AppState>, id: &str) -> Option<peers::PeerHealth> {
-    let peer = state
-        .config()
-        .peers
-        .iter()
-        .find(|peer| peer.id == id)
-        .cloned()?;
-    let mut health = peers::probe(&state.client, &peer, peer.url.as_deref()).await;
-    annotate_probe_error(&mut health);
-    state
-        .peer_health
-        .write()
-        .expect("peer health lock")
-        .insert(health.id.clone(), health.clone());
-    Some(health)
+    let routes = state.routes_for_machine(id);
+    if routes.is_empty() {
+        return None;
+    }
+    let mut fallback = None;
+    let mut online = None;
+    for peer in routes {
+        let mut health = peers::probe(&state.client, &peer, peer.url.as_deref()).await;
+        annotate_probe_error(&mut health);
+        state
+            .peer_health
+            .write()
+            .expect("peer health lock")
+            .insert(health.id.clone(), health.clone());
+        if fallback.is_none() {
+            fallback = Some(health.clone());
+        }
+        if health.online && online.is_none() {
+            online = Some(health);
+        }
+    }
+    let mut result = online.or(fallback)?;
+    result.id = id.to_string();
+    result.machine_id = id.to_string();
+    Some(result)
 }
 
 /// Cache the LAN interfaces reported by online peers. The cache lets the hub
 /// send a wake-on-LAN packet after the peer has gone to sleep.
 pub async fn refresh_wake_cache(state: Arc<AppState>) {
-    let peers = state.config().peers.clone();
-    for peer in peers {
-        if state.wake_cache_fresh(&peer.id) {
+    for machine in state.machine_views() {
+        if state.wake_cache_fresh(&machine.id) {
             continue;
         }
-        let online = state
-            .peer_health
-            .read()
-            .expect("peer health lock")
-            .get(&peer.id)
-            .map(|health| health.online)
-            .unwrap_or(false);
-        if !online {
+        if !machine.online {
             continue;
         }
+        let Some(peer) = state.resolve_peer(&machine.id) else {
+            continue;
+        };
         let Some(url) = state.peer_url(&peer) else {
             continue;
         };
@@ -206,6 +216,14 @@ pub async fn link_resume_watchdog(state: Arc<AppState>) {
         tokio::time::sleep(LINK_RESUME_POLL).await;
 
         if let Some(paused) = clock.observe(ClockSample::now()) {
+            let tailnet = state.tailnet.read().expect("tailnet lock").clone();
+            if let Some(tailnet) = tailnet {
+                tracing::info!(
+                    paused_secs = paused.as_secs(),
+                    "system resume detected; refreshing Tailscale Direct"
+                );
+                tailnet.refresh(&state).await;
+            }
             let config = state.config().link.clone();
             let has_token = config
                 .token
@@ -316,11 +334,41 @@ async fn refresh_due_peers(
     updates
 }
 
+/// Stop an active Link runtime when the entitlement disappears. This is the
+/// important cost boundary: no Iroh endpoint, relay refresh, WebRTC bridge, or
+/// Link route may survive a lapse.
+async fn enforce_link_entitlement(state: Arc<AppState>) {
+    let link = state.link.read().expect("link lock").clone();
+    let Some(link) = link else {
+        return;
+    };
+    let status = link.status();
+    if status.link_entitled {
+        return;
+    }
+    tracing::info!(
+        plan = %status.link_plan,
+        "Link entitlement is no longer active; stopping Link"
+    );
+    crate::state::stop_link(Arc::clone(&state)).await;
+    // Clear the token so the next daemon start makes no Link auth call. The
+    // user re-activates with a fresh website code after re-subscribing.
+    crate::state::clear_link_credentials(&state);
+    state.set_link_runtime(LinkRuntimeState {
+        activation: LinkActivation::Lapsed,
+        plan: status.link_plan,
+        billing_url: status.billing_url,
+        trial_end: status.trial_end,
+        error: None,
+    });
+}
+
 pub async fn peer_refresh_loop(state: Arc<AppState>) {
     tokio::spawn(link_resume_watchdog(Arc::clone(&state)));
     let mut next_probe = HashMap::new();
     let mut next_link_refresh = Instant::now() + LINK_PEER_REFRESH_INTERVAL;
     loop {
+        enforce_link_entitlement(Arc::clone(&state)).await;
         refresh_due_peers(Arc::clone(&state), &mut next_probe).await;
         refresh_wake_cache(Arc::clone(&state)).await;
         if Instant::now() >= next_link_refresh {
@@ -453,9 +501,13 @@ mod coverage_tests {
             peer_token: Some("local-token".into()),
             peers: vec![PeerConfig {
                 id: "link-test".into(),
+                machine_id: "link-test".into(),
                 name: "Test peer".into(),
+                transport: crate::config::PeerTransport::Link,
                 url: Some(url),
                 token: "peer-token".into(),
+                priority: 100,
+                tailnet_node_id: String::new(),
             }],
             ..Config::default()
         };
@@ -493,9 +545,13 @@ mod coverage_tests {
         let config = Config {
             peers: vec![PeerConfig {
                 id: "link-test".into(),
+                machine_id: "link-test".into(),
                 name: "Test peer".into(),
+                transport: crate::config::PeerTransport::Link,
                 url: Some(url),
                 token: "peer-token".into(),
+                priority: 100,
+                tailnet_node_id: String::new(),
             }],
             ..Config::default()
         };

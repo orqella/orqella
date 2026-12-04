@@ -1,0 +1,359 @@
+use super::*;
+use crate::config::{PeerConfig, PeerTransport};
+use crate::pairing::PairingSource;
+
+#[derive(Deserialize)]
+pub(super) struct PairingSourceBody {
+    machine_id: String,
+    name: String,
+    #[serde(default = "default_source_kind")]
+    kind: String,
+    #[serde(default)]
+    url: Option<String>,
+    #[serde(default = "default_transport")]
+    transport: String,
+}
+
+fn default_source_kind() -> String {
+    "hub".into()
+}
+
+fn default_transport() -> String {
+    "direct".into()
+}
+
+#[derive(Deserialize)]
+pub(super) struct PairingClaimRequest {
+    code: String,
+    source: PairingSourceBody,
+}
+
+#[derive(Deserialize)]
+pub(super) struct PairingConnectRequest {
+    code: String,
+    target_url: String,
+    #[serde(default)]
+    source_url: Option<String>,
+    #[serde(default = "default_transport")]
+    transport: String,
+}
+
+#[derive(Deserialize)]
+pub(super) struct PairingRevokeRequest {
+    machine_id: String,
+}
+
+#[derive(Deserialize)]
+pub(super) struct NativeStartRequest {
+    #[serde(default)]
+    token: Option<String>,
+}
+
+pub(super) async fn pairing_start(State(state): State<Arc<AppState>>) -> Response {
+    let config = state.config();
+    let code = state
+        .pairing
+        .start_pairing(&config.machine_id, &local_name());
+    state.audit("pairing.start", json!({ "machine_id": config.machine_id }));
+    Json(json!({
+        "code": code.code,
+        "expires_in_secs": code.expires_in_secs,
+        "machine_id": config.machine_id,
+        "name": local_name(),
+    }))
+    .into_response()
+}
+
+/// Target side of pairing. This is intentionally available without a local
+/// session: the one-time code is the authorization, and a hub pair only adds a
+/// peer route after the target verifies that code.
+pub(super) async fn pairing_claim(
+    State(state): State<Arc<AppState>>,
+    Json(body): Json<PairingClaimRequest>,
+) -> Response {
+    if !state.pairing.allow_claim_attempt() {
+        return (
+            StatusCode::TOO_MANY_REQUESTS,
+            "too many pairing attempts; wait a minute and try again",
+        )
+            .into_response();
+    }
+    let source = PairingSource {
+        machine_id: body.source.machine_id.trim().to_string(),
+        name: body.source.name.trim().to_string(),
+        kind: body.source.kind.trim().to_string(),
+        url: body
+            .source
+            .url
+            .as_deref()
+            .map(str::trim)
+            .filter(|url| !url.is_empty())
+            .map(str::to_string),
+        transport: body.source.transport.trim().to_ascii_lowercase(),
+    };
+    if source.machine_id.is_empty()
+        || source.name.is_empty()
+        || !matches!(source.transport.as_str(), "direct" | "tailnet")
+        || source
+            .url
+            .as_deref()
+            .is_some_and(|url| !valid_http_url(url))
+    {
+        return (StatusCode::BAD_REQUEST, "invalid pairing source").into_response();
+    }
+    let Some(claim) = state.pairing.claim(body.code.trim(), &source) else {
+        return (
+            StatusCode::GONE,
+            "pairing code is invalid, expired, or already used",
+        )
+            .into_response();
+    };
+    if source.kind == "hub"
+        && let Some(url) = source.url.as_deref()
+        && let Err(error) = upsert_pair_route(
+            &state,
+            &source.machine_id,
+            &source.name,
+            url,
+            &claim.token,
+            &source.transport,
+        )
+    {
+        return (StatusCode::INTERNAL_SERVER_ERROR, error.to_string()).into_response();
+    }
+    state.audit(
+        "pairing.claim",
+        json!({ "source_machine_id": source.machine_id, "kind": source.kind }),
+    );
+    let tailnet = state.tailnet_status();
+    Json(json!({
+        "target": {
+            "machine_id": claim.target_machine_id,
+            "name": claim.target_name,
+            "transport": source.transport,
+            "tailnet_node_id": tailnet.node_id,
+            "serve_url": tailnet.serve_url,
+        },
+        "token": claim.token,
+    }))
+    .into_response()
+}
+
+/// Source side of pairing: ask the target to claim the code, then persist the
+/// returned route locally.
+pub(super) async fn pairing_connect(
+    State(state): State<Arc<AppState>>,
+    Json(body): Json<PairingConnectRequest>,
+) -> Response {
+    let code = body.code.trim();
+    let target_url = body.target_url.trim().trim_end_matches('/');
+    if code.is_empty() || !valid_http_url(target_url) {
+        return (
+            StatusCode::BAD_REQUEST,
+            "a code and target URL are required",
+        )
+            .into_response();
+    }
+    let config = state.config();
+    let source_url = body
+        .source_url
+        .as_deref()
+        .map(str::trim)
+        .filter(|url| !url.is_empty())
+        .map(str::to_string);
+    let source = PairingSource {
+        machine_id: config.machine_id.clone(),
+        name: local_name(),
+        kind: "hub".into(),
+        url: source_url,
+        transport: body.transport.trim().to_ascii_lowercase(),
+    };
+    if !matches!(source.transport.as_str(), "direct" | "tailnet") {
+        return (StatusCode::BAD_REQUEST, "invalid transport").into_response();
+    }
+    let response = state
+        .client
+        .post(format!("{target_url}/api/v1/pairing/claim"))
+        .header("X-Orqella", "1")
+        .json(&json!({
+            "code": code,
+            "source": {
+                "machine_id": source.machine_id,
+                "name": source.name,
+                "kind": source.kind,
+                "url": source.url,
+                "transport": source.transport,
+            }
+        }))
+        .timeout(std::time::Duration::from_secs(10))
+        .send()
+        .await;
+    let response = match response {
+        Ok(response) => response,
+        Err(error) => {
+            return (
+                StatusCode::BAD_GATEWAY,
+                format!("could not reach target: {error}"),
+            )
+                .into_response();
+        }
+    };
+    let status = response.status();
+    let body_text = response.text().await.unwrap_or_default();
+    if !status.is_success() {
+        return (
+            StatusCode::from_u16(status.as_u16()).unwrap_or(StatusCode::BAD_GATEWAY),
+            body_text,
+        )
+            .into_response();
+    }
+    let value: Value = match serde_json::from_str(&body_text) {
+        Ok(value) => value,
+        Err(error) => {
+            return (
+                StatusCode::BAD_GATEWAY,
+                format!("target returned invalid pairing response: {error}"),
+            )
+                .into_response();
+        }
+    };
+    let Some(target) = value.get("target") else {
+        return (StatusCode::BAD_GATEWAY, "target returned no machine").into_response();
+    };
+    let Some(machine_id) = target.get("machine_id").and_then(Value::as_str) else {
+        return (StatusCode::BAD_GATEWAY, "target returned no machine id").into_response();
+    };
+    let Some(name) = target.get("name").and_then(Value::as_str) else {
+        return (StatusCode::BAD_GATEWAY, "target returned no machine name").into_response();
+    };
+    let Some(token) = value.get("token").and_then(Value::as_str) else {
+        return (StatusCode::BAD_GATEWAY, "target returned no pair token").into_response();
+    };
+    if let Err(error) = upsert_pair_route(
+        &state,
+        machine_id,
+        name,
+        target_url,
+        token,
+        &source.transport,
+    ) {
+        return (StatusCode::INTERNAL_SERVER_ERROR, error.to_string()).into_response();
+    }
+    state.audit(
+        "pairing.connect",
+        json!({ "target_machine_id": machine_id, "transport": source.transport }),
+    );
+    Json(json!({
+        "target": {
+            "machine_id": machine_id,
+            "name": name,
+            "url": target_url,
+            "transport": source.transport,
+        }
+    }))
+    .into_response()
+}
+
+pub(super) async fn pairing_list(State(state): State<Arc<AppState>>) -> Response {
+    Json(json!({ "devices": state.pairing.list() })).into_response()
+}
+
+pub(super) async fn pairing_revoke(
+    State(state): State<Arc<AppState>>,
+    Json(body): Json<PairingRevokeRequest>,
+) -> Response {
+    let machine_id = body.machine_id.trim();
+    if machine_id.is_empty() {
+        return (StatusCode::BAD_REQUEST, "machine_id is required").into_response();
+    }
+    let _ = state.pairing.revoke(machine_id);
+    if let Err(error) = state.update_config(|config| {
+        config.peers.retain(|peer| {
+            !(peer.effective_machine_id() == machine_id && peer.id.starts_with("pair-"))
+        });
+    }) {
+        return (StatusCode::INTERNAL_SERVER_ERROR, error.to_string()).into_response();
+    }
+    state.audit("pairing.revoke", json!({ "machine_id": machine_id }));
+    Json(json!({ "ok": true })).into_response()
+}
+
+/// Mint a one-time native-session code. The caller proves possession of the
+/// paired token; the code is then exchanged by the desktop WebView.
+pub(super) async fn pairing_native_start(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(body): Json<NativeStartRequest>,
+) -> Response {
+    let token = body
+        .token
+        .as_deref()
+        .map(str::trim)
+        .filter(|token| !token.is_empty())
+        .or_else(|| {
+            headers
+                .get("x-orqella-peer-token")
+                .and_then(|value| value.to_str().ok())
+                .map(str::trim)
+                .filter(|token| !token.is_empty())
+        })
+        .or_else(|| {
+            headers
+                .get(header::AUTHORIZATION)
+                .and_then(|value| value.to_str().ok())
+                .and_then(|value| value.strip_prefix("Bearer "))
+                .map(str::trim)
+                .filter(|token| !token.is_empty())
+        });
+    let Some(token) = token else {
+        return (
+            StatusCode::UNAUTHORIZED,
+            "a paired device token is required",
+        )
+            .into_response();
+    };
+    let Some(code) = state.pairing.start_native(token) else {
+        return (StatusCode::UNAUTHORIZED, "paired device token is invalid").into_response();
+    };
+    Json(json!({
+        "code": code.code,
+        "expires_in_secs": code.expires_in_secs,
+    }))
+    .into_response()
+}
+
+fn upsert_pair_route(
+    state: &AppState,
+    machine_id: &str,
+    name: &str,
+    url: &str,
+    token: &str,
+    transport: &str,
+) -> anyhow::Result<()> {
+    let transport = match transport {
+        "tailnet" => PeerTransport::Tailnet,
+        _ => PeerTransport::Direct,
+    };
+    state.update_config(|config| {
+        config.peers.retain(|peer| {
+            !(peer.effective_machine_id() == machine_id && peer.id.starts_with("pair-"))
+        });
+        config.peers.push(PeerConfig {
+            id: format!("pair-{machine_id}"),
+            machine_id: machine_id.to_string(),
+            name: name.to_string(),
+            transport,
+            url: Some(url.trim_end_matches('/').to_string()),
+            token: token.to_string(),
+            priority: transport.default_priority(),
+            tailnet_node_id: String::new(),
+        });
+    })
+}
+
+fn valid_http_url(value: &str) -> bool {
+    let Ok(url) = url::Url::parse(value) else {
+        return false;
+    };
+    matches!(url.scheme(), "http" | "https") && url.host_str().is_some()
+}

@@ -128,7 +128,7 @@ async fn local_update_check(state: &Arc<AppState>) -> Value {
 
 pub(super) async fn update_check_value(state: &Arc<AppState>) -> Value {
     let local = local_update_check(state).await;
-    let peers = state.config().peers.clone();
+    let peers = state.machine_peers();
     let checks = futures_util::future::join_all(
         peers
             .iter()
@@ -187,13 +187,7 @@ pub(super) async fn update_check_node(
     if node == "local" {
         return Json(local_update_check(&state).await).into_response();
     }
-    let Some(peer) = state
-        .config()
-        .peers
-        .iter()
-        .find(|peer| peer.id == node)
-        .cloned()
-    else {
+    let Some(peer) = state.resolve_peer(&node) else {
         return (StatusCode::NOT_FOUND, format!("unknown machine: {node}")).into_response();
     };
     Json(fetch_peer_update_check(&state, &peer).await).into_response()
@@ -228,7 +222,7 @@ pub(super) async fn update_apply(State(state): State<Arc<AppState>>) -> Response
         }
     };
 
-    let peers = state.config().peers.clone();
+    let peers = state.machine_peers();
     let peer_checks = check
         .get("peers")
         .and_then(Value::as_array)
@@ -313,13 +307,7 @@ pub(super) async fn update_apply_node(
         };
     }
 
-    let Some(peer) = state
-        .config()
-        .peers
-        .iter()
-        .find(|peer| peer.id == node)
-        .cloned()
-    else {
+    let Some(peer) = state.resolve_peer(&node) else {
         return (StatusCode::NOT_FOUND, format!("unknown machine: {node}")).into_response();
     };
     let check = fetch_peer_update_check(&state, &peer).await;
@@ -356,7 +344,7 @@ pub(super) async fn update_status(State(state): State<Arc<AppState>>) -> Respons
 }
 
 pub(super) async fn update_peer_status(State(state): State<Arc<AppState>>) -> Response {
-    let peers = state.config().peers.clone();
+    let peers = state.machine_peers();
     let statuses = futures_util::future::join_all(
         peers
             .iter()

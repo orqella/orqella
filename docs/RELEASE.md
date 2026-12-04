@@ -183,7 +183,7 @@ updater keys stay outside the repository.
    and remove it.
 6. Update a test module with a new permission; verify RPC is blocked until the
    permission sheet is saved.
-7. Sign in to Link on a second daemon; select it and read metrics.
+7. Activate Link on a second daemon with a website code; select it and read metrics.
 8. Export/import a module and push one to the Link machine.
 9. Run `orqella backup create`, `orqella support`, and
    `orqella backup restore` against a scratch `ORQELLA_HOME`; inspect the zip

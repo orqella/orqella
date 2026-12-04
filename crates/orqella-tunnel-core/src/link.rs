@@ -465,6 +465,8 @@ pub fn link_register_device(
                     kind: "mobile".into(),
                     iroh_endpoint_id: endpoint_id.clone(),
                     web_endpoint_id: String::new(),
+                    machine_id: String::new(),
+                    hub_origin: String::new(),
                     ssh_user: String::new(),
                     ssh_port: 22,
                     ssh_public_key,
@@ -501,6 +503,8 @@ pub fn link_register_device(
                     &addresses,
                     &relay_url,
                     &credentials.relay_urls,
+                    "",
+                    false,
                 )
                 .await;
         }
@@ -744,6 +748,8 @@ pub(crate) async fn start_link_with_cache_gateway(
                 &addresses,
                 &relay_url,
                 &relay_urls,
+                "",
+                false,
             ),
         )
         .await;

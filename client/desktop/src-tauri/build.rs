@@ -11,6 +11,8 @@ fn main() {
             "poll_link_login",
             "list_machines",
             "connect_link_machine",
+            "pair_tailnet_machine",
+            "connect_tailnet_machine",
             "disconnect_session",
             "test_notification",
             "diagnostics",

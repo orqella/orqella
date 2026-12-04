@@ -60,14 +60,39 @@ impl Upstream {
         }
     }
 
+    /// Talk to a hub over TLS. The host is both the TCP address and the
+    /// canonical Host/Origin value; Tailscale MagicDNS resolves it.
+    pub fn https(host: impl Into<String>, port: u16) -> Self {
+        let host = host.into();
+        Self {
+            host: host.clone(),
+            port,
+            canonical_host: host,
+            canonical_port: port,
+            tls: true,
+        }
+    }
+
     /// Set the canonical port separately from the local tunnel port.
     pub fn with_canonical_port(mut self, port: u16) -> Self {
         self.canonical_port = port;
         self
     }
 
+    fn scheme(&self) -> &'static str {
+        if self.tls { "https" } else { "http" }
+    }
+
+    fn ws_scheme(&self) -> &'static str {
+        if self.tls { "wss" } else { "ws" }
+    }
+
     fn authority(&self) -> String {
         format!("{}:{}", self.canonical_host, self.canonical_port)
+    }
+
+    fn origin(&self) -> String {
+        format!("{}://{}", self.scheme(), self.authority())
     }
 
     fn tcp_authority(&self) -> String {
@@ -75,13 +100,11 @@ impl Upstream {
     }
 
     fn http_base(&self) -> String {
-        let scheme = if self.tls { "https" } else { "http" };
-        format!("{scheme}://{}", self.tcp_authority())
+        format!("{}://{}", self.scheme(), self.tcp_authority())
     }
 
     fn ws_base(&self) -> String {
-        let scheme = if self.tls { "wss" } else { "ws" };
-        format!("{scheme}://{}", self.tcp_authority())
+        format!("{}://{}", self.ws_scheme(), self.tcp_authority())
     }
 }
 
@@ -409,8 +432,10 @@ impl AppOriginManager {
                 upstream_canonical_host, self.upstream.canonical_port
             ),
             upstream_origin: format!(
-                "http://{}:{}",
-                upstream_canonical_host, self.upstream.canonical_port
+                "{}://{}:{}",
+                self.upstream.scheme(),
+                upstream_canonical_host,
+                self.upstream.canonical_port
             ),
             shell: false,
             bind,
@@ -683,7 +708,7 @@ impl Gateway {
         let state = Arc::new(ProxyState {
             client,
             upstream_host: config.upstream.authority(),
-            upstream_origin: format!("http://{}", config.upstream.authority()),
+            upstream_origin: config.upstream.origin(),
             upstream: config.upstream.clone(),
             shell: true,
             bind: config.bind,
@@ -1484,6 +1509,7 @@ async fn proxy_http(state: Arc<ProxyState>, request: Request) -> Response {
         rewrite_app_response_headers(
             &mut headers,
             local_origin.as_deref(),
+            state.upstream.scheme(),
             &state.upstream_canonical_host,
             state.upstream.canonical_port,
             &state.shell_origin,
@@ -1492,9 +1518,11 @@ async fn proxy_http(state: Arc<ProxyState>, request: Request) -> Response {
         rewrite_location_header(
             &mut headers,
             local_origin.as_deref(),
+            state.upstream.scheme(),
             &state.upstream_canonical_host,
             state.upstream.canonical_port,
         );
+        rewrite_cookie_headers(&mut headers);
     }
 
     if state.shell && is_shell_document {
@@ -1683,6 +1711,7 @@ fn to_client_message(message: UpstreamMessage) -> ClientMessage {
 fn rewrite_location_header(
     headers: &mut HeaderMap,
     local_origin: Option<&str>,
+    upstream_scheme: &str,
     canonical_host: &str,
     upstream_port: u16,
 ) {
@@ -1695,8 +1724,8 @@ fn rewrite_location_header(
     let Ok(location) = value.to_str() else {
         return;
     };
-    let canonical = format!("http://{canonical_host}:{upstream_port}");
-    let canonical_bare = format!("http://{canonical_host}");
+    let canonical = format!("{upstream_scheme}://{canonical_host}:{upstream_port}");
+    let canonical_bare = format!("{upstream_scheme}://{canonical_host}");
     if let Some(path) = location
         .strip_prefix(&canonical)
         .or_else(|| location.strip_prefix(&canonical_bare))
@@ -1709,37 +1738,56 @@ fn rewrite_location_header(
     }
 }
 
-fn rewrite_app_response_headers(
-    headers: &mut HeaderMap,
-    local_origin: Option<&str>,
-    canonical_host: &str,
-    upstream_port: u16,
-    shell_origin: &str,
-) {
-    rewrite_location_header(headers, local_origin, canonical_host, upstream_port);
-    // Upstream cookies belong to the upstream host. The desktop app origin is
-    // a loopback alias, so an explicit Domain would be rejected by the WebView.
+/// Cookies from an HTTPS hub carry `Secure`, which a loopback HTTP WebView
+/// will not store. Strip `Domain` and `Secure` while preserving `HttpOnly`
+/// and `SameSite`.
+fn rewrite_cookie_headers(headers: &mut HeaderMap) {
     let cookies = headers
         .get_all(SET_COOKIE)
         .iter()
         .cloned()
         .collect::<Vec<_>>();
-    if !cookies.is_empty() {
-        headers.remove(SET_COOKIE);
-        for value in cookies {
-            let Ok(text) = value.to_str() else {
-                continue;
-            };
-            let rebuilt = text
-                .split(';')
-                .filter(|part| !part.trim().to_ascii_lowercase().starts_with("domain="))
-                .collect::<Vec<_>>()
-                .join(";");
-            if let Ok(value) = HeaderValue::from_str(&rebuilt) {
-                headers.append(SET_COOKIE, value);
-            }
+    if cookies.is_empty() {
+        return;
+    }
+    headers.remove(SET_COOKIE);
+    for value in cookies {
+        let Ok(text) = value.to_str() else {
+            continue;
+        };
+        let rebuilt = text
+            .split(';')
+            .filter(|part| {
+                let name = part.trim().to_ascii_lowercase();
+                !name.starts_with("domain=") && name != "secure"
+            })
+            .collect::<Vec<_>>()
+            .join(";");
+        if let Ok(value) = HeaderValue::from_str(&rebuilt) {
+            headers.append(SET_COOKIE, value);
         }
     }
+}
+
+fn rewrite_app_response_headers(
+    headers: &mut HeaderMap,
+    local_origin: Option<&str>,
+    upstream_scheme: &str,
+    canonical_host: &str,
+    upstream_port: u16,
+    shell_origin: &str,
+) {
+    rewrite_location_header(
+        headers,
+        local_origin,
+        upstream_scheme,
+        canonical_host,
+        upstream_port,
+    );
+    // Upstream cookies belong to the upstream host. The desktop app origin is
+    // a loopback alias, so an explicit Domain or Secure attribute would be
+    // rejected by the WebView.
+    rewrite_cookie_headers(headers);
     constrain_app_frame_ancestors(headers, shell_origin);
     // Keep origins origin-keyed so `document.domain` cannot relax two apps on
     // the same registrable domain (notably `*.orqella.local` on macOS) into
@@ -2348,6 +2396,18 @@ mod tests {
         upstream_task.abort();
     }
     #[test]
+    fn https_upstreams_use_tls_for_http_and_websockets() {
+        let upstream = Upstream::https("eoludesk.tail2be64f.ts.net", 9443);
+        assert!(upstream.tls);
+        assert_eq!(
+            upstream.http_base(),
+            "https://eoludesk.tail2be64f.ts.net:9443"
+        );
+        assert_eq!(upstream.ws_base(), "wss://eoludesk.tail2be64f.ts.net:9443");
+        assert_eq!(upstream.origin(), "https://eoludesk.tail2be64f.ts.net:9443");
+    }
+
+    #[test]
     fn rewrites_shell_redirects() {
         let mut headers = HeaderMap::new();
         headers.insert(
@@ -2357,6 +2417,7 @@ mod tests {
         rewrite_location_header(
             &mut headers,
             Some("http://127.0.0.1:19477"),
+            "http",
             "orqella.localhost",
             9477,
         );
@@ -2367,12 +2428,43 @@ mod tests {
     }
 
     #[test]
+    fn rewrites_https_shell_redirects_and_secure_cookies() {
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            LOCATION,
+            HeaderValue::from_static("https://eoludesk.tail2be64f.ts.net:9443/login"),
+        );
+        headers.insert(
+            SET_COOKIE,
+            HeaderValue::from_static(
+                "orqella_session=abc; Path=/; HttpOnly; SameSite=Strict; Secure",
+            ),
+        );
+        rewrite_location_header(
+            &mut headers,
+            Some("http://127.0.0.1:19477"),
+            "https",
+            "eoludesk.tail2be64f.ts.net",
+            9443,
+        );
+        rewrite_cookie_headers(&mut headers);
+        assert_eq!(
+            headers.get(LOCATION).unwrap().to_str().unwrap(),
+            "http://127.0.0.1:19477/login"
+        );
+        let cookie = headers.get(SET_COOKIE).unwrap().to_str().unwrap();
+        assert!(!cookie.to_ascii_lowercase().contains("secure"), "{cookie}");
+        assert!(cookie.contains("HttpOnly"), "{cookie}");
+        assert!(cookie.contains("SameSite=Strict"), "{cookie}");
+    }
+
+    #[test]
     fn rewrites_app_cookies_and_locations() {
         let mut headers = HeaderMap::new();
         headers.insert(
             SET_COOKIE,
             HeaderValue::from_static(
-                "sid=abc; Domain=opencode.orqella.localhost; Path=/; HttpOnly",
+                "sid=abc; Domain=opencode.orqella.localhost; Path=/; HttpOnly; Secure",
             ),
         );
         headers.insert(
@@ -2382,12 +2474,14 @@ mod tests {
         rewrite_app_response_headers(
             &mut headers,
             Some("http://127.0.0.2:19477"),
+            "http",
             "opencode.orqella.localhost",
             9477,
             "http://127.0.0.1:19477",
         );
         let cookie = headers.get(SET_COOKIE).unwrap().to_str().unwrap();
         assert!(!cookie.to_ascii_lowercase().contains("domain="), "{cookie}");
+        assert!(!cookie.to_ascii_lowercase().contains("secure"), "{cookie}");
         assert_eq!(
             headers.get(LOCATION).unwrap().to_str().unwrap(),
             "http://127.0.0.2:19477/login"
@@ -2417,6 +2511,7 @@ mod tests {
         rewrite_app_response_headers(
             &mut lookalike,
             Some("http://127.0.0.2:19477"),
+            "http",
             "opencode.orqella.localhost",
             9477,
             "http://127.0.0.1:19477",

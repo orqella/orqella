@@ -69,8 +69,29 @@ pub(super) fn peer_source_device(state: &AppState, headers: &HeaderMap) -> Optio
     peer_identity(token, source, state.config().peer_token())
 }
 
+/// Verify a Direct-pair token. The token itself identifies the paired machine,
+/// so a token-only `/peer/ping` request works; the optional source header is
+/// only used by legacy Link bridges.
+pub(super) fn peer_source_machine(state: &AppState, headers: &HeaderMap) -> Option<String> {
+    let token = headers
+        .get("x-orqella-peer-token")
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or_default();
+    if token.is_empty() {
+        return None;
+    }
+    if let Some(machine_id) = state.pairing.verify_peer_token(token) {
+        return Some(machine_id);
+    }
+    let source = headers
+        .get("x-orqella-source-machine")
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or_default();
+    peer_identity(token, source, state.config().peer_token())
+}
+
 pub(super) fn peer_authorized(state: &AppState, headers: &HeaderMap) -> bool {
-    peer_source_device(state, headers).is_some()
+    peer_source_device(state, headers).is_some() || peer_source_machine(state, headers).is_some()
 }
 
 /// Sign a source device's registered SSH key with this target's local CA.

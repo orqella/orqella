@@ -120,6 +120,12 @@ pub fn create_backup(paths: &Paths, destination: &Path) -> Result<PathBuf> {
         add_file(
             zip,
             options,
+            "paired-devices.json",
+            &paths.data_dir.join("paired-devices.json"),
+        )?;
+        add_file(
+            zip,
+            options,
             "audit.jsonl",
             &paths.data_dir.join("audit.jsonl"),
         )?;
@@ -187,7 +193,11 @@ pub fn create_support_bundle(
         }
     ));
     doctor.push_str(&format!("proxy mounts: {}\n", config.proxy.len()));
-    doctor.push_str(&format!("link peers: {}\n", config.peers.len()));
+    doctor.push_str(&format!(
+        "machines: {} ({} routes)\n",
+        config.machine_ids().len(),
+        config.peers.len()
+    ));
     create_archive(destination, |zip| {
         let options = deflated();
         write_bytes(zip, options, "config.redacted.toml", config_text.as_bytes())?;
@@ -564,6 +574,11 @@ pub fn restore_backup(paths: &Paths, source: &Path) -> Result<RestoreReport> {
     install_file(
         &staging_root.join("audit.jsonl"),
         &paths.data_dir.join("audit.jsonl"),
+        false,
+    )?;
+    install_file(
+        &staging_root.join("paired-devices.json"),
+        &paths.data_dir.join("paired-devices.json"),
         false,
     )?;
 
