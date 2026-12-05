@@ -116,6 +116,10 @@ test("transport talks HTTP, cookies, POST, and WebSocket over a real stream", as
           socket.write(
             Buffer.from(encodeWebSocketFrame(0x1, decoder.decode(frame.payload), { mask: false })),
           );
+        } else if (frame.opcode === 0x2) {
+          socket.write(
+            Buffer.from(encodeWebSocketFrame(0x2, frame.payload, { mask: false })),
+          );
         }
         if (frame.opcode === 0x8) {
           socket.end();
@@ -152,6 +156,12 @@ test("transport talks HTTP, cookies, POST, and WebSocket over a real stream", as
     assert.equal(await message, "echo");
     assert.match(wsOrigin, /https:\/\/hub\.test/);
     assert.match(wsCookie, /sid=abc/);
+    const binary = new Promise((resolve) => {
+      socket.addEventListener("message", (event) => resolve(event.data), { once: true });
+    });
+    socket.send(new Uint8Array([1, 2, 3]));
+    const returned = new Uint8Array(await binary);
+    assert.deepEqual([...returned], [1, 2, 3]);
     socket.close();
   } finally {
     for (const socket of sockets) socket.destroy();

@@ -629,7 +629,12 @@ export class TailnetWebSocket extends EventTarget {
           continue;
         }
         if (decoded.opcode === 0x1 || decoded.opcode === 0x2) {
-          const data = decoded.opcode === 0x1 ? decoder.decode(decoded.payload) : decoded.payload;
+          const data = decoded.opcode === 0x1
+            ? decoder.decode(decoded.payload)
+            : decoded.payload.buffer.slice(
+                decoded.payload.byteOffset,
+                decoded.payload.byteOffset + decoded.payload.byteLength,
+              );
           this.dispatch("message", new MessageEvent("message", { data }));
         }
       }
