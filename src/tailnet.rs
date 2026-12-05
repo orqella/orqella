@@ -830,6 +830,23 @@ mod tests {
     }
 
     #[test]
+    fn parses_real_headscale_browser_whois_fixture() {
+        let value: Value = serde_json::from_str(include_str!(
+            "../tests/fixtures/headscale-browser-whois.json"
+        ))
+        .expect("fixture JSON");
+        let identity = parse_whois(&value);
+        assert_eq!(identity.node_id, "17");
+        assert_eq!(identity.hostname, "orqella-gateway-rhxvhe");
+        assert_eq!(identity.dns_name, "orqella-gateway-rhxvhe.example.com");
+        assert_eq!(identity.login_name, "test");
+        assert_eq!(identity.display_name, "test");
+        assert_eq!(identity.user_id, "1");
+        assert_eq!(identity.addresses, vec!["100.64.0.18/32", "fd7a:115c:a1e0::12/128"]);
+        assert!(identity.machine_authorized);
+    }
+
+    #[test]
     fn parses_tailscale_whois_identity() {
         let value = json!({
             "Node": {

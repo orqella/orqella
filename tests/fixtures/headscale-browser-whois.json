@@ -1,0 +1,21 @@
+{
+  "Node": {
+    "StableID": "17",
+    "Name": "orqella-gateway-rhxvhe.example.com.",
+    "Hostinfo": {
+      "Hostname": "orqella-gateway-rhxvhe",
+      "OS": "js",
+      "IPNVersion": "1.106.4-dev20261205-ged95ebb14-dirty"
+    },
+    "Addresses": [
+      "100.64.0.18/32",
+      "fd7a:115c:a1e0::12/128"
+    ],
+    "MachineAuthorized": true
+  },
+  "UserProfile": {
+    "ID": 1,
+    "LoginName": "test",
+    "DisplayName": "test"
+  }
+}
