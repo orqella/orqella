@@ -1,0 +1,12 @@
+schema = 1
+id = "review-demo"
+name = "Review demo"
+version = "1.0.0"
+api_version = "1"
+description = "A permission-free module used by the transport integration test."
+entry = "ui/index.html"
+node_scope = "node"
+permissions = []
+
+[ui]
+surface = "page"
