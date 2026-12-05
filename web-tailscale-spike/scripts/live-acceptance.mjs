@@ -8,6 +8,7 @@
 //   ORQELLA_CONTROL_URL=https://controlplane.tailscale.com
 //   ORQELLA_ALLOW_HTTP=1                    # local Headscale / Serve HTTP
 //   ORQELLA_APP_ORIGIN=http://opencode.orqella.localhost:9096/app
+//   ORQELLA_APP_TEST_ORIGIN=http://opencode.orqella.localhost:{port}
 //   ORQELLA_WS_PATH=/ws
 //   ORQELLA_SSE_PATH=/events
 //   ORQELLA_DOWNLOAD_PATH=/api/v1/info
@@ -167,6 +168,31 @@ try {
     result.checks.appText = (await appFrame.locator("body").innerText().catch(() => "")).slice(0, 500);
   } else if (process.env.ORQELLA_APP_ORIGIN) {
     throw new Error("ORQELLA_APP_ORIGIN was set but no app origin iframe appeared in the shell");
+  }
+
+  const appTestOrigin = (process.env.ORQELLA_APP_TEST_ORIGIN || "")
+    .replaceAll("{port}", String(port))
+    .replace(/\/+$/, "");
+  if (appTestOrigin) {
+    await page.evaluate((origin) => {
+      const frame = document.createElement("iframe");
+      frame.id = "orqella-live-app";
+      frame.src = `${origin}/`;
+      frame.style.width = "100%";
+      frame.style.height = "600px";
+      document.body.appendChild(frame);
+    }, appTestOrigin);
+    await page.waitForTimeout(6000);
+    const liveApp = page.frames().find((frame) => frame.url().startsWith(`${appTestOrigin}/`));
+    if (!liveApp) throw new Error("the live app-origin iframe did not load");
+    result.checks.appTest = {
+      url: liveApp.url(),
+      title: await liveApp.title().catch(() => ""),
+      text: (await liveApp.locator("body").innerText().catch(() => "")).slice(0, 500),
+    };
+    if (/Could not load the app|app relay is not ready|app request timed out/i.test(result.checks.appTest.text)) {
+      throw new Error(`live app origin failed: ${result.checks.appTest.text}`);
+    }
   }
 
   if (process.env.ORQELLA_TAILNET_SESSION === "1") {

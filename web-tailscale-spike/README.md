@@ -88,8 +88,9 @@ second networking stack.
 ## What it does not prove yet
 
 - Interactive Tailscale login; the live run used an auth key.
-- Live app-origin frames, module WebSockets, and module SSE through Serve. The
-  E2E test covers that plumbing against a mock hub.
+- Live module WebSockets and module SSE through Serve. The live run did load a
+  real app-origin surface; the E2E test covers the remaining plumbing against a
+  mock hub.
 - A host with no system Tailscale installed. The browser did not use the system
   client (the hub saw the WASM node), but the live host also had Tailscale.
 - Direct browser-to-peer WebRTC (the live run used DERP).
@@ -98,7 +99,9 @@ second networking stack.
 auth key, a reachable hub URL, and a working Firefox; it records the result in
 `live-acceptance.json`. Set `ORQELLA_TAILNET_SESSION=1` to require the real
 Serve identity exchange at `/__orqella/tailnet-session`; the run fails unless
-the hub returns HTTP 200 with a privileged session.
+the hub returns HTTP 200 with a privileged session. Set
+`ORQELLA_APP_TEST_ORIGIN=http://mount.orqella.localhost:{port}` to mount a
+live app iframe through the per-origin service worker and verify it loads.
 
 ## Tests
 
