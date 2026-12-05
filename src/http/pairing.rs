@@ -97,7 +97,7 @@ pub(super) async fn pairing_claim(
         || source
             .url
             .as_deref()
-            .is_some_and(|url| !valid_http_url(url))
+            .is_some_and(|url| !valid_transport_url(url, &source.transport))
     {
         return (StatusCode::BAD_REQUEST, "invalid pairing source").into_response();
     }
@@ -147,7 +147,11 @@ pub(super) async fn pairing_connect(
 ) -> Response {
     let code = body.code.trim();
     let target_url = body.target_url.trim().trim_end_matches('/');
-    if code.is_empty() || !valid_http_url(target_url) {
+    let transport = body.transport.trim().to_ascii_lowercase();
+    if !matches!(transport.as_str(), "direct" | "tailnet") {
+        return (StatusCode::BAD_REQUEST, "invalid transport").into_response();
+    }
+    if code.is_empty() || !valid_transport_url(target_url, &transport) {
         return (
             StatusCode::BAD_REQUEST,
             "a code and target URL are required",
@@ -161,16 +165,19 @@ pub(super) async fn pairing_connect(
         .map(str::trim)
         .filter(|url| !url.is_empty())
         .map(str::to_string);
+    if source_url
+        .as_deref()
+        .is_some_and(|url| !valid_transport_url(url, &transport))
+    {
+        return (StatusCode::BAD_REQUEST, "invalid source URL").into_response();
+    }
     let source = PairingSource {
         machine_id: config.machine_id.clone(),
         name: local_name(),
         kind: "hub".into(),
         url: source_url,
-        transport: body.transport.trim().to_ascii_lowercase(),
+        transport,
     };
-    if !matches!(source.transport.as_str(), "direct" | "tailnet") {
-        return (StatusCode::BAD_REQUEST, "invalid transport").into_response();
-    }
     let response = state
         .client
         .post(format!("{target_url}/api/v1/pairing/claim"))
@@ -351,9 +358,34 @@ fn upsert_pair_route(
     })
 }
 
-fn valid_http_url(value: &str) -> bool {
+fn valid_transport_url(value: &str, transport: &str) -> bool {
     let Ok(url) = url::Url::parse(value) else {
         return false;
     };
-    matches!(url.scheme(), "http" | "https") && url.host_str().is_some()
+    if url.host_str().is_none() {
+        return false;
+    }
+    if transport == "tailnet" {
+        url.scheme() == "https"
+    } else {
+        matches!(url.scheme(), "http" | "https")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::valid_transport_url;
+
+    #[test]
+    fn tailnet_pairing_requires_https() {
+        assert!(valid_transport_url(
+            "https://hub.tail2be64f.ts.net:9443",
+            "tailnet"
+        ));
+        assert!(!valid_transport_url(
+            "http://hub.tail2be64f.ts.net:9443",
+            "tailnet"
+        ));
+        assert!(valid_transport_url("http://192.168.1.5:9477", "direct"));
+    }
 }
