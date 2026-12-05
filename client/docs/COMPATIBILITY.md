@@ -9,12 +9,18 @@ does not report v1 is rejected with a visible error.
 The shell, modules, app proxy, WebSocket, and SSE routes are the same routes the
 browser dashboard uses. No daemon-specific desktop route is required.
 
-## Link API
+## Tailscale Direct
 
-The client uses the core-owned `orqella-link-core` and the existing Link API:
-device-code login, device registration, ticket issuance, SSH certificate
-issuance, and device revocation. It does not implement a parallel account or
-ticket protocol.
+The client pairs with a hub through the core-owned pairing API:
+
+- `POST /api/v1/pairing/claim` claims a short-lived pairing code and returns the
+  hub identity plus a device token.
+- `POST /api/v1/pairing/native/start` exchanges that device token for a
+  one-time native unlock code.
+- `GET /api/v1/tailnet` reports the hub's Tailscale status.
+
+The hub's browser-facing routes are then reached over its Tailscale Serve URL
+through the local gateway.
 
 ## Version policy
 
@@ -22,5 +28,5 @@ ticket protocol.
 - A future release should define a minimum hub version and show an update hint
   when connected to an older hub.
 - Desktop updates must not restart or update the daemon.
-- Link API changes must remain backward compatible for released clients or
+- Pairing API changes must remain backward compatible for released clients or
   carry an explicit API version.

@@ -4,8 +4,8 @@ A native Tauri 2 desktop client for Orqella on macOS, Windows, and Linux.
 
 The client loads your existing Orqella dashboard and modules in a native window.
 It does not reimplement the dashboard. Local traffic goes through a loopback
-origin gateway; remote application data uses Orqella Link's native direct-only
-tunnel. Browser WebRTC remains a separate client.
+origin gateway; a remote hub is reached directly over your Tailscale tailnet
+through the same gateway.
 
 This client lives in the Orqella repository under `client/`. See
 [`docs/BLOCKERS.md`](docs/BLOCKERS.md) for items that still need external
@@ -13,8 +13,8 @@ signing or hardware.
 
 ## What you need
 
-- An Orqella daemon running locally (`orqella serve`) **or** an Orqella Link
-  account with a reachable machine.
+- An Orqella daemon running locally (`orqella serve`) **or** a hub reachable on
+  your Tailscale tailnet with a pairing code.
 - Linux: WebKitGTK 4.1, GTK 3, and libayatana-appindicator runtime libraries.
 - macOS: 11 or newer.
 - Windows: 10/11 with WebView2 (the installer embeds the bootstrapper).
@@ -51,20 +51,13 @@ remain unsigned; see [`docs/RELEASE.md`](docs/RELEASE.md) and
 
 ### Build from source
 
-The client shares the Link transport and tunnel crates with the daemon, so keep
-the repository layout intact:
+The client is a self-contained Cargo workspace. Keep the repository layout
+intact only if you also build the daemon:
 
 ```text
 orqella/
   client/       (this client)
-  crates/       (shared Link and tunnel crates)
   src/          (daemon)
-```
-
-Check the layout before building:
-
-```bash
-./scripts/check-source-checkout.sh
 ```
 
 Install the Tauri CLI once:
@@ -127,19 +120,17 @@ cargo tauri build --bundles app,dmg        # macOS
 
 2. Launch Orqella Desktop. It connects to `http://127.0.0.1:9477` by default.
 3. If no local daemon is found, the window shows the in-window connection
-   screen with **Use Local Service** and **Connect with Link**. There is no
-   close button until a connection exists.
+   screen with **Use Local Service** and **Pair machine** for Tailscale Direct.
+   There is no close button until a connection exists.
 4. After connecting, open **Settings** from the app menu, with `Ctrl+,`
    (`Cmd+,` on macOS), or from the tray. Settings opens in the main window and
    closes with the X or Escape.
-5. Link sign-in is passkey-first. The desktop app never asks for your Link
-   password directly; if you use the password fallback, the browser page
-   requires an authenticator app or recovery code. Enrolled machines keep a
-   device token, so normal launches do not ask for a second factor again.
-6. To use another machine, use the dashboard's machine selector. In local mode,
-   Settings shows the local daemon's Link account; its Link button signs the
-   daemon in or out. When disconnected, the desktop client can sign in to Link
-   directly and open a remote machine over the native direct tunnel.
+5. To use another machine, pair it under **Direct over Tailscale**. On the hub,
+   open **Settings → General → Direct over Tailscale → Pair this machine**, then
+   enter the hub's `https://<name>.<tailnet>.ts.net:9443` URL and the pairing
+   code on this desktop. Pairing stores a device token in the OS keychain.
+6. Paired machines appear in Settings and reconnect automatically on launch
+   when the last session used them.
 
 The client remembers the last mode, hub, and shell port. If the preferred shell
 port is occupied it falls back to the next free loopback port.
@@ -155,7 +146,7 @@ port is occupied it falls back to the next free loopback port.
 - Native notifications can come from the dashboard via
   `window.__ORQELLA_NOTIFY(title, body)`; embedded app frames use
   `parent.postMessage({ type: "orqella:notify", title, body }, "*")`.
-- Deep links: `orqella://settings` and `orqella://hub/<id>`.
+- Deep links: `orqella://settings`.
 - **Settings → Updates** checks the signed release channel and can download,
   install, and relaunch when a release is published.
 
@@ -194,8 +185,8 @@ port is occupied it falls back to the next free loopback port.
 desktop/src-tauri/       Tauri app, native commands, download/update flow
 desktop/ui/              Settings, startup, theme assets
 crates/orqella-desktop-gateway/   Loopback HTTP/WS/SSE/app-origin gateway
-crates/orqella-desktop-transport/ Link device login and direct-only tunnel
-docs/                    Security, packaging, direct-path, and test notes
+crates/orqella-desktop-transport/ Tailscale pairing, native unlock, and tailnet status
+docs/                    Security, packaging, and test notes
 ```
 
 ## Documentation
@@ -203,7 +194,6 @@ docs/                    Security, packaging, direct-path, and test notes
 - [`docs/PACKAGING.md`](docs/PACKAGING.md) — bundle details and platform quirks
 - [`docs/MACOS.md`](docs/MACOS.md) — macOS build, app origins, and verification
 - [`docs/APP_SURFACES.md`](docs/APP_SURFACES.md) — app origins and limitations
-- [`docs/DIRECT_PATH.md`](docs/DIRECT_PATH.md) — direct-only Link verification
 - [`docs/DIAGNOSTICS.md`](docs/DIAGNOSTICS.md) — logs and diagnostics export
 - [`docs/UPDATES.md`](docs/UPDATES.md) — updater flow and signing requirements
 - [`docs/SECURITY.md`](docs/SECURITY.md) — gateway and WebView security model

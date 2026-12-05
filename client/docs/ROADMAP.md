@@ -4,10 +4,10 @@ These items are intentionally outside the first desktop release.
 
 ## Native transport
 
-The current remote transport is the core-owned direct-only SSH/iroh forward.
-A future `orqella/tcp/1` ALPN could carry HTTP/WebSocket streams directly and
-remove SSH channel overhead. The gateway's upstream abstraction should remain
-unchanged so that this is an internal transport change.
+The current remote transport is HTTPS to a paired hub's Tailscale Serve URL,
+proxied through the local gateway. A future direct tailnet HTTP path can slot in
+behind the gateway's upstream abstraction without changing the WebView-facing
+contract.
 
 ## Bundled daemon
 
@@ -18,8 +18,8 @@ sidecar policy, and independent update handling.
 ## Mobile gateway reuse
 
 The loopback origin gateway is a separate crate so other native shells can eventually
-adopt the same app-origin and streaming behavior. Mobile remains on its existing
-foreground tunnel until that path is verified.
+adopt the same app-origin and streaming behavior. Mobile connectivity is outside
+this client.
 
 ## Linux packaging
 

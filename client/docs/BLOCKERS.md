@@ -28,13 +28,6 @@ M7-01 needs an external reviewer for gateway binding, WebView IPC isolation,
 deep links, keychain use, and the update chain. Internal notes and tests are in
 `docs/SECURITY.md`, `docs/APP_SURFACES.md`, and `docs/UPDATES.md`.
 
-## Remote Link and revocation tests
-
-M3-10 needs an automated Link test account/device pair. M3-07's device
-revocation UI needs an account-service revocation endpoint; the current core
-Link API only rejects revoked devices, it does not expose a revoke call to the
-client.
-
 ## Ubuntu/Fedora runtime matrix
 
 M6-04 needs clean Ubuntu and Fedora machines (or a container runtime this

@@ -7,9 +7,9 @@ Failure handling:
 
 - Three consecutive probe failures mark the session `reconnecting`.
 - Local sessions reconnect to `127.0.0.1:9477`.
-- Remote sessions re-fetch the Link ticket and reconnect the direct-only tunnel.
+- Tailscale sessions re-probe the paired hub and restart the loopback gateway.
 - Reconnect attempts use bounded exponential backoff and never duplicate a
-  tunnel; the previous tunnel is stopped first.
+  gateway; the previous gateway is stopped first.
 - After three failed attempts the session is marked `disconnected`.
 
 Change detection:

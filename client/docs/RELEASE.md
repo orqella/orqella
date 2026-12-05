@@ -29,12 +29,12 @@ target/release/bundle/appimage/Orqella Desktop_0.2.1_amd64.AppImage
 ## Smoke matrix
 
 1. Fresh profile -> local daemon -> shell -> Terminal -> app.
-2. Link device-code approval -> remote hub -> direct tunnel -> shell.
+2. Tailscale Direct pairing -> paired hub -> shell.
 3. OpenCode app (HTTP + SSE) and Home Assistant app (cookies + framing + WS).
 4. App-origin isolation: cookie/storage leak test.
 5. Sleep/wake and network change.
-6. Disconnect, sign out, quit cleanup.
-7. Deep link `orqella://settings` and `orqella://hub/<id>`.
+6. Disconnect, quit cleanup.
+7. Deep link `orqella://settings`.
 8. Notification permission and test.
 9. Microphone/Voice Assistant.
 10. Update check and signed update install.
