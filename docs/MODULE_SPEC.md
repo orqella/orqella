@@ -225,12 +225,10 @@ and the generic `app.open` handoff rather than implementing a proxy in the
 module or adding a core route. The browser client places full apps on isolated
 origins (explicit `__ORQELLA_APP_ORIGINS` entries or a wildcard
 `__ORQELLA_APP_ORIGIN_SUFFIX`) and maps their root-relative HTTP, WebSocket, and
-SSE traffic through the authenticated WebRTC transport.
+SSE traffic through the authenticated Tailscale transport.
 
-Browser application data is direct WebRTC only. Managed relay credentials are
-used strictly for bootstrap/signaling, and relayed application connections are
-rejected. Native clients are the supported path when direct WebRTC is not
-available. Apps requiring their own service worker are not currently supported
+Browser application data uses the user's Tailscale tailnet. Native clients use
+the system Tailscale app or the desktop gateway. Apps requiring their own service worker are not currently supported
 by the isolated app worker. Use `app.open` with optional `handoff`/`path` for
 app login or deep links.
 

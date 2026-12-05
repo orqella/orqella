@@ -183,20 +183,17 @@ updater keys stay outside the repository.
    and remove it.
 6. Update a test module with a new permission; verify RPC is blocked until the
    permission sheet is saved.
-7. Activate Link on a second daemon with a website code; select it and read metrics.
-8. Export/import a module and push one to the Link machine.
+7. Pair a second daemon over Tailscale; select it and read metrics.
+8. Export/import a module and push one to the paired machine.
 9. Run `orqella backup create`, `orqella support`, and
    `orqella backup restore` against a scratch `ORQELLA_HOME`; inspect the zip
    contents and confirm the restore round-trips.
 10. Run `orqella service status` on the target platform.
-11. Developer-only: run `orqella-tunnel` from `crates/orqella-tunnel-core`
-    against a real SSH host and open the dashboard through the loopback URL.
-    This harness is not shipped in the release artifact.
-12. Export a module, verify its signature, import it on a second daemon, and
+11. Export a module, verify its signature, import it on a second daemon, and
     confirm an untrusted publisher is rejected until `module trust` is used.
-13. Run the platform sidecar policy with a test sidecar (Linux bubblewrap,
+12. Run the platform sidecar policy with a test sidecar (Linux bubblewrap,
     macOS sandbox-exec, Windows Job Object).
-14. On Windows with Python 3.9+ and PowerShell, install the System module and
+13. On Windows with Python 3.9+ and PowerShell, install the System module and
     verify Network Universe reads TCP connections and System services lists
     Windows services. On a host without Python, verify metrics stay live and
     the advanced sections stay hidden. On macOS, verify Network Universe reads

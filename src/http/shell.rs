@@ -9,17 +9,8 @@ const SHELL_CSP_FALLBACK: &str = "default-src 'self'; script-src 'self'; style-s
 fn shell_csp(port: u16) -> String {
     let mut frame_src = String::from(
         "'self' http://*.orqella.localhost:* http://*.modules.orqella.localhost:* \
-         http://127.0.0.1:* http://localhost:* \
-         https://*.modules.orqella.io https://*.apps.orqella.io",
+         http://127.0.0.1:* http://localhost:*",
     );
-    if cfg!(debug_assertions) {
-        // Staging module/app origins are development-only. Release builds do
-        // not need to allow a staging page to frame the production shell.
-        frame_src.push_str(
-            " https://*.modules.staging.orqella.io \
-             https://*.apps.staging.orqella.io",
-        );
-    }
     for last in 2..=127u8 {
         frame_src.push_str(&format!(" http://127.0.0.{last}:{port}"));
     }
@@ -109,10 +100,6 @@ mod tests {
         assert!(csp.contains("http://127.0.0.1:*"));
         assert!(csp.contains("http://localhost:*"));
         assert!(csp.contains("http://*.modules.orqella.localhost:*"));
-        assert!(csp.contains("https://*.modules.orqella.io"));
-        assert!(csp.contains("https://*.modules.staging.orqella.io"));
-        assert!(csp.contains("https://*.apps.orqella.io"));
-        assert!(csp.contains("https://*.apps.staging.orqella.io"));
         assert!(csp.len() < 8 * 1024, "CSP is too large: {}", csp.len());
     }
 
@@ -434,8 +421,8 @@ pub(super) async fn sdk() -> Response {
 
 /// The module bootstrap is served on every per-module origin. It is deliberately
 /// generic and carries no module content or credentials.
-const MODULE_ORIGIN_CSP_PRODUCTION: &str = "default-src 'self'; script-src 'self' 'unsafe-inline' 'unsafe-eval' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self' data:; media-src 'self' blob: data:; connect-src 'self'; worker-src 'self' blob:; frame-src 'self'; base-uri 'self'; form-action 'self'; frame-ancestors 'self' http://orqella.localhost:* http://*.orqella.localhost:* http://127.0.0.1:* http://localhost:* https://web.orqella.io https://orqella-web.fly.dev";
-const MODULE_ORIGIN_CSP_DEVELOPMENT: &str = "default-src 'self'; script-src 'self' 'unsafe-inline' 'unsafe-eval' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self' data:; media-src 'self' blob: data:; connect-src 'self'; worker-src 'self' blob:; frame-src 'self'; base-uri 'self'; form-action 'self'; frame-ancestors 'self' http://orqella.localhost:* http://*.orqella.localhost:* http://127.0.0.1:* http://localhost:* https://web.orqella.io https://orqella-web.fly.dev https://orqella-web-staging.fly.dev";
+const MODULE_ORIGIN_CSP_PRODUCTION: &str = "default-src 'self'; script-src 'self' 'unsafe-inline' 'unsafe-eval' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self' data:; media-src 'self' blob: data:; connect-src 'self'; worker-src 'self' blob:; frame-src 'self'; base-uri 'self'; form-action 'self'; frame-ancestors 'self' http://orqella.localhost:* http://*.orqella.localhost:* http://127.0.0.1:* http://localhost:*";
+const MODULE_ORIGIN_CSP_DEVELOPMENT: &str = "default-src 'self'; script-src 'self' 'unsafe-inline' 'unsafe-eval' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self' data:; media-src 'self' blob: data:; connect-src 'self'; worker-src 'self' blob:; frame-src 'self'; base-uri 'self'; form-action 'self'; frame-ancestors 'self' http://orqella.localhost:* http://*.orqella.localhost:* http://127.0.0.1:* http://localhost:*";
 
 fn module_origin_csp() -> &'static str {
     if cfg!(debug_assertions) {

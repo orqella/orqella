@@ -1,8 +1,8 @@
 # Dependency policy
 
-Orqella keeps its dependency surface small, but the tree includes iroh/russh and
-platform integration crates that move quickly. This policy keeps the audit
-output intentional.
+Orqella keeps its dependency surface small, but the tree includes platform
+integration crates that move quickly. This policy keeps the audit output
+intentional.
 
 ## Baseline
 

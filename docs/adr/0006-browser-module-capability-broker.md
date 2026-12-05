@@ -1,6 +1,10 @@
 # ADR 0006: Browser module surfaces through a capability broker
 
-Status: accepted.
+Status: superseded by the Tailscale browser gateway.
+
+> Historical record. The WebRTC/Link transport described below was removed in
+the Tailscale-native pivot. The module-origin broker and isolation rules still
+apply, but the transport is now `web-tailscale-spike/`.
 
 ## Context
 

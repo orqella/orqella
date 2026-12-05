@@ -90,7 +90,7 @@ cargo fmt --all --check
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
 node --check web/app.js
-node --test web/tests/*.test.mjs web-client/tests/*.test.mjs
+node --test web/tests/*.test.mjs
 ```
 
 Expected: all tests pass and no check requires a private repository or

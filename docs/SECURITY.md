@@ -7,8 +7,8 @@
   as that user). First-party modules opt out of the sandbox and are treated as
   trusted local applications.
 - **Untrusted by default:** remote websites, sandboxed module page frames,
-  VM guests, modules without `backend`, and peers outside the user's Link
-  account.
+  VM guests, modules without `backend`, and devices outside the user's Tailscale
+  tailnet.
 - **Not a boundary:** the sidecar sandbox limits filesystem access but does not
   isolate the host network. A sandboxed sidecar still runs as the logged-in
   user, can reach loopback services, and can talk to the daemon. Treat it as
@@ -17,7 +17,7 @@
 ## Default posture
 
 - Bind to `127.0.0.1` only.
-- Remote access is expected through Link or a private network.
+- Remote access is expected through the user's Tailscale tailnet or a private network.
 - The shell and module pages do not share an authenticated browser context.
 
 ## Browser protections
@@ -59,37 +59,37 @@
   git commands disable repository hooks, fsmonitor, credential helpers, and
   `ext::` transports. A sandbox-policy change on update revokes the `backend`
   grant until the user reviews it again.
-- Link peer forward listeners require the peer token, so an unrelated local
-  process cannot use the loopback forward as a bridge to another machine.
+- Paired peer routes require the peer token, so an unrelated local process
+  cannot use the loopback API as a bridge to another machine.
 
-## Browser WebRTC access
+## Tailscale browser access
 
-Browser access is opt-in (`[web] enabled = true`) and never binds a public TCP
-port. Clients connect through iroh and must present an authorized Orqella Link
-browser session before the bridge proxies any loopback HTTP or WebSocket
-request. Browser relay tokens and the hub relay token are bearer credentials
-and must not be logged.
+Browser access is opt-in (`[tailnet] browser_control = true`) and never binds a
+public TCP port. The daemon stays on loopback and publishes a dedicated
+Tailscale Serve HTTPS endpoint. Each request is attributed with `tailscale
+whois`, and a privileged session is issued only when the Serve login matches
+the whois login and is allowed by `browser_users`.
 
-Module surfaces in the browser client run on a dedicated origin per module (for
-example `m-<hash>-<tab>-<node>.modules.orqella.io`, derived from the module ID,
-the browser tab's transport instance, and the selected hub) and never on the
-shell origin. The service worker does not rewrite module iframe sandboxes or
-relax the shell's origin check. A module frame gets `allow-same-origin` only
-because its origin is unique to that module; the shell remains cross-origin and
-the module receives no Link token, device token, relay credentials, shell
-cookie, or shell storage.
+The browser gateway in `web-tailscale-spike/` joins the tailnet as an ephemeral
+WASM node. It uses the patched `@tailscale/connect` stream for HTTP and
+WebSockets; the hub sees the browser as a real tailnet device. The gateway
+strips Tailscale forwarding headers before proxying, and app origins are
+isolated under `*.orqella.localhost`.
+
+Module surfaces run on a dedicated origin per module. The service worker does
+not rewrite module iframe sandboxes or relax the shell's origin check. A module
+frame gets `allow-same-origin` only because its origin is unique to that module;
+the shell remains cross-origin and the module receives no shell cookie,
+bootstrap token, or admin token.
 
 Module HTML, CSS, JavaScript, images, HTTP, and WebSockets are relayed through
-the shell-owned broker over the direct WebRTC transport. The broker forwards
-only the module's own `/m/<id>/...` (or `/n/<node>/m/<id>/...`) paths and a
-small shared-asset allowlist; it rejects `/api`, `/v1`, `/p`, and other
-modules, drops module-supplied credentials, refuses redirects and `Set-Cookie`,
-caps request/response size and per-surface sockets, and injects the per-module
+the shell-owned broker over the tailnet transport. The broker forwards only the
+module's own `/m/<id>/...` (or `/n/<node>/m/<id>/...`) paths and a small shared
+asset allowlist; it rejects `/api`, `/v1`, `/p`, and other modules, drops
+module-supplied credentials, refuses redirects and `Set-Cookie`, caps
+request/response size and per-surface sockets, and injects the per-module
 `ws_token` shell-side. Host API calls still go through the daemon's
-permission-checked RPC. `moduleOrigins=0` is the fail-closed kill switch: the
-client requires an isolated module origin and does not fall back to an opaque
-module frame. Full applications remain on separate, origin-isolated app origins
-and are supported.
+permission-checked RPC. `moduleOrigins=0` is the fail-closed kill switch.
 
 ## Proxy
 
@@ -108,8 +108,7 @@ and are supported.
   iframe. The proxy preserves framing protection by allowing only the shell
   origin. Keep this off unless the upstream is explicitly intended to be
   embedded (Home Assistant needs it).
-- Link-managed peers are reached through a peer secret injected by the target's
-  iroh bridge after it validates the signed ticket.
+- Tailscale peers are reached through a paired peer secret over Serve or the peer API.
 - WebSocket and HTTP header handling should be covered by upstream-specific tests.
 
 ## Sidecars
@@ -135,32 +134,19 @@ shipped first-party set; those modules are trusted local applications. A sidecar
 `HOME` is `data/home`, not the module root; legacy home directories are moved
 there once on first start.
 
-## Machines and Link
+## Machines and Tailscale
 
-- Each daemon has an internal peer secret in its config; the config is
-  user-only on Unix. Link tickets return a per-source HMAC token derived from
-  the target secret, not the secret itself.
-- Link devices must present a valid signed ticket before a peer forward is
-  created.
-- The SSH client verifies the target host-key fingerprint from the signed
-  ticket; the bridge verifies the ticket and target endpoint before opening
-  SSH.
-- Link's SSH stream is direct-only; relays may assist path setup but never
-  carry SSH bytes. If the direct path disappears mid-session, the SSH
-  connection is closed rather than falling back to a relay. Link uses a fixed
-  UDP port (7843 by default) for stable direct connectivity;
-  `orqella firewall install` adds a LAN-scoped rule and never opens the port to
-  the public internet. The port only carries authenticated Link/iroh traffic.
-- The peer API is reachable only through the loopback listener or a Link-managed
-  loopback forward, not a public bind. The forward itself also requires the peer
-  token on every local connection.
-- Peer tokens are never sent to module pages or embedded applications.
-- `orqella rotate-peer` regenerates this machine's peer secret and re-registers
-  it with Link; other machines refresh the derived token on their next Link
-  restart.
-- Trust-store changes (`orqella module trust`) require the private
-  `<data>/admin.token` capability and are not available to the shell or module
-  API.
+- Remote machines are paired with a peer token and reached through the user's
+  Tailscale tailnet. The daemon does not accept a public bind by default.
+- The peer API is reachable through Tailscale Serve or a paired route; every
+  request carries the peer token. Peer tokens are never sent to module pages or
+  embedded applications.
+- `orqella rotate-peer` regenerates this machine's peer secret; paired machines
+  must be paired again or updated with the new token.
+- The hub's Serve endpoint is published on a dedicated HTTPS port (default
+  9443). Tailscale supplies certificates, identity, ACLs, NAT traversal, and
+  DERP; Orqella does not run a second control plane or relay.
+
 
 ## MCP gateway
 
@@ -171,12 +157,12 @@ does not use the browser session cookie.
 
 - The default `read` profile has no side effects. `dev` and `admin` are explicit
   launch choices; they are capability filters, not separate credentials.
-- The gateway never returns the admin/bootstrap/peer tokens, Link credentials,
-  module WebSocket tokens, backend commands, or module runtime `data/`.
+- The gateway never returns the admin/bootstrap/peer tokens, module WebSocket
+  tokens, backend commands, or module runtime `data/`.
 - Write tools map to the same audited daemon routes as the shell and CLI. The
   gateway does not expose module removal, permission grants, trusted-key
-  changes, Link sign-in/out, backup restore, raw config editing, a generic HTTP
-  client, or arbitrary command execution.
+  changes, backup restore, raw config editing, a generic HTTP client, or
+  arbitrary command execution.
 - Module logs and module-contributed tool output are untrusted model context. A
   module can return prompt-injection text; hosts should display and treat it as
   data.
@@ -192,17 +178,17 @@ does not use the browser session cookie.
   only. The endpoint uses the daemon's Host validation, adds the MCP service's
   host allow-list, and defaults to a loopback bind. If `[server] allow_remote`
   is enabled, `/mcp` is reachable with that listener; treat the token like a
-  password and prefer Link for remote access. The HTTP handler's internal
+  password and prefer Tailscale Serve for remote access. The HTTP handler's internal
   self-client uses the admin token; external clients never see it.
 
 ## Audit
 
-Audit logging is enabled by default (`[audit] enabled = true`); set `enabled = false` to turn it off. When enabled, module installs, imports, enables/disables/removals, Link machine changes, and builds are appended to `data/audit.jsonl`. The audit file is pruned to the latest 2,000 lines when it exceeds 2 MB; the API returns the latest 200 events.
+Audit logging is enabled by default (`[audit] enabled = true`); set `enabled = false` to turn it off. When enabled, module installs, imports, enables/disables/removals, Tailscale changes, and builds are appended to `data/audit.jsonl`. The audit file is pruned to the latest 2,000 lines when it exceeds 2 MB; the API returns the latest 200 events.
 
 ## Backup and support artifacts
 
 `orqella backup create` is a local restore artifact and may contain internal
-peer tokens, Link credentials, machine identity keys, module signing keys,
+peer tokens, machine identity keys, module signing keys,
 module state, and module data. Treat it as sensitive.
 `orqella backup restore` extracts into a staging directory, validates the
 configuration and JSON data files, and rejects absolute paths, traversal,
@@ -210,7 +196,7 @@ symlink entries, duplicate entries, and support bundles before replacing live
 files. It writes a pre-restore safety backup unless `--no-safety-backup` is
 passed. Restoring replaces the current configuration, themes, module store,
 modules, and module data rather than merging them.
-`orqella support` redacts peer tokens, Link tokens, and agent environment
+`orqella support` redacts peer tokens and agent environment
 values, and omits module runtime `data/`, `state.json`, and audit history. It is
 the artifact to share when asking for help. Neither command uploads anything.
 Module packages (`orqella module export`) omit top-level `data/`; runtime data
@@ -245,9 +231,7 @@ Module installation preserves existing grants. If an update adds permissions, th
   configured index repository as a trust root. Portable package signing and git
   install/update verification use explicit publisher trust. Unsigned git checkouts are rejected
   unless the user passes `--allow-unsigned`.
-- Dependency audit runs in CI. `zip` is current; `rsa 0.10.0-rc.18` is pinned by
-  `russh` and covered by a documented advisory ignore. The Link SSH host key is
-  Ed25519, so the vulnerable RSA decryption path is not used.
+- Dependency audit runs in CI. `zip` is current.
 - Bridge tokens are bearer credentials; there is no per-device token list or expiry UI yet.
 - No automatic secret store integration yet.
 - Remote WebSocket proxying is locally tested; each upstream still needs a live compatibility check.

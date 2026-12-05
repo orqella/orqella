@@ -17,14 +17,12 @@
 #   --no-agent-harness           skip the Agent Harness module
 #   --opencode                   install OpenCode (if needed) and select a free model
 #   --no-opencode                do not offer to install OpenCode
-#   --firewall                   try to add the LAN-scoped Link firewall rule
 #   --dry-run                    print the plan without downloading
 #   -h, --help                   show this help
 #
 # Environment equivalents:
 #   ORQELLA_VERSION, ORQELLA_DESKTOP_VERSION, ORQELLA_INSTALL_DIR,
-#   ORQELLA_NO_DESKTOP, ORQELLA_NO_SERVICE, ORQELLA_FIREWALL,
-#   ORQELLA_NO_AGENT_HARNESS, ORQELLA_OPENCODE (ask, install, or skip),
+#   ORQELLA_NO_DESKTOP, ORQELLA_NO_SERVICE, ORQELLA_NO_AGENT_HARNESS, ORQELLA_OPENCODE (ask, install, or skip),
 #   ORQELLA_BASE_URL, ORQELLA_GITHUB_REPO
 #
 # Windows uses the combined installer from https://orqella.io/#download.
@@ -46,11 +44,6 @@ if [ -n "${ORQELLA_NO_SERVICE:-}" ]; then
   INSTALL_SERVICE=no
 else
   INSTALL_SERVICE=yes
-fi
-if [ -n "${ORQELLA_FIREWALL:-}" ]; then
-  INSTALL_FIREWALL=yes
-else
-  INSTALL_FIREWALL=no
 fi
 if [ -n "${ORQELLA_NO_AGENT_HARNESS:-}" ]; then
   INSTALL_AGENT_HARNESS=no
@@ -78,13 +71,12 @@ Usage: install.sh [options]
   --no-agent-harness           skip the Agent Harness module
   --opencode                   install OpenCode (if needed) and select a free model
   --no-opencode                do not offer to install OpenCode
-  --firewall                   try to add the LAN-scoped Link firewall rule
   --dry-run                    print the plan without downloading
   -h, --help                   show this help
 
 Environment: ORQELLA_VERSION, ORQELLA_DESKTOP_VERSION, ORQELLA_INSTALL_DIR,
 ORQELLA_NO_DESKTOP, ORQELLA_NO_SERVICE, ORQELLA_NO_AGENT_HARNESS,
-ORQELLA_OPENCODE (ask, install, or skip), ORQELLA_FIREWALL, ORQELLA_BASE_URL,
+ORQELLA_OPENCODE (ask, install, or skip), ORQELLA_BASE_URL,
 ORQELLA_GITHUB_REPO.
 
 Windows uses the combined installer from https://orqella.io/#download.
@@ -138,10 +130,6 @@ while [ $# -gt 0 ]; do
       ;;
     --no-opencode)
       OPENCODE_MODE=skip
-      shift
-      ;;
-    --firewall)
-      INSTALL_FIREWALL=yes
       shift
       ;;
     --dry-run)
@@ -348,11 +336,6 @@ print_plan() {
   else
     printf 'Service:  skipped\n'
   fi
-  if [ "$INSTALL_FIREWALL" = yes ]; then
-    printf 'Firewall: ask to add the LAN-scoped Link rule\n'
-  else
-    printf 'Firewall: skipped (run: %s firewall install)\n' "$INSTALL_DIR/orqella"
-  fi
 }
 
 if [ "$DRY_RUN" = yes ]; then
@@ -542,12 +525,6 @@ if [ "$INSTALL_SERVICE" = yes ]; then
       warn "could not install the per-user service; start it with '$DAEMON_BIN serve'"
     fi
   fi
-fi
-
-if [ "$INSTALL_FIREWALL" = yes ]; then
-  "$DAEMON_BIN" firewall install || warn "could not add the Link firewall rule; run '$DAEMON_BIN firewall install' later"
-else
-  printf 'Link firewall: skipped. Run %s firewall install to allow direct LAN connections.\n' "$DAEMON_BIN"
 fi
 
 printf '\n'

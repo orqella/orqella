@@ -268,7 +268,7 @@ them without expanding the model's tool list.
 The gateway follows the daemon trust model:
 
 - It runs as the logged-in user and reads the private admin token. It does not
-  expose the token, bootstrap token, peer tokens, Link credentials, sidecar
+  expose the token, bootstrap token, peer tokens, sidecar
   WebSocket tokens, backend commands, or module runtime data.
 - Read tools have no side effects. Write tools are audited by the daemon and
   carry MCP `readOnlyHint` / `destructiveHint` annotations.

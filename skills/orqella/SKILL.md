@@ -2,7 +2,7 @@
 name: orqella
 description: >
   Use for any task involving Orqella: running or troubleshooting the local
-  daemon, using the Orqella CLI, configuring machines or Link, building,
+  daemon, using the Orqella CLI, configuring machines over Tailscale, building,
   editing, installing, or debugging modules and dashboards, styling a module
   for the active theme, sidecars, permissions, app handoffs, backups, and
   updates. Trigger on "Orqella", "orqella.localhost", "module.toml", Orqella
@@ -53,7 +53,6 @@ Core docs (`docs/<FILE>.md`):
 - `SIGNING.md` — publisher keys, signatures, and trust.
 - `ARCHITECTURE.md` — daemon boundaries, transports, and the one-port model.
 - `SECURITY.md` — threat model and platform guarantees.
-- `LINK.md` — the managed Link service.
 - `RELEASE.md` — release checklist.
 - `DEPENDENCIES.md` — dependency policy.
 - `PUBLIC_SCOPE.md` — what is in the public repository and what is not.
@@ -70,7 +69,7 @@ Website guides (`guides/<guide>.md`):
 - `guides/platform` — sidecar platforms and sandboxing.
 - `guides/themes` — theme installation and generation.
 - `guides/modules` — install and manage modules.
-- `guides/machines` — machines and Link.
+- `guides/machines` — machines and Tailscale.
 
 The troubleshooting guide is `https://orqella.io/docs/content/troubleshooting.md`.
 
@@ -96,9 +95,6 @@ and `orqella module guide` (the module agent guide).
 - Check the installation: `orqella doctor`
 - MCP gateway: `orqella mcp` (stdio) or `[mcp] enabled = true` (HTTP `/mcp`);
   see `docs/MCP.md`
-- Check or add the Link firewall rule: `orqella firewall status`,
-  `orqella firewall status --check`, `orqella firewall install`,
-  `orqella firewall uninstall`
 - Install this guide for local agents: `orqella skill --install`
 - Print this guide: `orqella skill`
 - CLI help: `orqella --help`, `orqella module --help`
@@ -196,7 +192,6 @@ Run the daemon and manage the service:
 orqella serve                  # foreground on the configured port
 orqella serve --port 9478      # temporary alternate port
 orqella serve --no-dashboard   # API and peer endpoints only
-orqella serve --web            # enable the browser WebRTC bridge
 orqella open                   # print and open the dashboard URL
 orqella setup                  # install Agent Harness and connect a coding agent
 orqella setup --install-opencode
@@ -270,7 +265,7 @@ orqella uninstall
 orqella uninstall --purge       # also deletes config and data
 ```
 
-`orqella backup create` can contain Link credentials, peer tokens, identity
+`orqella backup create` can contain peer tokens, identity
 keys, and module data. Treat it like a password. `orqella backup restore`
 replaces the current config, themes, module store, modules, and module data, and
 writes an `orqella-backup-pre-restore-*.zip` safety copy first. It refuses
@@ -544,7 +539,7 @@ Host APIs:
 | `system.info` | `node.info` | Local hostname, OS, architecture. |
 | `system.metrics` | `node.metrics` | Metrics; pass `node` for a peer. |
 | `proxy.list` / `services.list` | `node.services` | Configured proxy mounts. |
-| `nodes.list` | `nodes.read` | Local machine plus peers with online state; the local entry includes a `link_id` alias when signed in. |
+| `nodes.list` | `nodes.read` | Local machine plus peers with online state; the local entry includes the local machine metadata. |
 | `modules.list` | `modules.read` | Installed modules on this machine and online peers, with per-node errors. |
 | `storage.get` / `storage.set` | `storage` | Module-private JSON storage. |
 | `backend.request` | `backend` | Forward an HTTP request to the module sidecar. |
@@ -662,7 +657,7 @@ URL; artifact URLs are fetched without extra authentication headers.
   `orqella module import <file>`; imports verify the publisher signature.
   `orqella module verify <file>` checks signature and trust without installing.
 - Peer copy: `orqella module push <id> <peer>` exports a signed package to a
-  Link machine.
+  paired machine.
 
 `orqella build "..."` and the Build page run the configured default agent against
 a staging directory and install a validated module. The Build page also edits
@@ -676,7 +671,7 @@ may keep its session running.
 
 Settings has five tabs:
 
-- **General** — daemon settings, theme, Link sign-in, machines, and module
+- **General** — daemon settings, theme, Tailscale Direct, machines, and module
   installation/creation.
 - **Agents** — the daemon's headless default agent, the default agent for new
   conversations, workspace behavior, and the embedded agent registry.
@@ -786,78 +781,35 @@ await window.orqella.call("app.open", {
 app origin. Apps must be root-relative and same-origin on their app origin.
 Apps that require their own service worker are not currently supported.
 
-Browser application data is direct WebRTC only. Managed Link credentials are
-used for bootstrap/signaling, and relayed application connections are rejected.
-The browser client supports full apps, not module pages; use a native client
-when direct WebRTC is unavailable.
+The browser gateway uses the user's Tailscale tailnet and supports full apps
+and module pages.
 
-## Machines and Link
+## Machines and Tailscale
 
-Orqella is local-first; local use is free and does not need an account. To
-reach another machine, subscribe or sign in at
-<https://link.orqella.io/account/billing>, generate a one-time **Activate a
-device** code, then paste it into **Settings → General → Activate Link**. Link
-is the paid managed service; Link-managed machines appear in the machine
-selector automatically. A free install makes no Link auth or transport calls
-until an activation code is entered.
+Orqella is local-first; local use is free and does not need an account. To reach
+another machine, enable **Direct over Tailscale** on the hub and pair the other
+device with a one-time code. The hub's Serve URL is
+`https://<machine>.<tailnet>.ts.net:9443`. Tailscale supplies identity, ACLs,
+MagicDNS, NAT traversal, and DERP.
 
-Each hub is activated separately. Signing in on a phone, in a browser, or in
-the desktop app registers that client; it does not enroll the computer. A fresh
-Link database invalidates every saved machine token, so the daemon shows
-**Activation needs attention** and every hub must activate again with a new
-code. `orqella doctor` reports the live Link state and the next action. The
-dashboard's **Sign in with Link** banner is a one-time unlock for an
-already-activated machine, not an enrollment flow; run `orqella open` and use
-Settings to activate the machine first.
+Browsers, desktop clients, and mobile apps use the user's Tailscale client or
+the browser WASM node. No Orqella relay, account, activation code, or tunnel is
+used.
 
-- Manual direct-URL and static SSH peer configuration is not supported; Link is
-  the managed transport for reaching another Orqella daemon. Free Direct over
-  Tailscale is the no-account transport. Browsers, desktop clients, and mobile
-  apps use their own direct client paths.
 - Peer tokens never reach module pages or embedded applications.
-- `orqella rotate-peer` rotates this machine's peer secret and refreshes its
-  Link registration.
-- Wake-on-LAN is available for peers that support it; selecting a sleeping
-  machine sends a magic packet and can fall back to the previous machine.
-- Browser access is opt-in with `[web] enabled = true` or `orqella serve --web`
-  and requires a Link browser session. It never binds a public TCP port.
+- `orqella rotate-peer` rotates this machine's peer secret; re-pair peers.
+- Wake-on-LAN is available for peers that support it.
+- Browser access is opt-in with `[tailnet] browser_control = true` and a
+  Tailscale Serve endpoint. The daemon never binds a public TCP port.
 
 ## Troubleshooting
 
 - **Dashboard does not resolve:** use `http://127.0.0.1:9477/`; on macOS run
   the optional `orqella hosts install` only if Safari needs the canonical
-  origin or full app surfaces. Link sign-in handoff uses the canonical
-  `http://orqella.localhost:9477/` origin; run `orqella open` or switch to the
-  canonical origin before using **Sign in with Link**.
+  origin or full app surfaces.
 - **Daemon not responding:** run `orqella doctor`, then
   `orqella service status`; restart the service if needed.
-- **Link says activation needs attention, or other machines cannot see this one:**
-  the saved Link credential was rejected, usually after a Link database reset.
-  Open the Link billing page, generate a new **Activate a device** code, and
-  paste it into Settings → General → Activate Link. Restart Link will keep
-  retrying a dead token; use a new activation code instead.
 - **Port already in use:** `orqella serve --port 9478`.
-- **Link direct connection fails:** run `orqella firewall install` (the platform
-  installers ask once and do this automatically). Link uses UDP 7843 by
-  default; the command adds a LAN-scoped rule for UFW/firewalld/macOS/Windows,
-  and `orqella firewall status` shows the current state. Link SSH is direct-only,
-  and iroh still attempts NAT hole punching when no LAN path is available; the
-  UDP port is never exposed publicly.
-- **Module missing from navigation:** it may be overview-only, disabled, or
-  `page_default = false`. Enable the page in Settings → Modules.
-- **Permission errors:** review and save the module's permission sheet in
-  Settings → Modules. Sensitive permissions start pending.
-- **Sidecar will not start:** confirm `backend` is granted, the configured health
-  path returns 2xx, Python meets `backend.python`, requirements installed, and
-  `read_paths` are declared. Open **Show log** in Settings → Modules.
-- **Unsigned install or update:** trust the publisher with
-  `orqella module trust`, or use `--allow-unsigned` for code you trust.
-- **App surface fails:** confirm the mount has a `host`, the upstream is
-  reachable, and `frame = true` only when the upstream is meant to be embedded.
-- **Config is invalid:** restore from a backup with
-  `orqella backup restore <file>`; the restore command does not need a valid
-  current config.
-- **Need help:** run `orqella support` and share the redacted zip.
 
 ## Working in the Orqella source checkout
 

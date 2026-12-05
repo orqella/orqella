@@ -45,14 +45,6 @@ fn unsandboxed_sidecars_warn_in_the_backend_permission() {
 }
 
 #[test]
-fn web_client_escapes_link_device_fields() {
-    let app = include_str!("../web-client/client/app.js");
-    assert!(app.contains("${esc(device.web_endpoint_id)}"));
-    assert!(app.contains("${esc(device.name)}"));
-    assert!(app.contains("${esc(device.kind || 'device')}"));
-}
-
-#[test]
 fn agent_does_not_inherit_the_daemon_environment() {
     let source = include_str!("../src/agent.rs");
     assert!(source.contains(".env_clear()"));
@@ -66,14 +58,7 @@ fn browser_surfaces_send_a_csp_and_do_not_relax_frames() {
     assert!(shell.contains("CONTENT_SECURITY_POLICY"));
     assert!(shell.contains("X_CONTENT_TYPE_OPTIONS"));
     assert!(shell.contains("frame-ancestors 'self'"));
-    let client = include_str!("../web-client/client/index.html");
-    assert!(client.contains("Content-Security-Policy"));
-    let app_client = include_str!("../web-client/app-client/index.html");
-    assert!(app_client.contains("Content-Security-Policy"));
-    let sw = include_str!("../web-client/sw.js");
-    assert!(!sw.contains("allow-same-origin"));
-    assert!(!sw.contains("content-security-policy"));
-    assert!(!sw.contains("x-frame-options"));
-    let app_sw = include_str!("../web-client/app-sw.js");
-    assert!(!app_sw.contains("allow-same-origin"));
+    let module_sw = include_str!("../web-client/module-sw.js");
+    assert!(!module_sw.contains("allow-same-origin"));
+    assert!(module_sw.contains("frame-ancestors 'self'"));
 }
