@@ -1,6 +1,8 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { createServer } from "node:http";
+import { connect as netConnect } from "node:net";
+import { Readable } from "node:stream";
 import test from "node:test";
 import {
   TailnetTransport,
@@ -38,8 +40,6 @@ function fakeIpn(port) {
   };
 }
 
-// Isolated import of net.connect without shadowing the port variable above.
-import { connect as netConnect } from "node:net";
 
 function takeFrame(buffer) {
   if (buffer.length < 2) return null;
@@ -130,6 +130,7 @@ test("transport talks HTTP, cookies, POST, and WebSocket over a real stream", as
   });
   await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
   const port = server.address().port;
+  server.unref();
 
   try {
     const transport = new TailnetTransport({ ipn: fakeIpn(port) });
@@ -147,6 +148,13 @@ test("transport talks HTTP, cookies, POST, and WebSocket over a real stream", as
     });
     assert.equal(await post.text(), "posted");
     assert.equal(postBody, "hello");
+
+    const streamed = await transport.request("https://hub.test/api/echo", {
+      method: "POST",
+      bodyStream: Readable.from(["hello", " ", "world"]),
+    });
+    assert.equal(await streamed.text(), "posted");
+    assert.equal(postBody, "hello world");
 
     const socket = await transport.connectWebSocket("wss://hub.test/ws");
     const message = new Promise((resolve) => {
@@ -166,6 +174,51 @@ test("transport talks HTTP, cookies, POST, and WebSocket over a real stream", as
   } finally {
     for (const socket of sockets) socket.destroy();
     server.closeAllConnections?.();
-    await new Promise((resolve) => server.close(resolve));
+    server.close();
+  }
+});
+
+test("HTTP keep-alive reuses a tailnet stream", async () => {
+  let dials = 0;
+  const server = createServer((request, response) => {
+    response.setHeader("content-length", "2");
+    response.end("ok");
+  });
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const port = server.address().port;
+  server.unref();
+  const sockets = new Set();
+  server.on("connection", (socket) => {
+    sockets.add(socket);
+    socket.on("close", () => sockets.delete(socket));
+  });
+  const ipn = {
+    dialTLS(host, portNumber, callbacks) {
+      dials += 1;
+      const socket = netConnect(port, "127.0.0.1");
+      socket.on("data", (chunk) => callbacks.onData(new Uint8Array(chunk)));
+      socket.on("close", () => callbacks.onClose(""));
+      socket.on("error", (error) => callbacks.onClose(String(error)));
+      return Promise.resolve({
+        write(bytes) {
+          socket.write(Buffer.from(bytes));
+          return true;
+        },
+        close() {
+          socket.end();
+        },
+      });
+    },
+  };
+  const transport = new TailnetTransport({ ipn });
+  try {
+    assert.equal(await (await transport.request("https://hub.test/")).text(), "ok");
+    assert.equal(await (await transport.request("https://hub.test/")).text(), "ok");
+    assert.equal(dials, 1);
+  } finally {
+    transport.close();
+    for (const socket of sockets) socket.destroy();
+    server.closeAllConnections?.();
+    server.close();
   }
 });

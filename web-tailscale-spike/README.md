@@ -97,7 +97,7 @@ The test suite covers:
 - malformed response rejection
 - WebSocket frame round-tripping and extended lengths
 - gateway routing, hub mapping, HTML shim injection, and WebSocket handshake
-- a real-socket integration test covering HTTP cookies, POST bodies, and WebSocket echo
+- a real-socket integration test covering HTTP cookies, POST bodies, chunked uploads, keep-alive reuse, and WebSocket echo
 
 ## Manual acceptance evidence
 

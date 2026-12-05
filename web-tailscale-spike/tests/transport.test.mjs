@@ -20,6 +20,7 @@ function fakeIpn(responseText, { onRequest } = {}) {
       let sent = false;
       const session = {
         write(bytes) {
+          if (!bytes.length) return true;
           writes.push({ host, port, bytes });
           if (!sent) {
             sent = true;
@@ -45,7 +46,7 @@ test("HTTP request parses status, headers, body, and cookies", async () => {
   const ipn = fakeIpn(
     "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nSet-Cookie: sid=abc; Path=/\r\n\r\nhi",
   );
-  const transport = new TailnetTransport({ ipn });
+  const transport = new TailnetTransport({ ipn, poolIdleMs: 0 });
   const response = await transport.request("https://hub.test/healthz");
   assert.equal(response.status, 200);
   assert.equal(response.ok, true);
@@ -53,12 +54,12 @@ test("HTTP request parses status, headers, body, and cookies", async () => {
   assert.equal(response.setCookie.length, 1);
   assert.match(decoder.decode(ipn.writes[0].bytes), /^GET \/healthz HTTP\/1\.1\r\n/);
   assert.match(decoder.decode(ipn.writes[0].bytes), /host: hub\.test/i);
-  assert.match(decoder.decode(ipn.writes[0].bytes), /connection: close/i);
+  assert.match(decoder.decode(ipn.writes[0].bytes), /connection: keep-alive/i);
 });
 
 test("cookies are replayed on later requests to the same origin", async () => {
   const ipn = fakeIpn("HTTP/1.1 200 OK\r\nContent-Length: 2\r\nSet-Cookie: sid=abc; Path=/\r\n\r\nok");
-  const transport = new TailnetTransport({ ipn });
+  const transport = new TailnetTransport({ ipn, poolIdleMs: 0 });
   await transport.request("https://hub.test/");
   await transport.request("https://hub.test/api/v1/info");
   const second = decoder.decode(ipn.writes.at(-1).bytes);
@@ -66,30 +67,26 @@ test("cookies are replayed on later requests to the same origin", async () => {
 });
 
 test("POST bodies and headers are sent", async () => {
-  let request = "";
-  const ipn = fakeIpn("HTTP/1.1 204 No Content\r\n\r\n", {
-    onRequest(value) {
-      request = value;
-    },
-  });
-  const transport = new TailnetTransport({ ipn });
+  const ipn = fakeIpn("HTTP/1.1 204 No Content\r\n\r\n");
+  const transport = new TailnetTransport({ ipn, poolIdleMs: 0 });
   const response = await transport.request("https://hub.test/api", {
     method: "POST",
     headers: { "content-type": "application/json" },
     body: JSON.stringify({ ok: true }),
   });
   assert.equal(response.status, 204);
-  assert.match(request, /^POST \/api HTTP\/1\.1/);
-  assert.match(request, /content-type: application\/json/i);
-  assert.match(request, /content-length: 11/i);
-  assert.match(request, /\{"ok":true\}$/);
+  const all = decoder.decode(Buffer.concat(ipn.writes.map((write) => Buffer.from(write.bytes))));
+  assert.match(all, /^POST \/api HTTP\/1\.1/);
+  assert.match(all, /content-type: application\/json/i);
+  assert.match(all, /content-length: 11/i);
+  assert.match(all, /\{"ok":true\}$/);
 });
 
 test("chunked bodies are decoded", async () => {
   const ipn = fakeIpn(
     "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n6\r\n world\r\n0\r\n\r\n",
   );
-  const transport = new TailnetTransport({ ipn });
+  const transport = new TailnetTransport({ ipn, poolIdleMs: 0 });
   const response = await transport.request("https://hub.test/");
   assert.equal(await response.text(), "hello world");
 });
@@ -104,10 +101,13 @@ test("redirects are followed and POST becomes GET on 303", async () => {
   const ipn = {
     dialTLS(host, port, callbacks) {
       const response = responses[index++];
+      let sent = false;
       return Promise.resolve({
         write(bytes) {
+          if (!bytes.length) return true;
           writes.push(decoder.decode(bytes));
-          if (writes.length === 1 || writes.length === 2) {
+          if (!sent) {
+            sent = true;
             queueMicrotask(() => {
               callbacks.onData(encoder.encode(response));
               callbacks.onClose("");
@@ -119,14 +119,14 @@ test("redirects are followed and POST becomes GET on 303", async () => {
       });
     },
   };
-  const transport = new TailnetTransport({ ipn });
+  const transport = new TailnetTransport({ ipn, poolIdleMs: 0 });
   const response = await transport.request("https://hub.test/old", {
     method: "POST",
     body: "x",
   });
   assert.equal(await response.text(), "ok");
   assert.match(writes[0], /^POST \/old/);
-  assert.match(writes[1], /^GET \/new/);
+  assert.ok(writes.some((value) => /^GET \/new/.test(value)), writes.join("|"));
 });
 
 test("aborted requests fail before opening a stream", async () => {
@@ -143,7 +143,7 @@ test("streaming bodies yield chunks without buffering the full response", async 
   const ipn = fakeIpn(
     "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n6\r\n world\r\n0\r\n\r\n",
   );
-  const transport = new TailnetTransport({ ipn });
+  const transport = new TailnetTransport({ ipn, poolIdleMs: 0 });
   const response = await transport.stream("https://hub.test/events");
   const chunks = [];
   for await (const chunk of response.body) chunks.push(decoder.decode(chunk));
@@ -201,7 +201,7 @@ test("WebSocket handshake includes Hub Origin and cookies", async () => {
       });
     },
   };
-  const transport = new TailnetTransport({ ipn });
+  const transport = new TailnetTransport({ ipn, poolIdleMs: 0 });
   transport.cookies.set("https://hub.test", new Map([["sid", "abc"]]));
   const socket = await transport.connectWebSocket("wss://hub.test/ws");
   assert.equal(socket.readyState, 1);

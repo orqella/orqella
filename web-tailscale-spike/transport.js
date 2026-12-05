@@ -270,19 +270,65 @@ async function* readChunked(queue) {
   }
 }
 
+async function* bodyChunks(stream) {
+  if (stream && typeof stream[Symbol.asyncIterator] === "function") {
+    for await (const chunk of stream) yield chunk;
+    return;
+  }
+  if (stream && typeof stream.getReader === "function") {
+    const reader = stream.getReader();
+    try {
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) return;
+        yield value;
+      }
+    } finally {
+      reader.releaseLock?.();
+    }
+  }
+  throw new Error("bodyStream must be an AsyncIterable or ReadableStream");
+}
+
+async function writeChunkedUpload(connection, stream) {
+  for await (const chunk of bodyChunks(stream)) {
+    const bytes = chunk instanceof Uint8Array ? chunk : encoder.encode(String(chunk));
+    if (!bytes.length) continue;
+    connection.write(encoder.encode(`${bytes.length.toString(16)}\r\n`));
+    connection.write(bytes);
+    connection.write(encoder.encode("\r\n"));
+  }
+  connection.write(encoder.encode("0\r\n\r\n"));
+}
+
 export class TailnetTransport {
-  constructor({ ipn, dialTLS, timeoutMs = 30_000 }) {
+  constructor({ ipn, dialTLS, timeoutMs = 30_000, poolIdleMs = 30_000 }) {
     if (!ipn && !dialTLS) throw new Error("TailnetTransport needs an IPN or dialTLS function");
     this.ipn = ipn;
     this.dial = dialTLS || ((host, port, callbacks) => ipn.dialTLS(host, port, callbacks));
     this.timeoutMs = timeoutMs;
     this.cookies = new Map();
+    this.pool = new Map();
+    this.poolIdleMs = poolIdleMs;
   }
 
-  async connect(url) {
+  async connect(url, options = {}) {
     const parsed = new URL(url);
     if (parsed.protocol !== "https:") {
       throw new Error("the Tailscale transport requires https");
+    }
+    const key = `${parsed.origin}|${options.hostHeader || parsed.host}`;
+    if (options.pool) {
+      const idle = this.pool.get(key);
+      while (idle?.length) {
+        const cached = idle.pop();
+        if (!cached.closed && !cached.queue.closed) {
+          clearTimeout(cached.idleTimer);
+          cached.reusable = false;
+          return cached;
+        }
+        cached.close();
+      }
     }
     const queue = new ByteQueue();
     const session = await this.dial(parsed.hostname, parsed.port || "443", {
@@ -293,20 +339,51 @@ export class TailnetTransport {
         queue.close(error || null);
       },
     });
-    let closed = false;
-    return {
+    const connection = {
       url: parsed,
+      key,
       queue,
+      reusable: false,
+      closed: false,
+      idleTimer: null,
       write(bytes) {
-        if (closed) throw new Error("connection is closed");
+        if (connection.closed) throw new Error("connection is closed");
         if (!session.write(bytes)) throw new Error("Tailscale stream write failed");
       },
       close() {
-        if (closed) return;
-        closed = true;
+        if (connection.closed) return;
+        connection.closed = true;
+        clearTimeout(connection.idleTimer);
         session.close();
       },
     };
+    return connection;
+  }
+
+  release(connection) {
+    if (this.poolIdleMs <= 0 || connection.closed || connection.queue.closed) {
+      connection.close();
+      return;
+    }
+    connection.reusable = true;
+    const idle = this.pool.get(connection.key) || [];
+    idle.push(connection);
+    this.pool.set(connection.key, idle);
+    connection.idleTimer = setTimeout(() => {
+      const entries = this.pool.get(connection.key);
+      if (entries) {
+        const index = entries.indexOf(connection);
+        if (index >= 0) entries.splice(index, 1);
+      }
+      connection.close();
+    }, this.poolIdleMs);
+  }
+
+  close() {
+    for (const entries of this.pool.values()) {
+      for (const connection of entries) connection.close();
+    }
+    this.pool.clear();
   }
 
   async request(url, init = {}) {
@@ -342,21 +419,25 @@ export class TailnetTransport {
     const parsed = new URL(url);
     const origin = parsed.origin;
     if (init.signal?.aborted) throw new DOMException("request aborted", "AbortError");
-    const connection = await this.connect(parsed);
+    const connection = await this.connect(parsed, { pool: true, hostHeader: init.hostHeader });
     const abort = () => connection.close();
     init.signal?.addEventListener("abort", abort, { once: true });
     const method = (init.method || "GET").toUpperCase();
     const headers = new Headers(init.headers || {});
     headers.set("Host", init.hostHeader || parsed.host);
-    headers.set("Connection", "close");
+    headers.set("Connection", "keep-alive");
     headers.set("Accept-Encoding", "identity");
     if (!headers.has("Cookie")) {
       const cookie = cookieHeaderFor(this.cookies, origin);
       if (cookie) headers.set("Cookie", cookie);
     }
 
+    const streamBody = init.bodyStream !== undefined && init.bodyStream !== null;
     let body = new Uint8Array();
-    if (init.body !== undefined && init.body !== null) {
+    if (streamBody) {
+      headers.set("Transfer-Encoding", "chunked");
+      headers.delete("Content-Length");
+    } else if (init.body !== undefined && init.body !== null) {
       if (typeof init.body === "string") body = encoder.encode(init.body);
       else if (init.body instanceof Uint8Array) body = init.body;
       else if (init.body instanceof ArrayBuffer) body = new Uint8Array(init.body);
@@ -369,21 +450,27 @@ export class TailnetTransport {
     ]
       .map(([name, value]) => `${name}: ${value}`)
       .join("\r\n")}\r\n\r\n`;
-    const requestBytes = concatBytes([encoder.encode(head), body]);
 
     let timer = null;
     const timeout = new Promise((_, reject) => {
       timer = setTimeout(() => reject(new Error("Tailscale HTTP request timed out")), this.timeoutMs);
     });
+    let response;
     try {
-      connection.write(requestBytes);
-      const response = await Promise.race([this.readResponse(connection, method), timeout]);
+      connection.write(encoder.encode(head));
+      if (streamBody) await writeChunkedUpload(connection, init.bodyStream);
+      else connection.write(body);
+      response = await Promise.race([this.readResponse(connection, method), timeout]);
       rememberCookies(this.cookies, origin, response.setCookie);
       return response;
     } finally {
       clearTimeout(timer);
       init.signal?.removeEventListener("abort", abort);
-      connection.close();
+      if (response && !response.connectionClose && !init.signal?.aborted) {
+        this.release(connection);
+      } else {
+        connection.close();
+      }
     }
   }
 
@@ -436,10 +523,12 @@ export class TailnetTransport {
     const headBytes = await connection.queue.readUntil(CRLFCRLF);
     const head = parseResponseHead(headBytes);
     let bytes = new Uint8Array();
-    if (method !== "HEAD" && head.status !== 204 && head.status !== 304) {
-      const transfer = head.headers.get("transfer-encoding") || "";
-      const length = Number(head.headers.get("content-length") || "0");
-      if (transfer.toLowerCase().includes("chunked")) {
+    const transfer = head.headers.get("transfer-encoding") || "";
+    const length = Number(head.headers.get("content-length") || "0");
+    const noBody = method === "HEAD" || head.status === 204 || head.status === 304;
+    const chunked = transfer.toLowerCase().includes("chunked");
+    if (!noBody) {
+      if (chunked) {
         bytes = await collect(readChunked(connection.queue));
       } else if (Number.isFinite(length) && length > 0) {
         bytes = await connection.queue.readExactly(length);
@@ -447,18 +536,30 @@ export class TailnetTransport {
         bytes = await connection.queue.readAll();
       }
     }
+    const connectionHeader = (head.headers.get("connection") || "").toLowerCase();
+    const connectionClose = connectionHeader.includes("close")
+      || (!noBody && !chunked && !(Number.isFinite(length) && length > 0));
     return {
       ok: head.status >= 200 && head.status < 300,
       status: head.status,
       statusText: head.statusText,
       headers: head.headers,
       setCookie: head.setCookie,
+      connectionClose,
       url: connection.url.toString(),
       body: bytes,
       text: async () => decoder.decode(bytes),
       json: async () => JSON.parse(decoder.decode(bytes)),
       arrayBuffer: async () => bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength),
     };
+  }
+
+  download(url, init = {}) {
+    return this.stream(url, init);
+  }
+
+  upload(url, chunks, init = {}) {
+    return this.request(url, { ...init, bodyStream: chunks });
   }
 
   async connectWebSocket(url, protocols = [], extraHeaders = {}, options = {}) {
