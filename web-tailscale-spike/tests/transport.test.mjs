@@ -129,6 +129,16 @@ test("redirects are followed and POST becomes GET on 303", async () => {
   assert.match(writes[1], /^GET \/new/);
 });
 
+test("aborted requests fail before opening a stream", async () => {
+  const transport = new TailnetTransport({ ipn: fakeIpn("HTTP/1.1 200 OK\r\n\r\n") });
+  const controller = new AbortController();
+  controller.abort();
+  await assert.rejects(
+    transport.request("https://hub.test/", { signal: controller.signal }),
+    /aborted/i,
+  );
+});
+
 test("streaming bodies yield chunks without buffering the full response", async () => {
   const ipn = fakeIpn(
     "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n6\r\n world\r\n0\r\n\r\n",

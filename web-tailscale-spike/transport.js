@@ -335,7 +335,10 @@ export class TailnetTransport {
   async requestOnce(url, init = {}) {
     const parsed = new URL(url);
     const origin = parsed.origin;
+    if (init.signal?.aborted) throw new DOMException("request aborted", "AbortError");
     const connection = await this.connect(parsed);
+    const abort = () => connection.close();
+    init.signal?.addEventListener("abort", abort, { once: true });
     const method = (init.method || "GET").toUpperCase();
     const headers = new Headers(init.headers || {});
     headers.set("Host", parsed.host);
@@ -373,13 +376,17 @@ export class TailnetTransport {
       return response;
     } finally {
       clearTimeout(timer);
+      init.signal?.removeEventListener("abort", abort);
       connection.close();
     }
   }
 
   async stream(url, init = {}) {
     const parsed = new URL(url);
+    if (init.signal?.aborted) throw new DOMException("request aborted", "AbortError");
     const connection = await this.connect(parsed);
+    const abort = () => connection.close();
+    init.signal?.addEventListener("abort", abort, { once: true });
     const method = (init.method || "GET").toUpperCase();
     const headers = new Headers(init.headers || {});
     headers.set("Host", parsed.host);
@@ -412,7 +419,10 @@ export class TailnetTransport {
       headers: parsedHead.headers,
       setCookie: parsedHead.setCookie,
       body,
-      close: () => connection.close(),
+      close: () => {
+        init.signal?.removeEventListener("abort", abort);
+        connection.close();
+      },
     };
   }
 
