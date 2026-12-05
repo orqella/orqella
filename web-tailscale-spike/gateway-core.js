@@ -9,6 +9,8 @@ const decoder = new TextDecoder();
 
 export const GATEWAY_HTML = "/gateway.html";
 export const GATEWAY_SHIM = "/gateway-ws-shim.js";
+export const APP_RESOLVER = "/gateway-app-resolver.js";
+export const APP_RELAY = "/app-origin-relay.js";
 
 const CONTROLLER_ASSETS = new Set([
   GATEWAY_HTML,
@@ -46,15 +48,56 @@ export function mapToHub(pathAndQuery, hub) {
 }
 
 /** Inject the WebSocket bridge before the shell's own scripts run. */
-export function injectGatewayShim(html) {
-  if (html.includes(GATEWAY_SHIM)) return html;
-  const tag = `<script src="${GATEWAY_SHIM}"></script>`;
+function injectBeforeHead(html, tag) {
   const head = html.match(/<head[^>]*>/i);
   if (head) {
     const index = head.index + head[0].length;
     return `${html.slice(0, index)}${tag}${html.slice(index)}`;
   }
   return `${tag}${html}`;
+}
+
+export function injectGatewayShim(html) {
+  if (html.includes(GATEWAY_SHIM)) return html;
+  return injectBeforeHead(
+    html,
+    `<script src="${GATEWAY_SHIM}"></script><script src="${APP_RESOLVER}"></script>`,
+  );
+}
+
+export function injectAppRelay(html) {
+  if (html.includes(APP_RELAY)) return html;
+  return injectBeforeHead(html, `<script src="${APP_RELAY}"></script>`);
+}
+
+export function appHostFor(payload) {
+  const configured = typeof payload?.host === "string" ? payload.host.trim().replace(/:\d+$/, "") : "";
+  if (configured) return configured;
+  const mount = String(payload?.mount || "").trim();
+  if (!mount) throw new Error("app payload has no mount");
+  const node = payload?.node && payload.node !== "local" ? `${payload.node}.` : "";
+  return `${mount}.${node}orqella.localhost`;
+}
+
+export function appOriginFor(payload, port = globalThis.location?.port) {
+  if (!port) throw new Error("gateway port is required");
+  return `http://${appHostFor(payload)}:${port}`;
+}
+
+export function isAppHost(host) {
+  const value = String(host || "").toLowerCase();
+  return value.endsWith(".orqella.localhost") && value !== "orqella.localhost";
+}
+
+export function appRouteFor(appOrigin, path, hub) {
+  const origin = new URL(appOrigin);
+  if (!isAppHost(origin.hostname)) throw new Error("not an app origin");
+  const target = new URL(path || "/", hub);
+  return {
+    url: target.toString(),
+    hostHeader: origin.hostname,
+    cookieOrigin: origin.origin,
+  };
 }
 
 function headerArray(headers) {
@@ -73,8 +116,11 @@ function headerArray(headers) {
  * Proxy one service-worker request through the Tailscale transport.
  * `request` is the postMessage shape used by gateway-sw.js.
  */
-export async function proxyRequest(transport, hub, request) {
-  const url = mapToHub(request.path, hub);
+export async function proxyRequest(transport, hub, request, options = {}) {
+  const route = options.appOrigin
+    ? appRouteFor(options.appOrigin, request.path, hub)
+    : { url: mapToHub(request.path, hub), hostHeader: null };
+  const url = route.url;
   const method = request.method || "GET";
   const headers = Object.fromEntries(request.headers || []);
   for (const name of Object.keys(headers)) {
@@ -89,6 +135,7 @@ export async function proxyRequest(transport, hub, request) {
     headers.origin = origin;
     headers.referer = `${origin}/`;
   }
+  if (route.hostHeader) headers.host = route.hostHeader;
   const init = {
     method,
     headers,
@@ -100,9 +147,11 @@ export async function proxyRequest(transport, hub, request) {
   let bytes = response.body;
   const contentType = response.headers.get("content-type") || "";
   if (contentType.toLowerCase().includes("text/html")) {
-    bytes = encoder.encode(injectGatewayShim(decoder.decode(bytes)));
+    const html = decoder.decode(bytes);
+    bytes = encoder.encode(options.appOrigin ? injectAppRelay(html) : injectGatewayShim(html));
   }
   return {
+    ok: response.status >= 200 && response.status < 300,
     status: response.status,
     statusText: response.statusText,
     headers: headerArray(response.headers),

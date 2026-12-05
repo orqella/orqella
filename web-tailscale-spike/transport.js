@@ -347,7 +347,7 @@ export class TailnetTransport {
     init.signal?.addEventListener("abort", abort, { once: true });
     const method = (init.method || "GET").toUpperCase();
     const headers = new Headers(init.headers || {});
-    headers.set("Host", parsed.host);
+    headers.set("Host", init.hostHeader || parsed.host);
     headers.set("Connection", "close");
     headers.set("Accept-Encoding", "identity");
     if (!headers.has("Cookie")) {
@@ -395,7 +395,7 @@ export class TailnetTransport {
     init.signal?.addEventListener("abort", abort, { once: true });
     const method = (init.method || "GET").toUpperCase();
     const headers = new Headers(init.headers || {});
-    headers.set("Host", parsed.host);
+    headers.set("Host", init.hostHeader || parsed.host);
     headers.set("Connection", "close");
     headers.set("Accept-Encoding", "identity");
     const head = `${method} ${parsed.pathname}${parsed.search} HTTP/1.1\r\n${[
@@ -461,15 +461,16 @@ export class TailnetTransport {
     };
   }
 
-  async connectWebSocket(url, protocols = [], extraHeaders = {}) {
+  async connectWebSocket(url, protocols = [], extraHeaders = {}, options = {}) {
     const parsed = new URL(url);
     if (parsed.protocol !== "wss:") throw new Error("the Tailscale transport requires wss");
     const connection = await this.connect(parsed.toString().replace(/^wss:/, "https:"));
     const key = randomKey();
-    const origin = `https://${parsed.host}`;
+    const hostHeader = options.hostHeader || parsed.host;
+    const origin = `https://${hostHeader}`;
     const headers = [
       `GET ${parsed.pathname}${parsed.search} HTTP/1.1`,
-      `Host: ${parsed.host}`,
+      `Host: ${hostHeader}`,
       "Upgrade: websocket",
       "Connection: Upgrade",
       `Sec-WebSocket-Key: ${key}`,

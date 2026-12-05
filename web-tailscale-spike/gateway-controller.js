@@ -1,6 +1,6 @@
 import { createIPN } from "./vendor/pkg.js";
 import { normalizeHubUrl, stateLabel, summarizeNetMap } from "./core.js";
-import { mapToHub, proxyRequest } from "./gateway-core.js";
+import { appRouteFor, isAppHost, mapToHub, proxyRequest } from "./gateway-core.js";
 import { TailnetTransport } from "./transport.js";
 
 const $ = (id) => document.getElementById(id);
@@ -11,6 +11,8 @@ let loginUrl = "";
 let lastState = "";
 let netMapSummary = null;
 const sockets = new Map();
+const appSockets = new Map();
+const appTransports = new Map();
 
 function showError(error) {
   const node = $("error");
@@ -161,6 +163,128 @@ async function onRunning() {
   $("start").textContent = "Connected";
 }
 
+function appTransport(origin) {
+  if (!appTransports.has(origin)) {
+    const scoped = new TailnetTransport({ ipn });
+    // Share the shell session cookie with app origins, but keep app-set
+    // cookies isolated in this transport's own jar.
+    if (transport) {
+      for (const [key, jar] of transport.cookies) {
+        scoped.cookies.set(key, new Map(jar));
+      }
+    }
+    appTransports.set(origin, scoped);
+  }
+  return appTransports.get(origin);
+}
+
+function isAppOrigin(origin) {
+  try {
+    const url = new URL(origin);
+    return isAppHost(url.hostname) && url.port === location.port;
+  } catch {
+    return false;
+  }
+}
+
+async function handleAppMessage(event) {
+  const message = event.data;
+  if (!message || !isAppOrigin(event.origin)) return;
+  const scoped = appTransport(event.origin);
+  try {
+    if (message.type === "orqella.app.load") {
+      const response = await proxyRequest(
+        scoped,
+        hub,
+        { path: message.path, headers: [] },
+        { appOrigin: event.origin },
+      );
+      const html = new TextDecoder().decode(response.body);
+      event.source?.postMessage(
+        { type: "orqella.app.loaded", id: message.id, html },
+        event.origin,
+      );
+      return;
+    }
+    if (message.type === "orqella.app.request") {
+      const response = await proxyRequest(
+        scoped,
+        hub,
+        message.request,
+        { appOrigin: event.origin },
+      );
+      event.source?.postMessage(
+        { type: "orqella.app.response", id: message.id, ...response },
+        event.origin,
+        [response.body],
+      );
+      return;
+    }
+    if (message.type === "orqella.app.ws.open") {
+      const route = appRouteFor(event.origin, message.url, hub);
+      const target = new URL(route.url);
+      target.protocol = "wss:";
+      const socket = await scoped.connectWebSocket(
+        target.toString(),
+        message.protocols || [],
+        {},
+        { hostHeader: route.hostHeader },
+      );
+      const key = `${event.origin}|${message.id}`;
+      const source = event.source;
+      appSockets.set(key, socket);
+      socket.addEventListener("open", () => {
+        postAppWs(source, event.origin, message.id, {
+          event: "open",
+          protocol: socket.protocol || "",
+        });
+      });
+      socket.addEventListener("message", (wsEvent) => {
+        postAppWs(source, event.origin, message.id, {
+          event: "message",
+          data: wsEvent.data,
+        });
+      });
+      socket.addEventListener("error", () => {
+        postAppWs(source, event.origin, message.id, { event: "error" });
+      });
+      socket.addEventListener("close", (wsEvent) => {
+        appSockets.delete(key);
+        postAppWs(source, event.origin, message.id, {
+          event: "close",
+          code: wsEvent.code || 1006,
+          reason: wsEvent.reason || "",
+          clean: wsEvent.wasClean,
+        });
+      });
+      return;
+    }
+    const key = `${event.origin}|${message.id}`;
+    if (message.type === "orqella.app.ws.send") {
+      appSockets.get(key)?.send(message.data);
+    } else if (message.type === "orqella.app.ws.close") {
+      appSockets.get(key)?.close(message.code, message.reason);
+    }
+  } catch (error) {
+    showError(`app relay failed: ${error?.message || error}`);
+    if (message.type === "orqella.app.load") {
+      event.source?.postMessage(
+        { type: "orqella.app.loaded", id: message.id, error: String(error?.message || error) },
+        event.origin,
+      );
+    } else if (message.type === "orqella.app.request") {
+      event.source?.postMessage(
+        { type: "orqella.app.response", id: message.id, ok: false, error: String(error?.message || error) },
+        event.origin,
+      );
+    }
+  }
+}
+
+function postAppWs(source, origin, id, event) {
+  source?.postMessage({ type: "orqella.app.ws.event", id, ...event }, origin);
+}
+
 function wsUrlFor(path) {
   const target = new URL(mapToHub(path, hub));
   target.protocol = "wss:";
@@ -168,7 +292,10 @@ function wsUrlFor(path) {
 }
 
 window.addEventListener("message", async (event) => {
-  if (event.origin !== location.origin) return;
+  if (event.origin !== location.origin) {
+    if (isAppOrigin(event.origin)) await handleAppMessage(event);
+    return;
+  }
   if (event.source !== $("shell").contentWindow) return;
   const message = event.data;
   if (!message) return;

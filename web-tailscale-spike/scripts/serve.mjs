@@ -17,11 +17,19 @@ const types = {
   ".md": "text/markdown; charset=utf-8",
 };
 
-function handler(label) {
+function handler(label, port) {
   return async (request, response) => {
     try {
       const url = new URL(request.url || "/", `http://${request.headers.host || "localhost"}`);
-      const path = decodeURIComponent(url.pathname === "/" ? "/index.html" : url.pathname);
+      const host = (url.hostname || "").toLowerCase();
+      const appHost = port === gatewayPort && host.endsWith(".orqella.localhost");
+      let path = decodeURIComponent(url.pathname === "/" ? "/index.html" : url.pathname);
+      if (appHost
+        && !path.startsWith("/__orqella_app_")
+        && !path.startsWith("/app-origin-")
+        && path !== "/spike.css") {
+        path = "/app-origin.html";
+      }
       const target = normalize(join(root, path));
       if (!target.startsWith(root + "/")) {
         response.writeHead(403).end("forbidden");
@@ -38,7 +46,7 @@ function handler(label) {
         "cache-control": "no-store",
         "content-length": body.length,
       };
-      if (path === "/gateway-sw.js") {
+      if (path === "/gateway-sw.js" || path === "/__orqella_app_sw.js") {
         headers["service-worker-allowed"] = "/";
       }
       response.writeHead(200, headers);
@@ -53,7 +61,7 @@ for (const [port, label, files] of [
   [spikePort, "spike", "/"],
   [gatewayPort, "gateway", "/gateway.html"],
 ]) {
-  createServer(handler(label)).listen(port, "127.0.0.1", () => {
+  createServer(handler(label, port)).listen(port, "127.0.0.1", () => {
     console.log(`Orqella Tailscale ${label}: http://127.0.0.1:${port}${files}`);
   });
 }

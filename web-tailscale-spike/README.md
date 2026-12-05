@@ -61,6 +61,10 @@ second networking stack.
 - `gateway.html` runs the controller page and `gateway-sw.js` proxies shell
   requests through the controller; `gateway-ws-shim.js` bridges shell
   WebSockets back to the controller.
+- `app-origin.html` + `__orqella_app_sw.js` + `app-origin-relay.js` implement
+  per-app-origin relay on `*.orqella.localhost`; the app resolver maps hub app
+  payloads to those origins and the controller overrides the upstream Host
+  header for each app.
 - No Orqella cloud service is involved.
 
 ## What it does not prove yet
@@ -68,7 +72,8 @@ second networking stack.
 - Live Tailscale login in this environment.
 - SSE/streaming, upload/download streaming, abort/cancel.
 - Live/real-browser validation of the shell gateway.
-- App-origin isolation.
+- Live app-origin iframe/session validation (the relay requires browsers to
+  resolve `*.orqella.localhost` to loopback).
 - EventSource/SSE shim in the shell gateway.
 - Privileged Orqella access.
 - Direct browser-to-peer WebRTC (Tailscale currently uses DERP).

@@ -2,7 +2,12 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import {
   GATEWAY_SHIM,
+  appHostFor,
+  appOriginFor,
+  appRouteFor,
+  injectAppRelay,
   injectGatewayShim,
+  isAppHost,
   mapToHub,
   proxyRequest,
   shouldProxyRequest,
@@ -24,11 +29,51 @@ test("hub mapping stays on the hub origin", () => {
   assert.throws(() => mapToHub("https://evil.test/", hub), /escaped/);
 });
 
+test("app origins map mounts and nodes to isolated localhost hosts", () => {
+  assert.equal(appHostFor({ mount: "opencode", node: "local" }), "opencode.orqella.localhost");
+  assert.equal(appHostFor({ mount: "opencode", node: "machine-1" }), "opencode.machine-1.orqella.localhost");
+  assert.equal(appOriginFor({ mount: "opencode", node: "local" }, "9096"), "http://opencode.orqella.localhost:9096");
+  assert.equal(isAppHost("opencode.machine-1.orqella.localhost"), true);
+  assert.equal(isAppHost("orqella.localhost"), false);
+  const route = appRouteFor("http://opencode.machine-1.orqella.localhost:9096", "/session/1", hub);
+  assert.equal(route.url, `${hub}/session/1`);
+  assert.equal(route.hostHeader, "opencode.machine-1.orqella.localhost");
+});
+
 test("HTML responses get the WebSocket shim once", () => {
   const html = "<html><head><title>x</title></head><body></body></html>";
   const injected = injectGatewayShim(html);
   assert.match(injected, new RegExp(`<head><script src="${GATEWAY_SHIM}"></script>`));
   assert.equal(injectGatewayShim(injected), injected);
+});
+
+test("app proxy requests override Host and inject the app relay", async () => {
+  let seen;
+  const fake = {
+    async request(url, init) {
+      seen = { url, init };
+      const body = new TextEncoder().encode("<html><head></head><body>app</body></html>");
+      return {
+        status: 200,
+        statusText: "OK",
+        headers: new Headers({ "content-type": "text/html" }),
+        body,
+      };
+    },
+  };
+  const result = await proxyRequest(fake, hub, { path: "/session/1", headers: [] }, {
+    appOrigin: "http://opencode.machine-1.orqella.localhost:9096",
+  });
+  assert.equal(seen.url, `${hub}/session/1`);
+  assert.equal(seen.init.headers.host, "opencode.machine-1.orqella.localhost");
+  assert.match(new TextDecoder().decode(result.body), /app-origin-relay\.js/);
+});
+
+test("app HTML gets the app relay shim", () => {
+  const html = "<html><head></head><body>app</body></html>";
+  const injected = injectAppRelay(html);
+  assert.match(injected, /app-origin-relay\.js/);
+  assert.equal(injectAppRelay(injected), injected);
 });
 
 test("proxy requests forward method, headers, body, and HTML injection", async () => {
