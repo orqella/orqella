@@ -145,6 +145,14 @@ impl AppState {
             bootstrap_token,
             mcp_token,
         });
+        if state.config().tailnet.enabled {
+            // Tailscale detection and Serve setup can block on the admin
+            // console or a slow daemon; keep startup non-blocking.
+            let tailnet_state = Arc::clone(&state);
+            tokio::spawn(async move {
+                tailnet_state.start_tailnet().await;
+            });
+        }
         Ok(state)
     }
 
