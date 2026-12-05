@@ -229,6 +229,24 @@ pub async fn detect_status(config: &TailnetConfig) -> Result<TailnetStatus> {
     Ok(status)
 }
 
+/// Whether a verified tailnet identity may open a privileged browser session.
+pub fn browser_identity_allowed(config: &TailnetConfig, login: &str, display_name: &str) -> bool {
+    if !config.browser_control || login.trim().is_empty() {
+        return false;
+    }
+    if config.browser_users.is_empty() {
+        return true;
+    }
+    let login = login.trim();
+    let display_name = display_name.trim();
+    config.browser_users.iter().any(|allowed| {
+        let allowed = allowed.trim();
+        !allowed.is_empty()
+            && (allowed.eq_ignore_ascii_case(login)
+                || (!display_name.is_empty() && allowed.eq_ignore_ascii_case(display_name)))
+    })
+}
+
 /// Resolve a tailnet IP to its Tailscale node and user identity.
 pub async fn whois(ip: &str) -> Result<TailnetIdentity> {
     let ip = ip.trim();
@@ -593,6 +611,8 @@ mod tests {
             enabled: true,
             serve_port: 9443,
             auto_serve: true,
+            browser_control: true,
+            browser_users: Vec::new(),
         }
     }
 
@@ -786,6 +806,27 @@ mod tests {
         ));
         assert!(is_missing_binary(&error));
         assert!(tailnet_error_message(&error).contains("not installed"));
+    }
+
+    #[test]
+    fn browser_control_requires_enablement_and_honors_the_allowlist() {
+        let mut config = config();
+        config.browser_control = false;
+        assert!(!browser_identity_allowed(
+            &config,
+            "user@example.com",
+            "User"
+        ));
+        config.browser_control = true;
+        assert!(browser_identity_allowed(
+            &config,
+            "user@example.com",
+            "User"
+        ));
+        assert!(!browser_identity_allowed(&config, "", "User"));
+        config.browser_users = vec!["user@example.com".into()];
+        assert!(browser_identity_allowed(&config, "USER@example.com", ""));
+        assert!(!browser_identity_allowed(&config, "other@example.com", ""));
     }
 
     #[test]

@@ -203,6 +203,150 @@ pub(super) async fn native_session(
     response
 }
 
+/// Exchange a Tailscale Serve identity for a privileged Orqella session.
+///
+/// This is deliberately stricter than reading the Serve identity headers
+/// directly: the forwarded source address must resolve through `tailscale
+/// whois` to the same login, the node must be authorized, and the local
+/// `[tailnet] browser_control` policy must allow that identity.
+pub(super) async fn tailnet_session(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+) -> Response {
+    if headers
+        .get("x-orqella")
+        .and_then(|value| value.to_str().ok())
+        != Some("1")
+    {
+        return (StatusCode::FORBIDDEN, "missing X-Orqella header").into_response();
+    }
+    if super::api_auth_level(&state, &headers) == super::AuthLevel::None {
+        return (
+            StatusCode::UNAUTHORIZED,
+            "a local Orqella session is required",
+        )
+            .into_response();
+    }
+    let config = state.config();
+    if !config.tailnet.browser_control {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(json!({
+                "error": "privileged Tailscale browser sessions are disabled",
+                "hint": "set [tailnet] browser_control = true on the hub and allow the user in browser_users if needed",
+            })),
+        )
+            .into_response();
+    }
+    let login = headers
+        .get("tailscale-user-login")
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    if login.is_empty() {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(json!({
+                "error": "this request did not come through Tailscale Serve",
+                "hint": "open the hub through its Tailscale Serve URL",
+            })),
+        )
+            .into_response();
+    }
+    let Some(source_ip) = headers
+        .get("x-forwarded-for")
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.split(',').next())
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    else {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(json!({
+                "error": "Tailscale did not forward a source address",
+                "hint": "open the hub through Tailscale Serve, not a loopback alias",
+            })),
+        )
+            .into_response();
+    };
+    if source_ip.parse::<std::net::IpAddr>().is_err() {
+        return (StatusCode::BAD_REQUEST, "invalid forwarded address").into_response();
+    }
+    let identity = match crate::tailnet::whois(source_ip).await {
+        Ok(identity) => identity,
+        Err(error) => {
+            return (
+                StatusCode::FORBIDDEN,
+                Json(json!({
+                    "error": "could not verify the tailnet identity",
+                    "detail": format!("{error:#}"),
+                })),
+            )
+                .into_response();
+        }
+    };
+    if !identity.machine_authorized {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(json!({ "error": "this tailnet device is not authorized" })),
+        )
+            .into_response();
+    }
+    if identity.login_name.trim().is_empty()
+        || !identity.login_name.eq_ignore_ascii_case(login.trim())
+    {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(json!({
+                "error": "the forwarded identity did not match the tailnet node",
+            })),
+        )
+            .into_response();
+    }
+    if !crate::tailnet::browser_identity_allowed(
+        &config.tailnet,
+        &identity.login_name,
+        &identity.display_name,
+    ) {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(json!({
+                "error": "this Tailscale user is not allowed to control this hub",
+                "login": identity.login_name,
+            })),
+        )
+            .into_response();
+    }
+    let session = state.issue_session(true);
+    let secure = request_is_https(&headers);
+    let cookie = format!(
+        "orqella_session={session}; Path=/; HttpOnly; SameSite=Strict; Max-Age=86400{}",
+        if secure { "; Secure" } else { "" }
+    );
+    state.audit(
+        "session.tailnet_unlock",
+        json!({
+            "login": identity.login_name,
+            "node_id": identity.node_id,
+            "source_ip": source_ip,
+        }),
+    );
+    let mut response = Json(json!({
+        "ok": true,
+        "privileged": true,
+        "login": identity.login_name,
+        "display_name": identity.display_name,
+        "node_id": identity.node_id,
+        "source_ip": source_ip,
+    }))
+    .into_response();
+    if let Ok(value) = HeaderValue::from_str(&cookie) {
+        response.headers_mut().insert(header::SET_COOKIE, value);
+    }
+    response
+}
+
 #[derive(Deserialize)]
 pub(super) struct LinkSessionRequest {
     code: String,

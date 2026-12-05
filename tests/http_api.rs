@@ -2205,6 +2205,125 @@ async fn tailnet_hosts_and_origins_are_allowed_only_while_published() {
 }
 
 #[tokio::test]
+async fn tailnet_browser_session_requires_policy_and_serve_identity() {
+    let harness = Harness::new().await;
+
+    let mut headers = HeaderMap::new();
+    headers.insert(header::HOST, HeaderValue::from_static(HOST));
+    headers.insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("application/json"),
+    );
+    let response = harness
+        .request(
+            Method::POST,
+            "/__orqella/tailnet-session",
+            headers,
+            Some(Body::from("{}")),
+        )
+        .await;
+    assert_eq!(response.status(), StatusCode::FORBIDDEN);
+
+    let response = harness
+        .json(Method::POST, "/__orqella/tailnet-session", json!({}))
+        .await;
+    assert_eq!(response.status(), StatusCode::FORBIDDEN);
+
+    harness
+        .state
+        .update_config(|config| config.tailnet.browser_control = true)
+        .unwrap();
+    let response = harness
+        .json(Method::POST, "/__orqella/tailnet-session", json!({}))
+        .await;
+    assert_eq!(response.status(), StatusCode::FORBIDDEN);
+
+    let mut headers = harness.admin_headers();
+    headers.insert(
+        "tailscale-user-login",
+        HeaderValue::from_static("user@example.com"),
+    );
+    headers.insert("x-forwarded-for", HeaderValue::from_static("not-an-ip"));
+    headers.insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("application/json"),
+    );
+    let response = harness
+        .request(
+            Method::POST,
+            "/__orqella/tailnet-session",
+            headers,
+            Some(Body::from("{}")),
+        )
+        .await;
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn tailnet_browser_session_accepts_a_verified_serve_identity() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let harness = Harness::new().await;
+    harness
+        .state
+        .update_config(|config| config.tailnet.browser_control = true)
+        .unwrap();
+    let root = tempfile::tempdir().unwrap();
+    let binary = root.path().join("tailscale");
+    std::fs::write(
+        &binary,
+        r#"#!/bin/sh
+case "$1" in
+  whois)
+    cat <<'JSON'
+{"Node":{"StableID":"n-browser","Name":"browser.tail2be64f.ts.net.","Hostinfo":{"Hostname":"browser"},"Addresses":["100.64.0.9/32"],"MachineAuthorized":true},"UserProfile":{"ID":42,"LoginName":"user@example.com","DisplayName":"Browser User"}}
+JSON
+    ;;
+  *) exit 1 ;;
+esac
+"#,
+    )
+    .unwrap();
+    std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let previous = std::env::var_os("ORQELLA_TAILSCALE_BIN");
+    unsafe {
+        std::env::set_var("ORQELLA_TAILSCALE_BIN", &binary);
+    }
+
+    let mut headers = harness.admin_headers();
+    headers.insert(
+        "tailscale-user-login",
+        HeaderValue::from_static("user@example.com"),
+    );
+    headers.insert("x-forwarded-for", HeaderValue::from_static("100.64.0.9"));
+    headers.insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("application/json"),
+    );
+    let response = harness
+        .request(
+            Method::POST,
+            "/__orqella/tailnet-session",
+            headers,
+            Some(Body::from("{}")),
+        )
+        .await;
+    unsafe {
+        match previous {
+            Some(value) => std::env::set_var("ORQELLA_TAILSCALE_BIN", value),
+            None => std::env::remove_var("ORQELLA_TAILSCALE_BIN"),
+        }
+    }
+    assert_eq!(
+        response.status(),
+        StatusCode::OK,
+        "{:?}",
+        body_text(response).await
+    );
+}
+
+#[tokio::test]
 async fn tailnet_identity_validates_its_input_before_running_whois() {
     let harness = Harness::new().await;
     let response = harness

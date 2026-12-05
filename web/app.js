@@ -13,6 +13,26 @@
   };
   let sessionReady = false;
 
+  async function tryTailnetSession() {
+    // A browser reaching the hub through Tailscale Serve can exchange the
+    // verified tailnet identity for a privileged session when the hub policy
+    // allows it. A local browser gets a harmless 403.
+    try {
+      const response = await fetch("/__orqella/tailnet-session", {
+        method: "POST",
+        cache: "no-store",
+        headers: { "Content-Type": "application/json", "X-Orqella": "1" },
+        body: "{}",
+      });
+      if (!response.ok) return false;
+      sessionReady = true;
+      window.__orqellaSessionReady = true;
+      return true;
+    } catch (_) {
+      return false;
+    }
+  }
+
   async function bootstrapSession() {
     const params = new URLSearchParams(location.hash.replace(/^#/, ""));
     const nativeCode = params.get("orqella_native") || "";
@@ -37,7 +57,7 @@
       return false;
     }
     const token = params.get("orqella_bootstrap") || "";
-    if (!token) return false;
+    if (!token) return tryTailnetSession();
     try {
       const response = await fetch("/__orqella/bootstrap", {
         method: "POST",

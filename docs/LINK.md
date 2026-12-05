@@ -60,6 +60,11 @@ Direct settings live in `config.toml`:
 enabled = true
 serve_port = 9443
 auto_serve = true
+
+# Optional: let a verified Tailscale Serve browser unlock a privileged
+# Orqella session. Empty browser_users allows any user the tailnet ACL admits.
+browser_control = false
+browser_users = ["you@example.com"]
 ```
 
 If Serve or HTTPS is not enabled, Orqella reports the error and leaves the
@@ -83,6 +88,13 @@ orqella machines remove <machine_id>
 ```
 
 `orqella doctor` also reports Direct/Tailscale state and the next setup action.
+
+When `browser_control` is enabled, a browser arriving through Tailscale Serve
+can exchange its verified tailnet identity for a privileged Orqella session. The
+daemon resolves the forwarded source address with `tailscale whois`, checks the
+node is authorized, and compares the login against `browser_users` when the list
+is non-empty. This is the Tailscale-native replacement for a Link browser
+handoff; leave it off if you only want read-only tailnet browsers.
 
 ## Link a machine
 

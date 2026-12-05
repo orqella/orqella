@@ -531,6 +531,14 @@ pub struct TailnetConfig {
     /// Configure Orqella's Serve entry when Direct is enabled.
     #[serde(default = "default_true")]
     pub auto_serve: bool,
+    /// Allow a browser arriving through Tailscale Serve to exchange a verified
+    /// tailnet identity for a privileged Orqella session.
+    #[serde(default)]
+    pub browser_control: bool,
+    /// Optional login/display-name allowlist for browser control. Empty means
+    /// any authenticated user the tailnet ACL allows.
+    #[serde(default)]
+    pub browser_users: Vec<String>,
 }
 
 impl Default for TailnetConfig {
@@ -539,6 +547,8 @@ impl Default for TailnetConfig {
             enabled: false,
             serve_port: default_tailnet_serve_port(),
             auto_serve: true,
+            browser_control: false,
+            browser_users: Vec::new(),
         }
     }
 }
@@ -1078,6 +1088,8 @@ impl Config {
                 "enabled": self.tailnet.enabled,
                 "serve_port": self.tailnet.serve_port,
                 "auto_serve": self.tailnet.auto_serve,
+                "browser_control": self.tailnet.browser_control,
+                "browser_users": self.tailnet.browser_users,
             },
             "mcp": {
                 "enabled": self.mcp.enabled,
@@ -1159,11 +1171,17 @@ mod tests {
         assert!(!config.tailnet.enabled);
         assert_eq!(config.tailnet.serve_port, 9443);
         assert!(config.tailnet.auto_serve);
-        let config: Config =
-            toml::from_str("[tailnet]\nenabled = true\nserve_port = 9444\n").expect("config");
+        assert!(!config.tailnet.browser_control);
+        assert!(config.tailnet.browser_users.is_empty());
+        let config: Config = toml::from_str(
+            "[tailnet]\nenabled = true\nserve_port = 9444\nbrowser_control = true\nbrowser_users = [\"user@example.com\"]\n",
+        )
+        .expect("config");
         assert!(config.tailnet.enabled);
         assert_eq!(config.tailnet.serve_port, 9444);
         assert!(config.tailnet.auto_serve);
+        assert!(config.tailnet.browser_control);
+        assert_eq!(config.tailnet.browser_users, vec!["user@example.com"]);
     }
 
     #[test]
