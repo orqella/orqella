@@ -73,6 +73,7 @@ function shellPage(gatewayPort) {
   <div id="info">info:pending</div>
   <div id="ws">ws:pending</div>
   <div id="sse">sse:pending</div>
+  <div id="missing">missing:pending</div>
   <div id="resolver">resolver:pending</div>
   <iframe id="app" src="http://opencode.orqella.localhost:${gatewayPort}/app"></iframe>
   <script>
@@ -89,6 +90,8 @@ function shellPage(gatewayPort) {
         document.getElementById("sse").textContent = "sse:" + event.data;
         // keep the stream open for this run
       };
+      const missing = await fetch("/missing");
+      document.getElementById("missing").textContent = "missing:" + missing.status;
       const resolved = window.__ORQELLA_APP_ORIGIN_RESOLVER?.({ mount: "opencode", node: "local" });
       document.getElementById("resolver").textContent = "resolver:" + resolved;
     })().catch((error) => {
@@ -105,6 +108,8 @@ function appPage() {
   <div id="info">info:pending</div>
   <div id="ws">ws:pending</div>
   <div id="sse">sse:pending</div>
+  <div id="missing">missing:pending</div>
+  <div id="badws">badws:pending</div>
   <script>
     (async () => {
       const info = await fetch("/api/app/echo").then((response) => response.json());
@@ -119,6 +124,11 @@ function appPage() {
         document.getElementById("sse").textContent = "sse:" + event.data;
         // keep the stream open for this run
       };
+      const missing = await fetch("/api/app/missing");
+      document.getElementById("missing").textContent = "missing:" + missing.status;
+      const bad = new WebSocket("/app/fail");
+      bad.onclose = () => { document.getElementById("badws").textContent = "badws:closed"; };
+      bad.onerror = () => { document.getElementById("badws").textContent = "badws:error"; };
     })().catch((error) => {
       document.getElementById("info").textContent = "error:" + error;
     });
@@ -173,6 +183,11 @@ test("real browser gateway serves shell, app origin, SSE, and WebSockets", async
       return;
     }
     if (url.pathname === "/api/v1/tailnet/identity") {
+      if (!(request.headers.cookie || "").includes("sid=abc")) {
+        response.writeHead(401, { "content-type": "text/plain", "content-length": "35" });
+        response.end("a local Orqella session is required");
+        return;
+      }
       const body = JSON.stringify({
         identity: {
           hostname: "e2e-browser",
@@ -186,23 +201,53 @@ test("real browser gateway serves shell, app origin, SSE, and WebSockets", async
     }
     if (url.pathname === "/") {
       const body = shellPage(gatewayPort);
-      response.writeHead(200, { "content-type": "text/html", "content-length": Buffer.byteLength(body) });
+      response.writeHead(200, {
+        "content-type": "text/html",
+        "content-length": Buffer.byteLength(body),
+        "set-cookie": "sid=abc; Path=/; HttpOnly; SameSite=Strict",
+      });
       response.end(body);
       return;
     }
     if (url.pathname === "/app") {
+      if (!(request.headers.cookie || "").includes("sid=abc")) {
+        response.writeHead(401, { "content-type": "text/plain", "content-length": "35" });
+        response.end("a local Orqella session is required");
+        return;
+      }
       const body = appPage();
-      response.writeHead(200, { "content-type": "text/html", "content-length": Buffer.byteLength(body) });
+      response.writeHead(200, {
+        "content-type": "text/html",
+        "content-length": Buffer.byteLength(body),
+        // A hub proxy mount with frame=true produces this policy for the
+        // loopback shell; the gateway must preserve it, not rewrite it.
+        "content-security-policy": "frame-ancestors http://127.0.0.1:*",
+      });
       response.end(body);
       return;
     }
+    if (url.pathname === "/missing" || url.pathname === "/api/app/missing") {
+      response.writeHead(404, { "content-type": "text/plain", "content-length": "9" });
+      response.end("not found");
+      return;
+    }
     if (url.pathname === "/api/app/echo") {
+      if (!(request.headers.cookie || "").includes("sid=abc")) {
+        response.writeHead(401, { "content-type": "text/plain", "content-length": "35" });
+        response.end("a local Orqella session is required");
+        return;
+      }
       const body = JSON.stringify({ mount: "opencode", host: request.headers.host || "" });
       response.writeHead(200, { "content-type": "application/json", "content-length": body.length });
       response.end(body);
       return;
     }
     if (url.pathname === "/events" || url.pathname === "/app/events") {
+      if (!(request.headers.cookie || "").includes("sid=abc")) {
+        response.writeHead(401, { "content-type": "text/plain", "content-length": "35" });
+        response.end("a local Orqella session is required");
+        return;
+      }
       const label = url.pathname === "/events" ? "shell" : "app";
       response.writeHead(200, {
         "content-type": "text/event-stream",
@@ -294,6 +339,7 @@ test("real browser gateway serves shell, app origin, SSE, and WebSockets", async
   const shell = page.frameLocator("#shell");
   await shell.locator("#info").filter({ hasText: "info:Orqella E2E" }).waitFor();
   await shell.locator("#sse").filter({ hasText: "sse:shell" }).waitFor();
+  await shell.locator("#missing").filter({ hasText: "missing:404" }).waitFor();
   await shell.locator("#ws").filter({ hasText: "ws:shell:hello" }).waitFor();
   await shell
     .locator("#resolver")
@@ -304,6 +350,8 @@ test("real browser gateway serves shell, app origin, SSE, and WebSockets", async
   await app.locator("#info").filter({ hasText: "info:opencode:opencode.orqella.localhost" }).waitFor();
   await app.locator("#ws").filter({ hasText: "ws:app:app-hello" }).waitFor();
   await app.locator("#sse").filter({ hasText: "sse:app" }).waitFor();
+  await app.locator("#missing").filter({ hasText: "missing:404" }).waitFor();
+  await app.locator("#badws").filter({ hasText: /badws:(error|closed)/ }).waitFor();
 
   const appRequest = seen.find((entry) => entry.path === "/api/app/echo");
   assert.equal(appRequest.host, "opencode.orqella.localhost");
@@ -311,5 +359,11 @@ test("real browser gateway serves shell, app origin, SSE, and WebSockets", async
   assert.ok(seen.some((entry) => entry.path === "/app/events" && entry.accept.includes("text/event-stream")));
   assert.ok(seen.some((entry) => entry.path === "/api/v1/info" && entry.host === "hub.test:9443"));
   assert.ok(seen.some((entry) => entry.path.startsWith("/api/v1/tailnet/identity?ip=100.64.0.1")));
+  assert.ok(
+    seen.some(
+      (entry) => entry.path === "/app" && entry.host === "opencode.orqella.localhost",
+    ),
+    "the app navigation should be proxied through the service worker",
+  );
   assert.deepEqual(pageErrors, []);
 });

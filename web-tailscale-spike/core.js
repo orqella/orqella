@@ -27,9 +27,14 @@ export function normalizeHubUrl(value, { allowHttp = false } = {}) {
     throw new Error("the hub URL must not contain credentials");
   }
   if (!url.hostname) throw new Error("the hub URL has no host");
-  if (url.protocol === "http:" && !allowHttp && !["localhost", "127.0.0.1", "::1"].includes(url.hostname)) {
+  if (url.pathname && url.pathname !== "/") {
+    throw new Error("the hub URL must not include a path");
+  }
+  const hostname = url.hostname.replace(/^\[|\]$/g, "");
+  if (url.protocol === "http:" && !allowHttp && !["localhost", "127.0.0.1", "::1"].includes(hostname)) {
     throw new Error("use https for a remote hub");
   }
+  url.search = "";
   url.hash = "";
   return url.toString().replace(/\/$/, "");
 }

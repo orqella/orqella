@@ -66,6 +66,7 @@ run("go", ["mod", "tidy"]);
 run("go", ["build", "-trimpath", "-o", join(vendor, "main.wasm"), "."], {
   env: { ...process.env, GOOS: "js", GOARCH: "wasm" },
 });
+rmSync(join(vendor, "LICENSE.tailscale"), { force: true });
 copyFileSync(
   join(modCache, `tailscale.com@${TAILSCALE_GO_VERSION}`, "LICENSE"),
   join(vendor, "LICENSE.tailscale"),

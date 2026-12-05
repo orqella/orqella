@@ -14,7 +14,7 @@ const work = mkdtempSync(join(tmpdir(), "orqella-tailscale-"));
 try {
   const tarball = execFileSync(
     "npm",
-    ["pack", `@tailscale/connect@${VERSION}`, "--silent"],
+    ["pack", `@tailscale/connect@${VERSION}`, "--silent", "--ignore-scripts"],
     { cwd: work, encoding: "utf8" },
   ).trim().split(/\r?\n/).pop();
   if (!tarball) throw new Error("npm pack did not produce a tarball");

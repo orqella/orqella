@@ -3,17 +3,24 @@
 self.addEventListener("install", (event) => event.waitUntil(self.skipWaiting()));
 self.addEventListener("activate", (event) => event.waitUntil(self.clients.claim()));
 
-async function appClient() {
+async function appClient(event) {
+  if (event?.clientId) {
+    const client = await self.clients.get(event.clientId);
+    if (client) return client;
+  }
   const clients = await self.clients.matchAll({ type: "window", includeUncontrolled: true });
   return clients[0] || null;
 }
 
 function bypass(path) {
-  return path.startsWith("/__orqella_app_") || path.startsWith("/app-origin-") || path === "/spike.css";
+  return path.startsWith("/__orqella_app_")
+    || path.startsWith("/app-origin-")
+    || path === "/app-origin.html"
+    || path === "/spike.css";
 }
 
 async function streamProxy(event) {
-  const client = await appClient();
+  const client = await appClient(event);
   if (!client) return new Response("app relay is not ready", { status: 503 });
   const request = event.request;
   const url = new URL(request.url);
@@ -23,9 +30,11 @@ async function streamProxy(event) {
   let streamController;
   let openResolve;
   let openReject;
+  let openTimer;
   const opened = new Promise((resolve, reject) => {
     openResolve = resolve;
     openReject = reject;
+    openTimer = setTimeout(() => reject(new Error("stream open timed out")), 30_000);
   });
   const body = new ReadableStream({
     start(controller) {
@@ -39,7 +48,10 @@ async function streamProxy(event) {
   });
   channel.port2.onmessage = (message) => {
     const data = message.data || {};
-    if (data.type === "open") openResolve(data);
+    if (data.type === "open") {
+      clearTimeout(openTimer);
+      openResolve(data);
+    }
     else if (data.type === "chunk") {
       try {
         streamController.enqueue(new TextEncoder().encode(data.data));
@@ -49,6 +61,7 @@ async function streamProxy(event) {
         streamController.close();
       } catch {}
     } else if (data.type === "error") {
+      clearTimeout(openTimer);
       openReject?.(new Error(data.error || "stream failed"));
       try {
         streamController.error(new Error(data.error || "stream failed"));
@@ -86,7 +99,7 @@ async function streamProxy(event) {
 async function proxy(event) {
   const url = new URL(event.request.url);
   if (bypass(url.pathname)) return null;
-  const client = await appClient();
+  const client = await appClient(event);
   if (!client) {
     return new Response("app relay is not ready", { status: 503 });
   }
@@ -117,7 +130,7 @@ async function proxy(event) {
   });
   try {
     const result = await response;
-    if (!result?.ok) return new Response(result?.error || "app request failed", { status: 502 });
+    if (!result?.reached) return new Response(result?.error || "app request failed", { status: 502 });
     const responseHeaders = new Headers(result.headers || []);
     responseHeaders.set("cache-control", "no-store");
     const body = [101, 204, 205, 304].includes(result.status) ? null : result.body;
@@ -134,6 +147,10 @@ async function proxy(event) {
 self.addEventListener("fetch", (event) => {
   const accept = event.request.headers.get("accept") || "";
   if (accept.includes("text/event-stream")) {
+    if (event.request.method !== "GET" && event.request.method !== "HEAD") {
+      event.respondWith(new Response("streaming requests must be GET", { status: 405 }));
+      return;
+    }
     event.respondWith(streamProxy(event));
     return;
   }

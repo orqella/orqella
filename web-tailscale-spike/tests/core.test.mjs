@@ -9,11 +9,14 @@ import {
 
 test("hub URLs are normalized and remote HTTP is rejected by default", () => {
   assert.equal(normalizeHubUrl("https://hub.tail2be64f.ts.net:9443/"), "https://hub.tail2be64f.ts.net:9443");
+  assert.equal(normalizeHubUrl("https://hub.tail2be64f.ts.net:9443/?x=1"), "https://hub.tail2be64f.ts.net:9443");
   assert.equal(normalizeHubUrl("http://127.0.0.1:9477/"), "http://127.0.0.1:9477");
+  assert.equal(normalizeHubUrl("http://[::1]:9477/"), "http://[::1]:9477");
   assert.equal(normalizeHubUrl("http://hub-test:8081/", { allowHttp: true }), "http://hub-test:8081");
   assert.throws(() => normalizeHubUrl("http://hub.example.com"), /use https/i);
   assert.throws(() => normalizeHubUrl("https://user:pass@hub.example.com"), /credentials/i);
   assert.throws(() => normalizeHubUrl("file:///tmp/x"), /http or https/i);
+  assert.throws(() => normalizeHubUrl("https://hub.example.com/base"), /must not include a path/i);
 });
 
 test("state labels explain login and approval states", () => {

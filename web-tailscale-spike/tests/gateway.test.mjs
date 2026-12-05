@@ -38,11 +38,21 @@ test("app origins map mounts and nodes to isolated localhost hosts", () => {
   assert.equal(appHostFor({ mount: "opencode", node: "local" }), "opencode.orqella.localhost");
   assert.equal(appHostFor({ mount: "opencode", node: "machine-1" }), "opencode.machine-1.orqella.localhost");
   assert.equal(appOriginFor({ mount: "opencode", node: "local" }, "9096"), "http://opencode.orqella.localhost:9096");
+  assert.equal(appOriginFor({ mount: "opencode", node: "local" }, ""), "http://opencode.orqella.localhost");
   assert.equal(isAppHost("opencode.machine-1.orqella.localhost"), true);
   assert.equal(isAppHost("orqella.localhost"), false);
+  assert.throws(() => appHostFor({ host: "evil.test" }), /orqella\.localhost/);
   const route = appRouteFor("http://opencode.machine-1.orqella.localhost:9096", "/session/1", hub);
   assert.equal(route.url, `${hub}/session/1`);
   assert.equal(route.hostHeader, "opencode.machine-1.orqella.localhost");
+  assert.throws(
+    () => appRouteFor("http://opencode.orqella.localhost:9096", "https://evil.test/", hub),
+    /escaped/,
+  );
+  assert.throws(
+    () => appRouteFor("http://opencode.orqella.localhost:9096", "//evil.test/", hub),
+    /escaped/,
+  );
 });
 
 test("HTML responses get the WebSocket shim once", () => {
@@ -66,9 +76,19 @@ test("app proxy requests override Host and inject the app relay", async () => {
       };
     },
   };
-  const result = await proxyRequest(fake, hub, { path: "/session/1", headers: [] }, {
+  const result = await proxyRequest(fake, hub, {
+    path: "/session/1",
+    headers: [
+      ["cookie", "app-only=1"],
+      ["tailscale-user-login", "victim@example.test"],
+      ["x-forwarded-for", "100.64.0.9"],
+    ],
+  }, {
     appOrigin: "http://opencode.machine-1.orqella.localhost:9096",
   });
+  assert.equal(seen.init.headers.cookie, undefined);
+  assert.equal(seen.init.headers["tailscale-user-login"], undefined);
+  assert.equal(seen.init.headers["x-forwarded-for"], undefined);
   assert.equal(seen.url, `${hub}/session/1`);
   assert.equal(seen.init.headers.host, "opencode.machine-1.orqella.localhost");
   assert.equal(seen.init.hostHeader, "opencode.machine-1.orqella.localhost");
@@ -150,7 +170,7 @@ test("aborted SSE streams stop without reporting an error", async () => {
   assert.equal(closed, true);
 });
 
-test("app-origin SSE streams override Host and keep the session cookie", async () => {
+test("app-origin SSE streams override Host and drop browser cookies", async () => {
   let seen;
   const fake = {
     async stream(url, init) {
@@ -182,8 +202,36 @@ test("app-origin SSE streams override Host and keep the session cookie", async (
   assert.equal(seen.url, `${hub}/events?since=4`);
   assert.equal(seen.init.hostHeader, "opencode.machine-1.orqella.localhost");
   assert.equal(seen.init.headers.host, "opencode.machine-1.orqella.localhost");
-  assert.equal(seen.init.headers.cookie, "sid=abc");
+  assert.equal(seen.init.headers.cookie, undefined);
+  assert.equal(seen.init.headers["tailscale-user-login"], undefined);
+  assert.equal(seen.init.headers["x-forwarded-for"], undefined);
   assert.equal(seen.init.headers.origin, undefined);
+});
+
+test("HTML proxy preserves the hub's framing policy", async () => {
+  const fake = {
+    async request() {
+      return {
+        status: 200,
+        statusText: "OK",
+        headers: new Headers({
+          "content-type": "text/html",
+          "x-frame-options": "DENY",
+          "content-security-policy": "frame-ancestors 'none'",
+        }),
+        body: new TextEncoder().encode("<html><head></head><body>app</body></html>"),
+      };
+    },
+  };
+  const result = await proxyRequest(
+    fake,
+    hub,
+    { path: "/app", headers: [] },
+    { appOrigin: "http://opencode.orqella.localhost:9096" },
+  );
+  const headers = new Map(result.headers.map(([name, value]) => [name.toLowerCase(), value]));
+  assert.equal(headers.get("x-frame-options"), "DENY");
+  assert.equal(headers.get("content-security-policy"), "frame-ancestors 'none'");
 });
 
 test("proxy strips hop-by-hop headers from service-worker responses", async () => {

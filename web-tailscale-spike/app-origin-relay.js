@@ -4,9 +4,16 @@
   const pending = new Map();
   const sockets = new Map();
   const top = window.top;
+  let controllerOrigin = "";
+  let markControllerReady;
+  const controllerReady = new Promise((resolve) => {
+    markControllerReady = resolve;
+  });
 
   function post(message, transfer = []) {
-    top.postMessage(message, "*", transfer);
+    // The hello message is the only wildcard send. Everything that can carry
+    // app data waits for the controller's exact origin.
+    top.postMessage(message, controllerOrigin || "*", transfer);
   }
 
   function ask(message) {
@@ -22,14 +29,26 @@
         if (value?.error) reject(new Error(value.error));
         else resolve(value);
       });
-      post({ ...message, id, origin: location.origin });
+      controllerReady.then(() => {
+        post({ ...message, id, origin: location.origin });
+      });
     });
   }
+
+  post({ type: "orqella.app.hello" });
 
   window.addEventListener("message", (event) => {
     if (event.source !== top) return;
     const data = event.data;
     if (!data) return;
+    if (data.type === "orqella.app.hello" && event.origin !== location.origin) {
+      if (!controllerOrigin) {
+        controllerOrigin = event.origin;
+        markControllerReady(controllerOrigin);
+      }
+      return;
+    }
+    if (!controllerOrigin || event.origin !== controllerOrigin) return;
     if (data.type === "orqella.app.response") {
       pending.get(data.id)?.(data);
       return;
@@ -83,12 +102,14 @@
       this._listeners = new Map();
       sockets.set(this.id, this);
       const target = new URL(url, location.href);
-      post({
-        type: "orqella.app.ws.open",
-        id: this.id,
-        origin: location.origin,
-        url: `${target.pathname}${target.search}`,
-        protocols: Array.isArray(protocols) ? protocols : [protocols],
+      controllerReady.then(() => {
+        post({
+          type: "orqella.app.ws.open",
+          id: this.id,
+          origin: location.origin,
+          url: `${target.pathname}${target.search}`,
+          protocols: Array.isArray(protocols) ? protocols : [protocols],
+        });
       });
     }
 

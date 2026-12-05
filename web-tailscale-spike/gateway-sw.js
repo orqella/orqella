@@ -34,9 +34,11 @@ async function streamProxy(event) {
   let streamController;
   let openResolve;
   let openReject;
+  let openTimer;
   const opened = new Promise((resolve, reject) => {
     openResolve = resolve;
     openReject = reject;
+    openTimer = setTimeout(() => reject(new Error("stream open timed out")), 30_000);
   });
   const body = new ReadableStream({
     start(controller) {
@@ -50,7 +52,10 @@ async function streamProxy(event) {
   });
   channel.port2.onmessage = (message) => {
     const data = message.data || {};
-    if (data.type === "open") openResolve(data);
+    if (data.type === "open") {
+      clearTimeout(openTimer);
+      openResolve(data);
+    }
     else if (data.type === "chunk") {
       try {
         streamController.enqueue(new TextEncoder().encode(data.data));
@@ -60,6 +65,7 @@ async function streamProxy(event) {
         streamController.close();
       } catch {}
     } else if (data.type === "error") {
+      clearTimeout(openTimer);
       openReject?.(new Error(data.error || "stream failed"));
       try {
         streamController.error(new Error(data.error || "stream failed"));
@@ -131,7 +137,7 @@ async function proxy(event) {
   });
   try {
     const result = await response;
-    if (!result?.ok) {
+    if (!result?.reached) {
       return new Response(result?.error || "gateway request failed", { status: 502 });
     }
     const responseHeaders = new Headers(result.headers || []);
@@ -150,6 +156,10 @@ async function proxy(event) {
 self.addEventListener("fetch", (event) => {
   const accept = event.request.headers.get("accept") || "";
   if (accept.includes("text/event-stream")) {
+    if (event.request.method !== "GET" && event.request.method !== "HEAD") {
+      event.respondWith(new Response("streaming requests must be GET", { status: 405 }));
+      return;
+    }
     event.respondWith(streamProxy(event));
     return;
   }

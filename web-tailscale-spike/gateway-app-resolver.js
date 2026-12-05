@@ -11,8 +11,9 @@
       const mount = String(payload?.mount || "").trim();
       const node = payload?.node && payload.node !== "local" ? `${payload.node}.` : "";
       const host = configured || (mount ? `${mount}.${node}orqella.localhost` : "");
-      if (!host || !host.includes(".")) return "";
-      return `${location.protocol}//${host}:${location.port}/`;
+      if (!host || !host.endsWith(".orqella.localhost")) return "";
+      const port = location.port ? `:${location.port}` : "";
+      return `${location.protocol}//${host}${port}/`;
     } catch {
       return "";
     }

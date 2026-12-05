@@ -13,6 +13,7 @@ let netMapSummary = null;
 const sockets = new Map();
 const appSockets = new Map();
 const appTransports = new Map();
+let serviceWorkerWired = false;
 const allowHttp = Boolean(globalThis.__ORQELLA_ALLOW_HTTP__);
 
 function showError(error) {
@@ -20,6 +21,17 @@ function showError(error) {
   const message = String(error?.message || error || "");
   node.hidden = !message;
   node.textContent = message;
+}
+
+function safeLoginUrl(value) {
+  try {
+    const url = new URL(value);
+    if (url.protocol === "https:") return url.toString();
+    if (url.protocol === "http:" && ["localhost", "127.0.0.1", "[::1]"].includes(url.hostname)) {
+      return url.toString();
+    }
+  } catch {}
+  return "";
 }
 
 function setState(state) {
@@ -50,6 +62,8 @@ async function registerServiceWorker() {
 }
 
 function wireServiceWorker() {
+  if (serviceWorkerWired) return;
+  serviceWorkerWired = true;
   navigator.serviceWorker.addEventListener("message", async (event) => {
     if (event.data?.type !== "orqella.request" && event.data?.type !== "orqella.stream") return;
     const port = event.ports[0];
@@ -63,12 +77,17 @@ function wireServiceWorker() {
       port.onmessage = (streamMessage) => {
         if (streamMessage.data?.type === "cancel") abort.abort();
       };
+      const send = (message) => {
+        try {
+          port.postMessage(message);
+        } catch {}
+      };
       try {
         await proxyStream(
           transport,
           hub,
           event.data.request,
-          (message) => port.postMessage(message),
+          send,
           { signal: abort.signal },
         );
       } finally {
@@ -79,7 +98,7 @@ function wireServiceWorker() {
     }
     try {
       const response = await proxyRequest(transport, hub, event.data.request);
-      port.postMessage({ ok: true, ...response }, [response.body]);
+      port.postMessage({ reached: true, ...response }, [response.body]);
     } catch (error) {
       port.postMessage({ ok: false, error: String(error?.message || error) });
     }
@@ -90,9 +109,15 @@ async function probeIdentity() {
   const address = netMapSummary?.selfAddress?.split("/")[0];
   if (!address || !transport || !hub) return;
   try {
-    const response = await transport.request(
-      `${hub}/api/v1/tailnet/identity?ip=${encodeURIComponent(address)}`,
-    );
+    const identityUrl = `${hub}/api/v1/tailnet/identity?ip=${encodeURIComponent(address)}`;
+    let response = await transport.request(identityUrl);
+    if (response.status === 401) {
+      // The shell grants a read-only session when it is loaded. The identity
+      // probe runs first so the UI can show the verified browser identity;
+      // seed that session, then retry once.
+      await transport.request(`${hub}/`);
+      response = await transport.request(identityUrl);
+    }
     const body = await response.json();
     const identity = body.identity;
     $("identity").textContent = identity
@@ -107,7 +132,14 @@ async function start() {
   showError("");
   $("start").disabled = true;
   $("start").textContent = "Starting…";
-  hub = normalizeHubUrl($("hubUrl").value, { allowHttp });
+  try {
+    hub = normalizeHubUrl($("hubUrl").value, { allowHttp });
+  } catch (error) {
+    showError(String(error?.message || error));
+    $("start").disabled = false;
+    $("start").textContent = "Start gateway";
+    return;
+  }
   $("hub").textContent = hub;
   $("shellSection").hidden = true;
   const authKey = $("authKey").value.trim();
@@ -154,7 +186,7 @@ async function start() {
         if (lastState === "Running") void probeIdentity();
       },
       notifyBrowseToURL(url) {
-        loginUrl = String(url || "");
+        loginUrl = safeLoginUrl(url);
         $("login").hidden = false;
         setState(lastState || "NeedsLogin");
       },
@@ -221,6 +253,13 @@ function isAppOrigin(origin) {
 async function handleAppMessage(event) {
   const message = event.data;
   if (!message || !isAppOrigin(event.origin)) return;
+  if (message.type === "orqella.app.hello") {
+    event.source?.postMessage(
+      { type: "orqella.app.hello", origin: location.origin },
+      event.origin,
+    );
+    return;
+  }
   const scoped = appTransport(event.origin);
   try {
     if (message.type === "orqella.app.load") {
@@ -245,7 +284,7 @@ async function handleAppMessage(event) {
         { appOrigin: event.origin },
       );
       event.source?.postMessage(
-        { type: "orqella.app.response", id: message.id, ...response },
+        { type: "orqella.app.response", id: message.id, reached: true, ...response },
         event.origin,
         [response.body],
       );
@@ -258,12 +297,17 @@ async function handleAppMessage(event) {
       port.onmessage = (streamMessage) => {
         if (streamMessage.data?.type === "cancel") abort.abort();
       };
+      const send = (streamEvent) => {
+        try {
+          port.postMessage(streamEvent);
+        } catch {}
+      };
       try {
         await proxyStream(
           scoped,
           hub,
           message.request,
-          (streamEvent) => port.postMessage(streamEvent),
+          send,
           { appOrigin: event.origin, signal: abort.signal },
         );
       } finally {
@@ -329,6 +373,14 @@ async function handleAppMessage(event) {
         { type: "orqella.app.response", id: message.id, ok: false, error: String(error?.message || error) },
         event.origin,
       );
+    } else if (message.type === "orqella.app.ws.open") {
+      postAppWs(event.source, event.origin, message.id, { event: "error" });
+      postAppWs(event.source, event.origin, message.id, {
+        event: "close",
+        code: 1006,
+        reason: "",
+        clean: false,
+      });
     }
   }
 }
@@ -406,7 +458,7 @@ $("connectForm").addEventListener("submit", (event) => {
 });
 $("login").addEventListener("click", () => {
   if (!loginUrl) return;
-  window.open(loginUrl, "orqella-tailscale-login", "popup,width=520,height=760");
+  window.open(loginUrl, "orqella-tailscale-login", "popup,width=520,height=760,noopener");
 });
 const params = new URLSearchParams(location.search);
 if (params.get("hub")) $("hubUrl").value = params.get("hub");

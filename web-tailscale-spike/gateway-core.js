@@ -77,16 +77,21 @@ export function injectAppRelay(html) {
 
 export function appHostFor(payload) {
   const configured = typeof payload?.host === "string" ? payload.host.trim().replace(/:\d+$/, "") : "";
-  if (configured) return configured;
+  if (configured) {
+    if (!isAppHost(configured)) throw new Error("app host must end in .orqella.localhost");
+    return configured;
+  }
   const mount = String(payload?.mount || "").trim();
   if (!mount) throw new Error("app payload has no mount");
   const node = payload?.node && payload.node !== "local" ? `${payload.node}.` : "";
-  return `${mount}.${node}orqella.localhost`;
+  const host = `${mount}.${node}orqella.localhost`;
+  if (!isAppHost(host)) throw new Error("app host is not a valid orqella.localhost name");
+  return host;
 }
 
 export function appOriginFor(payload, port = globalThis.location?.port) {
-  if (!port) throw new Error("gateway port is required");
-  return `http://${appHostFor(payload)}:${port}`;
+  const host = appHostFor(payload);
+  return `http://${host}${port ? `:${port}` : ""}`;
 }
 
 export function isAppHost(host) {
@@ -97,9 +102,11 @@ export function isAppHost(host) {
 export function appRouteFor(appOrigin, path, hub) {
   const origin = new URL(appOrigin);
   if (!isAppHost(origin.hostname)) throw new Error("not an app origin");
-  const target = new URL(path || "/", hub);
+  // App messages come from page scripts, so never let an absolute URL or a
+  // scheme-relative path escape the configured hub origin.
+  const target = mapToHub(path || "/", hub);
   return {
-    url: target.toString(),
+    url: target,
     hostHeader: origin.hostname,
     cookieOrigin: origin.origin,
   };
@@ -116,7 +123,14 @@ export async function proxyStream(transport, hub, request, onEvent, options = {}
     : { url: mapToHub(request.path, hub), hostHeader: null };
   const headers = Object.fromEntries(request.headers || []);
   for (const name of Object.keys(headers)) {
-    if (name.toLowerCase() === "origin" || name.toLowerCase() === "referer") {
+    const lower = name.toLowerCase();
+    if (
+      lower === "origin"
+      || lower === "referer"
+      || lower === "cookie"
+      || lower.startsWith("tailscale-")
+      || lower.startsWith("x-forwarded-")
+    ) {
       delete headers[name];
     }
   }
@@ -186,7 +200,14 @@ export async function proxyRequest(transport, hub, request, options = {}) {
   const method = request.method || "GET";
   const headers = Object.fromEntries(request.headers || []);
   for (const name of Object.keys(headers)) {
-    if (name.toLowerCase() === "origin" || name.toLowerCase() === "referer") {
+    const lower = name.toLowerCase();
+    if (
+      lower === "origin"
+      || lower === "referer"
+      || lower === "cookie"
+      || lower.startsWith("tailscale-")
+      || lower.startsWith("x-forwarded-")
+    ) {
       delete headers[name];
     }
   }
@@ -213,11 +234,12 @@ export async function proxyRequest(transport, hub, request, options = {}) {
     const html = decoder.decode(bytes);
     bytes = encoder.encode(options.appOrigin ? injectAppRelay(html) : injectGatewayShim(html));
   }
+  const responseHeaders = headerArray(response.headers);
   return {
     ok: response.status >= 200 && response.status < 300,
     status: response.status,
     statusText: response.statusText,
-    headers: headerArray(response.headers),
+    headers: responseHeaders,
     body: bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength),
   };
 }

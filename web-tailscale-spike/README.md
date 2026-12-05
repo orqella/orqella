@@ -75,7 +75,9 @@ second networking stack.
 - `app-origin.html` + `__orqella_app_sw.js` + `app-origin-relay.js` implement
   per-app-origin relay on `*.orqella.localhost`; the app resolver maps hub app
   payloads to those origins and the controller overrides the upstream Host
-  header for each app.
+  header for each app. The bootstrap reloads through its service worker so the
+  hub's CSP and X-Frame-Options are preserved; a trusted proxy mount must set
+  `frame = true` to be framed as an app surface.
 - A real Firefox end-to-end test runs the actual controller, service workers,
   shell iframe, per-app origin, SSE, and WebSockets against a mock hub.
 - No Orqella cloud service is involved.
@@ -96,6 +98,8 @@ auth key, a reachable hub URL, and a working Firefox; it records the result in
 ## Tests
 
 ```bash
+npm install
+npx playwright install firefox
 npm test
 npm run test:e2e
 ```
@@ -157,7 +161,9 @@ completed run here:
 - Interactive Tailscale login is the preferred production direction if the
   device-limit and approval UX are acceptable.
 - The page uses `sessionStorage` for Tailscale state, not `localStorage`.
-- The current HTTP transport uses `Connection: close` per request. Keep-alive
-  and pooling are future work.
+- Ordinary HTTP requests use keep-alive with a bounded idle pool; streaming
+  responses (SSE/downloads) use `Connection: close` and are closed by the
+  caller. App requests strip browser cookies and Tailscale forwarding headers;
+  the controller replays the hub cookie jar itself.
 - The patched WASM uses Tailscale's baked Let's Encrypt roots. Headscale or
   custom-CA support needs an explicit trust-root hook before it is supported.
