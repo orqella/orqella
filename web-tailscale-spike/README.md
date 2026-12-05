@@ -52,8 +52,8 @@ second networking stack.
 
 - A browser can become a Tailscale device without a system client.
 - The patched WASM can expose a real TLS stream through Tailscale's netstack.
-- `transport.js` performs HTTP/1.1 GET/POST with headers, cookies, and chunked
-  response decoding.
+- `transport.js` performs HTTP/1.1 GET/POST with headers, cookies, streaming
+  uploads, streamed/chunked responses, and keep-alive reuse.
 - `transport.js` starts a WebSocket upgrade and encodes/decodes frames.
 - The hub probe requests `/healthz`, `/`, and `/api/v1/info`; the read-only
   Orqella session cookie is replayed automatically.
@@ -61,6 +61,8 @@ second networking stack.
 - `gateway.html` runs the controller page and `gateway-sw.js` proxies shell
   requests through the controller; `gateway-ws-shim.js` bridges shell
   WebSockets back to the controller.
+- `gateway-sw.js` and `__orqella_app_sw.js` stream `text/event-stream`
+  responses through the controller, so `EventSource` works without buffering.
 - `app-origin.html` + `__orqella_app_sw.js` + `app-origin-relay.js` implement
   per-app-origin relay on `*.orqella.localhost`; the app resolver maps hub app
   payloads to those origins and the controller overrides the upstream Host
@@ -70,12 +72,10 @@ second networking stack.
 ## What it does not prove yet
 
 - Live Tailscale login in this environment.
-- SSE/streaming, upload/download streaming, abort/cancel.
-- Live/real-browser validation of the shell gateway.
+- Live/real-browser validation of the shell gateway and the EventSource shim.
 - Live app-origin iframe/session validation (the relay requires browsers to
   resolve `*.orqella.localhost` to loopback).
-- EventSource/SSE shim in the shell gateway.
-- Privileged Orqella access.
+- Privileged Orqella access through a live Serve endpoint.
 - Direct browser-to-peer WebRTC (Tailscale currently uses DERP).
 
 Those are Phase 1 and later work in the pivot plan.
@@ -97,6 +97,7 @@ The test suite covers:
 - malformed response rejection
 - WebSocket frame round-tripping and extended lengths
 - gateway routing, hub mapping, HTML shim injection, and WebSocket handshake
+- SSE open/chunk/done forwarding, including app-origin Host/cookie handling
 - a real-socket integration test covering HTTP cookies, POST bodies, chunked uploads, keep-alive reuse, and WebSocket echo
 
 ## Manual acceptance evidence

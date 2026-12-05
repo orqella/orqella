@@ -10,6 +10,7 @@ import {
   isAppHost,
   mapToHub,
   proxyRequest,
+  proxyStream,
   shouldProxyRequest,
 } from "../gateway-core.js";
 
@@ -67,6 +68,72 @@ test("app proxy requests override Host and inject the app relay", async () => {
   assert.equal(seen.url, `${hub}/session/1`);
   assert.equal(seen.init.headers.host, "opencode.machine-1.orqella.localhost");
   assert.match(new TextDecoder().decode(result.body), /app-origin-relay\.js/);
+});
+
+test("SSE streams forward open, chunks, and done", async () => {
+  const seen = [];
+  const fake = {
+    async stream(url, init) {
+      assert.equal(url, `${hub}/events`);
+      assert.equal(init.headers.accept, "text/event-stream");
+      return {
+        status: 200,
+        statusText: "OK",
+        headers: new Headers({ "content-type": "text/event-stream" }),
+        body: (async function* () {
+          yield new TextEncoder().encode("data: one\n\n");
+          yield new TextEncoder().encode("event: tick\ndata: two\n\n");
+        })(),
+        close() {},
+      };
+    },
+  };
+  await proxyStream(
+    fake,
+    hub,
+    { path: "/events", headers: [["accept", "text/event-stream"]] },
+    (event) => seen.push(event),
+  );
+  assert.equal(seen[0].type, "open");
+  assert.equal(seen[0].status, 200);
+  assert.equal(seen.filter((event) => event.type === "chunk").map((event) => event.data).join(""), "data: one\n\nevent: tick\ndata: two\n\n");
+  assert.equal(seen.at(-1).type, "done");
+});
+
+test("app-origin SSE streams override Host and keep the session cookie", async () => {
+  let seen;
+  const fake = {
+    async stream(url, init) {
+      seen = { url, init };
+      return {
+        status: 200,
+        statusText: "OK",
+        headers: new Headers({ "content-type": "text/event-stream" }),
+        body: (async function* () {})(),
+        close() {},
+      };
+    },
+  };
+  await proxyStream(
+    fake,
+    hub,
+    {
+      path: "/events?since=4",
+      method: "GET",
+      headers: [
+        ["accept", "text/event-stream"],
+        ["cookie", "sid=abc"],
+        ["origin", "http://opencode.machine-1.orqella.localhost:9096"],
+      ],
+    },
+    () => {},
+    { appOrigin: "http://opencode.machine-1.orqella.localhost:9096" },
+  );
+  assert.equal(seen.url, `${hub}/events?since=4`);
+  assert.equal(seen.init.hostHeader, "opencode.machine-1.orqella.localhost");
+  assert.equal(seen.init.headers.host, "opencode.machine-1.orqella.localhost");
+  assert.equal(seen.init.headers.cookie, "sid=abc");
+  assert.equal(seen.init.headers.origin, undefined);
 });
 
 test("app HTML gets the app relay shim", () => {

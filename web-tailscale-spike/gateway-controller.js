@@ -1,6 +1,6 @@
 import { createIPN } from "./vendor/pkg.js";
 import { normalizeHubUrl, stateLabel, summarizeNetMap } from "./core.js";
-import { appRouteFor, isAppHost, mapToHub, proxyRequest } from "./gateway-core.js";
+import { appRouteFor, isAppHost, mapToHub, proxyRequest, proxyStream } from "./gateway-core.js";
 import { TailnetTransport } from "./transport.js";
 
 const $ = (id) => document.getElementById(id);
@@ -50,11 +50,15 @@ async function registerServiceWorker() {
 
 function wireServiceWorker() {
   navigator.serviceWorker.addEventListener("message", async (event) => {
-    if (event.data?.type !== "orqella.request") return;
+    if (event.data?.type !== "orqella.request" && event.data?.type !== "orqella.stream") return;
     const port = event.ports[0];
     if (!port) return;
     if (!transport || !hub) {
-      port.postMessage({ ok: false, error: "Tailscale gateway is not running" });
+      port.postMessage({ type: "error", error: "Tailscale gateway is not running" });
+      return;
+    }
+    if (event.data.type === "orqella.stream") {
+      await proxyStream(transport, hub, event.data.request, (message) => port.postMessage(message));
       return;
     }
     try {
@@ -217,6 +221,18 @@ async function handleAppMessage(event) {
         { type: "orqella.app.response", id: message.id, ...response },
         event.origin,
         [response.body],
+      );
+      return;
+    }
+    if (message.type === "orqella.app.stream") {
+      const port = event.ports?.[0];
+      if (!port) return;
+      await proxyStream(
+        scoped,
+        hub,
+        message.request,
+        (streamEvent) => port.postMessage(streamEvent),
+        { appOrigin: event.origin },
       );
       return;
     }

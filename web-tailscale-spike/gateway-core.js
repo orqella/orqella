@@ -100,6 +100,47 @@ export function appRouteFor(appOrigin, path, hub) {
   };
 }
 
+/**
+ * Stream an SSE/long-lived response through the Tailscale transport.
+ * `onEvent` receives open/chunk/done/error events, which the service worker
+ * forwards into a browser ReadableStream.
+ */
+export async function proxyStream(transport, hub, request, onEvent, options = {}) {
+  const route = options.appOrigin
+    ? appRouteFor(options.appOrigin, request.path, hub)
+    : { url: mapToHub(request.path, hub), hostHeader: null };
+  const headers = Object.fromEntries(request.headers || []);
+  for (const name of Object.keys(headers)) {
+    if (name.toLowerCase() === "origin" || name.toLowerCase() === "referer") {
+      delete headers[name];
+    }
+  }
+  if (route.hostHeader) headers.host = route.hostHeader;
+  let response;
+  try {
+    response = await transport.stream(route.url, {
+      method: request.method || "GET",
+      headers,
+      hostHeader: route.hostHeader,
+    });
+    onEvent({
+      type: "open",
+      status: response.status,
+      statusText: response.statusText,
+      headers: headerArray(response.headers),
+    });
+    const streamDecoder = new TextDecoder();
+    for await (const chunk of response.body) {
+      onEvent({ type: "chunk", data: streamDecoder.decode(chunk, { stream: true }) });
+    }
+    onEvent({ type: "done" });
+  } catch (error) {
+    onEvent({ type: "error", error: String(error?.message || error) });
+  } finally {
+    response?.close?.();
+  }
+}
+
 function headerArray(headers) {
   const values = [];
   for (const [name, value] of headers.entries()) {

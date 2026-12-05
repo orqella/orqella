@@ -40,12 +40,22 @@
   });
 
   navigator.serviceWorker.addEventListener("message", (event) => {
-    if (event.data?.type !== "orqella.app.request") return;
+    const data = event.data;
+    if (data?.type === "orqella.app.stream") {
+      const port = event.ports[0];
+      if (!port) return;
+      post(
+        { type: "orqella.app.stream", origin: location.origin, request: data.request },
+        [port],
+      );
+      return;
+    }
+    if (data?.type !== "orqella.app.request") return;
     const port = event.ports[0];
     if (!port) return;
     ask({
       type: "orqella.app.request",
-      request: event.data.request,
+      request: data.request,
     }).then(
       (result) => port.postMessage({ ok: true, ...result }),
       (error) => port.postMessage({ ok: false, error: String(error?.message || error) }),

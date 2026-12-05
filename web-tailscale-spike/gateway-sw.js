@@ -24,6 +24,74 @@ async function controllerClient() {
   });
 }
 
+async function streamProxy(event) {
+  const request = event.request;
+  const controller = await controllerClient();
+  if (!controller) return new Response("gateway controller is not ready", { status: 503 });
+  const headers = [];
+  request.headers.forEach((value, name) => headers.push([name, value]));
+  const channel = new MessageChannel();
+  let streamController;
+  let openResolve;
+  let openReject;
+  const opened = new Promise((resolve, reject) => {
+    openResolve = resolve;
+    openReject = reject;
+  });
+  const body = new ReadableStream({
+    start(controller) {
+      streamController = controller;
+    },
+    cancel() {
+      channel.port2.postMessage({ type: "cancel" });
+    },
+  });
+  channel.port1.onmessage = (message) => {
+    const data = message.data || {};
+    if (data.type === "open") openResolve(data);
+    else if (data.type === "chunk") {
+      try {
+        streamController.enqueue(new TextEncoder().encode(data.data));
+      } catch {}
+    } else if (data.type === "done") {
+      try {
+        streamController.close();
+      } catch {}
+    } else if (data.type === "error") {
+      openReject?.(new Error(data.error || "stream failed"));
+      try {
+        streamController.error(new Error(data.error || "stream failed"));
+      } catch {}
+    }
+  };
+  controller.postMessage(
+    {
+      type: "orqella.stream",
+      request: {
+        path: `${new URL(request.url).pathname}${new URL(request.url).search}`,
+        method: request.method,
+        headers,
+      },
+    },
+    [channel.port2],
+  );
+  try {
+    const meta = await opened;
+    const responseHeaders = new Headers(meta.headers || []);
+    responseHeaders.set("cache-control", "no-store");
+    return new Response(body, {
+      status: meta.status,
+      statusText: meta.statusText,
+      headers: responseHeaders,
+    });
+  } catch (error) {
+    try {
+      streamController.error(error);
+    } catch {}
+    return new Response(String(error?.message || error), { status: 502 });
+  }
+}
+
 async function proxy(event) {
   const request = event.request;
   if (!shouldProxyRequest(request.url, self.location.origin)) return null;
@@ -78,6 +146,11 @@ async function proxy(event) {
 }
 
 self.addEventListener("fetch", (event) => {
+  const accept = event.request.headers.get("accept") || "";
+  if (accept.includes("text/event-stream")) {
+    event.respondWith(streamProxy(event));
+    return;
+  }
   event.respondWith(
     (async () => (await proxy(event)) || fetch(event.request))(),
   );
