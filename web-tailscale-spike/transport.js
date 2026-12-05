@@ -640,6 +640,12 @@ export class TailnetTransport {
       parsed.toString().replace(/^wss:/, "https:").replace(/^ws:/, "http:"),
       { signal: options.signal },
     );
+    const abort = () => connection.close(abortError());
+    options.signal?.addEventListener("abort", abort, { once: true });
+    if (options.signal?.aborted) {
+      connection.close(abortError());
+      throw abortError();
+    }
     const key = randomKey();
     const hostHeader = options.hostHeader || parsed.host;
     const origin = `${secure ? "https" : "http"}://${hostHeader}`;
@@ -672,12 +678,14 @@ export class TailnetTransport {
     try {
       headBytes = await Promise.race([connection.queue.readUntil(CRLFCRLF), timeout]);
     } catch (error) {
+      options.signal?.removeEventListener("abort", abort);
       connection.close();
       throw error;
     } finally {
       clearTimeout(timer);
     }
     const head = parseResponseHead(headBytes);
+    options.signal?.removeEventListener("abort", abort);
     if (head.status !== 101) {
       connection.close();
       throw new Error(`WebSocket upgrade failed: HTTP ${head.status} ${head.statusText}`);
