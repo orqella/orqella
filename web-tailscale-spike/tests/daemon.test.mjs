@@ -51,6 +51,34 @@ test("real daemon shell and module page work through the transport", async (t) =
   await cp(join(root, "tests/fixtures/review-demo"), join(home, "data/modules/review-demo"), {
     recursive: true,
   });
+  await cp(join(root, "tests/fixtures/ws-demo"), join(home, "data/modules/ws-demo"), {
+    recursive: true,
+  });
+  await cp(join(root, "transport.js"), join(home, "data/modules/ws-demo/backend/transport.js"));
+  await writeFile(
+    join(home, "data/modules/ws-demo/module.toml"),
+    `schema = 1
+id = "ws-demo"
+name = "WebSocket demo"
+version = "1.0.0"
+api_version = "1"
+description = "A sidecar-backed module for the transport WebSocket test."
+entry = "ui/index.html"
+node_scope = "node"
+permissions = ["backend"]
+
+[backend]
+kind = "sidecar"
+command = ["${process.execPath}", "backend/server.mjs"]
+health_path = "/health"
+sandbox = false
+ready_timeout_ms = 15000
+
+[ui]
+surface = "page"
+`,
+    "utf8",
+  );
   await writeFile(
     join(home, "config/config.toml"),
     `config_version = 3
@@ -64,7 +92,10 @@ enabled = false
     "utf8",
   );
   const daemon = spawn(daemonBinary, ["serve"], {
-    env: { ...process.env, ORQELLA_HOME: home },
+    env: {
+      ...process.env,
+      ORQELLA_HOME: home,
+    },
     stdio: ["ignore", "pipe", "pipe"],
   });
   let log = "";
@@ -86,6 +117,18 @@ enabled = false
     await new Promise((resolve) => setTimeout(resolve, 100));
   }
 
+  const bootstrap = (await readFile(join(home, "data/bootstrap.token"), "utf8")).trim();
+  const grant = await fetch(`http://127.0.0.1:${port}/api/v1/modules/ws-demo/permissions`, {
+    method: "POST",
+    headers: {
+      "content-type": "application/json",
+      "x-orqella": "1",
+      "x-orqella-bootstrap": bootstrap,
+    },
+    body: JSON.stringify({ permissions: ["backend"], sandbox_acknowledged: true }),
+  });
+  assert.equal(grant.status, 200, `${await grant.text()}\n${log}`);
+
   const shell = await transport.request(`https://hub.test:${port}/`);
   assert.equal(shell.status, 200);
   const shellBody = await shell.text();
@@ -100,4 +143,34 @@ enabled = false
   const modulePage = await transport.request(`https://hub.test:${port}/m/review-demo`);
   assert.equal(modulePage.status, 200);
   assert.match(await modulePage.text(), /Real module/);
+
+  let wsModule;
+  for (let attempt = 0; attempt < 100; attempt += 1) {
+    const response = await transport.request(`https://hub.test:${port}/api/v1/modules`);
+    const modulesNow = await response.json();
+    wsModule = modulesNow.find((module) => module.id === "ws-demo");
+    if (wsModule?.sidecar?.state === "running") break;
+    if (wsModule?.sidecar?.last_error) {
+      throw new Error(`ws-demo sidecar failed: ${wsModule.sidecar.last_error}`);
+    }
+    await new Promise((resolve) => setTimeout(resolve, 100));
+  }
+  assert.equal(wsModule?.sidecar?.state, "running", JSON.stringify(wsModule?.sidecar));
+  const socket = await transport.connectWebSocket(
+    `wss://hub.test:${port}/m/ws-demo/ws/echo?__orqella_ws=${encodeURIComponent(wsModule.ws_token)}`,
+  );
+  const message = await new Promise((resolve, reject) => {
+    const timer = setTimeout(() => reject(new Error("module WebSocket timed out")), 10_000);
+    socket.addEventListener("open", () => socket.send("hello"));
+    socket.addEventListener("message", (event) => {
+      clearTimeout(timer);
+      resolve(event.data);
+    });
+    socket.addEventListener("error", () => {
+      clearTimeout(timer);
+      reject(new Error("module WebSocket failed"));
+    });
+  });
+  assert.equal(message, "echo:hello");
+  socket.close();
 });
