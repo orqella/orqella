@@ -111,19 +111,12 @@ pub(super) async fn rpc(
         }
         "nodes.list" => {
             permission("nodes.read")?;
-            let link_id = state
-                .config()
-                .link
-                .device_id
-                .as_ref()
-                .map(|id| format!("link-{id}"));
             let mut values = vec![json!({
                 "id": "local",
                 "name": local_name(),
                 "online": true,
                 "local": true,
                 "latency_ms": 0,
-                "link_id": link_id,
             })];
             for machine in state.machine_views() {
                 values.push(json!({

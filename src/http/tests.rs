@@ -115,7 +115,7 @@ fn maps_remote_mount_hosts_without_a_local_mount() {
         id: "route-laptop".into(),
         machine_id: "machine-laptop".into(),
         name: "Laptop".into(),
-        transport: crate::config::PeerTransport::Link,
+        transport: crate::config::PeerTransport::Direct,
         url: Some("http://127.0.0.1:9478".into()),
         token: "test".into(),
         priority: 100,

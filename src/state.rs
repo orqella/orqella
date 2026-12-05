@@ -1,8 +1,6 @@
 use crate::agent::BuildManager;
-use crate::config::{Config, Paths, PeerConfig, PeerTransport};
+use crate::config::{Config, Paths, PeerConfig};
 use crate::downloads::DownloadStore;
-use crate::link::{Entitlement, LinkManager, LinkStatus};
-use crate::link_ssh::LinkSshServer;
 use crate::modules::SidecarManager;
 use crate::modules::signing;
 use crate::modules::store::ModuleStore;
@@ -10,9 +8,7 @@ use crate::pairing::PairingStore;
 use crate::peers::{MachineView, PeerHealth};
 use crate::tailnet::TailnetManager;
 use crate::util;
-use crate::web::WebBridge;
 use anyhow::Result;
-use serde::Serialize;
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::{Arc, Mutex, RwLock};
@@ -24,56 +20,6 @@ struct SessionRecord {
     privileged: bool,
 }
 
-/// Link is dormant in the same binary until an entitled account activates it.
-/// A free/idle install must never bind Iroh or call Link in the background.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Default)]
-#[serde(rename_all = "snake_case")]
-pub enum LinkActivation {
-    #[default]
-    Dormant,
-    SigningIn,
-    Unentitled,
-    Starting,
-    Running,
-    Lapsed,
-    Error,
-}
-
-impl LinkActivation {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Dormant => "dormant",
-            Self::SigningIn => "signing_in",
-            Self::Unentitled => "unentitled",
-            Self::Starting => "starting",
-            Self::Running => "running",
-            Self::Lapsed => "lapsed",
-            Self::Error => "error",
-        }
-    }
-}
-
-#[derive(Debug, Clone, Serialize, Default)]
-pub struct LinkRuntimeState {
-    pub activation: LinkActivation,
-    pub plan: String,
-    pub billing_url: String,
-    pub trial_end: Option<String>,
-    pub error: Option<String>,
-}
-
-impl LinkRuntimeState {
-    fn from_entitlement(activation: LinkActivation, entitlement: &Entitlement) -> Self {
-        Self {
-            activation,
-            plan: entitlement.link_plan.clone(),
-            billing_url: entitlement.billing_url.clone(),
-            trial_end: entitlement.trial_end.clone(),
-            error: None,
-        }
-    }
-}
-
 pub struct AppState {
     pub paths: Paths,
     pub config: RwLock<Arc<Config>>,
@@ -81,11 +27,6 @@ pub struct AppState {
     pub sidecars: Arc<SidecarManager>,
     pub downloads: DownloadStore,
     pub builder: Arc<BuildManager>,
-    pub link: RwLock<Option<Arc<LinkManager>>>,
-    pub link_ssh: RwLock<Option<Arc<LinkSshServer>>>,
-    pub web: RwLock<Option<Arc<WebBridge>>>,
-    pub link_error: RwLock<Option<String>>,
-    pub link_runtime: RwLock<LinkRuntimeState>,
     pub pairing: Arc<PairingStore>,
     pub tailnet: RwLock<Option<Arc<TailnetManager>>>,
     pub tailnet_hosts: RwLock<HashSet<String>>,
@@ -99,7 +40,6 @@ pub struct AppState {
     ws_tokens: RwLock<HashMap<String, String>>,
     audit_lock: Mutex<()>,
     pub update_lock: tokio::sync::Mutex<()>,
-    pub link_restart_lock: tokio::sync::Mutex<()>,
     pub dashboards_lock: tokio::sync::Mutex<()>,
     pub client: reqwest::Client,
     /// Client for the module index and its release archives. Unlike the
@@ -107,9 +47,6 @@ pub struct AppState {
     /// release assets.
     pub index_client: reqwest::Client,
     pub started: Instant,
-    /// Per-daemon bearer for the browser WebRTC bridge. It is not the CLI
-    /// admin token and cannot change the module trust store.
-    pub bridge_token: String,
     /// Local CLI capability for trust-store changes and privileged local API
     /// mutations. It is stored outside the module sandbox and is never returned
     /// by the HTTP API.
@@ -179,7 +116,6 @@ impl AppState {
         } else {
             None
         };
-        let bridge_token = uuid::Uuid::new_v4().simple().to_string();
         let pairing = Arc::new(PairingStore::load(
             paths.data_dir.join("paired-devices.json"),
         ));
@@ -190,11 +126,6 @@ impl AppState {
             sidecars,
             downloads: DownloadStore::new(),
             builder,
-            link: RwLock::new(None),
-            link_ssh: RwLock::new(None),
-            web: RwLock::new(None),
-            link_error: RwLock::new(None),
-            link_runtime: RwLock::new(LinkRuntimeState::default()),
             pairing,
             tailnet: RwLock::new(None),
             tailnet_hosts: RwLock::new(HashSet::new()),
@@ -206,79 +137,15 @@ impl AppState {
             ws_tokens: RwLock::new(HashMap::new()),
             audit_lock: Mutex::new(()),
             update_lock: tokio::sync::Mutex::new(()),
-            link_restart_lock: tokio::sync::Mutex::new(()),
             dashboards_lock: tokio::sync::Mutex::new(()),
             client,
             index_client,
             started: Instant::now(),
-            bridge_token,
             admin_token,
             bootstrap_token,
             mcp_token,
         });
-        let link_config = state.config().link.clone();
-        if state.config().tailnet.enabled {
-            // Tailscale detection and Serve setup can block on the admin
-            // console or a slow daemon. Link startup must not wait for it.
-            let tailnet_state = Arc::clone(&state);
-            tokio::spawn(async move {
-                tailnet_state.start_tailnet().await;
-            });
-        }
-        if link_config.enabled && link_config.token.is_some() {
-            match restart_link(Arc::clone(&state)).await {
-                Ok(()) => {}
-                Err(error) => {
-                    *state.link_error.write().expect("link error lock") =
-                        Some(link_error_message(&error));
-                    tracing::warn!(%error, "could not start Link");
-                    if link_error_should_retry(&error) {
-                        spawn_link_retry(Arc::clone(&state));
-                    }
-                }
-            }
-        }
         Ok(state)
-    }
-
-    pub fn link_status(&self) -> LinkStatus {
-        let config = self.config();
-        let runtime = self.link_runtime.read().expect("link runtime lock").clone();
-        self.link
-            .read()
-            .expect("link lock")
-            .as_ref()
-            .map(|link| link.status())
-            .unwrap_or_else(|| LinkStatus {
-                activation: runtime.activation.as_str().to_string(),
-                enabled: runtime.activation == LinkActivation::Running,
-                device_id: config.link.device_id.clone().unwrap_or_default(),
-                device_name: config.link.device_name.clone().unwrap_or_default(),
-                endpoint_id: String::new(),
-                direct_addresses: Vec::new(),
-                ssh_port: config.link.ssh_port,
-                ssh_user: config.link.ssh_user.clone().unwrap_or_default(),
-                ssh_host_key_fingerprint: config.link.ssh_host_key_fingerprint.clone(),
-                relay_active: false,
-                active_forward_streams: 0,
-                ssh_ca_configured: false,
-                link_entitled: runtime.activation == LinkActivation::Running,
-                link_plan: if runtime.plan.is_empty() {
-                    "free".into()
-                } else {
-                    runtime.plan.clone()
-                },
-                trial_end: runtime.trial_end.clone(),
-                billing_url: runtime.billing_url.clone(),
-            })
-    }
-
-    pub fn link_runtime(&self) -> LinkRuntimeState {
-        self.link_runtime.read().expect("link runtime lock").clone()
-    }
-
-    pub fn set_link_runtime(&self, runtime: LinkRuntimeState) {
-        *self.link_runtime.write().expect("link runtime lock") = runtime;
     }
 
     pub fn set_tailnet_endpoints(&self, dns_name: Option<&str>, serve_url: Option<&str>) {
@@ -447,10 +314,6 @@ impl AppState {
                         transports.push(transport);
                     }
                 }
-                let link_id = routes
-                    .iter()
-                    .find(|route| route.transport == PeerTransport::Link)
-                    .map(|route| route.id.clone());
                 let error = if online_routes.is_empty() {
                     routes
                         .iter()
@@ -478,7 +341,6 @@ impl AppState {
                     latency_ms: active_health.map(|health| health.latency_ms).unwrap_or(0),
                     error,
                     checked_at,
-                    link_id,
                 }
             })
             .collect::<Vec<_>>();
@@ -492,7 +354,7 @@ impl AppState {
     }
 
     /// One resolved route per machine. Used by update and inventory loops so a
-    /// machine with Tailnet + Link routes is contacted once, not twice.
+    /// machine with multiple routes is contacted once, not twice.
     pub fn machine_peers(&self) -> Vec<PeerConfig> {
         self.machine_views()
             .into_iter()
@@ -650,415 +512,6 @@ impl AppState {
     }
 }
 
-/// Return the HTTP status carried by a Link account request failure.
-pub(crate) fn link_error_status(error: &anyhow::Error) -> Option<reqwest::StatusCode> {
-    error.chain().find_map(|cause| {
-        cause
-            .downcast_ref::<reqwest::Error>()
-            .and_then(reqwest::Error::status)
-    })
-}
-
-/// Turn a Link startup failure into a message a person can act on.
-pub(crate) fn link_error_message(error: &anyhow::Error) -> String {
-    match link_error_status(error) {
-        Some(reqwest::StatusCode::UNAUTHORIZED) => {
-            "Orqella Link rejected this machine's saved sign-in. Sign in again from Settings → General to re-enroll this machine.".into()
-        }
-        Some(status) if status.is_client_error() => format!(
-            "Orqella Link rejected the request ({status}). Sign out and sign in again from Settings → General if this continues. {error:#}"
-        ),
-        _ => format!("{error:#}"),
-    }
-}
-
-/// A rejected credential or a bad request will not fix itself. Only retry
-/// transport and server failures.
-pub(crate) fn link_error_should_retry(error: &anyhow::Error) -> bool {
-    link_error_status(error).is_none_or(|status| status.is_server_error())
-}
-
-pub(crate) fn clear_link_credentials(state: &AppState) {
-    if let Err(error) = state.update_config(|config| {
-        config.link.enabled = false;
-        config.link.token = None;
-        config.link.device_id = None;
-        config
-            .peers
-            .retain(|peer| peer.transport != PeerTransport::Link);
-    }) {
-        tracing::warn!(%error, "could not clear rejected Link credentials");
-    }
-}
-
-/// Link startup can race the network after a reboot. Retry with backoff until
-/// the daemon connects, the account is disabled, or a manual restart wins.
-fn spawn_link_retry(state: Arc<AppState>) {
-    tokio::spawn(async move {
-        let mut delay = Duration::from_secs(5);
-        loop {
-            tokio::time::sleep(delay).await;
-            if state.link.read().expect("link lock").is_some() {
-                return;
-            }
-            let config = state.config().link.clone();
-            if !config.enabled || config.token.as_deref().is_none_or(|token| token.is_empty()) {
-                return;
-            }
-            match restart_link(Arc::clone(&state)).await {
-                Ok(()) => {
-                    tracing::info!("Link connected after startup retry");
-                    return;
-                }
-                Err(error) => {
-                    *state.link_error.write().expect("link error lock") =
-                        Some(link_error_message(&error));
-                    if !link_error_should_retry(&error) {
-                        return;
-                    }
-                    tracing::warn!(
-                        %error,
-                        retry_in_secs = delay.as_secs(),
-                        "Link retry failed"
-                    );
-                    delay = (delay * 2).min(Duration::from_secs(60));
-                }
-            }
-        }
-    });
-}
-
-/// Start the browser WebRTC bridge only while an entitled Link manager is
-/// running. The bridge is an Iroh endpoint, so a dormant/unentitled install
-/// must never create it.
-async fn ensure_web_bridge(state: Arc<AppState>) -> Result<()> {
-    if !state.config().web.enabled {
-        return Ok(());
-    }
-    if state.web.read().expect("web bridge lock").is_some() {
-        return Ok(());
-    }
-    let link = state.link.read().expect("link lock").clone();
-    let Some(link) = link else {
-        return Ok(());
-    };
-    let web_secret =
-        crate::link::load_or_create_secret(&state.paths.data_dir.join("web/iroh.key"))?;
-    let web_endpoint_id = web_secret.public().to_string();
-    let relay = match link.web_relay_credentials(&web_endpoint_id, None).await {
-        Ok(credentials) => Some(credentials),
-        Err(error) => {
-            tracing::warn!(%error, "could not fetch managed relays for browser WebRTC bridge");
-            None
-        }
-    };
-    let web = Arc::new(
-        WebBridge::start(
-            &state.paths,
-            &state.config().web,
-            state.config().server.port,
-            web_secret,
-            relay.as_ref(),
-            state.bridge_token.clone(),
-        )
-        .await?,
-    );
-    web.set_link_manager(link).await;
-    *state.web.write().expect("web bridge lock") = Some(web.clone());
-    let refresh_state = Arc::clone(&state);
-    let refresh_web = Arc::downgrade(&web);
-    tokio::spawn(async move {
-        loop {
-            tokio::time::sleep(std::time::Duration::from_secs(300)).await;
-            let Some(web) = refresh_web.upgrade() else {
-                break;
-            };
-            let link = refresh_state.link.read().expect("link lock").clone();
-            let Some(link) = link else {
-                continue;
-            };
-            match link.web_relay_credentials(web.endpoint_id(), None).await {
-                Ok(credentials) => {
-                    if let Err(error) = web.install_relay_credentials(&credentials).await {
-                        tracing::warn!(%error, "could not refresh browser bridge relay credentials");
-                    }
-                }
-                Err(error) => {
-                    tracing::warn!(%error, "could not refresh browser bridge relay credentials");
-                }
-            }
-        }
-    });
-    Ok(())
-}
-
-pub async fn restart_link(state: Arc<AppState>) -> Result<()> {
-    // A resume watchdog and the settings/account handlers can all request a
-    // restart. Keep them from tearing down and rebuilding Link concurrently.
-    let _restart = state.link_restart_lock.lock().await;
-    // Drop the browser bridge completely before preflight. An unentitled or
-    // dormant Link must not leave an Iroh endpoint running.
-    let web = state.web.write().expect("web bridge lock").take();
-    if let Some(web) = web {
-        web.clear_link_manager().await;
-        web.stop();
-    }
-    let old = state.link.write().expect("link lock").take();
-    if let Some(link) = old {
-        link.shutdown().await;
-    }
-    let old_ssh = state.link_ssh.write().expect("link ssh lock").take();
-    if let Some(old) = old_ssh {
-        old.stop();
-    }
-
-    let config = state.config().link.clone();
-    if !config.enabled {
-        state.set_link_runtime(LinkRuntimeState::default());
-        remove_link_routes(&state);
-        *state.link_error.write().expect("link error lock") = None;
-        return Ok(());
-    }
-    let Some(token) = config.token.filter(|token| !token.is_empty()) else {
-        let message = "Link account token is missing";
-        state.set_link_runtime(LinkRuntimeState {
-            activation: LinkActivation::Error,
-            error: Some(message.into()),
-            ..LinkRuntimeState::default()
-        });
-        remove_link_routes(&state);
-        anyhow::bail!("{message}");
-    };
-
-    state.set_link_runtime(LinkRuntimeState {
-        activation: LinkActivation::Starting,
-        ..LinkRuntimeState::default()
-    });
-
-    // Entitlement preflight is deliberately before any Iroh bind, device
-    // registration, SSH server, or relay request. A free/unentitled account
-    // must never create Link transport cost.
-    let account = match crate::link::AccountClient::production() {
-        Ok(account) => account,
-        Err(error) => {
-            state.set_link_runtime(LinkRuntimeState {
-                activation: LinkActivation::Error,
-                error: Some(link_error_message(&error)),
-                ..LinkRuntimeState::default()
-            });
-            remove_link_routes(&state);
-            return Err(error);
-        }
-    };
-    let entitlement = match account.entitlement(&token).await {
-        Ok(entitlement) => entitlement,
-        Err(error) => {
-            if link_error_status(&error) == Some(reqwest::StatusCode::UNAUTHORIZED) {
-                clear_link_credentials(&state);
-            }
-            state.set_link_runtime(LinkRuntimeState {
-                activation: if link_error_status(&error) == Some(reqwest::StatusCode::UNAUTHORIZED)
-                {
-                    LinkActivation::Dormant
-                } else {
-                    LinkActivation::Error
-                },
-                error: Some(link_error_message(&error)),
-                ..LinkRuntimeState::default()
-            });
-            remove_link_routes(&state);
-            return Err(error);
-        }
-    };
-    if !entitlement.link_entitled {
-        state.set_link_runtime(LinkRuntimeState::from_entitlement(
-            LinkActivation::Unentitled,
-            &entitlement,
-        ));
-        remove_link_routes(&state);
-        *state.link_error.write().expect("link error lock") = None;
-        return Ok(());
-    }
-    state.set_link_runtime(LinkRuntimeState::from_entitlement(
-        LinkActivation::Starting,
-        &entitlement,
-    ));
-
-    let name = config.device_name.unwrap_or_else(|| {
-        hostname::get()
-            .ok()
-            .and_then(|name| name.into_string().ok())
-            .unwrap_or_else(|| "orqella-device".into())
-    });
-    let ssh_user = config
-        .ssh_user
-        .or_else(|| std::env::var("USER").ok())
-        .or_else(|| std::env::var("USERNAME").ok())
-        .unwrap_or_else(|| "orqella".into());
-    let secret_path = state.paths.data_dir.join("link/iroh.key");
-    let peer_token = state.config().peer_token.clone().unwrap_or_default();
-    #[cfg(unix)]
-    let dashboard_socket = Some(state.paths.runtime_dir.join("orqella.sock"));
-    #[cfg(not(unix))]
-    let dashboard_socket = None;
-    let link_ssh = match LinkSshServer::start(
-        &state.paths.data_dir,
-        dashboard_socket,
-        state.config().server.port,
-    )
-    .await
-    {
-        Ok(link_ssh) => link_ssh,
-        Err(error) => {
-            state.set_link_runtime(LinkRuntimeState {
-                activation: LinkActivation::Error,
-                error: Some(link_error_message(&error)),
-                ..LinkRuntimeState::default()
-            });
-            return Err(error);
-        }
-    };
-    let embedded_ssh_port = link_ssh.port();
-    let embedded_ssh_fingerprint = link_ssh.fingerprint().to_string();
-    let web_endpoint_id = if state.config().web.enabled {
-        WebBridge::prepared_endpoint_id(&state.paths).unwrap_or_default()
-    } else {
-        String::new()
-    };
-    let machine_id = state.config().machine_id.clone();
-    let tailnet = state.tailnet_status();
-    let hub_origin = if tailnet.enabled && tailnet.serve_configured {
-        tailnet.serve_url
-    } else {
-        String::new()
-    };
-    let manager = match LinkManager::start(
-        token,
-        config.device_id,
-        name,
-        ssh_user,
-        embedded_ssh_port,
-        embedded_ssh_fingerprint,
-        peer_token,
-        state.config().server.port,
-        web_endpoint_id,
-        machine_id,
-        hub_origin,
-        state.config().tailnet.enabled,
-        config.port,
-        entitlement,
-        &secret_path,
-    )
-    .await
-    {
-        Ok(manager) => manager,
-        Err(error) => {
-            if link_error_status(&error) == Some(reqwest::StatusCode::UNAUTHORIZED) {
-                clear_link_credentials(&state);
-            }
-            state.set_link_runtime(LinkRuntimeState {
-                activation: LinkActivation::Error,
-                error: Some(link_error_message(&error)),
-                ..LinkRuntimeState::default()
-            });
-            return Err(error);
-        }
-    };
-    let status = manager.status();
-    let device_id = status.device_id.clone();
-    link_ssh.set_target_device_id(device_id.clone());
-    *state.link_ssh.write().expect("link ssh lock") = Some(Arc::new(link_ssh));
-    let device_token = manager.token().to_string();
-    let link_peers = manager.peers();
-    state.update_config(|config| {
-        config.link.device_id = Some(device_id);
-        config.link.token = Some(device_token);
-        replace_link_routes(config, &link_peers);
-    })?;
-    *state.link.write().expect("link lock") = Some(Arc::new(manager));
-    *state.link_error.write().expect("link error lock") = None;
-    state.set_link_runtime(LinkRuntimeState {
-        activation: LinkActivation::Running,
-        plan: status.link_plan,
-        billing_url: status.billing_url,
-        trial_end: status.trial_end,
-        error: None,
-    });
-    if let Err(error) = ensure_web_bridge(Arc::clone(&state)).await {
-        tracing::warn!(%error, "could not start browser WebRTC bridge");
-    }
-    Ok(())
-}
-
-/// Remove persisted Link routes without touching Direct/Tailnet routes.
-fn remove_link_routes(state: &AppState) {
-    if state
-        .config()
-        .peers
-        .iter()
-        .any(|peer| peer.transport == PeerTransport::Link)
-    {
-        let _ = state.update_config(|config| {
-            config
-                .peers
-                .retain(|peer| peer.transport != PeerTransport::Link);
-        });
-    }
-}
-
-/// Replace only Link routes, preserving Direct/Tailnet routes.
-fn replace_link_routes(config: &mut Config, peers: &[crate::link::LinkPeer]) {
-    config
-        .peers
-        .retain(|peer| peer.transport != PeerTransport::Link);
-    for peer in peers {
-        let route_id = format!("link-{}", peer.id);
-        let machine_id = if peer.machine_id.trim().is_empty() {
-            route_id.clone()
-        } else {
-            peer.machine_id.clone()
-        };
-        config.peers.push(PeerConfig {
-            id: route_id,
-            machine_id,
-            name: peer.name.clone(),
-            transport: PeerTransport::Link,
-            url: Some(peer.url.clone()),
-            token: peer.token.clone(),
-            priority: PeerTransport::Link.default_priority(),
-            tailnet_node_id: String::new(),
-        });
-    }
-}
-
-/// Replace the persisted Link routes with the current Link forwards. Used after
-/// a manual refresh and by the periodic peer refresh.
-pub fn persist_link_peers(state: &AppState, link: &LinkManager) -> Result<()> {
-    let peers = link.peers();
-    state.update_config(|config| replace_link_routes(config, &peers))
-}
-
-pub async fn stop_link(state: Arc<AppState>) {
-    let _restart = state.link_restart_lock.lock().await;
-    // Release the bridge's hold on the manager so the endpoint and its fixed
-    // UDP port are actually dropped. This is also what makes a lapse stop the
-    // Iroh/WebRTC endpoint, not just Link authentication.
-    let web = state.web.write().expect("web bridge lock").take();
-    if let Some(web) = web {
-        web.clear_link_manager().await;
-        web.stop();
-    }
-    let old = state.link.write().expect("link lock").take();
-    if let Some(link) = old {
-        link.shutdown().await;
-    }
-    if let Some(ssh) = state.link_ssh.write().expect("link ssh lock").take() {
-        ssh.stop();
-    }
-    remove_link_routes(&state);
-    state.set_link_runtime(LinkRuntimeState::default());
-}
-
 fn load_or_create_admin_token(paths: &Paths) -> Result<String> {
     load_or_create_token(&paths.data_dir.join("admin.token"))
 }
@@ -1091,8 +544,6 @@ fn tighten_runtime_permissions(paths: &Paths) {
         paths.data_dir.join("update.log"),
         paths.data_dir.join("wake.json"),
         paths.data_dir.join("module-signing.key"),
-        paths.data_dir.join("link/iroh.key"),
-        paths.data_dir.join("web/iroh.key"),
         paths.config_file.clone(),
         paths.data_dir.join("admin.token"),
         paths.data_dir.join("bootstrap.token"),
@@ -1149,6 +600,7 @@ fn prune_audit(path: &std::path::Path) {
 #[cfg(test)]
 mod coverage_tests {
     use super::*;
+    use crate::config::PeerTransport;
 
     fn paths(root: &std::path::Path) -> Paths {
         Paths {
@@ -1267,10 +719,10 @@ mod coverage_tests {
             broadcast: "192.168.68.255".parse().unwrap(),
         };
         state
-            .record_wake_interfaces("link-peer", "Peer", vec![interface])
+            .record_wake_interfaces("peer-1", "Peer", vec![interface])
             .unwrap();
         assert!(paths.data_dir.join("wake.json").is_file());
-        assert!(state.wake_cache_fresh("link-peer"));
+        assert!(state.wake_cache_fresh("peer-1"));
 
         state
             .update_config(|config| config.theme = "signal".into())
@@ -1278,29 +730,6 @@ mod coverage_tests {
         assert_eq!(state.config().theme, "signal");
         let saved = std::fs::read_to_string(&paths.config_file).unwrap();
         assert!(saved.contains("theme = \"signal\""));
-    }
-
-    #[tokio::test]
-    async fn stopping_an_unstarted_link_is_safe_and_resets_peers() {
-        let root = tempfile::tempdir().unwrap();
-        let paths = paths(root.path());
-        paths.ensure().unwrap();
-        let mut config = Config::default();
-        config.peers.push(crate::config::PeerConfig {
-            id: "link-test".into(),
-            machine_id: "link-test".into(),
-            name: "Test".into(),
-            transport: crate::config::PeerTransport::Link,
-            url: None,
-            token: "t".into(),
-            priority: 100,
-            tailnet_node_id: String::new(),
-        });
-        let state = AppState::new(paths, config).await.unwrap();
-        stop_link(Arc::clone(&state)).await;
-        assert!(state.config().peers.is_empty());
-        assert!(!state.link_status().relay_active);
-        assert_eq!(state.link_runtime().activation, LinkActivation::Dormant);
     }
 
     fn route(
@@ -1343,11 +772,11 @@ mod coverage_tests {
         let root = tempfile::tempdir().unwrap();
         let paths = paths(root.path());
         paths.ensure().unwrap();
-        let link = route(
-            "link-peer",
+        let direct = route(
+            "direct-peer",
             "machine-1",
             "Peer",
-            PeerTransport::Link,
+            PeerTransport::Direct,
             100,
             "http://127.0.0.1:41000",
         );
@@ -1361,13 +790,13 @@ mod coverage_tests {
         );
         let config = Config {
             machine_id: "local-machine".into(),
-            peers: vec![link.clone(), tailnet.clone()],
+            peers: vec![direct.clone(), tailnet.clone()],
             ..Config::default()
         };
         let state = AppState::new(paths, config).await.unwrap();
         {
             let mut health = state.peer_health.write().expect("peer health lock");
-            health.insert(link.id.clone(), route_health(&link, true, 40));
+            health.insert(direct.id.clone(), route_health(&direct, true, 40));
             health.insert(tailnet.id.clone(), route_health(&tailnet, true, 5));
         }
 
@@ -1376,7 +805,7 @@ mod coverage_tests {
         assert_eq!(views[0].id, "machine-1");
         assert_eq!(
             views[0].transports,
-            vec!["tailnet".to_string(), "link".to_string()]
+            vec!["tailnet".to_string(), "direct".to_string()]
         );
         assert_eq!(views[0].active_transport.as_deref(), Some("tailnet"));
         assert!(views[0].online);
@@ -1397,9 +826,9 @@ mod coverage_tests {
             .expect("peer health lock")
             .insert(tailnet.id.clone(), route_health(&tailnet, false, 0));
         let fallback = state.resolve_peer("machine-1").expect("fallback route");
-        assert_eq!(fallback.transport, PeerTransport::Link);
+        assert_eq!(fallback.transport, PeerTransport::Direct);
         let view = &state.machine_views()[0];
-        assert_eq!(view.active_transport.as_deref(), Some("link"));
+        assert_eq!(view.active_transport.as_deref(), Some("direct"));
 
         // With no healthy route, the highest-priority route is still returned
         // so callers get a useful error instead of "unknown machine".
@@ -1407,44 +836,10 @@ mod coverage_tests {
             .peer_health
             .write()
             .expect("peer health lock")
-            .insert(link.id.clone(), route_health(&link, false, 0));
+            .insert(direct.id.clone(), route_health(&direct, false, 0));
         let offline = state.resolve_peer("machine-1").expect("offline route");
         assert_eq!(offline.transport, PeerTransport::Tailnet);
         assert!(!state.machine_views()[0].online);
-    }
-
-    #[tokio::test]
-    async fn stopping_link_preserves_tailnet_routes() {
-        let root = tempfile::tempdir().unwrap();
-        let paths = paths(root.path());
-        paths.ensure().unwrap();
-        let link = route(
-            "link-peer",
-            "machine-1",
-            "Peer",
-            PeerTransport::Link,
-            100,
-            "http://127.0.0.1:41000",
-        );
-        let tailnet = route(
-            "tailnet-peer",
-            "machine-1",
-            "Peer",
-            PeerTransport::Tailnet,
-            10,
-            "https://peer.example.ts.net:9443",
-        );
-        let config = Config {
-            machine_id: "local-machine".into(),
-            peers: vec![link, tailnet.clone()],
-            ..Config::default()
-        };
-        let state = AppState::new(paths, config).await.unwrap();
-        stop_link(Arc::clone(&state)).await;
-        let peers = state.config().peers.clone();
-        assert_eq!(peers.len(), 1);
-        assert_eq!(peers[0].id, tailnet.id);
-        assert_eq!(peers[0].transport, PeerTransport::Tailnet);
     }
 
     #[tokio::test]
@@ -1465,193 +860,5 @@ mod coverage_tests {
         state.stop_tailnet();
         assert!(!state.tailnet_host_allowed("eoludesk.tail2be64f.ts.net"));
         assert!(!state.tailnet_origin_allowed("https://eoludesk.tail2be64f.ts.net:9443"));
-    }
-
-    #[test]
-    fn replacing_link_routes_preserves_other_transports() {
-        let mut config = Config {
-            machine_id: "local-machine".into(),
-            peers: vec![route(
-                "tailnet-peer",
-                "machine-1",
-                "Peer",
-                PeerTransport::Tailnet,
-                10,
-                "https://peer.example.ts.net:9443",
-            )],
-            ..Config::default()
-        };
-        replace_link_routes(
-            &mut config,
-            &[crate::link::LinkPeer {
-                id: "device-1".into(),
-                machine_id: "machine-1".into(),
-                name: "Peer".into(),
-                url: "http://127.0.0.1:41000".into(),
-                token: "link-token".into(),
-            }],
-        );
-        assert_eq!(config.peers.len(), 2);
-        assert!(
-            config
-                .peers
-                .iter()
-                .any(|peer| peer.transport == PeerTransport::Tailnet)
-        );
-        let link = config
-            .peers
-            .iter()
-            .find(|peer| peer.transport == PeerTransport::Link)
-            .expect("link route");
-        assert_eq!(link.id, "link-device-1");
-        assert_eq!(link.machine_id, "machine-1");
-        assert_eq!(link.priority, 100);
-        assert_eq!(
-            config
-                .peers
-                .iter()
-                .filter(|peer| peer.effective_machine_id() == "machine-1")
-                .count(),
-            2
-        );
-    }
-
-    #[test]
-    fn legacy_link_peers_without_machine_id_keep_the_link_route_id() {
-        let mut config = Config::default();
-        replace_link_routes(
-            &mut config,
-            &[crate::link::LinkPeer {
-                id: "device-2".into(),
-                machine_id: String::new(),
-                name: "Old peer".into(),
-                url: "http://127.0.0.1:41001".into(),
-                token: "link-token".into(),
-            }],
-        );
-        assert_eq!(config.peers[0].machine_id, "link-device-2");
-    }
-
-    #[tokio::test]
-    async fn dormant_link_does_not_start_link_web_or_ssh() {
-        let root = tempfile::tempdir().unwrap();
-        let paths = paths(root.path());
-        paths.ensure().unwrap();
-        let config = Config {
-            web: crate::config::WebConfig {
-                enabled: true,
-                ..crate::config::WebConfig::default()
-            },
-            ..Config::default()
-        };
-        let state = AppState::new(paths, config).await.unwrap();
-        assert!(state.link.read().expect("link lock").is_none());
-        assert!(state.link_ssh.read().expect("link ssh lock").is_none());
-        assert!(state.web.read().expect("web bridge lock").is_none());
-        assert_eq!(state.link_runtime().activation, LinkActivation::Dormant);
-        assert_eq!(state.link_status().activation, "dormant");
-        assert!(!state.link_status().enabled);
-    }
-
-    #[tokio::test]
-    async fn restarting_a_disabled_link_removes_only_link_routes() {
-        let root = tempfile::tempdir().unwrap();
-        let paths = paths(root.path());
-        paths.ensure().unwrap();
-        let link = route(
-            "link-peer",
-            "machine-1",
-            "Peer",
-            PeerTransport::Link,
-            100,
-            "http://127.0.0.1:41000",
-        );
-        let tailnet = route(
-            "tailnet-peer",
-            "machine-1",
-            "Peer",
-            PeerTransport::Tailnet,
-            10,
-            "https://peer.example.ts.net:9443",
-        );
-        let config = Config {
-            machine_id: "local-machine".into(),
-            peers: vec![link, tailnet.clone()],
-            ..Config::default()
-        };
-        let state = AppState::new(paths, config).await.unwrap();
-        restart_link(Arc::clone(&state)).await.unwrap();
-        let peers = state.config().peers.clone();
-        assert_eq!(peers.len(), 1);
-        assert_eq!(peers[0].transport, PeerTransport::Tailnet);
-        assert_eq!(state.link_runtime().activation, LinkActivation::Dormant);
-    }
-
-    #[tokio::test]
-    async fn missing_link_token_removes_link_routes_preserving_tailnet() {
-        let root = tempfile::tempdir().unwrap();
-        let paths = paths(root.path());
-        paths.ensure().unwrap();
-        let config = Config {
-            machine_id: "local-machine".into(),
-            link: crate::config::LinkConfig {
-                enabled: true,
-                token: None,
-                ..crate::config::LinkConfig::default()
-            },
-            peers: vec![
-                route(
-                    "link-peer",
-                    "machine-1",
-                    "Peer",
-                    PeerTransport::Link,
-                    100,
-                    "http://127.0.0.1:41000",
-                ),
-                route(
-                    "tailnet-peer",
-                    "machine-1",
-                    "Peer",
-                    PeerTransport::Tailnet,
-                    10,
-                    "https://peer.example.ts.net:9443",
-                ),
-            ],
-            ..Config::default()
-        };
-        let state = AppState::new(paths, config).await.unwrap();
-        assert!(restart_link(Arc::clone(&state)).await.is_err());
-        let peers = state.config().peers.clone();
-        assert_eq!(peers.len(), 1);
-        assert_eq!(peers[0].transport, PeerTransport::Tailnet);
-    }
-
-    #[tokio::test]
-    async fn unentitled_runtime_reports_billing_and_no_running_link() {
-        let root = tempfile::tempdir().unwrap();
-        let paths = paths(root.path());
-        paths.ensure().unwrap();
-        let state = AppState::new(paths, Config::default()).await.unwrap();
-        let entitlement = Entitlement {
-            link_entitled: false,
-            link_plan: "link_pro".into(),
-            relay_enabled: false,
-            max_devices: 0,
-            billing_url: "https://link.orqella.io/account/billing".into(),
-            trial_end: None,
-        };
-        state.set_link_runtime(LinkRuntimeState::from_entitlement(
-            LinkActivation::Unentitled,
-            &entitlement,
-        ));
-        let status = state.link_status();
-        assert_eq!(status.activation, "unentitled");
-        assert!(!status.enabled);
-        assert!(!status.link_entitled);
-        assert_eq!(status.link_plan, "link_pro");
-        assert_eq!(
-            status.billing_url,
-            "https://link.orqella.io/account/billing"
-        );
     }
 }

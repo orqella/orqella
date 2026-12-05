@@ -983,12 +983,6 @@
         <div class="settings-section-body">
         <div class="stack-sm small muted"><span>Origin <b class="mono">${esc(config.origin || location.origin)}</b></span><span>Version <b class="mono">${esc(version)}</b></span><span>Build <b class="mono">${esc(build)}</b></span></div>
         <label class="row small" style="margin-top:14px;color:var(--muted)"><input type="checkbox" id="auditToggle" ${config.audit?.enabled ? "checked" : ""}> Log Events</label>
-        <div class="row wrap" style="margin-top:12px"><button class="button ghost small-button" id="linkRefresh">Refresh</button><button class="button" id="linkGetLink">Get Link</button><button class="button ghost small-button" id="linkRestart" hidden>Restart Link</button><button class="button ghost small-button" id="linkBilling" hidden>Manage Link</button><button class="button ghost small-button" id="linkSignOut" hidden>Sign Out</button></div>
-        <div class="row wrap" style="margin-top:8px" id="linkActivationRow" hidden><input class="field" id="linkActivationCode" placeholder="Paste activation code" autocomplete="off" spellcheck="false"><button class="button" id="linkActivate">Activate</button></div>
-        <div class="small muted" id="linkStatusLine" style="margin-top:9px">Checking Link…</div>
-        <div class="small muted" id="linkHint" style="margin-top:4px"></div>
-        <div class="small" id="linkError" style="margin-top:6px;color:var(--red)" hidden></div>
-        <div class="small muted" id="linkActivationStatus" style="margin-top:9px" hidden></div>
         <div class="peer-list" id="machineList"></div>
         <div class="row wrap" style="margin-top:12px"><button class="button ghost small-button" id="pairThisMachine">Pair this machine</button></div>
         <div class="small muted" id="pairCodeBox" style="margin-top:8px" hidden></div>
@@ -1078,12 +1072,6 @@
         );
       };
     }
-    $("linkRefresh").onclick = refreshLinkedDevices;
-    $("linkGetLink").onclick = openGetLink;
-    $("linkActivate").onclick = activateLink;
-    $("linkRestart").onclick = restartLink;
-    $("linkBilling").onclick = openLinkBilling;
-    $("linkSignOut").onclick = signOutLink;
     $("pairThisMachine").onclick = pairThisMachine;
     $("pairConnect").onclick = pairConnect;
     $("tailnetRefresh").onclick = refreshTailnetStatus;
@@ -1095,7 +1083,6 @@
     $("moduleSearch").oninput = () => renderModuleIndex();
     void loadModuleIndex();
     renderMachineList();
-    void refreshLinkStatus();
     void refreshTailnetStatus();
     $("installButton").onclick = async () => {
       const source = $("installPath").value.trim();
@@ -1574,141 +1561,6 @@
     renderMachineList();
   }
 
-  async function refreshLinkStatus() {
-    try {
-      state.linkView = await api("/api/v1/link");
-    } catch (error) {
-      state.linkView = {
-        error: error.message,
-        status: { enabled: false },
-        config: state.info?.config?.link || {},
-      };
-    }
-    renderLinkStatus();
-  }
-
-  function renderLinkStatus() {
-    const view = state.linkView || {};
-    const status = view.status || {};
-    const config = view.config || state.info?.config?.link || {};
-    const running = Boolean(status.enabled);
-    const configured = Boolean(config.enabled);
-    const activation = String(status.activation || (running ? "running" : "dormant"));
-    const unentitled = activation === "unentitled" || activation === "lapsed";
-    const error = String(view.error || "");
-    const needsAttention = Boolean(error) || activation === "error";
-    const readOnly = /read-only|privileged|HTTP 401/i.test(error);
-    const getLink = $("linkGetLink");
-    const activationRow = $("linkActivationRow");
-    const restart = $("linkRestart");
-    const billing = $("linkBilling");
-    const signOut = $("linkSignOut");
-    const refresh = $("linkRefresh");
-    if (getLink) {
-      getLink.hidden = running;
-      getLink.disabled = false;
-      getLink.textContent = "Get Link";
-    }
-    if (activationRow) {
-      activationRow.hidden = running;
-    }
-    if (restart) {
-      restart.hidden = !(configured || running || unentitled);
-      restart.disabled = !(configured || running || unentitled);
-      restart.textContent = unentitled ? "Activate Link" : "Restart Link";
-    }
-    if (billing) {
-      billing.hidden = !status.billing_url;
-      billing.disabled = !status.billing_url;
-    }
-    if (signOut) {
-      signOut.hidden = !(configured || running);
-      signOut.disabled = !(configured || running);
-    }
-    if (refresh) {
-      refresh.hidden = !running;
-      refresh.disabled = !running;
-      refresh.textContent = "Refresh";
-    }
-    const line = $("linkStatusLine");
-    if (line) {
-      const plan = status.link_plan || "free";
-      const trial = status.trial_end
-        ? ` · trial ends ${new Date(status.trial_end).toLocaleDateString()}`
-        : "";
-      line.textContent = running
-        ? `Connected${status.device_name ? ` as ${status.device_name}` : ""} · ${plan}${trial}`
-        : unentitled
-          ? `Link account signed in · ${plan} · not active`
-          : needsAttention
-            ? "Activation needs attention"
-            : activation === "dormant"
-              ? "Not activated"
-              : "Link is stopped";
-    }
-    const hint = $("linkHint");
-    if (hint) {
-      hint.textContent = running
-        ? "This machine is registered with Orqella Link."
-        : unentitled
-          ? "Your Link account is signed in but Link is not active. Open Manage Link to subscribe, then activate."
-          : readOnly
-            ? "Run `orqella open` on the hub to manage Link."
-            : needsAttention
-              ? "Link rejected this machine's saved credentials. Activate it again with a fresh code."
-              : "Get Link, subscribe on the website, then paste the device activation code here. No Link auth happens before activation.";
-    }
-    const errorNode = $("linkError");
-    if (errorNode) {
-      errorNode.hidden = !error;
-      errorNode.textContent = error;
-    }
-  }
-
-  function openGetLink() {
-    const origin = window.__ORQELLA_LINK_ACCOUNT_URL || "https://link.orqella.io";
-    window.open(`${origin}/account/billing`, "orqella-link-billing", "noopener,noreferrer");
-  }
-
-  async function activateLink(event) {
-    const button = event.currentTarget;
-    const input = $("linkActivationCode");
-    const status = $("linkActivationStatus");
-    const code = String(input?.value || "").trim();
-    if (!code) {
-      toast("Activation code required", "Open Get Link, subscribe, then copy the device code.", "bad");
-      input?.focus();
-      return;
-    }
-    button.disabled = true;
-    button.textContent = "Activating…";
-    if (status) {
-      status.hidden = false;
-      status.textContent = "Exchanging the activation code…";
-    }
-    try {
-      await api("/api/v1/link/activate", {
-        method: "POST",
-        body: JSON.stringify({ code }),
-      });
-      if (input) input.value = "";
-      if (status) status.textContent = "Activated.";
-      toast("Link activated", "This machine is now registered.", "ok");
-      await refreshLinkStatus();
-      await reloadMachines().catch(() => {});
-    } catch (error) {
-      renderLinkStatus();
-      if (status) {
-        status.hidden = false;
-        status.textContent = error.message;
-      }
-      toast("Could not activate Link", error.message, "bad");
-    } finally {
-      button.disabled = false;
-      button.textContent = "Activate";
-    }
-  }
-
   async function pairThisMachine(event) {
     const button = event.currentTarget;
     const box = $("pairCodeBox");
@@ -1809,7 +1661,7 @@
       hint.textContent = missing
         ? "Install Tailscale, sign in, then enable Direct."
         : !status.enabled
-          ? "Free transport for your own devices. Remote browsers stay read-only; Link adds privileged browser and mobile access."
+          ? "Free transport for your own devices. Remote browsers and mobile use Tailscale Serve and your tailnet identity."
           : serving
             ? `${status.dns_name || "This machine"} · ${status.serve_url || ""}`
             : status.https_enabled
@@ -1857,7 +1709,7 @@
   async function toggleTailnet(event) {
     const button = event.currentTarget;
     const enabled = Boolean(state.tailnetStatus?.enabled);
-    if (enabled && !confirm("Disable Direct and remove Orqella's Tailscale Serve entry? Link and local access are unaffected.")) return;
+    if (enabled && !confirm("Disable Direct and remove Orqella's Tailscale Serve entry? Local access is unaffected.")) return;
     button.disabled = true;
     button.textContent = enabled ? "Disabling…" : "Enabling…";
     try {
@@ -1903,105 +1755,6 @@
     window.open("https://login.tailscale.com/admin/dns", "orqella-tailscale-admin", "noopener,noreferrer");
   }
 
-
-  async function refreshLinkedDevices(event) {
-    const button = event.currentTarget;
-    button.disabled = true;
-    button.textContent = "Refreshing…";
-    let error = null;
-    try {
-      await api("/api/v1/link/devices");
-    } catch (caught) {
-      error = caught;
-    }
-    try {
-      await api("/api/v1/nodes/refresh", { method: "POST", body: "{}" });
-    } catch (caught) {
-      if (!error) error = caught;
-    }
-    try {
-      await reloadMachines();
-    } catch (caught) {
-      if (!error) error = caught;
-    }
-    await refreshLinkStatus();
-    if (error) toast("Could not refresh linked devices", error.message, "bad");
-    else toast("Machines refreshed", "Probed all machines.", "ok");
-    const current = $("linkRefresh");
-    if (current) {
-      current.disabled = false;
-      current.textContent = "Refresh";
-    }
-  }
-
-  async function restartLink(event) {
-    const configured = Boolean(state.linkView?.config?.enabled ?? state.info?.config?.link?.enabled);
-    if (!configured && !state.linkView?.status?.enabled) {
-      toast("Link is not signed in", "Sign in from Settings → General.", "bad");
-      return;
-    }
-    const button = event.currentTarget;
-    button.disabled = true;
-    button.textContent = "Restarting…";
-    try {
-      await api("/api/v1/link/start", { method: "POST", body: "{}" });
-    } catch (error) {
-      button.disabled = false;
-      button.textContent = "Restart Link";
-      await refreshLinkStatus();
-      toast("Could not restart Link", error.message, "bad");
-      return;
-    }
-    await refreshLinkStatus();
-    const activation = state.linkView?.status?.activation;
-    if (activation === "unentitled" || activation === "lapsed") {
-      toast(
-        "Link is not active",
-        "Your account is signed in but Link is not active. Open Manage Link to subscribe.",
-        "ok",
-      );
-    } else {
-      toast("Link restarted", "This device is re-registered.", "ok");
-    }
-    await reloadMachines().catch(() => {});
-    button.disabled = false;
-    button.textContent = activation === "unentitled" || activation === "lapsed"
-      ? "Activate Link"
-      : "Restart Link";
-  }
-
-  async function signOutLink(event) {
-    const configured = Boolean(state.linkView?.config?.enabled ?? state.info?.config?.link?.enabled);
-    if (!configured && !state.linkView?.status?.enabled) {
-      toast("Link is not signed in", "There are no account credentials to remove.", "ok");
-      return;
-    }
-    const button = event.currentTarget;
-    button.disabled = true;
-    try {
-      await api("/api/v1/link/logout", { method: "POST", body: "{}" });
-    } catch (error) {
-      button.disabled = false;
-      await refreshLinkStatus();
-      toast("Could not sign out", error.message, "bad");
-      return;
-    }
-    if (state.info?.config?.link) state.info.config.link.enabled = false;
-    await refreshLinkStatus();
-    const status = $("linkActivationStatus");
-    if (status) status.hidden = true;
-    toast("Link signed out", "Account credentials removed.", "ok");
-    await reloadMachines().catch(() => {});
-  }
-
-  function openLinkBilling() {
-    const url = String(state.linkView?.status?.billing_url || "");
-    if (!/^https?:\/\//i.test(url)) {
-      toast("Billing unavailable", "No billing link is available for this account.", "bad");
-      return;
-    }
-    window.open(url, "orqella-link-billing", "noopener,noreferrer");
-  }
 
   async function machineAction(nodeId, button) {
     if (button.dataset.phase === "update") return updateMachine(nodeId, button);

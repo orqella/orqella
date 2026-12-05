@@ -23,9 +23,6 @@ enum Command {
         port: Option<u16>,
         #[arg(long)]
         no_dashboard: bool,
-        /// Enable the browser WebRTC bridge for this process.
-        #[arg(long)]
-        web: bool,
     },
     /// Print and optionally open the dashboard URL.
     Open {
@@ -61,11 +58,6 @@ enum Command {
     Hosts {
         #[command(subcommand)]
         command: HostsCommand,
-    },
-    /// Inspect or install the host firewall rule for the Link UDP port.
-    Firewall {
-        #[command(subcommand)]
-        command: FirewallCommand,
     },
     /// Inspect or configure Direct over Tailscale.
     Tailnet {
@@ -135,7 +127,7 @@ enum Command {
     },
     /// Check the local installation.
     Doctor,
-    /// Rotate this machine's peer API secret and refresh Link registration.
+    /// Rotate this machine's peer API secret.
     RotatePeer,
     /// Remove the background service and optionally local Orqella state.
     Uninstall {
@@ -184,20 +176,6 @@ enum HostsCommand {
     Install,
     /// Remove the optional Safari /etc/hosts block.
     Remove,
-}
-
-#[derive(Subcommand)]
-enum FirewallCommand {
-    /// Show whether the configured Link UDP port is allowed from the LAN.
-    Status {
-        /// Exit non-zero when the Link port is not allowed.
-        #[arg(long)]
-        check: bool,
-    },
-    /// Add a LAN-scoped rule for the configured Link UDP port.
-    Install,
-    /// Remove the Orqella Link firewall rule.
-    Uninstall,
 }
 
 #[derive(Subcommand)]
@@ -279,7 +257,7 @@ enum ModuleCommand {
     Export { id: String, output: PathBuf },
     /// Import a module package file.
     Import { file: PathBuf },
-    /// Push an installed module to a machine connected through Link.
+    /// Push an installed module to a paired machine.
     Push { id: String, peer: String },
     /// Print this daemon's module signing public key and fingerprint.
     Key,
@@ -385,16 +363,8 @@ async fn main() -> Result<()> {
     match cli.command.unwrap_or(Command::Serve {
         port: None,
         no_dashboard: false,
-        web: false,
     }) {
-        Command::Serve {
-            port,
-            no_dashboard,
-            web,
-        } => {
-            if web {
-                config.web.enabled = true;
-            }
+        Command::Serve { port, no_dashboard } => {
             http::serve(config, paths, port, no_dashboard).await?;
         }
         Command::Open { no_open } => {
@@ -446,7 +416,6 @@ async fn main() -> Result<()> {
         }
         #[cfg(unix)]
         Command::Hosts { command } => hosts_command(command, &config)?,
-        Command::Firewall { command } => firewall_command(command, &config)?,
         Command::Tailnet { command } => tailnet_command(&paths, &config, command).await?,
         Command::Pair {
             connect,
@@ -525,39 +494,6 @@ fn hosts_command(command: HostsCommand, config: &Config) -> Result<()> {
         HostsCommand::Print => print!("{}", orqella::hosts::block(config)),
         HostsCommand::Install => orqella::hosts::install(config)?,
         HostsCommand::Remove => orqella::hosts::remove(config)?,
-    }
-    Ok(())
-}
-
-fn firewall_command(command: FirewallCommand, config: &Config) -> Result<()> {
-    let port = config.link.port;
-    if port == 0 {
-        bail!(
-            "[link] port is not set; choose a fixed UDP port (for example 7843) and restart the service"
-        );
-    }
-    match command {
-        FirewallCommand::Status { check } => {
-            let report = orqella::firewall::status(port);
-            println!("{}", report.summary());
-            if !report.is_allowed() {
-                println!("run `orqella firewall install` to add a LAN-scoped rule");
-                if check {
-                    std::process::exit(1);
-                }
-            }
-        }
-        FirewallCommand::Install => {
-            let report = orqella::firewall::install(port)?;
-            println!("{}", report.summary());
-            if !report.is_allowed() {
-                bail!("firewall setup did not report the Link port as allowed");
-            }
-        }
-        FirewallCommand::Uninstall => {
-            orqella::firewall::remove(port)?;
-            println!("removed the Orqella Link firewall rule for UDP {port}");
-        }
     }
     Ok(())
 }
@@ -1474,32 +1410,11 @@ fn run_status(command: &mut std::process::Command) -> Result<()> {
     Ok(())
 }
 
-async fn peer_rotate(paths: Paths, config: Config) -> Result<()> {
-    let client = local_client();
-    let url = format!("{}/api/v1/link/peer/rotate", config.origin());
-    let response = client
-        .post(url)
-        .header("X-Orqella", "1")
-        .header("X-Orqella-Admin-Token", admin_header(&paths))
-        .send()
-        .await;
-    match response {
-        Ok(response) if response.status().is_success() => {
-            println!("peer secret rotated and Link registration refreshed");
-            println!("other machines refresh the new token on their next Link restart");
-        }
-        Ok(response) => bail!(
-            "peer rotation failed: {} {}",
-            response.status(),
-            response.text().await.unwrap_or_default()
-        ),
-        Err(_) => {
-            let mut config = config;
-            config.peer_token = Some(uuid::Uuid::new_v4().simple().to_string());
-            config.save(&paths)?;
-            println!("peer secret rotated; start the daemon so Link can re-register it");
-        }
-    }
+async fn peer_rotate(paths: Paths, mut config: Config) -> Result<()> {
+    let token = uuid::Uuid::new_v4().simple().to_string();
+    config.peer_token = Some(token);
+    config.save(&paths)?;
+    println!("peer secret rotated; restart running daemons and re-pair peers");
     Ok(())
 }
 
@@ -1637,20 +1552,6 @@ async fn doctor(paths: Paths, config: Config) -> Result<()> {
     );
     println!("origin      {}", config.origin());
     println!("loopback    {}", config.loopback_origin());
-    if config.link.enabled {
-        if config.link.port == 0 {
-            println!(
-                "link port   ephemeral (set `[link] port` to a fixed UDP port for a stable firewall rule)"
-            );
-        } else {
-            println!("link port   {}", config.link.port);
-            let report = orqella::firewall::status(config.link.port);
-            println!("firewall    {}", report.summary());
-            if !report.is_allowed() {
-                println!("warning: Link's UDP port may be blocked; run `orqella firewall install`");
-            }
-        }
-    }
     let health_url = format!("{}healthz", config.loopback_origin());
     match local_client()
         .get(&health_url)
@@ -1679,53 +1580,6 @@ async fn doctor(paths: Paths, config: Config) -> Result<()> {
                     "warning: running daemon is {version}, this binary is {}; restart the service",
                     env!("CARGO_PKG_VERSION")
                 );
-            }
-            let link_url = format!("{}api/v1/link", config.loopback_origin());
-            match local_client()
-                .get(&link_url)
-                .header("X-Orqella", "1")
-                .header("X-Orqella-Admin-Token", admin_header(&paths))
-                .timeout(std::time::Duration::from_secs(2))
-                .send()
-                .await
-            {
-                Ok(response) if response.status().is_success() => {
-                    let value: serde_json::Value = response.json().await.unwrap_or_default();
-                    let status = &value["status"];
-                    let running = status["enabled"].as_bool().unwrap_or(false);
-                    let configured = value["config"]["enabled"].as_bool().unwrap_or(false);
-                    let activation = status["activation"].as_str().unwrap_or(if running {
-                        "running"
-                    } else {
-                        "dormant"
-                    });
-                    let error = value["error"].as_str().unwrap_or("").trim();
-                    if running {
-                        println!(
-                            "link        connected as {} · {}",
-                            status["device_name"].as_str().unwrap_or("this machine"),
-                            status["link_plan"].as_str().unwrap_or("free")
-                        );
-                    } else if activation == "unentitled" || activation == "lapsed" {
-                        println!("link        account signed in, Link not active");
-                        println!(
-                            "hint        open Settings → General → Manage Link to subscribe or reactivate"
-                        );
-                    } else if !error.is_empty() {
-                        println!("link        not connected: {error}");
-                        println!("hint        open Settings → General and sign in to Link");
-                    } else if configured {
-                        println!("link        configured but not running");
-                        println!("hint        open Settings → General and sign in again");
-                    } else {
-                        println!("link        dormant (local dashboard still works)");
-                    }
-                }
-                Ok(response) => println!(
-                    "link        status unavailable (HTTP {})",
-                    response.status()
-                ),
-                Err(_) => println!("link        status unavailable"),
             }
             match daemon_json(
                 &paths,
@@ -1887,7 +1741,7 @@ fn backup_create(paths: &Paths, output: Option<PathBuf>) -> Result<()> {
     let written = backup::create_backup(paths, &destination)?;
     println!("backup written to {}", written.display());
     println!(
-        "warning: this archive contains live Link/peer credentials, identity keys, and module data; store it like a password."
+        "warning: this archive contains live peer credentials, identity keys, and module data; store it like a password."
     );
     Ok(())
 }
@@ -2204,14 +2058,9 @@ mod tests {
 
         let cli = Cli::try_parse_from(["orqella", "serve", "--port", "9478"]).unwrap();
         match cli.command {
-            Some(Command::Serve {
-                port,
-                no_dashboard,
-                web,
-            }) => {
+            Some(Command::Serve { port, no_dashboard }) => {
                 assert_eq!(port, Some(9478));
                 assert!(!no_dashboard);
-                assert!(!web);
             }
             _ => panic!("unexpected command"),
         }

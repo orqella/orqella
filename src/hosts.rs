@@ -250,10 +250,10 @@ mod tests {
             frame: false,
         });
         config.peers.push(PeerConfig {
-            id: "link-laptop".into(),
-            machine_id: "link-laptop".into(),
+            id: "peer-laptop".into(),
+            machine_id: "peer-laptop".into(),
             name: "Laptop".into(),
-            transport: crate::config::PeerTransport::Link,
+            transport: crate::config::PeerTransport::Direct,
             url: None,
             token: "test".into(),
             priority: 100,
@@ -277,7 +277,7 @@ mod tests {
         let hosts = hostnames(&config());
         assert!(hosts.contains(&"orqella.localhost".to_string()));
         assert!(hosts.contains(&"opencode.orqella.localhost".to_string()));
-        assert!(hosts.contains(&"opencode.link-laptop.orqella.localhost".to_string()));
+        assert!(hosts.contains(&"opencode.peer-laptop.orqella.localhost".to_string()));
     }
 
     #[test]
@@ -285,7 +285,7 @@ mod tests {
         let mut config = config();
         config.peers.push(PeerConfig {
             id: "tailnet-laptop".into(),
-            machine_id: "link-laptop".into(),
+            machine_id: "peer-laptop".into(),
             name: "Laptop".into(),
             transport: crate::config::PeerTransport::Tailnet,
             url: Some("https://laptop.example.ts.net:9443".into()),
@@ -294,7 +294,7 @@ mod tests {
             tailnet_node_id: "n123".into(),
         });
         let hosts = hostnames(&config);
-        let expected = "opencode.link-laptop.orqella.localhost";
+        let expected = "opencode.peer-laptop.orqella.localhost";
         assert_eq!(hosts.iter().filter(|host| *host == expected).count(), 1);
     }
 

@@ -135,24 +135,6 @@ pub fn create_backup(paths: &Paths, destination: &Path) -> Result<PathBuf> {
             "module-signing.key",
             &paths.data_dir.join("module-signing.key"),
         )?;
-        add_file(
-            zip,
-            options,
-            "link/iroh.key",
-            &paths.data_dir.join("link/iroh.key"),
-        )?;
-        add_file(
-            zip,
-            options,
-            "link/ssh_host_ed25519_key",
-            &paths.data_dir.join("link/ssh_host_ed25519_key"),
-        )?;
-        add_file(
-            zip,
-            options,
-            "web/iroh.key",
-            &paths.data_dir.join("web/iroh.key"),
-        )?;
         Ok(())
     })
 }
@@ -167,7 +149,6 @@ pub fn create_support_bundle(
     for peer in &mut redacted.peers {
         peer.token = "[redacted]".into();
     }
-    redacted.link.token = Some("[redacted]".into());
     for value in redacted.agent.env.values_mut() {
         *value = "[redacted]".into();
     }
@@ -473,9 +454,6 @@ enum EntryKind {
     Dashboards,
     Audit,
     ModuleSigningKey,
-    LinkSecret,
-    LinkSshKey,
-    WebSecret,
     Module,
     ModuleData,
 }
@@ -588,18 +566,6 @@ pub fn restore_backup(paths: &Paths, source: &Path) -> Result<RestoreReport> {
         &staging_root.join("module-signing.key"),
         &paths.data_dir.join("module-signing.key"),
     )?;
-    install_key(
-        &staging_root.join("link/iroh.key"),
-        &paths.data_dir.join("link/iroh.key"),
-    )?;
-    install_key(
-        &staging_root.join("link/ssh_host_ed25519_key"),
-        &paths.data_dir.join("link/ssh_host_ed25519_key"),
-    )?;
-    install_key(
-        &staging_root.join("web/iroh.key"),
-        &paths.data_dir.join("web/iroh.key"),
-    )?;
 
     replace_directory(
         existing_directory(&staging_root.join("themes")),
@@ -708,9 +674,6 @@ fn classify_entry(name: &str) -> Result<(EntryKind, PathBuf)> {
         "dashboards.json" if parts.len() == 1 => EntryKind::Dashboards,
         "audit.jsonl" if parts.len() == 1 => EntryKind::Audit,
         "module-signing.key" if parts.len() == 1 => EntryKind::ModuleSigningKey,
-        "link" if parts.len() == 2 && parts[1] == "iroh.key" => EntryKind::LinkSecret,
-        "link" if parts.len() == 2 && parts[1] == "ssh_host_ed25519_key" => EntryKind::LinkSshKey,
-        "web" if parts.len() == 2 && parts[1] == "iroh.key" => EntryKind::WebSecret,
         "modules" if parts.len() >= 2 => EntryKind::Module,
         "module-data" if parts.len() >= 2 => EntryKind::ModuleData,
         "config.redacted.toml" | "doctor.txt" | "logs" => {
@@ -741,7 +704,6 @@ fn summarize(planned: &[PlannedEntry]) -> BackupSummary {
             EntryKind::Dashboards => summary.has_dashboards = true,
             EntryKind::Audit => summary.has_audit = true,
             EntryKind::ModuleSigningKey => summary.has_signing_key = true,
-            EntryKind::LinkSecret | EntryKind::LinkSshKey | EntryKind::WebSecret => {}
             EntryKind::Module => {
                 if let Some(id) = module_id(&entry.relative) {
                     modules.insert(id);
@@ -939,7 +901,6 @@ mod tests {
         .unwrap();
         std::fs::write(module.join("sidecar.log"), "ready\nAuthorization: secret\n").unwrap();
         let mut config = Config::default();
-        config.link.token = Some("link-secret".into());
         config.agent.args = vec!["--token".into(), "agent-arg-secret".into()];
         config
             .agent
@@ -970,7 +931,6 @@ mod tests {
             .unwrap()
             .read_to_string(&mut config_text)
             .unwrap();
-        assert!(!config_text.contains("link-secret"));
         assert!(!config_text.contains("agent-secret"));
         assert!(!config_text.contains("agent-arg-secret"));
         assert!(!config_text.contains("proxy-secret"));
@@ -1007,9 +967,6 @@ mod tests {
         std::fs::write(paths.data_dir.join("dashboards.json"), "{}").unwrap();
         std::fs::write(paths.data_dir.join("audit.jsonl"), "{}\n").unwrap();
         std::fs::write(paths.data_dir.join("module-signing.key"), "signing").unwrap();
-        std::fs::create_dir_all(paths.data_dir.join("link")).unwrap();
-        std::fs::write(paths.data_dir.join("link/iroh.key"), "link").unwrap();
-        std::fs::write(paths.data_dir.join("link/ssh_host_ed25519_key"), "ssh-host").unwrap();
         let module = paths.modules_dir.join("demo");
         std::fs::create_dir_all(module.join("ui")).unwrap();
         std::fs::create_dir_all(module.join("data")).unwrap();
@@ -1035,8 +992,6 @@ mod tests {
             "dashboards.json",
             "audit.jsonl",
             "module-signing.key",
-            "link/iroh.key",
-            "link/ssh_host_ed25519_key",
             "modules/demo/ui/index.html",
             "modules/demo/data/private.json",
             "module-data/demo/state.json",
@@ -1071,13 +1026,6 @@ mod tests {
         std::fs::write(source.data_dir.join("dashboards.json"), "{\"version\":1}").unwrap();
         std::fs::write(source.data_dir.join("audit.jsonl"), "{\"event\":1}\n").unwrap();
         std::fs::write(source.data_dir.join("module-signing.key"), "signing-secret").unwrap();
-        std::fs::create_dir_all(source.data_dir.join("link")).unwrap();
-        std::fs::write(source.data_dir.join("link/iroh.key"), "link-secret").unwrap();
-        std::fs::write(
-            source.data_dir.join("link/ssh_host_ed25519_key"),
-            "ssh-host-secret",
-        )
-        .unwrap();
         std::fs::create_dir_all(source.modules_dir.join("demo/ui")).unwrap();
         std::fs::write(
             source.modules_dir.join("demo/ui/index.html"),
@@ -1156,14 +1104,6 @@ mod tests {
         assert_eq!(
             std::fs::read_to_string(target.data_dir.join("module-signing.key")).unwrap(),
             "signing-secret"
-        );
-        assert_eq!(
-            std::fs::read_to_string(target.data_dir.join("link/iroh.key")).unwrap(),
-            "link-secret"
-        );
-        assert_eq!(
-            std::fs::read_to_string(target.data_dir.join("link/ssh_host_ed25519_key")).unwrap(),
-            "ssh-host-secret"
         );
         #[cfg(unix)]
         {

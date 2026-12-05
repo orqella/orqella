@@ -17,8 +17,8 @@ pub struct PeerHealth {
     pub priority: u8,
 }
 
-/// One machine as presented to the shell. A machine may have several routes
-/// (for example Tailscale and Link); the view selects the best healthy one.
+/// One machine as presented to the shell. A machine may have several routes;
+/// the view selects the best healthy one.
 #[derive(Debug, Clone, Serialize)]
 pub struct MachineView {
     pub id: String,
@@ -30,7 +30,6 @@ pub struct MachineView {
     pub latency_ms: u128,
     pub error: Option<String>,
     pub checked_at: String,
-    pub link_id: Option<String>,
 }
 
 pub async fn probe(
@@ -132,7 +131,7 @@ mod coverage_tests {
             id: id.into(),
             machine_id: id.into(),
             name: format!("Peer {id}"),
-            transport: crate::config::PeerTransport::Link,
+            transport: crate::config::PeerTransport::Direct,
             url: None,
             token: "peer-secret".into(),
             priority: 100,
@@ -163,7 +162,7 @@ mod coverage_tests {
         let health = probe(&reqwest::Client::new(), &peer("link-abc"), None).await;
         assert_eq!(health.id, "link-abc");
         assert_eq!(health.machine_id, "link-abc");
-        assert_eq!(health.transport, "link");
+        assert_eq!(health.transport, "direct");
         assert_eq!(health.priority, 100);
     }
 

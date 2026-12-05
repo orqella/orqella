@@ -61,17 +61,6 @@ fn agent_does_not_inherit_the_daemon_environment() {
 }
 
 #[test]
-fn browser_bridge_uses_a_separate_token_from_the_admin_token() {
-    let state = include_str!("../src/state.rs");
-    let web = include_str!("../src/web.rs");
-    let http = include_str!("../src/http.rs");
-    assert!(state.contains("bridge_token"));
-    assert!(web.contains("X-Orqella-Bridge-Token"));
-    assert!(http.contains("x-orqella-bridge-token"));
-    assert!(http.contains("x-orqella-admin-token"));
-}
-
-#[test]
 fn browser_surfaces_send_a_csp_and_do_not_relax_frames() {
     let shell = include_str!("../src/http/shell.rs");
     assert!(shell.contains("CONTENT_SECURITY_POLICY"));

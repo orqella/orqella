@@ -61,7 +61,7 @@ pub(super) async fn shell(State(state): State<Arc<AppState>>, headers: HeaderMap
     };
     // A direct browser visit must remain usable without a local CLI. Mint a
     // read-only session on document navigation; privileged actions still
-    // require the bootstrap capability or an explicit Link unlock.
+    // require the bootstrap capability or the Tailscale Serve exchange.
     if super::api_auth_level(&state, &headers) == super::AuthLevel::None {
         let session = state.issue_session(false);
         let secure = request_is_https(&headers);
@@ -359,112 +359,6 @@ pub(super) async fn tailnet_session(
     if let Ok(value) = HeaderValue::from_str(&cookie) {
         response.headers_mut().insert(header::SET_COOKIE, value);
     }
-    response
-}
-
-#[derive(Deserialize)]
-pub(super) struct LinkSessionRequest {
-    code: String,
-}
-
-/// Exchange a one-time Link handoff code for a privileged local shell session.
-/// The code is bound to the account and consumed with this hub's device token.
-pub(super) async fn link_session(
-    State(state): State<Arc<AppState>>,
-    headers: HeaderMap,
-    Json(body): Json<LinkSessionRequest>,
-) -> Response {
-    if headers
-        .get("x-orqella")
-        .and_then(|value| value.to_str().ok())
-        != Some("1")
-    {
-        return (StatusCode::FORBIDDEN, "missing X-Orqella header").into_response();
-    }
-    let code = body.code.trim();
-    if code.is_empty() {
-        return (StatusCode::BAD_REQUEST, "a Link handoff code is required").into_response();
-    }
-    let link_manager = state.link.read().expect("link lock").clone();
-    let Some(link_manager) = link_manager else {
-        return (
-            StatusCode::SERVICE_UNAVAILABLE,
-            "this machine is not connected to Orqella Link; sign in from Settings → General first",
-        )
-            .into_response();
-    };
-    let link_status = link_manager.status();
-    if !link_status.link_entitled {
-        let billing_url = if link_status.billing_url.trim().is_empty() {
-            "https://link.orqella.io/account/billing".to_string()
-        } else {
-            link_status.billing_url.clone()
-        };
-        return (
-            StatusCode::PAYMENT_REQUIRED,
-            Json(json!({
-                "error": "Orqella Link is not active; subscribe or reactivate to unlock this browser.",
-                "billing_url": billing_url,
-            })),
-        )
-            .into_response();
-    }
-    let link = state.config().link.clone();
-    let hub_signed_in = link
-        .token
-        .as_deref()
-        .is_some_and(|value| !value.trim().is_empty());
-    if !hub_signed_in {
-        return (
-            StatusCode::SERVICE_UNAVAILABLE,
-            "this machine is not signed in to Orqella Link",
-        )
-            .into_response();
-    }
-    let account = match AccountClient::production() {
-        Ok(account) => account,
-        Err(error) => return (StatusCode::BAD_REQUEST, format!("{error:#}")).into_response(),
-    };
-    let device_token = link.token.as_deref().unwrap_or("").trim();
-    if device_token.is_empty() {
-        return (
-            StatusCode::SERVICE_UNAVAILABLE,
-            "this machine is not signed in to Link",
-        )
-            .into_response();
-    }
-    let browser_user = match account.exchange_web_handoff(device_token, code).await {
-        Ok(user) => user,
-        Err(error) => {
-            tracing::debug!(%error, "link handoff exchange rejected");
-            return match crate::state::link_error_status(&error) {
-                Some(StatusCode::FORBIDDEN) => (
-                    StatusCode::FORBIDDEN,
-                    "this Link account does not own this machine",
-                )
-                    .into_response(),
-                Some(StatusCode::BAD_REQUEST) | Some(StatusCode::UNAUTHORIZED) => {
-                    (StatusCode::UNAUTHORIZED, "invalid or expired handoff code").into_response()
-                }
-                _ => (
-                    StatusCode::BAD_GATEWAY,
-                    "could not reach Orqella Link; try again",
-                )
-                    .into_response(),
-            };
-        }
-    };
-    let session = state.issue_session(true);
-    let secure = request_is_https(&headers);
-    let cookie = format!(
-        "orqella_session={session}; Path=/; HttpOnly; SameSite=Strict; Max-Age=86400{}",
-        if secure { "; Secure" } else { "" }
-    );
-    let mut response = Json(json!({ "ok": true, "privileged": true })).into_response();
-    if let Ok(value) = HeaderValue::from_str(&cookie) {
-        response.headers_mut().insert(header::SET_COOKIE, value);
-    }
-    state.audit("session.link_unlock", json!({ "user": browser_user.id }));
     response
 }
 

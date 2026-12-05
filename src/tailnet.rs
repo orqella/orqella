@@ -175,10 +175,6 @@ impl TailnetManager {
             (!status.dns_name.is_empty()).then_some(status.dns_name.as_str()),
             (!status.serve_url.is_empty()).then_some(status.serve_url.as_str()),
         );
-        if let Some(link) = state.link.read().expect("link lock").clone() {
-            let (origin, ready) = link_hub_origin(&status);
-            link.set_hub_origin(origin, ready);
-        }
     }
 
     pub async fn enable_serve(&self, state: &AppState) -> Result<()> {
@@ -471,15 +467,6 @@ fn preserve_transient_endpoints(status: &mut TailnetStatus, previous: &TailnetSt
     status.serve_configured = previous.serve_configured;
 }
 
-fn link_hub_origin(status: &TailnetStatus) -> (String, bool) {
-    let ready = status.enabled && status.serve_configured && !status.serve_url.is_empty();
-    if ready {
-        (status.serve_url.clone(), true)
-    } else {
-        (String::new(), false)
-    }
-}
-
 fn parse_status(value: &Value, config: &TailnetConfig) -> TailnetStatus {
     let self_node = value.get("Self").cloned().unwrap_or(Value::Null);
     let version = value
@@ -733,25 +720,6 @@ mod tests {
         let status = parse_status(&value, &config());
         assert_eq!(status.node_id, "7");
         assert_eq!(status.peers[0].node_id, "8");
-    }
-
-    #[test]
-    fn link_hub_origin_requires_a_ready_serve_endpoint() {
-        let mut status = TailnetStatus {
-            enabled: true,
-            serve_configured: true,
-            serve_url: "https://hub.tail2be64f.ts.net:9443".into(),
-            ..TailnetStatus::default()
-        };
-        assert_eq!(
-            link_hub_origin(&status),
-            ("https://hub.tail2be64f.ts.net:9443".to_string(), true)
-        );
-        status.serve_configured = false;
-        assert_eq!(link_hub_origin(&status), (String::new(), false));
-        status.serve_configured = true;
-        status.enabled = false;
-        assert_eq!(link_hub_origin(&status), (String::new(), false));
     }
 
     #[test]

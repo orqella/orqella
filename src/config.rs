@@ -25,16 +25,10 @@ pub struct Config {
     pub agent: AgentConfig,
     #[serde(default = "default_proxy_mounts")]
     pub proxy: Vec<ProxyConfig>,
-    /// Link-managed remote machines. This is populated by the Link manager and
-    /// is not user-configurable.
+    /// Paired remote machines.
     #[serde(default)]
     pub peers: Vec<PeerConfig>,
-    #[serde(default)]
-    pub link: LinkConfig,
-    #[serde(default)]
-    pub web: WebConfig,
-    /// Free Direct transport settings. The manager is implemented in a later
-    /// phase; the config is persisted now so route records are stable.
+    /// Tailscale Direct transport settings.
     #[serde(default)]
     pub tailnet: TailnetConfig,
     /// Opt-in Streamable HTTP MCP endpoint on the daemon's loopback listener.
@@ -456,66 +450,6 @@ pub struct OnboardingConfig {
     pub completed: bool,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct LinkConfig {
-    #[serde(default)]
-    pub enabled: bool,
-    #[serde(default)]
-    pub token: Option<String>,
-    #[serde(default)]
-    pub device_id: Option<String>,
-    #[serde(default)]
-    pub device_name: Option<String>,
-    /// Local UDP port for the Link iroh endpoint. The default is fixed so a
-    /// LAN-scoped firewall rule stays valid across restarts. Set `0` to ask the
-    /// OS for an ephemeral port instead.
-    #[serde(default = "default_link_port")]
-    pub port: u16,
-    #[serde(default = "default_link_ssh_port")]
-    pub ssh_port: u16,
-    #[serde(default)]
-    pub ssh_user: Option<String>,
-    #[serde(default)]
-    pub ssh_host_key_fingerprint: String,
-}
-
-impl Default for LinkConfig {
-    fn default() -> Self {
-        Self {
-            enabled: false,
-            token: None,
-            device_id: None,
-            device_name: None,
-            port: default_link_port(),
-            ssh_port: default_link_ssh_port(),
-            ssh_user: None,
-            ssh_host_key_fingerprint: String::new(),
-        }
-    }
-}
-
-fn default_link_port() -> u16 {
-    7843
-}
-
-fn default_link_ssh_port() -> u16 {
-    22
-}
-
-/// Browser WebRTC transport settings.
-///
-/// The bridge is opt-in. It never opens a public TCP port; clients connect
-/// through an iroh endpoint and authenticate with an Orqella Link browser
-/// session before any local HTTP or WebSocket request is proxied.
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
-pub struct WebConfig {
-    #[serde(default)]
-    pub enabled: bool,
-    /// Optional STUN URLs for the bridge's WebRTC path.
-    #[serde(default)]
-    pub stun_urls: Vec<String>,
-}
-
 /// Tailscale Direct transport settings.
 ///
 /// The runtime manager lands in a later phase; keeping this in config v3 now
@@ -601,19 +535,16 @@ pub struct ProxyConfig {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "lowercase")]
 pub enum PeerTransport {
-    /// Managed Orqella Link (paid, fallback).
-    #[default]
-    Link,
     /// The user's Tailscale tailnet.
+    #[default]
     Tailnet,
-    /// A future same-LAN direct route.
+    /// A same-LAN direct route.
     Direct,
 }
 
 impl PeerTransport {
     pub fn as_str(self) -> &'static str {
         match self {
-            Self::Link => "link",
             Self::Tailnet => "tailnet",
             Self::Direct => "direct",
         }
@@ -623,7 +554,6 @@ impl PeerTransport {
         match self {
             Self::Direct => 0,
             Self::Tailnet => 10,
-            Self::Link => 100,
         }
     }
 }
@@ -631,8 +561,8 @@ impl PeerTransport {
 /// One transport route to a remote machine.
 ///
 /// `id` is unique per route; `machine_id` is the canonical machine identity.
-/// Multiple routes may share a `machine_id` (for example Tailnet plus Link);
-/// the runtime resolves them to one `MachineView`.
+/// Multiple routes may share a `machine_id`; the runtime resolves them to one
+/// `MachineView`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PeerConfig {
     pub id: String,
@@ -645,7 +575,7 @@ pub struct PeerConfig {
     pub url: Option<String>,
     #[serde(default)]
     pub token: String,
-    #[serde(default = "default_link_priority")]
+    #[serde(default = "default_peer_priority")]
     pub priority: u8,
     /// Tailscale node id for `transport = "tailnet"`; used to refresh the
     /// route URL when the node's MagicDNS name changes.
@@ -664,8 +594,8 @@ impl PeerConfig {
     }
 }
 
-fn default_link_priority() -> u8 {
-    PeerTransport::Link.default_priority()
+fn default_peer_priority() -> u8 {
+    PeerTransport::default().default_priority()
 }
 
 #[derive(Debug, Clone)]
@@ -689,8 +619,6 @@ impl Default for Config {
             agent: AgentConfig::default(),
             proxy: default_proxy_mounts(),
             peers: Vec::new(),
-            link: LinkConfig::default(),
-            web: WebConfig::default(),
             tailnet: TailnetConfig::default(),
             mcp: McpHttpConfig::default(),
             audit: AuditConfig::default(),
@@ -881,13 +809,12 @@ impl Config {
         }
     }
 
-    /// Remove peers that were added through the retired direct-URL or SSH
-    /// configuration paths. This is only used while migrating a pre-v3 config;
-    /// v3 keeps direct/tailnet route records.
+    /// Drop peers from retired direct-URL, SSH, and Link configuration paths.
+    /// Pre-v3 configs have no verified Tailscale routes to preserve.
     pub fn prune_legacy_peers(&mut self) -> usize {
         let before = self.peers.len();
-        self.peers.retain(|peer| peer.id.starts_with("link-"));
-        before - self.peers.len()
+        self.peers.clear();
+        before
     }
 
     /// Remove malformed route records while preserving supported transports.
@@ -912,8 +839,8 @@ impl Config {
                 if peer.machine_id.trim().is_empty() {
                     peer.machine_id = peer.id.clone();
                 }
-                peer.transport = PeerTransport::Link;
-                peer.priority = PeerTransport::Link.default_priority();
+                peer.transport = PeerTransport::default();
+                peer.priority = PeerTransport::default().default_priority();
             }
             if self.migrate_legacy_agent_timeout() {
                 tracing::info!(
@@ -1081,10 +1008,6 @@ impl Config {
             "onboarding": self.onboarding,
             "update": self.update,
             "theme": self.theme.clone(),
-            "web": {
-                "enabled": self.web.enabled,
-                "stun_urls": self.web.stun_urls,
-            },
             "tailnet": {
                 "enabled": self.tailnet.enabled,
                 "serve_port": self.tailnet.serve_port,
@@ -1095,14 +1018,6 @@ impl Config {
             "mcp": {
                 "enabled": self.mcp.enabled,
                 "profile": self.mcp.profile,
-            },
-            "link": {
-                "enabled": self.link.enabled,
-                "device_id": self.link.device_id,
-                "device_name": self.link.device_name,
-                "ssh_port": self.link.ssh_port,
-                "ssh_user": self.link.ssh_user,
-                "ssh_host_key_fingerprint": self.link.ssh_host_key_fingerprint,
             },
             "agent": {
                 "preset": self.agent.effective_preset(),
@@ -1143,17 +1058,6 @@ mod tests {
         let config = AuditConfig::default();
         assert!(config.enabled);
         assert!(!AuditConfig { enabled: false }.enabled);
-    }
-
-    #[test]
-    fn link_port_defaults_to_fixed_and_allows_ephemeral() {
-        assert_eq!(LinkConfig::default().port, 7843);
-        let config: Config = toml::from_str("[link]\nport = 7843\n").expect("config");
-        assert_eq!(config.link.port, 7843);
-        let config: Config = toml::from_str("[link]\nport = 0\n").expect("config");
-        assert_eq!(config.link.port, 0);
-        let config: Config = toml::from_str("").expect("config");
-        assert_eq!(config.link.port, 7843);
     }
 
     #[test]
@@ -1266,23 +1170,6 @@ mod tests {
     }
 
     #[test]
-    fn legacy_link_transport_keys_are_ignored() {
-        let raw = r#"
-[link]
-account_url = "https://link.example.test"
-relay = true
-relay_urls = ["https://relay.example.test"]
-relay_broker = false
-bind_addr = "0.0.0.0:7842"
-external_addrs = ["192.0.2.1:7842"]
-"#;
-        let config: Config = toml::from_str(raw).unwrap();
-        assert!(!config.link.enabled);
-        assert!(config.link.token.is_none());
-        assert_eq!(config.link.ssh_port, 22);
-    }
-
-    #[test]
     fn agent_preset_is_inferred_from_command_for_legacy_configs() {
         let mut agent = AgentConfig::default();
         agent.preset.clear();
@@ -1358,35 +1245,6 @@ external_addrs = ["192.0.2.1:7842"]
             .insert("OPENAI_BASE_URL".into(), "http://127.0.0.1:1234/v1".into());
         let resolved = agent.resolved_env();
         assert!(resolved.contains(&("OPENAI_BASE_URL".into(), "http://127.0.0.1:1234/v1".into())));
-    }
-
-    #[test]
-    fn legacy_peer_entries_are_pruned_to_link_peers() {
-        let mut config = Config::default();
-        config.peers.push(PeerConfig {
-            id: "laptop".into(),
-            machine_id: String::new(),
-            name: "Laptop".into(),
-            transport: PeerTransport::Link,
-            url: Some("http://127.0.0.1:9478".into()),
-            token: "old".into(),
-            priority: 100,
-            tailnet_node_id: String::new(),
-        });
-        config.peers.push(PeerConfig {
-            id: "link-abc".into(),
-            machine_id: String::new(),
-            name: "Linked".into(),
-            transport: PeerTransport::Link,
-            url: Some("http://127.0.0.1:41000".into()),
-            token: "link".into(),
-            priority: 100,
-            tailnet_node_id: String::new(),
-        });
-
-        assert_eq!(config.prune_legacy_peers(), 1);
-        assert_eq!(config.peers.len(), 1);
-        assert_eq!(config.peers[0].id, "link-abc");
     }
 
     #[test]
@@ -1522,30 +1380,6 @@ token = "legacy"
         let saved = std::fs::read_to_string(&paths.config_file).unwrap();
         assert!(!saved.contains("old-direct"));
         assert!(saved.contains("config_version = 3"));
-    }
-
-    #[test]
-    fn v2_link_peers_get_machine_ids_and_transport_defaults() {
-        let mut config = Config {
-            config_version: 2,
-            ..Config::default()
-        };
-        config.peers.push(PeerConfig {
-            id: "link-abc".into(),
-            machine_id: String::new(),
-            name: "Linked".into(),
-            transport: PeerTransport::Link,
-            url: Some("http://127.0.0.1:41000".into()),
-            token: "link".into(),
-            priority: 100,
-            tailnet_node_id: String::new(),
-        });
-        assert!(config.migrate_config());
-        assert_eq!(config.config_version, 3);
-        assert_eq!(config.peers.len(), 1);
-        assert_eq!(config.peers[0].machine_id, "link-abc");
-        assert_eq!(config.peers[0].transport, PeerTransport::Link);
-        assert_eq!(config.peers[0].priority, 100);
     }
 
     #[test]

@@ -1,5 +1,4 @@
 use crate::config::{AgentConfig, AgentViewerConfig, Config, Paths};
-use crate::link::AccountClient;
 use crate::metrics::{self};
 use crate::modules::manifest::BackendKind;
 use crate::peers;
@@ -55,7 +54,6 @@ mod tailnet;
 mod updates;
 
 pub use crate::state::AppState;
-use crate::state::{restart_link, stop_link};
 
 pub async fn serve(
     mut config: Config,
@@ -196,9 +194,6 @@ pub async fn serve(
     };
     state.builder.shutdown();
     state.sidecars.stop_all();
-    if let Some(web) = state.web.read().expect("web bridge lock").clone() {
-        web.stop();
-    }
     result
 }
 
@@ -206,7 +201,6 @@ pub fn router(state: Arc<AppState>) -> Router {
     let mut router = Router::new()
         .route("/", get(shell::shell))
         .route("/__orqella/bootstrap", post(shell::bootstrap))
-        .route("/__orqella/link-session", post(shell::link_session))
         .route("/__orqella/session", get(shell::session_status))
         .route("/assets/theme.css", get(shell::theme_css))
         .route("/assets/{*path}", get(shell::asset))
@@ -406,7 +400,6 @@ pub fn router(state: Arc<AppState>) -> Router {
         )
         .route("/api/v1/peer/ping", get(peer_routes::peer_ping))
         .route("/api/v1/peer/info", get(peer_routes::peer_info))
-        .route("/api/v1/peer/ssh/cert", post(peer_routes::peer_ssh_cert))
         .route("/api/v1/peer/wake", get(peer_wake))
         .route("/api/v1/peer/system", get(peer_routes::peer_system))
         .route("/api/v1/peer/update/check", get(updates::peer_update_check))
@@ -523,12 +516,6 @@ pub fn router(state: Arc<AppState>) -> Router {
         )
         .route("/api/v1/config/agent", post(settings::set_agent))
         .route("/api/v1/setup/opencode", post(setup::install_opencode))
-        .route("/api/v1/link", get(settings::link_view))
-        .route("/api/v1/link/activate", post(settings::link_activate))
-        .route("/api/v1/link/start", post(settings::link_start))
-        .route("/api/v1/link/logout", post(settings::link_logout))
-        .route("/api/v1/link/peer/rotate", post(settings::rotate_peer))
-        .route("/api/v1/link/devices", get(settings::link_devices))
         .route("/api/v1/pairing/start", post(pairing::pairing_start))
         .route("/api/v1/pairing/claim", post(pairing::pairing_claim))
         .route("/api/v1/pairing/connect", post(pairing::pairing_connect))
@@ -632,12 +619,11 @@ async fn host_and_csrf(
     {
         return (StatusCode::FORBIDDEN, "missing X-Orqella header").into_response();
     }
-    // These GETs perform network work or expose Link metadata; require the
-    // same header as state-changing calls so an <img>/iframe cannot trigger
-    // them cross-site.
+    // These GETs perform network work or expose metadata; require the same
+    // header as state-changing calls so an <img>/iframe cannot trigger them
+    // cross-site.
     if method == Method::GET
         && (path == "/api/v1/update/check"
-            || path == "/api/v1/link/devices"
             || path == "/api/v1/fs/dirs"
             || path.ends_with("/fs/dirs")
             || path == "/api/v1/module-index"
@@ -717,13 +703,6 @@ pub(super) enum AuthLevel {
 }
 
 pub(super) fn api_auth_level(state: &AppState, headers: &HeaderMap) -> AuthLevel {
-    let bridge = headers
-        .get("x-orqella-bridge-token")
-        .and_then(|value| value.to_str().ok())
-        .unwrap_or_default();
-    if constant_time_eq(bridge.as_bytes(), state.bridge_token.as_bytes()) {
-        return AuthLevel::Privileged;
-    }
     let bootstrap = headers
         .get("x-orqella-bootstrap")
         .and_then(|value| value.to_str().ok())
@@ -784,9 +763,6 @@ fn privileged_api_path(method: &Method, path: &str) -> bool {
                 | "/api/v1/config/audit"
                 | "/api/v1/config/theme/agent"
                 | "/api/v1/update/apply"
-                | "/api/v1/link/activate"
-                | "/api/v1/link/logout"
-                | "/api/v1/link/peer/rotate"
                 | "/api/v1/pairing/start"
                 | "/api/v1/pairing/connect"
                 | "/api/v1/pairing/revoke"
@@ -1059,7 +1035,7 @@ async fn refresh_nodes(State(state): State<Arc<AppState>>) -> Response {
 }
 
 /// How long the explicit wake flow waits for a peer to answer. Sleep-resumed
-/// machines can take half a minute to re-establish Link; the dashboard
+/// machines can take half a minute to re-establish Tailscale; the dashboard
 /// continues polling after this, so the total modal timeout is a little longer.
 const WAKE_RETRY_SECS: u64 = 45;
 
@@ -1077,21 +1053,12 @@ async fn probe_node(State(state): State<Arc<AppState>>, Path(node): Path<String>
 async fn nodes(State(state): State<Arc<AppState>>) -> Response {
     let local = crate::wake::local_interfaces();
     let cache = state.wake_cache.read().expect("wake cache lock");
-    // Other machines see this hub as `link-<device id>`. Expose the same alias
-    // locally so cross-machine cards can ask the shell to open a page here.
-    let link_id = state
-        .config()
-        .link
-        .device_id
-        .as_ref()
-        .map(|id| format!("link-{id}"));
     let mut nodes = vec![json!({
         "id": "local",
         "name": local_name(),
         "online": true,
         "local": true,
         "latency_ms": 0,
-        "link_id": link_id,
     })];
     for machine in state.machine_views() {
         let wake =
@@ -1108,7 +1075,6 @@ async fn nodes(State(state): State<Arc<AppState>>) -> Response {
             "transports": machine.transports,
             "active_transport": machine.active_transport,
             "wake": wake,
-            "link_id": machine.link_id,
         }));
     }
     Json(nodes).into_response()

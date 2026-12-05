@@ -97,19 +97,6 @@ pub(super) async fn tailnet_enable(State(state): State<Arc<AppState>>) -> Respon
 }
 
 pub(super) async fn tailnet_disable(State(state): State<Arc<AppState>>) -> Response {
-    let link = state.link.read().expect("link lock").clone();
-    if let Some(link) = link {
-        match tokio::time::timeout(std::time::Duration::from_secs(3), link.clear_hub_origin()).await
-        {
-            Ok(Ok(())) => {}
-            Ok(Err(error)) => {
-                tracing::warn!(%error, "could not clear the Link hub origin before disabling Direct")
-            }
-            Err(_) => {
-                tracing::warn!("timed out clearing the Link hub origin before disabling Direct")
-            }
-        }
-    }
     let manager = state.tailnet.read().expect("tailnet lock").clone();
     if let Some(manager) = manager
         && let Err(error) = manager.disable_serve(&state).await
@@ -126,8 +113,5 @@ pub(super) async fn tailnet_disable(State(state): State<Arc<AppState>>) -> Respo
         return (StatusCode::INTERNAL_SERVER_ERROR, error.to_string()).into_response();
     }
     state.stop_tailnet();
-    if let Some(link) = state.link.read().expect("link lock").clone() {
-        link.set_hub_origin("", false);
-    }
     Json(state.tailnet_status()).into_response()
 }

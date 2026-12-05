@@ -39,14 +39,6 @@ impl Harness {
         let config = Config {
             peer_token: Some("peer-secret".into()),
             audit: orqella::config::AuditConfig { enabled: true },
-            web: orqella::config::WebConfig {
-                enabled: false,
-                ..Default::default()
-            },
-            link: orqella::config::LinkConfig {
-                enabled: false,
-                ..Default::default()
-            },
             ..Config::default()
         };
         let state = AppState::new(paths.clone(), config).await.unwrap();
@@ -824,7 +816,7 @@ async fn module_index_and_install_follow_the_selected_machine() {
                 id: "peer1".into(),
                 machine_id: "peer1".into(),
                 name: "Peer One".into(),
-                transport: orqella::config::PeerTransport::Link,
+                transport: orqella::config::PeerTransport::Direct,
                 url: Some(base.clone()),
                 token: "peer-secret".into(),
                 priority: 100,
@@ -993,7 +985,7 @@ async fn module_management_follows_the_selected_machine() {
                 id: "peer1".into(),
                 machine_id: "peer1".into(),
                 name: "Peer One".into(),
-                transport: orqella::config::PeerTransport::Link,
+                transport: orqella::config::PeerTransport::Direct,
                 url: Some(base),
                 token: "peer-secret".into(),
                 priority: 100,
@@ -1530,11 +1522,6 @@ async fn peer_endpoints_require_the_peer_token_and_expose_safe_inventory() {
         .await;
     assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
 
-    let response = harness
-        .request(Method::POST, "/api/v1/peer/ssh/cert", headers.clone(), None)
-        .await;
-    assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
-
     headers.insert(
         "x-orqella-peer-token",
         HeaderValue::from_static("peer-secret"),
@@ -1562,10 +1549,6 @@ async fn peer_endpoints_require_the_peer_token_and_expose_safe_inventory() {
         )
         .await;
     assert_eq!(response.status(), StatusCode::NOT_FOUND);
-    let response = harness
-        .request(Method::POST, "/api/v1/peer/ssh/cert", headers.clone(), None)
-        .await;
-    assert_eq!(response.status(), StatusCode::FORBIDDEN);
     let response = harness
         .request(Method::GET, "/api/v1/peer/ping", headers.clone(), None)
         .await;
@@ -1812,50 +1795,6 @@ async fn theme_agent_validates_prompts_and_job_ids() {
 }
 
 #[tokio::test]
-async fn link_unlock_requires_a_signed_in_and_registered_hub() {
-    let harness = Harness::new().await;
-
-    let mut headers = HeaderMap::new();
-    headers.insert(header::HOST, HeaderValue::from_static(HOST));
-    headers.insert(
-        header::CONTENT_TYPE,
-        HeaderValue::from_static("application/json"),
-    );
-    let response = harness
-        .request(
-            Method::POST,
-            "/__orqella/link-session",
-            headers,
-            Some(Body::from(r#"{"code":"handoff-code"}"#)),
-        )
-        .await;
-    assert_eq!(response.status(), StatusCode::FORBIDDEN);
-
-    let response = harness
-        .json(
-            Method::POST,
-            "/__orqella/link-session",
-            json!({"code": "   "}),
-        )
-        .await;
-    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
-
-    let response = harness
-        .json(
-            Method::POST,
-            "/__orqella/link-session",
-            json!({"code": "handoff-code"}),
-        )
-        .await;
-    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
-    assert!(
-        body_text(response)
-            .await
-            .contains("not connected to Orqella Link")
-    );
-}
-
-#[tokio::test]
 async fn nodes_expose_checked_at_and_support_on_demand_probes() {
     let harness = Harness::new().await;
     harness
@@ -1865,7 +1804,7 @@ async fn nodes_expose_checked_at_and_support_on_demand_probes() {
                 id: "peer1".into(),
                 machine_id: "peer1".into(),
                 name: "Peer One".into(),
-                transport: orqella::config::PeerTransport::Link,
+                transport: orqella::config::PeerTransport::Direct,
                 url: Some("http://127.0.0.1:1".into()),
                 token: "peer-secret".into(),
                 priority: 100,
@@ -2075,24 +2014,6 @@ async fn pairing_code_authorizes_peer_and_native_session() {
 }
 
 #[tokio::test]
-async fn link_activation_requires_a_code_and_device_login_routes_are_gone() {
-    let harness = Harness::new().await;
-    let response = harness
-        .json(
-            Method::POST,
-            "/api/v1/link/activate",
-            json!({"code": "   "}),
-        )
-        .await;
-    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
-
-    let response = harness
-        .json(Method::POST, "/api/v1/link/device/start", json!({}))
-        .await;
-    assert_eq!(response.status(), StatusCode::NOT_FOUND);
-}
-
-#[tokio::test]
 async fn nodes_merge_multiple_routes_for_one_machine() {
     let harness = Harness::new().await;
     harness
@@ -2114,7 +2035,7 @@ async fn nodes_merge_multiple_routes_for_one_machine() {
                     id: "link-peer".into(),
                     machine_id: "machine-1".into(),
                     name: "Peer One".into(),
-                    transport: orqella::config::PeerTransport::Link,
+                    transport: orqella::config::PeerTransport::Direct,
                     url: Some("http://127.0.0.1:2".into()),
                     token: "link-secret".into(),
                     priority: 100,
@@ -2137,7 +2058,7 @@ async fn nodes_merge_multiple_routes_for_one_machine() {
         .collect::<Vec<_>>();
     assert_eq!(remote.len(), 1, "{nodes}");
     assert_eq!(remote[0]["name"], "Peer One");
-    assert_eq!(remote[0]["transports"], json!(["tailnet", "link"]));
+    assert_eq!(remote[0]["transports"], json!(["tailnet", "direct"]));
     assert_eq!(remote[0]["active_transport"], "tailnet");
 
     let response = harness
@@ -2147,7 +2068,7 @@ async fn nodes_merge_multiple_routes_for_one_machine() {
     let peers = body_json(response).await;
     assert_eq!(peers.as_array().unwrap().len(), 1);
     assert_eq!(peers[0]["id"], "machine-1");
-    assert_eq!(peers[0]["transports"], json!(["tailnet", "link"]));
+    assert_eq!(peers[0]["transports"], json!(["tailnet", "direct"]));
 }
 
 #[tokio::test]

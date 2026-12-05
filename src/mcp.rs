@@ -347,11 +347,6 @@ impl OrqellaMcp {
 
     async fn status(&self) -> Result<Value, String> {
         let info = self.client.get("/api/v1/info").await?;
-        let link = self
-            .client
-            .get("/api/v1/link")
-            .await
-            .unwrap_or_else(|error| json!({ "status": Value::Null, "error": error }));
         let modules = self
             .client
             .get("/api/v1/modules")
@@ -388,7 +383,6 @@ impl OrqellaMcp {
             .filter(|node| node["online"].as_bool() == Some(true))
             .count();
 
-        let link_status = &link["status"];
         let themes = info["themes"]
             .as_array()
             .map(|themes| {
@@ -415,15 +409,6 @@ impl OrqellaMcp {
             "agent": {
                 "preset": info["config"]["agent"]["preset"],
                 "viewer": info["config"]["agent"]["resolved_viewer"],
-            },
-            "link": {
-                "enabled": link_status["enabled"],
-                "device_name": link_status["device_name"],
-                "relay_active": link_status["relay_active"],
-                "plan": link_status["link_plan"],
-                "entitled": link_status["link_entitled"],
-                "active_forward_streams": link_status["active_forward_streams"],
-                "error": link["error"],
             },
             "http_mcp": {
                 "enabled": info["config"]["mcp"]["enabled"],
@@ -2301,18 +2286,6 @@ mod tests {
                 "themes": [{"id": "nocturne"}],
                 "config": {"theme": "nocturne", "agent": {"preset": "opencode", "resolved_viewer": null}},
                 "capabilities": ["system", "modules"]
-            }),
-            ("GET", "/api/v1/link") => json!({
-                "status": {
-                    "enabled": true,
-                    "device_name": "test-node",
-                    "relay_active": true,
-                    "link_plan": "free",
-                    "link_entitled": false,
-                    "active_forward_streams": 0
-                },
-                "error": null,
-                "config": {}
             }),
             ("GET", "/api/v1/modules") => json!([module_fixture()]),
             ("GET", "/api/v1/modules/demo") => json!({"manifest": module_fixture()}),
