@@ -122,6 +122,7 @@ export async function proxyStream(transport, hub, request, onEvent, options = {}
       method: request.method || "GET",
       headers,
       hostHeader: route.hostHeader,
+      signal: options.signal,
     });
     onEvent({
       type: "open",
@@ -135,7 +136,9 @@ export async function proxyStream(transport, hub, request, onEvent, options = {}
     }
     onEvent({ type: "done" });
   } catch (error) {
-    onEvent({ type: "error", error: String(error?.message || error) });
+    if (error?.name !== "AbortError") {
+      onEvent({ type: "error", error: String(error?.message || error) });
+    }
   } finally {
     response?.close?.();
   }

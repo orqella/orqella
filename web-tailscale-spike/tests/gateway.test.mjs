@@ -76,6 +76,7 @@ test("SSE streams forward open, chunks, and done", async () => {
     async stream(url, init) {
       assert.equal(url, `${hub}/events`);
       assert.equal(init.headers.accept, "text/event-stream");
+      assert.ok(init.signal instanceof AbortSignal);
       return {
         status: 200,
         statusText: "OK",
@@ -93,11 +94,55 @@ test("SSE streams forward open, chunks, and done", async () => {
     hub,
     { path: "/events", headers: [["accept", "text/event-stream"]] },
     (event) => seen.push(event),
+    { signal: new AbortController().signal },
   );
   assert.equal(seen[0].type, "open");
   assert.equal(seen[0].status, 200);
   assert.equal(seen.filter((event) => event.type === "chunk").map((event) => event.data).join(""), "data: one\n\nevent: tick\ndata: two\n\n");
   assert.equal(seen.at(-1).type, "done");
+});
+
+test("aborted SSE streams stop without reporting an error", async () => {
+  const seen = [];
+  let closed = false;
+  let started;
+  const began = new Promise((resolve) => {
+    started = resolve;
+  });
+  const controller = new AbortController();
+  const fake = {
+    async stream(url, init) {
+      return {
+        status: 200,
+        statusText: "OK",
+        headers: new Headers({ "content-type": "text/event-stream" }),
+        body: (async function* () {
+          started();
+          await new Promise((resolve) => {
+            if (init.signal.aborted) resolve();
+            else init.signal.addEventListener("abort", resolve, { once: true });
+          });
+          throw new DOMException("aborted", "AbortError");
+        })(),
+        close() {
+          closed = true;
+        },
+      };
+    },
+  };
+  const running = proxyStream(
+    fake,
+    hub,
+    { path: "/events", headers: [["accept", "text/event-stream"]] },
+    (event) => seen.push(event),
+    { signal: controller.signal },
+  );
+  await began;
+  controller.abort();
+  await running;
+  assert.equal(seen.filter((event) => event.type === "error").length, 0);
+  assert.equal(seen.at(-1).type, "open");
+  assert.equal(closed, true);
 });
 
 test("app-origin SSE streams override Host and keep the session cookie", async () => {

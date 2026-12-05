@@ -62,7 +62,8 @@ second networking stack.
   requests through the controller; `gateway-ws-shim.js` bridges shell
   WebSockets back to the controller.
 - `gateway-sw.js` and `__orqella_app_sw.js` stream `text/event-stream`
-  responses through the controller, so `EventSource` works without buffering.
+  responses through the controller, so `EventSource` works without buffering;
+  closing the event source aborts the tailnet stream.
 - `app-origin.html` + `__orqella_app_sw.js` + `app-origin-relay.js` implement
   per-app-origin relay on `*.orqella.localhost`; the app resolver maps hub app
   payloads to those origins and the controller overrides the upstream Host
@@ -97,7 +98,7 @@ The test suite covers:
 - malformed response rejection
 - WebSocket frame round-tripping and extended lengths
 - gateway routing, hub mapping, HTML shim injection, and WebSocket handshake
-- SSE open/chunk/done forwarding, including app-origin Host/cookie handling
+- SSE open/chunk/done forwarding, abort/cancel, including app-origin Host/cookie handling
 - a real-socket integration test covering HTTP cookies, POST bodies, chunked uploads, keep-alive reuse, and WebSocket echo
 
 ## Manual acceptance evidence

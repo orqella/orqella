@@ -46,7 +46,7 @@ async function streamProxy(event) {
       channel.port2.postMessage({ type: "cancel" });
     },
   });
-  channel.port1.onmessage = (message) => {
+  channel.port2.onmessage = (message) => {
     const data = message.data || {};
     if (data.type === "open") openResolve(data);
     else if (data.type === "chunk") {
@@ -73,7 +73,7 @@ async function streamProxy(event) {
         headers,
       },
     },
-    [channel.port2],
+    [channel.port1],
   );
   try {
     const meta = await opened;

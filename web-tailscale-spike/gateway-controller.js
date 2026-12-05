@@ -58,7 +58,22 @@ function wireServiceWorker() {
       return;
     }
     if (event.data.type === "orqella.stream") {
-      await proxyStream(transport, hub, event.data.request, (message) => port.postMessage(message));
+      const abort = new AbortController();
+      port.onmessage = (streamMessage) => {
+        if (streamMessage.data?.type === "cancel") abort.abort();
+      };
+      try {
+        await proxyStream(
+          transport,
+          hub,
+          event.data.request,
+          (message) => port.postMessage(message),
+          { signal: abort.signal },
+        );
+      } finally {
+        port.onmessage = null;
+        port.close?.();
+      }
       return;
     }
     try {
@@ -227,13 +242,22 @@ async function handleAppMessage(event) {
     if (message.type === "orqella.app.stream") {
       const port = event.ports?.[0];
       if (!port) return;
-      await proxyStream(
-        scoped,
-        hub,
-        message.request,
-        (streamEvent) => port.postMessage(streamEvent),
-        { appOrigin: event.origin },
-      );
+      const abort = new AbortController();
+      port.onmessage = (streamMessage) => {
+        if (streamMessage.data?.type === "cancel") abort.abort();
+      };
+      try {
+        await proxyStream(
+          scoped,
+          hub,
+          message.request,
+          (streamEvent) => port.postMessage(streamEvent),
+          { appOrigin: event.origin, signal: abort.signal },
+        );
+      } finally {
+        port.onmessage = null;
+        port.close?.();
+      }
       return;
     }
     if (message.type === "orqella.app.ws.open") {
