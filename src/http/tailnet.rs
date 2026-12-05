@@ -114,13 +114,20 @@ pub(super) async fn tailnet_disable(State(state): State<Arc<AppState>>) -> Respo
     if let Some(manager) = manager
         && let Err(error) = manager.disable_serve(&state).await
     {
-        tracing::warn!(%error, "could not remove Orqella Tailscale Serve entry");
+        return (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("could not remove Orqella's Tailscale Serve entry: {error:#}"),
+        )
+            .into_response();
     }
-    state.stop_tailnet();
     if let Err(error) = state.update_config(|config| {
         config.tailnet.enabled = false;
     }) {
         return (StatusCode::INTERNAL_SERVER_ERROR, error.to_string()).into_response();
+    }
+    state.stop_tailnet();
+    if let Some(link) = state.link.read().expect("link lock").clone() {
+        link.set_hub_origin("", false);
     }
     Json(state.tailnet_status()).into_response()
 }

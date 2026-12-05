@@ -124,6 +124,10 @@ impl TailnetManager {
     }
 
     pub async fn refresh(&self, state: &AppState) {
+        if !state.config().tailnet.enabled {
+            return;
+        }
+        let previous = self.status.read().expect("tailnet status lock").clone();
         let mut status = match detect_status(&self.config).await {
             Ok(status) => status,
             Err(error) => {
@@ -137,18 +141,25 @@ impl TailnetManager {
                 status
             }
         };
+        if status.error.is_some() && self.config.enabled {
+            preserve_transient_endpoints(&mut status, &previous);
+        }
         status.enabled = self.config.enabled;
         status.machine_id = state.config().machine_id.clone();
         status.serve_port = self.config.serve_port;
         if status.serve_url.is_empty() && !status.dns_name.is_empty() {
-            status.serve_url = format!("https://{}:{}", status.dns_name, self.config.serve_port);
+            status.serve_url = format_serve_url(&status.dns_name, self.config.serve_port);
         }
         mark_paired_peers(&mut status, &state.config().peers);
         let updates = route_updates(&state.config().peers, &status);
         if !updates.is_empty()
             && let Err(error) = state.update_config(|config| {
                 for update in &updates {
-                    if let Some(peer) = config.peers.get_mut(update.index) {
+                    if let Some(peer) = config
+                        .peers
+                        .iter_mut()
+                        .find(|peer| peer.id == update.peer_id)
+                    {
                         peer.url = Some(update.url.clone());
                         if !update.node_id.is_empty() {
                             peer.tailnet_node_id = update.node_id.clone();
@@ -165,19 +176,16 @@ impl TailnetManager {
             (!status.serve_url.is_empty()).then_some(status.serve_url.as_str()),
         );
         if let Some(link) = state.link.read().expect("link lock").clone() {
-            link.set_hub_origin(
-                if status.serve_configured {
-                    status.serve_url.clone()
-                } else {
-                    String::new()
-                },
-                status.enabled,
-            );
+            let (origin, ready) = link_hub_origin(&status);
+            link.set_hub_origin(origin, ready);
         }
     }
 
     pub async fn enable_serve(&self, state: &AppState) -> Result<()> {
         let port = self.config.serve_port;
+        if port == 0 || port == 443 {
+            bail!("choose a dedicated Tailscale Serve port other than 443");
+        }
         let daemon_port = state.config().server.port;
         let output = run_tailscale(&["serve", "status", "--json"]).await?;
         if serve_port_configured(&output, port) && !serve_port_owned_by(&output, port, daemon_port)
@@ -200,10 +208,19 @@ impl TailnetManager {
 
     pub async fn disable_serve(&self, state: &AppState) -> Result<()> {
         let port = self.config.serve_port;
+        if port == 0 || port == 443 {
+            bail!("refusing to remove a Serve entry on the shared HTTPS port");
+        }
         let daemon_port = state.config().server.port;
-        let output = run_tailscale(&["serve", "status", "--json"]).await?;
-        if serve_port_configured(&output, port) && !serve_port_owned_by(&output, port, daemon_port)
-        {
+        let output = match run_tailscale(&["serve", "status", "--json"]).await {
+            Ok(output) => output,
+            Err(error) if is_missing_binary(&error) => return Ok(()),
+            Err(error) => return Err(error),
+        };
+        if !serve_port_configured(&output, port) {
+            return Ok(());
+        }
+        if !serve_port_owned_by(&output, port, daemon_port) {
             tracing::warn!(port, "leaving another app's Tailscale Serve entry in place");
             return Ok(());
         }
@@ -230,7 +247,7 @@ pub async fn detect_status(config: &TailnetConfig) -> Result<TailnetStatus> {
 }
 
 /// Whether a verified tailnet identity may open a privileged browser session.
-pub fn browser_identity_allowed(config: &TailnetConfig, login: &str, display_name: &str) -> bool {
+pub fn browser_identity_allowed(config: &TailnetConfig, login: &str, _display_name: &str) -> bool {
     if !config.browser_control || login.trim().is_empty() {
         return false;
     }
@@ -238,12 +255,9 @@ pub fn browser_identity_allowed(config: &TailnetConfig, login: &str, display_nam
         return true;
     }
     let login = login.trim();
-    let display_name = display_name.trim();
     config.browser_users.iter().any(|allowed| {
         let allowed = allowed.trim();
-        !allowed.is_empty()
-            && (allowed.eq_ignore_ascii_case(login)
-                || (!display_name.is_empty() && allowed.eq_ignore_ascii_case(display_name)))
+        !allowed.is_empty() && allowed.eq_ignore_ascii_case(login)
     })
 }
 
@@ -256,6 +270,14 @@ pub async fn whois(ip: &str) -> Result<TailnetIdentity> {
     let output = run_tailscale(&["whois", "--json", ip]).await?;
     let value: Value = serde_json::from_str(&output).context("Tailscale whois was not JSON")?;
     Ok(parse_whois(&value))
+}
+
+fn whois_scalar(value: &Value) -> Option<String> {
+    value
+        .as_str()
+        .map(str::to_string)
+        .or_else(|| value.as_i64().map(|number| number.to_string()))
+        .or_else(|| value.as_u64().map(|number| number.to_string()))
 }
 
 fn parse_whois(value: &Value) -> TailnetIdentity {
@@ -276,10 +298,9 @@ fn parse_whois(value: &Value) -> TailnetIdentity {
     TailnetIdentity {
         node_id: node
             .get("StableID")
-            .and_then(Value::as_str)
-            .or_else(|| node.get("ID").and_then(Value::as_str))
-            .unwrap_or_default()
-            .to_string(),
+            .and_then(whois_scalar)
+            .or_else(|| node.get("ID").and_then(whois_scalar))
+            .unwrap_or_default(),
         dns_name: node
             .get("Name")
             .and_then(Value::as_str)
@@ -292,10 +313,7 @@ fn parse_whois(value: &Value) -> TailnetIdentity {
             .and_then(Value::as_str)
             .unwrap_or_default()
             .to_string(),
-        user_id: profile
-            .get("ID")
-            .map(|id| id.to_string())
-            .unwrap_or_default(),
+        user_id: profile.get("ID").and_then(whois_scalar).unwrap_or_default(),
         login_name: profile
             .get("LoginName")
             .and_then(Value::as_str)
@@ -339,7 +357,15 @@ fn serve_port_owned_by(output: &str, port: u16, daemon_port: u16) -> bool {
     let Ok(value) = serde_json::from_str::<Value>(output) else {
         return false;
     };
-    json_contains_string(&value, &format!("127.0.0.1:{daemon_port}"))
+    let Some(web) = value.get("Web").and_then(Value::as_object) else {
+        return false;
+    };
+    let port = port.to_string();
+    web.iter().any(|(key, entry)| {
+        let matches_port =
+            key == &port || key.rsplit_once(':').is_some_and(|(_, tail)| tail == port);
+        matches_port && json_contains_string(entry, &format!("127.0.0.1:{daemon_port}"))
+    })
 }
 
 fn json_contains_string(value: &Value, needle: &str) -> bool {
@@ -357,7 +383,7 @@ fn json_contains_string(value: &Value, needle: &str) -> bool {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct RouteUpdate {
-    index: usize,
+    peer_id: String,
     url: String,
     node_id: String,
 }
@@ -366,7 +392,7 @@ struct RouteUpdate {
 /// stable key; a changed MagicDNS name is the reason to rewrite the URL.
 fn route_updates(peers: &[PeerConfig], status: &TailnetStatus) -> Vec<RouteUpdate> {
     let mut updates = Vec::new();
-    for (index, peer) in peers.iter().enumerate() {
+    for peer in peers {
         if peer.transport != PeerTransport::Tailnet {
             continue;
         }
@@ -407,7 +433,7 @@ fn route_updates(peers: &[PeerConfig], status: &TailnetStatus) -> Vec<RouteUpdat
         };
         if updated_url != url || node_id != peer.tailnet_node_id {
             updates.push(RouteUpdate {
-                index,
+                peer_id: peer.id.clone(),
                 url: updated_url,
                 node_id,
             });
@@ -433,6 +459,21 @@ fn mark_paired_peers(status: &mut TailnetStatus, peers: &[PeerConfig]) {
     }
 }
 
+fn preserve_transient_endpoints(status: &mut TailnetStatus, previous: &TailnetStatus) {
+    status.dns_name = previous.dns_name.clone();
+    status.serve_url = previous.serve_url.clone();
+    status.serve_configured = previous.serve_configured;
+}
+
+fn link_hub_origin(status: &TailnetStatus) -> (String, bool) {
+    let ready = status.enabled && status.serve_configured && !status.serve_url.is_empty();
+    if ready {
+        (status.serve_url.clone(), true)
+    } else {
+        (String::new(), false)
+    }
+}
+
 fn parse_status(value: &Value, config: &TailnetConfig) -> TailnetStatus {
     let self_node = value.get("Self").cloned().unwrap_or(Value::Null);
     let version = value
@@ -454,9 +495,8 @@ fn parse_status(value: &Value, config: &TailnetConfig) -> TailnetStatus {
         .to_string();
     let node_id = self_node
         .get("ID")
-        .and_then(Value::as_str)
-        .unwrap_or_default()
-        .to_string();
+        .and_then(whois_scalar)
+        .unwrap_or_default();
     let ips = self_node
         .get("TailscaleIPs")
         .and_then(Value::as_array)
@@ -490,11 +530,7 @@ fn parse_status(value: &Value, config: &TailnetConfig) -> TailnetStatus {
             peers
                 .values()
                 .map(|peer| TailnetPeer {
-                    node_id: peer
-                        .get("ID")
-                        .and_then(Value::as_str)
-                        .unwrap_or_default()
-                        .to_string(),
+                    node_id: peer.get("ID").and_then(whois_scalar).unwrap_or_default(),
                     hostname: peer
                         .get("HostName")
                         .and_then(Value::as_str)
@@ -548,11 +584,19 @@ fn parse_status(value: &Value, config: &TailnetConfig) -> TailnetStatus {
         serve_url: if dns_name.is_empty() {
             String::new()
         } else {
-            format!("https://{}:{}", dns_name, config.serve_port)
+            format_serve_url(&dns_name, config.serve_port)
         },
         serve_port: config.serve_port,
         peers,
         error: None,
+    }
+}
+
+fn format_serve_url(dns_name: &str, port: u16) -> String {
+    if port == 443 {
+        format!("https://{dns_name}")
+    } else {
+        format!("https://{dns_name}:{port}")
     }
 }
 
@@ -667,6 +711,67 @@ mod tests {
     }
 
     #[test]
+    fn parses_numeric_status_node_ids() {
+        let value = json!({
+            "BackendState": "Running",
+            "Self": {"ID": 7, "DNSName": "hub.tail2be64f.ts.net.", "TailscaleIPs": ["100.64.0.1"]},
+            "Peer": {"peer-8": {"ID": 8, "HostName": "peer", "DNSName": "peer.tail2be64f.ts.net.", "Online": true}}
+        });
+        let status = parse_status(&value, &config());
+        assert_eq!(status.node_id, "7");
+        assert_eq!(status.peers[0].node_id, "8");
+    }
+
+    #[test]
+    fn link_hub_origin_requires_a_ready_serve_endpoint() {
+        let mut status = TailnetStatus {
+            enabled: true,
+            serve_configured: true,
+            serve_url: "https://hub.tail2be64f.ts.net:9443".into(),
+            ..TailnetStatus::default()
+        };
+        assert_eq!(
+            link_hub_origin(&status),
+            ("https://hub.tail2be64f.ts.net:9443".to_string(), true)
+        );
+        status.serve_configured = false;
+        assert_eq!(link_hub_origin(&status), (String::new(), false));
+        status.serve_configured = true;
+        status.enabled = false;
+        assert_eq!(link_hub_origin(&status), (String::new(), false));
+    }
+
+    #[test]
+    fn transient_status_errors_preserve_serve_endpoints() {
+        let previous = TailnetStatus {
+            dns_name: "hub.tail2be64f.ts.net".into(),
+            serve_url: "https://hub.tail2be64f.ts.net:9443".into(),
+            serve_configured: true,
+            ..TailnetStatus::default()
+        };
+        let mut status = TailnetStatus {
+            error: Some("tailscale status timed out".into()),
+            ..TailnetStatus::default()
+        };
+        preserve_transient_endpoints(&mut status, &previous);
+        assert_eq!(status.dns_name, previous.dns_name);
+        assert_eq!(status.serve_url, previous.serve_url);
+        assert!(status.serve_configured);
+    }
+
+    #[test]
+    fn formats_default_https_port_without_a_port_suffix() {
+        assert_eq!(
+            format_serve_url("hub.tail2be64f.ts.net", 9443),
+            "https://hub.tail2be64f.ts.net:9443"
+        );
+        assert_eq!(
+            format_serve_url("hub.tail2be64f.ts.net", 443),
+            "https://hub.tail2be64f.ts.net"
+        );
+    }
+
+    #[test]
     fn stopped_tailnet_is_not_running() {
         let value = json!({
             "BackendState": "Stopped",
@@ -701,6 +806,8 @@ mod tests {
         assert!(serve_port_owned_by(ours, 9443, 9477));
         let other = r#"{"TCP":{"9443":{"HTTPS":true}},"Web":{"eoludesk.tail2be64f.ts.net:9443":{"Handlers":{"/":{"Proxy":"http://127.0.0.1:8080"}}}}}"#;
         assert!(!serve_port_owned_by(other, 9443, 9477));
+        let cross_port = r#"{"Web":{"host:9443":{"Handlers":{"/":{"Proxy":"http://127.0.0.1:8080"}}},"host:8443":{"Handlers":{"/":{"Proxy":"http://127.0.0.1:9477"}}}}}"#;
+        assert!(!serve_port_owned_by(cross_port, 9443, 9477));
         assert!(!serve_port_owned_by("{}", 9443, 9477));
     }
 
@@ -827,6 +934,12 @@ mod tests {
         config.browser_users = vec!["user@example.com".into()];
         assert!(browser_identity_allowed(&config, "USER@example.com", ""));
         assert!(!browser_identity_allowed(&config, "other@example.com", ""));
+        config.browser_users = vec!["Browser User".into()];
+        assert!(!browser_identity_allowed(
+            &config,
+            "other@example.com",
+            "Browser User"
+        ));
     }
 
     #[test]
@@ -847,6 +960,23 @@ mod tests {
             vec!["100.64.0.18/32", "fd7a:115c:a1e0::12/128"]
         );
         assert!(identity.machine_authorized);
+    }
+
+    #[test]
+    fn parses_numeric_whois_node_id() {
+        let value = json!({
+            "Node": {
+                "ID": 42,
+                "Name": "browser.example.ts.net.",
+                "Hostinfo": {"Hostname": "browser"},
+                "Addresses": ["100.64.0.9/32"],
+                "MachineAuthorized": true
+            },
+            "UserProfile": {"ID": 7, "LoginName": "user@example.com"}
+        });
+        let identity = parse_whois(&value);
+        assert_eq!(identity.node_id, "42");
+        assert_eq!(identity.user_id, "7");
     }
 
     #[test]

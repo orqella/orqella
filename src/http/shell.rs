@@ -228,6 +228,21 @@ pub(super) async fn tailnet_session(
             .into_response();
     }
     let config = state.config();
+    if !config.tailnet.enabled {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(json!({ "error": "Direct over Tailscale is not enabled on this hub" })),
+        )
+            .into_response();
+    }
+    let host = host_name(&headers).unwrap_or("");
+    if host.is_empty() || !state.tailnet_host_allowed(host) {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(json!({ "error": "this request did not come through the hub's tailnet Serve host" })),
+        )
+            .into_response();
+    }
     if !config.tailnet.browser_control {
         return (
             StatusCode::FORBIDDEN,

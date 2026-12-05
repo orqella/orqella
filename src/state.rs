@@ -826,6 +826,7 @@ pub async fn restart_link(state: Arc<AppState>) -> Result<()> {
             error: Some(message.into()),
             ..LinkRuntimeState::default()
         });
+        remove_link_routes(&state);
         anyhow::bail!("{message}");
     };
 
@@ -845,6 +846,7 @@ pub async fn restart_link(state: Arc<AppState>) -> Result<()> {
                 error: Some(link_error_message(&error)),
                 ..LinkRuntimeState::default()
             });
+            remove_link_routes(&state);
             return Err(error);
         }
     };
@@ -864,6 +866,7 @@ pub async fn restart_link(state: Arc<AppState>) -> Result<()> {
                 error: Some(link_error_message(&error)),
                 ..LinkRuntimeState::default()
             });
+            remove_link_routes(&state);
             return Err(error);
         }
     };
@@ -1582,6 +1585,45 @@ mod coverage_tests {
         assert_eq!(peers.len(), 1);
         assert_eq!(peers[0].transport, PeerTransport::Tailnet);
         assert_eq!(state.link_runtime().activation, LinkActivation::Dormant);
+    }
+
+    #[tokio::test]
+    async fn missing_link_token_removes_link_routes_preserving_tailnet() {
+        let root = tempfile::tempdir().unwrap();
+        let paths = paths(root.path());
+        paths.ensure().unwrap();
+        let config = Config {
+            machine_id: "local-machine".into(),
+            link: crate::config::LinkConfig {
+                enabled: true,
+                token: None,
+                ..crate::config::LinkConfig::default()
+            },
+            peers: vec![
+                route(
+                    "link-peer",
+                    "machine-1",
+                    "Peer",
+                    PeerTransport::Link,
+                    100,
+                    "http://127.0.0.1:41000",
+                ),
+                route(
+                    "tailnet-peer",
+                    "machine-1",
+                    "Peer",
+                    PeerTransport::Tailnet,
+                    10,
+                    "https://peer.example.ts.net:9443",
+                ),
+            ],
+            ..Config::default()
+        };
+        let state = AppState::new(paths, config).await.unwrap();
+        assert!(restart_link(Arc::clone(&state)).await.is_err());
+        let peers = state.config().peers.clone();
+        assert_eq!(peers.len(), 1);
+        assert_eq!(peers[0].transport, PeerTransport::Tailnet);
     }
 
     #[tokio::test]

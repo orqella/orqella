@@ -535,8 +535,9 @@ pub struct TailnetConfig {
     /// tailnet identity for a privileged Orqella session.
     #[serde(default)]
     pub browser_control: bool,
-    /// Optional login/display-name allowlist for browser control. Empty means
-    /// any authenticated user the tailnet ACL allows.
+    /// Optional login-name allowlist for browser control. Empty means any
+    /// authenticated user the tailnet ACL allows. Display names are not
+    /// authorization identities.
     #[serde(default)]
     pub browser_users: Vec<String>,
 }
