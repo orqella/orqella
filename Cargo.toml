@@ -59,7 +59,7 @@ lto = "thin"
 strip = true
 
 [workspace]
-exclude = ["client", "web-client/wasm"]
+exclude = ["client"]
 resolver = "2"
 
 [target.'cfg(unix)'.dependencies]
