@@ -80,16 +80,19 @@ second networking stack.
   `frame = true` to be framed as an app surface.
 - A real Firefox end-to-end test runs the actual controller, service workers,
   shell iframe, per-app origin, SSE, and WebSockets against a mock hub.
+- A live Firefox run with a short-lived auth key joined a real tailnet as an
+  ephemeral WASM node, loaded the real Orqella shell through Serve/DERP, and
+  obtained a privileged session. See the validation record.
 - No Orqella cloud service is involved.
 
 ## What it does not prove yet
 
-- Live Tailscale login in this environment.
-- The real netstack path through a live tailnet or Serve endpoint. The
-  automated E2E test injects a test dialer; it proves the browser plumbing, not
-  Tailscale's live DERP path.
-- Privileged Orqella access through a live Serve endpoint.
-- Direct browser-to-peer WebRTC (Tailscale currently uses DERP).
+- Interactive Tailscale login; the live run used an auth key.
+- Live app-origin frames, module WebSockets, and module SSE through Serve. The
+  E2E test covers that plumbing against a mock hub.
+- A host with no system Tailscale installed. The browser did not use the system
+  client (the hub saw the WASM node), but the live host also had Tailscale.
+- Direct browser-to-peer WebRTC (the live run used DERP).
 
 `npm run test:live` implements the live acceptance run. It needs a Tailscale
 auth key, a reachable hub URL, and a working Firefox; it records the result in
