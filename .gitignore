@@ -12,6 +12,8 @@ __pycache__/
 # Generated browser-client build output
 /web-client/pkg/
 /web-client/wasm/target/
+/web-tailscale-spike/vendor/
+/web-tailscale-spike/.build/
 
 # Local config and signing material
 .env

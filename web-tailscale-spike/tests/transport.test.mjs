@@ -1,0 +1,121 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+import {
+  TailnetTransport,
+  decodeChunked,
+  decodeWebSocketFrame,
+  encodeWebSocketFrame,
+  parseResponseHead,
+} from "../transport.js";
+
+const encoder = new TextEncoder();
+const decoder = new TextDecoder();
+
+function fakeIpn(responseText, { onRequest } = {}) {
+  const writes = [];
+  return {
+    writes,
+    dialTLS(host, port, callbacks) {
+      let sent = false;
+      const session = {
+        write(bytes) {
+          writes.push({ host, port, bytes });
+          if (!sent) {
+            sent = true;
+            onRequest?.(decoder.decode(bytes), writes);
+            queueMicrotask(() => {
+              const response = encoder.encode(responseText);
+              callbacks.onData(response);
+              callbacks.onClose("");
+            });
+          }
+          return true;
+        },
+        close() {
+          callbacks.onClose("");
+        },
+      };
+      return Promise.resolve(session);
+    },
+  };
+}
+
+test("HTTP request parses status, headers, body, and cookies", async () => {
+  const ipn = fakeIpn(
+    "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nSet-Cookie: sid=abc; Path=/\r\n\r\nhi",
+  );
+  const transport = new TailnetTransport({ ipn });
+  const response = await transport.request("https://hub.test/healthz");
+  assert.equal(response.status, 200);
+  assert.equal(response.ok, true);
+  assert.equal(await response.text(), "hi");
+  assert.equal(response.setCookie.length, 1);
+  assert.match(decoder.decode(ipn.writes[0].bytes), /^GET \/healthz HTTP\/1\.1\r\n/);
+  assert.match(decoder.decode(ipn.writes[0].bytes), /host: hub\.test/i);
+  assert.match(decoder.decode(ipn.writes[0].bytes), /connection: close/i);
+});
+
+test("cookies are replayed on later requests to the same origin", async () => {
+  const ipn = fakeIpn("HTTP/1.1 200 OK\r\nContent-Length: 2\r\nSet-Cookie: sid=abc; Path=/\r\n\r\nok");
+  const transport = new TailnetTransport({ ipn });
+  await transport.request("https://hub.test/");
+  await transport.request("https://hub.test/api/v1/info");
+  const second = decoder.decode(ipn.writes.at(-1).bytes);
+  assert.match(second, /cookie: sid=abc/i);
+});
+
+test("POST bodies and headers are sent", async () => {
+  let request = "";
+  const ipn = fakeIpn("HTTP/1.1 204 No Content\r\n\r\n", {
+    onRequest(value) {
+      request = value;
+    },
+  });
+  const transport = new TailnetTransport({ ipn });
+  const response = await transport.request("https://hub.test/api", {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ ok: true }),
+  });
+  assert.equal(response.status, 204);
+  assert.match(request, /^POST \/api HTTP\/1\.1/);
+  assert.match(request, /content-type: application\/json/i);
+  assert.match(request, /content-length: 11/i);
+  assert.match(request, /\{"ok":true\}$/);
+});
+
+test("chunked bodies are decoded", async () => {
+  const ipn = fakeIpn(
+    "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n6\r\n world\r\n0\r\n\r\n",
+  );
+  const transport = new TailnetTransport({ ipn });
+  const response = await transport.request("https://hub.test/");
+  assert.equal(await response.text(), "hello world");
+});
+
+test("response headers and chunk decoder reject malformed input", () => {
+  const head = parseResponseHead(
+    encoder.encode("HTTP/1.1 404 Not Found\r\nContent-Type: text/plain\r\nX-A: one\r\nX-A: two\r\n\r\n"),
+  );
+  assert.equal(head.status, 404);
+  assert.equal(head.statusText, "Not Found");
+  assert.equal(head.headers.get("x-a"), "one, two");
+  assert.throws(() => decodeChunked(encoder.encode("zz\r\nhello\r\n0\r\n\r\n")), /chunk size/);
+});
+
+test("WebSocket frames round-trip with masking", () => {
+  const frame = encodeWebSocketFrame(0x1, "hello");
+  const decoded = decodeWebSocketFrame(frame);
+  assert.equal(decoded.opcode, 0x1);
+  assert.equal(decoded.fin, true);
+  assert.equal(decoded.masked, true);
+  assert.equal(decoder.decode(decoded.payload), "hello");
+});
+
+test("large WebSocket frames use extended length", () => {
+  const payload = new Uint8Array(200).fill(7);
+  const frame = encodeWebSocketFrame(0x2, payload);
+  const decoded = decodeWebSocketFrame(frame);
+  assert.equal(decoded.payload.length, 200);
+  assert.deepEqual(decoded.payload, payload);
+});

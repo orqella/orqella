@@ -8,6 +8,75 @@ pub(super) async fn tailnet_peers(State(state): State<Arc<AppState>>) -> Respons
     Json(state.tailnet_status().peers).into_response()
 }
 
+#[derive(Deserialize)]
+pub(super) struct IdentityQuery {
+    #[serde(default)]
+    ip: Option<String>,
+}
+
+/// Resolve the browser/node identity behind a request. This is informational:
+/// authorization still comes from Tailscale ACLs and the local session model.
+/// Serve supplies `Tailscale-User-*` headers and `X-Forwarded-For`; the query
+/// parameter is useful for the browser spike, which already knows its own
+/// tailnet address from the netmap.
+pub(super) async fn tailnet_identity(
+    headers: HeaderMap,
+    Query(query): Query<IdentityQuery>,
+) -> Response {
+    let forwarded = headers
+        .get("x-forwarded-for")
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.split(',').next())
+        .map(str::trim)
+        .filter(|value| !value.is_empty());
+    let source_ip = query
+        .ip
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .or(forwarded);
+    let serve_login = headers
+        .get("tailscale-user-login")
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or("")
+        .to_string();
+    let serve_name = headers
+        .get("tailscale-user-name")
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or("")
+        .to_string();
+    let Some(source_ip) = source_ip else {
+        return (
+            StatusCode::BAD_REQUEST,
+            "an ip query parameter or X-Forwarded-For header is required",
+        )
+            .into_response();
+    };
+    if source_ip.parse::<std::net::IpAddr>().is_err() {
+        return (StatusCode::BAD_REQUEST, "invalid IP address").into_response();
+    }
+    let identity = match crate::tailnet::whois(source_ip).await {
+        Ok(identity) => identity,
+        Err(error) => {
+            return Json(json!({
+                "source_ip": source_ip,
+                "serve_login": serve_login,
+                "serve_name": serve_name,
+                "identity": null,
+                "error": format!("{error:#}"),
+            }))
+            .into_response();
+        }
+    };
+    Json(json!({
+        "source_ip": source_ip,
+        "serve_login": serve_login,
+        "serve_name": serve_name,
+        "identity": identity,
+    }))
+    .into_response()
+}
+
 pub(super) async fn tailnet_enable(State(state): State<Arc<AppState>>) -> Response {
     if let Err(error) = state.update_config(|config| {
         config.tailnet.enabled = true;

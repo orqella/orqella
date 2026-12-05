@@ -1,0 +1,509 @@
+// Browser-side HTTP/1.1 and WebSocket transport over Tailscale's netstack.
+//
+// The stock @tailscale/connect package only exposes GET/text fetch. The
+// patched WASM bridge used by this spike adds:
+//
+//   ipn.dialTLS(host, port, { onData, onClose }) -> session
+//
+// This module turns that raw TLS stream into the browser primitives Orqella
+// needs. It is deliberately browser-compatible and free of Node-only APIs.
+
+const encoder = new TextEncoder();
+const decoder = new TextDecoder();
+const CRLFCRLF = new Uint8Array([13, 10, 13, 10]);
+
+export class ByteQueue {
+  constructor() {
+    this.chunks = [];
+    this.length = 0;
+    this.closed = false;
+    this.error = null;
+    this.waiters = [];
+  }
+
+  push(chunk) {
+    if (this.closed) return;
+    const bytes = chunk instanceof Uint8Array ? chunk : new Uint8Array(chunk);
+    if (!bytes.length) return;
+    this.chunks.push(bytes);
+    this.length += bytes.length;
+    this.wake();
+  }
+
+  close(error = null) {
+    if (this.closed) return;
+    this.closed = true;
+    this.error = error || null;
+    this.wake();
+  }
+
+  wake() {
+    const waiters = this.waiters.splice(0);
+    for (const resolve of waiters) resolve();
+  }
+
+  async waitForChange() {
+    if (this.length || this.closed) return;
+    await new Promise((resolve) => this.waiters.push(resolve));
+  }
+
+  peek(max = this.length) {
+    const size = Math.min(max, this.length);
+    const out = new Uint8Array(size);
+    let offset = 0;
+    for (const chunk of this.chunks) {
+      if (offset >= size) break;
+      const take = Math.min(chunk.length, size - offset);
+      out.set(chunk.subarray(0, take), offset);
+      offset += take;
+    }
+    return out;
+  }
+
+  take(count) {
+    const size = Math.min(count, this.length);
+    const out = new Uint8Array(size);
+    let offset = 0;
+    while (offset < size) {
+      const chunk = this.chunks[0];
+      const take = Math.min(chunk.length, size - offset);
+      out.set(chunk.subarray(0, take), offset);
+      offset += take;
+      if (take === chunk.length) this.chunks.shift();
+      else this.chunks[0] = chunk.subarray(take);
+    }
+    this.length -= size;
+    return out;
+  }
+
+  async readExactly(count) {
+    while (this.length < count && !this.closed) await this.waitForChange();
+    if (this.length < count) {
+      throw new Error(
+        this.error
+          ? `connection closed: ${this.error}`
+          : "connection closed before the response was complete",
+      );
+    }
+    return this.take(count);
+  }
+
+  async readUntil(delimiter, limit = 256 * 1024) {
+    const needle = delimiter instanceof Uint8Array ? delimiter : encoder.encode(delimiter);
+    while (true) {
+      const data = this.peek(Math.min(this.length, limit));
+      const index = indexOfBytes(data, needle);
+      if (index >= 0) return this.take(index + needle.length);
+      if (this.length >= limit) throw new Error("response header is too large");
+      if (this.closed) {
+        if (this.length) return this.take(this.length);
+        throw new Error(this.error ? `connection closed: ${this.error}` : "connection closed");
+      }
+      await this.waitForChange();
+    }
+  }
+
+  async readAll() {
+    while (!this.closed) await this.waitForChange();
+    if (this.error) throw new Error(this.error);
+    return this.take(this.length);
+  }
+}
+
+function indexOfBytes(haystack, needle) {
+  outer: for (let i = 0; i + needle.length <= haystack.length; i++) {
+    for (let j = 0; j < needle.length; j++) {
+      if (haystack[i + j] !== needle[j]) continue outer;
+    }
+    return i;
+  }
+  return -1;
+}
+
+function concatBytes(parts) {
+  const length = parts.reduce((sum, part) => sum + part.length, 0);
+  const out = new Uint8Array(length);
+  let offset = 0;
+  for (const part of parts) {
+    out.set(part, offset);
+    offset += part.length;
+  }
+  return out;
+}
+
+function base64(bytes) {
+  let text = "";
+  for (const byte of bytes) text += String.fromCharCode(byte);
+  return btoa(text);
+}
+
+function randomKey() {
+  const bytes = new Uint8Array(16);
+  crypto.getRandomValues(bytes);
+  return base64(bytes);
+}
+
+export function decodeChunked(body) {
+  const parts = [];
+  let offset = 0;
+  while (offset < body.length) {
+    const end = indexOfBytes(body.subarray(offset), encoder.encode("\r\n"));
+    if (end < 0) throw new Error("malformed chunked body: missing size line");
+    const line = decoder.decode(body.subarray(offset, offset + end)).trim();
+    const sizeText = line.split(";", 1)[0].trim();
+    const size = Number.parseInt(sizeText, 16);
+    if (!Number.isFinite(size) || size < 0) {
+      throw new Error(`malformed chunk size: ${sizeText}`);
+    }
+    offset += end + 2;
+    if (size === 0) {
+      // Consume optional trailers and the final CRLF if present.
+      const trailerEnd = indexOfBytes(body.subarray(offset), CRLFCRLF);
+      if (trailerEnd >= 0) offset += trailerEnd + 4;
+      else if (body.length >= offset + 2) offset += 2;
+      break;
+    }
+    if (offset + size > body.length) {
+      throw new Error("malformed chunked body: truncated chunk");
+    }
+    parts.push(body.subarray(offset, offset + size));
+    offset += size;
+    if (body.length < offset + 2) throw new Error("malformed chunked body: missing CRLF");
+    offset += 2;
+  }
+  return concatBytes(parts);
+}
+
+export function parseResponseHead(headBytes) {
+  const text = decoder.decode(headBytes).replace(/\r\n\r\n$/, "");
+  const lines = text.split("\r\n");
+  const match = /^HTTP\/1\.[01]\s+(\d{3})(?:\s+(.*))?$/.exec(lines.shift() || "");
+  if (!match) throw new Error("invalid HTTP response status line");
+  const headers = new Map();
+  const setCookie = [];
+  for (const line of lines) {
+    const index = line.indexOf(":");
+    if (index <= 0) continue;
+    const name = line.slice(0, index).trim().toLowerCase();
+    const value = line.slice(index + 1).trim();
+    if (name === "set-cookie") setCookie.push(value);
+    const previous = headers.get(name);
+    headers.set(name, previous ? `${previous}, ${value}` : value);
+  }
+  return {
+    status: Number(match[1]),
+    statusText: match[2] || "",
+    headers,
+    setCookie,
+  };
+}
+
+function cookieHeaderFor(cookies, origin) {
+  const values = cookies.get(origin);
+  if (!values || !values.size) return "";
+  return [...values.entries()].map(([name, value]) => `${name}=${value}`).join("; ");
+}
+
+function rememberCookies(cookies, origin, setCookie) {
+  if (!setCookie.length) return;
+  const jar = cookies.get(origin) || new Map();
+  for (const line of setCookie) {
+    const [pair, ...attributes] = line.split(";");
+    const index = pair.indexOf("=");
+    if (index <= 0) continue;
+    const name = pair.slice(0, index).trim();
+    const value = pair.slice(index + 1).trim();
+    let expired = false;
+    for (const attribute of attributes) {
+      const lower = attribute.trim().toLowerCase();
+      if (lower === "max-age=0") expired = true;
+    }
+    if (expired) jar.delete(name);
+    else jar.set(name, value);
+  }
+  cookies.set(origin, jar);
+}
+
+export class TailnetTransport {
+  constructor({ ipn, dialTLS, timeoutMs = 30_000 }) {
+    if (!ipn && !dialTLS) throw new Error("TailnetTransport needs an IPN or dialTLS function");
+    this.ipn = ipn;
+    this.dial = dialTLS || ((host, port, callbacks) => ipn.dialTLS(host, port, callbacks));
+    this.timeoutMs = timeoutMs;
+    this.cookies = new Map();
+  }
+
+  async connect(url) {
+    const parsed = new URL(url);
+    if (parsed.protocol !== "https:") {
+      throw new Error("the Tailscale transport requires https");
+    }
+    const queue = new ByteQueue();
+    const session = await this.dial(parsed.hostname, parsed.port || "443", {
+      onData(chunk) {
+        queue.push(new Uint8Array(chunk));
+      },
+      onClose(error) {
+        queue.close(error || null);
+      },
+    });
+    let closed = false;
+    return {
+      url: parsed,
+      queue,
+      write(bytes) {
+        if (closed) throw new Error("connection is closed");
+        if (!session.write(bytes)) throw new Error("Tailscale stream write failed");
+      },
+      close() {
+        if (closed) return;
+        closed = true;
+        session.close();
+      },
+    };
+  }
+
+  async request(url, init = {}) {
+    const parsed = new URL(url);
+    const origin = parsed.origin;
+    const connection = await this.connect(parsed);
+    const method = (init.method || "GET").toUpperCase();
+    const headers = new Headers(init.headers || {});
+    headers.set("Host", parsed.host);
+    headers.set("Connection", "close");
+    headers.set("Accept-Encoding", "identity");
+    if (!headers.has("Cookie")) {
+      const cookie = cookieHeaderFor(this.cookies, origin);
+      if (cookie) headers.set("Cookie", cookie);
+    }
+
+    let body = new Uint8Array();
+    if (init.body !== undefined && init.body !== null) {
+      if (typeof init.body === "string") body = encoder.encode(init.body);
+      else if (init.body instanceof Uint8Array) body = init.body;
+      else if (init.body instanceof ArrayBuffer) body = new Uint8Array(init.body);
+      else throw new Error("unsupported request body");
+      headers.set("Content-Length", String(body.length));
+    }
+
+    const head = `${method} ${parsed.pathname}${parsed.search} HTTP/1.1\r\n${[
+      ...headers.entries(),
+    ]
+      .map(([name, value]) => `${name}: ${value}`)
+      .join("\r\n")}\r\n\r\n`;
+    const requestBytes = concatBytes([encoder.encode(head), body]);
+
+    let timer = null;
+    const timeout = new Promise((_, reject) => {
+      timer = setTimeout(() => reject(new Error("Tailscale HTTP request timed out")), this.timeoutMs);
+    });
+    try {
+      connection.write(requestBytes);
+      const response = await Promise.race([this.readResponse(connection, method), timeout]);
+      rememberCookies(this.cookies, origin, response.setCookie);
+      return response;
+    } finally {
+      clearTimeout(timer);
+      connection.close();
+    }
+  }
+
+  async readResponse(connection, method) {
+    const headBytes = await connection.queue.readUntil(CRLFCRLF);
+    const head = parseResponseHead(headBytes);
+    const body = method === "HEAD" || head.status === 204 || head.status === 304
+      ? new Uint8Array()
+      : await connection.queue.readAll();
+    let bytes = body;
+    const transfer = head.headers.get("transfer-encoding") || "";
+    if (transfer.toLowerCase().includes("chunked")) {
+      bytes = decodeChunked(body);
+    } else if (head.headers.has("content-length")) {
+      const length = Number(head.headers.get("content-length"));
+      if (Number.isFinite(length) && length >= 0 && bytes.length > length) {
+        bytes = bytes.subarray(0, length);
+      }
+    }
+    return {
+      ok: head.status >= 200 && head.status < 300,
+      status: head.status,
+      statusText: head.statusText,
+      headers: head.headers,
+      setCookie: head.setCookie,
+      url: connection.url.toString(),
+      body: bytes,
+      text: async () => decoder.decode(bytes),
+      json: async () => JSON.parse(decoder.decode(bytes)),
+      arrayBuffer: async () => bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength),
+    };
+  }
+
+  async connectWebSocket(url, protocols = []) {
+    const parsed = new URL(url);
+    if (parsed.protocol !== "wss:") throw new Error("the Tailscale transport requires wss");
+    const connection = await this.connect(parsed.toString().replace(/^wss:/, "https:"));
+    const key = randomKey();
+    const headers = [
+      `GET ${parsed.pathname}${parsed.search} HTTP/1.1`,
+      `Host: ${parsed.host}`,
+      "Upgrade: websocket",
+      "Connection: Upgrade",
+      `Sec-WebSocket-Key: ${key}`,
+      "Sec-WebSocket-Version: 13",
+      "Accept-Encoding: identity",
+    ];
+    if (protocols.length) headers.push(`Sec-WebSocket-Protocol: ${protocols.join(", ")}`);
+    connection.write(encoder.encode(`${headers.join("\r\n")}\r\n\r\n`));
+    const headBytes = await connection.queue.readUntil(CRLFCRLF);
+    const head = parseResponseHead(headBytes);
+    if (head.status !== 101) {
+      connection.close();
+      throw new Error(`WebSocket upgrade failed: HTTP ${head.status} ${head.statusText}`);
+    }
+    if (head.headers.get("sec-websocket-accept") !== await acceptKey(key)) {
+      connection.close();
+      throw new Error("WebSocket upgrade returned an invalid accept key");
+    }
+    return new TailnetWebSocket(connection, head.headers.get("sec-websocket-protocol") || "");
+  }
+}
+
+async function acceptKey(key) {
+  const digest = await crypto.subtle.digest("SHA-1", encoder.encode(`${key}258EAFA5-E914-47DA-95CA-C5AB0DC85B11`));
+  return base64(new Uint8Array(digest));
+}
+
+export function encodeWebSocketFrame(opcode, payload, { fin = true, mask = true } = {}) {
+  const data = payload instanceof Uint8Array ? payload : encoder.encode(payload);
+  const header = [];
+  header.push((fin ? 0x80 : 0) | opcode);
+  const maskBit = mask ? 0x80 : 0;
+  if (data.length < 126) {
+    header.push(maskBit | data.length);
+  } else if (data.length < 65536) {
+    header.push(maskBit | 126, (data.length >> 8) & 0xff, data.length & 0xff);
+  } else {
+    header.push(maskBit | 127);
+    const view = new DataView(new ArrayBuffer(8));
+    view.setBigUint64(0, BigInt(data.length));
+    header.push(...new Uint8Array(view.buffer));
+  }
+  const maskKey = new Uint8Array(4);
+  if (mask) crypto.getRandomValues(maskKey);
+  header.push(...maskKey);
+  const out = new Uint8Array(header.length + data.length);
+  out.set(header);
+  for (let i = 0; i < data.length; i++) {
+    out[header.length + i] = mask ? data[i] ^ maskKey[i % 4] : data[i];
+  }
+  return out;
+}
+
+export function decodeWebSocketFrame(bytes) {
+  if (bytes.length < 2) throw new Error("truncated WebSocket frame");
+  const first = bytes[0];
+  const second = bytes[1];
+  const fin = Boolean(first & 0x80);
+  const opcode = first & 0x0f;
+  const masked = Boolean(second & 0x80);
+  let length = second & 0x7f;
+  let offset = 2;
+  if (length === 126) {
+    if (bytes.length < 4) throw new Error("truncated WebSocket length");
+    length = (bytes[2] << 8) | bytes[3];
+    offset = 4;
+  } else if (length === 127) {
+    if (bytes.length < 10) throw new Error("truncated WebSocket length");
+    const view = new DataView(bytes.buffer, bytes.byteOffset + 2, 8);
+    const big = view.getBigUint64(0);
+    if (big > BigInt(Number.MAX_SAFE_INTEGER)) throw new Error("WebSocket frame is too large");
+    length = Number(big);
+    offset = 10;
+  }
+  const maskKey = masked ? bytes.subarray(offset, offset + 4) : null;
+  if (masked) offset += 4;
+  if (bytes.length < offset + length) throw new Error("truncated WebSocket payload");
+  const payload = bytes.slice(offset, offset + length);
+  if (maskKey) for (let i = 0; i < payload.length; i++) payload[i] ^= maskKey[i % 4];
+  return { fin, opcode, masked, payload };
+}
+
+export class TailnetWebSocket extends EventTarget {
+  static CONNECTING = 0;
+  static OPEN = 1;
+  static CLOSING = 2;
+  static CLOSED = 3;
+
+  constructor(connection, protocol = "") {
+    super();
+    this.connection = connection;
+    this.protocol = protocol;
+    this.readyState = TailnetWebSocket.OPEN;
+    this.onopen = null;
+    this.onmessage = null;
+    this.onerror = null;
+    this.onclose = null;
+    this.buffer = new Uint8Array();
+    void this.readLoop();
+    queueMicrotask(() => this.dispatch("open", new Event("open")));
+  }
+
+  dispatch(type, event) {
+    const handler = this[`on${type}`];
+    if (typeof handler === "function") handler.call(this, event);
+    this.dispatchEvent(event);
+  }
+
+  send(data) {
+    if (this.readyState !== TailnetWebSocket.OPEN) throw new Error("WebSocket is not open");
+    const opcode = typeof data === "string" ? 0x1 : 0x2;
+    this.connection.write(encodeWebSocketFrame(opcode, data));
+  }
+
+  close(code = 1000, reason = "") {
+    if (this.readyState >= TailnetWebSocket.CLOSING) return;
+    this.readyState = TailnetWebSocket.CLOSING;
+    const payload = new Uint8Array(2 + encoder.encode(reason).length);
+    payload[0] = (code >> 8) & 0xff;
+    payload[1] = code & 0xff;
+    payload.set(encoder.encode(reason), 2);
+    this.connection.write(encodeWebSocketFrame(0x8, payload));
+    this.connection.close();
+  }
+
+  async readLoop() {
+    try {
+      while (this.readyState < TailnetWebSocket.CLOSED) {
+        const header = await this.connection.queue.readExactly(2);
+        let length = header[1] & 0x7f;
+        let extra = 0;
+        if (length === 126) extra = 2;
+        else if (length === 127) extra = 8;
+        const rest = extra ? await this.connection.queue.readExactly(extra) : new Uint8Array();
+        const frame = new Uint8Array(2 + rest.length + length);
+        frame.set(header);
+        frame.set(rest, 2);
+        if (length) frame.set(await this.connection.queue.readExactly(length), 2 + rest.length);
+        const decoded = decodeWebSocketFrame(frame);
+        if (decoded.opcode === 0x8) {
+          this.readyState = TailnetWebSocket.CLOSED;
+          this.connection.close();
+          this.dispatch("close", new CloseEvent("close", { code: 1000, reason: "", wasClean: true }));
+          return;
+        }
+        if (decoded.opcode === 0x9) {
+          this.connection.write(encodeWebSocketFrame(0xa, decoded.payload));
+          continue;
+        }
+        if (decoded.opcode === 0x1 || decoded.opcode === 0x2) {
+          const data = decoded.opcode === 0x1 ? decoder.decode(decoded.payload) : decoded.payload;
+          this.dispatch("message", new MessageEvent("message", { data }));
+        }
+      }
+    } catch (error) {
+      this.readyState = TailnetWebSocket.CLOSED;
+      this.dispatch("error", new Event("error"));
+      this.dispatch("close", new CloseEvent("close", { code: 1006, reason: String(error), wasClean: false }));
+    }
+  }
+}

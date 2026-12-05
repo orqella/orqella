@@ -1,0 +1,68 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Orqella Tailscale browser spike</title>
+  <link rel="stylesheet" href="./spike.css">
+</head>
+<body>
+  <main>
+    <header>
+      <h1>Tailscale browser spike</h1>
+      <p class="muted">
+        Proves that a browser can join a tailnet with Tailscale's WebAssembly
+        client and reach an Orqella hub without installing Tailscale locally.
+      </p>
+    </header>
+
+    <section>
+      <h2>1. Connect</h2>
+      <form id="connectForm">
+        <label for="hubUrl">Orqella hub URL</label>
+        <input id="hubUrl" name="hubUrl" type="url" placeholder="https://hub.tailnet.ts.net:9443" spellcheck="false" autocomplete="url" required>
+
+        <label for="authKey">Tailscale auth key <span class="muted">(optional)</span></label>
+        <input id="authKey" name="authKey" type="password" placeholder="tskey-auth-…" spellcheck="false" autocomplete="off">
+        <p class="hint">
+          Leave this blank to use interactive Tailscale login. The key is held only
+          in this page's memory and is never written to the URL or local storage.
+        </p>
+
+        <label for="controlUrl">Control server <span class="muted">(optional)</span></label>
+        <input id="controlUrl" name="controlUrl" type="url" placeholder="https://controlplane.tailscale.com" spellcheck="false" autocomplete="url">
+
+        <button id="start" type="submit">Start Tailscale</button>
+        <button id="login" type="button" hidden>Open Tailscale login</button>
+      </form>
+    </section>
+
+    <section>
+      <h2>2. Status</h2>
+      <dl class="facts">
+        <dt>State</dt><dd id="state">not started</dd>
+        <dt>Tailnet</dt><dd id="self">—</dd>
+        <dt>Peers</dt><dd id="peers">—</dd>
+        <dt>Identity</dt><dd id="identity">—</dd>
+        <dt>Hub check</dt><dd id="hub">—</dd>
+      </dl>
+      <p id="loginHint" class="hint" hidden>
+        Tailscale needs approval. Use <strong>Open Tailscale login</strong>, then
+        return here when the browser node is running.
+      </p>
+      <p id="error" class="error" role="alert" aria-live="assertive" hidden></p>
+    </section>
+
+    <section>
+      <h2>3. What this proves</h2>
+      <ul class="muted">
+        <li>The browser is an ephemeral Tailscale device.</li>
+        <li>It can reach a tailnet Serve URL without a system Tailscale client.</li>
+        <li>The current package exposes GET/text fetch only.</li>
+        <li>POST, WebSocket, SSE, and app-origin isolation still need the transport shim.</li>
+      </ul>
+    </section>
+  </main>
+  <script type="module" src="./app.js"></script>
+</body>
+</html>

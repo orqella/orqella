@@ -541,6 +541,7 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/__orqella/native-session", post(shell::native_session))
         .route("/api/v1/tailnet", get(tailnet::tailnet_status))
         .route("/api/v1/tailnet/peers", get(tailnet::tailnet_peers))
+        .route("/api/v1/tailnet/identity", get(tailnet::tailnet_identity))
         .route("/api/v1/tailnet/enable", post(tailnet::tailnet_enable))
         .route("/api/v1/tailnet/disable", post(tailnet::tailnet_disable))
         .route(

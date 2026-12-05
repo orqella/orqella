@@ -2205,6 +2205,30 @@ async fn tailnet_hosts_and_origins_are_allowed_only_while_published() {
 }
 
 #[tokio::test]
+async fn tailnet_identity_validates_its_input_before_running_whois() {
+    let harness = Harness::new().await;
+    let response = harness
+        .request(
+            Method::GET,
+            "/api/v1/tailnet/identity",
+            harness.admin_headers(),
+            None,
+        )
+        .await;
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+
+    let response = harness
+        .request(
+            Method::GET,
+            "/api/v1/tailnet/identity?ip=not-an-ip",
+            harness.admin_headers(),
+            None,
+        )
+        .await;
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+}
+
+#[tokio::test]
 async fn targeted_update_routes_reject_unknown_machines() {
     let harness = Harness::new().await;
 

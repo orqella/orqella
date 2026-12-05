@@ -31,6 +31,19 @@ pub struct TailnetPeer {
 }
 
 #[derive(Debug, Clone, Serialize, Default)]
+pub struct TailnetIdentity {
+    pub node_id: String,
+    pub dns_name: String,
+    pub hostname: String,
+    pub user_id: String,
+    pub login_name: String,
+    pub display_name: String,
+    pub addresses: Vec<String>,
+    pub tags: Vec<String>,
+    pub machine_authorized: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Default)]
 pub struct TailnetStatus {
     pub enabled: bool,
     pub installed: bool,
@@ -214,6 +227,74 @@ pub async fn detect_status(config: &TailnetConfig) -> Result<TailnetStatus> {
         Err(_) => false,
     };
     Ok(status)
+}
+
+/// Resolve a tailnet IP to its Tailscale node and user identity.
+pub async fn whois(ip: &str) -> Result<TailnetIdentity> {
+    let ip = ip.trim();
+    if ip.is_empty() {
+        bail!("an IP address is required");
+    }
+    let output = run_tailscale(&["whois", "--json", ip]).await?;
+    let value: Value = serde_json::from_str(&output).context("Tailscale whois was not JSON")?;
+    Ok(parse_whois(&value))
+}
+
+fn parse_whois(value: &Value) -> TailnetIdentity {
+    let node = value.get("Node").cloned().unwrap_or(Value::Null);
+    let profile = value.get("UserProfile").cloned().unwrap_or(Value::Null);
+    let strings = |key: &str| {
+        node.get(key)
+            .and_then(Value::as_array)
+            .map(|values| {
+                values
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .map(str::to_string)
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default()
+    };
+    TailnetIdentity {
+        node_id: node
+            .get("StableID")
+            .and_then(Value::as_str)
+            .or_else(|| node.get("ID").and_then(Value::as_str))
+            .unwrap_or_default()
+            .to_string(),
+        dns_name: node
+            .get("Name")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .trim_end_matches('.')
+            .to_string(),
+        hostname: node
+            .get("Hostinfo")
+            .and_then(|hostinfo| hostinfo.get("Hostname"))
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string(),
+        user_id: profile
+            .get("ID")
+            .map(|id| id.to_string())
+            .unwrap_or_default(),
+        login_name: profile
+            .get("LoginName")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string(),
+        display_name: profile
+            .get("DisplayName")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string(),
+        addresses: strings("Addresses"),
+        tags: strings("Tags"),
+        machine_authorized: node
+            .get("MachineAuthorized")
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
+    }
 }
 
 fn serve_port_configured(output: &str, port: u16) -> bool {
@@ -705,5 +786,33 @@ mod tests {
         ));
         assert!(is_missing_binary(&error));
         assert!(tailnet_error_message(&error).contains("not installed"));
+    }
+
+    #[test]
+    fn parses_tailscale_whois_identity() {
+        let value = json!({
+            "Node": {
+                "StableID": "nBFieCNxq211CNTRL",
+                "Name": "eoludesk.tail2be64f.ts.net.",
+                "Hostinfo": {"Hostname": "eoluDESK"},
+                "Addresses": ["100.80.80.91/32"],
+                "Tags": ["tag:orqella"],
+                "MachineAuthorized": true
+            },
+            "UserProfile": {
+                "ID": 2018412012356127_i64,
+                "LoginName": "gsoneill1003@gmail.com",
+                "DisplayName": "Griffin O'Neill"
+            }
+        });
+        let identity = parse_whois(&value);
+        assert_eq!(identity.node_id, "nBFieCNxq211CNTRL");
+        assert_eq!(identity.dns_name, "eoludesk.tail2be64f.ts.net");
+        assert_eq!(identity.hostname, "eoluDESK");
+        assert_eq!(identity.login_name, "gsoneill1003@gmail.com");
+        assert_eq!(identity.display_name, "Griffin O'Neill");
+        assert_eq!(identity.addresses, vec!["100.80.80.91/32"]);
+        assert_eq!(identity.tags, vec!["tag:orqella"]);
+        assert!(identity.machine_authorized);
     }
 }

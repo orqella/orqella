@@ -214,6 +214,13 @@ enum TailnetCommand {
         #[arg(long)]
         json: bool,
     },
+    /// Resolve a tailnet IP to its Tailscale identity.
+    Whois {
+        ip: String,
+        /// Print the raw whois data as JSON.
+        #[arg(long)]
+        json: bool,
+    },
     /// Enable Direct and configure Orqella's Tailscale Serve entry.
     Enable,
     /// Remove Orqella's Serve entry and disable Direct.
@@ -713,6 +720,24 @@ async fn tailnet_command(paths: &Paths, config: &Config, command: TailnetCommand
                     ""
                 };
                 println!("{hostname:<24} {dns_name:<48} {state}{paired}");
+            }
+        }
+        TailnetCommand::Whois { ip, json } => {
+            let identity = orqella::tailnet::whois(&ip).await?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&identity)?);
+            } else {
+                println!("node        {} ({})", identity.hostname, identity.node_id);
+                println!("dns         {}", identity.dns_name);
+                println!(
+                    "user        {} <{}>",
+                    identity.display_name, identity.login_name
+                );
+                println!("addresses   {}", identity.addresses.join(", "));
+                if !identity.tags.is_empty() {
+                    println!("tags        {}", identity.tags.join(", "));
+                }
+                println!("authorized  {}", identity.machine_authorized);
             }
         }
         kind @ (TailnetCommand::Enable | TailnetCommand::Disable) => {
@@ -2337,6 +2362,14 @@ mod tests {
             Some(Command::Tailnet {
                 command: TailnetCommand::Disable
             })
+        ));
+        let cli =
+            Cli::try_parse_from(["orqella", "tailnet", "whois", "100.80.80.91", "--json"]).unwrap();
+        assert!(matches!(
+            cli.command,
+            Some(Command::Tailnet {
+                command: TailnetCommand::Whois { ip, json: true }
+            }) if ip == "100.80.80.91"
         ));
         let cli = Cli::try_parse_from([
             "orqella",
