@@ -1,0 +1,234 @@
+import { createIPN } from "./vendor/pkg.js";
+import { normalizeHubUrl, stateLabel, summarizeNetMap } from "./core.js";
+import { mapToHub, proxyRequest } from "./gateway-core.js";
+import { TailnetTransport } from "./transport.js";
+
+const $ = (id) => document.getElementById(id);
+let ipn = null;
+let transport = null;
+let hub = "";
+let loginUrl = "";
+let lastState = "";
+let netMapSummary = null;
+const sockets = new Map();
+
+function showError(error) {
+  const node = $("error");
+  const message = String(error?.message || error || "");
+  node.hidden = !message;
+  node.textContent = message;
+}
+
+function setState(state) {
+  lastState = state;
+  $("state").textContent = stateLabel(state);
+  const needsLogin = state === "NeedsLogin" || state === "NeedsMachineAuth";
+  $("login").hidden = !needsLogin;
+  $("loginLink").hidden = !(needsLogin && loginUrl);
+  if (loginUrl) {
+    $("loginLink").href = loginUrl;
+    $("loginLink").textContent = "Open the Tailscale login URL";
+  }
+}
+
+async function registerServiceWorker() {
+  if (!("serviceWorker" in navigator)) throw new Error("this browser does not support service workers");
+  await navigator.serviceWorker.register("./gateway-sw.js", {
+    scope: "./",
+    type: "module",
+  });
+  await navigator.serviceWorker.ready;
+  if (!navigator.serviceWorker.controller) {
+    await new Promise((resolve) => {
+      navigator.serviceWorker.addEventListener("controllerchange", resolve, { once: true });
+      setTimeout(resolve, 1500);
+    });
+  }
+}
+
+function wireServiceWorker() {
+  navigator.serviceWorker.addEventListener("message", async (event) => {
+    if (event.data?.type !== "orqella.request") return;
+    const port = event.ports[0];
+    if (!port) return;
+    if (!transport || !hub) {
+      port.postMessage({ ok: false, error: "Tailscale gateway is not running" });
+      return;
+    }
+    try {
+      const response = await proxyRequest(transport, hub, event.data.request);
+      port.postMessage({ ok: true, ...response }, [response.body]);
+    } catch (error) {
+      port.postMessage({ ok: false, error: String(error?.message || error) });
+    }
+  });
+}
+
+async function probeIdentity() {
+  const address = netMapSummary?.selfAddress?.split("/")[0];
+  if (!address || !transport || !hub) return;
+  try {
+    const response = await transport.request(
+      `${hub}/api/v1/tailnet/identity?ip=${encodeURIComponent(address)}`,
+    );
+    const body = await response.json();
+    const identity = body.identity;
+    $("identity").textContent = identity
+      ? `${identity.display_name || identity.login_name || identity.hostname}${identity.login_name ? ` <${identity.login_name}>` : ""}`
+      : body.error || "unknown";
+  } catch (error) {
+    $("identity").textContent = String(error?.message || error);
+  }
+}
+
+async function start() {
+  showError("");
+  $("start").disabled = true;
+  $("start").textContent = "Starting…";
+  hub = normalizeHubUrl($("hubUrl").value);
+  $("hub").textContent = hub;
+  $("shellSection").hidden = true;
+  const authKey = $("authKey").value.trim();
+  const controlURL = $("controlUrl").value.trim();
+  try {
+    await wireServiceWorkerAfterReady();
+    const { createIPN } = await import("./vendor/pkg.js");
+    const config = {
+      wasmURL: new URL("./vendor/main.wasm", location.href).href,
+      hostname: `orqella-gateway-${Math.random().toString(36).slice(2, 8)}`,
+      stateStorage: {
+        getState(id) {
+          return sessionStorage.getItem(`orqella.tailscale.${id}`) || "";
+        },
+        setState(id, value) {
+          sessionStorage.setItem(`orqella.tailscale.${id}`, value);
+        },
+      },
+      panicHandler(error) {
+        showError(`Tailscale WASM stopped: ${error}`);
+      },
+    };
+    if (authKey) config.authKey = authKey;
+    if (controlURL) config.controlURL = controlURL;
+    ipn = await createIPN(config);
+    ipn.run({
+      notifyState(state) {
+        setState(state);
+        if (state === "Running") void onRunning();
+      },
+      notifyNetMap(value) {
+        netMapSummary = summarizeNetMap(value);
+        if (lastState === "Running") void probeIdentity();
+      },
+      notifyBrowseToURL(url) {
+        loginUrl = String(url || "");
+        $("login").hidden = false;
+        setState(lastState || "NeedsLogin");
+      },
+      notifyPanicRecover(error) {
+        showError(`Tailscale recovered from a panic: ${error}`);
+      },
+    });
+    setTimeout(() => {
+      if (lastState === "NeedsLogin") ipn.login();
+    }, 250);
+  } catch (error) {
+    showError(String(error?.message || error));
+    $("start").disabled = false;
+    $("start").textContent = "Start gateway";
+  }
+}
+
+async function wireServiceWorkerAfterReady() {
+  await registerServiceWorker();
+  wireServiceWorker();
+}
+
+async function onRunning() {
+  if (transport) return;
+  transport = new TailnetTransport({ ipn });
+  const health = await transport.request(`${hub}/healthz`).catch((error) => {
+    showError(`hub check failed: ${error?.message || error}`);
+    return null;
+  });
+  if (health) $("hub").textContent = `${hub} · HTTP ${health.status}`;
+  await probeIdentity();
+  $("shellSection").hidden = false;
+  const shell = $("shell");
+  if (shell.getAttribute("src") !== "/") {
+    shell.src = "/";
+  }
+  $("start").textContent = "Connected";
+}
+
+function wsUrlFor(path) {
+  const target = new URL(mapToHub(path, hub));
+  target.protocol = "wss:";
+  return target.toString();
+}
+
+window.addEventListener("message", async (event) => {
+  if (event.origin !== location.origin) return;
+  if (event.source !== $("shell").contentWindow) return;
+  const message = event.data;
+  if (!message) return;
+  if (message.type === "orqella.ws.open") {
+    if (!transport) {
+      postWs(message.id, { event: "error" });
+      return;
+    }
+    try {
+      const socket = await transport.connectWebSocket(wsUrlFor(message.url), message.protocols || []);
+      sockets.set(message.id, socket);
+      socket.addEventListener("open", () => {
+        postWs(message.id, { event: "open", protocol: socket.protocol || "" });
+      });
+      socket.addEventListener("message", (event) => {
+        postWs(message.id, { event: "message", data: event.data });
+      });
+      socket.addEventListener("error", () => {
+        postWs(message.id, { event: "error" });
+      });
+      socket.addEventListener("close", (event) => {
+        sockets.delete(message.id);
+        postWs(message.id, {
+          event: "close",
+          code: event.code || 1006,
+          reason: event.reason || "",
+          clean: event.wasClean,
+        });
+      });
+    } catch (error) {
+      showError(`WebSocket failed: ${error?.message || error}`);
+      postWs(message.id, { event: "error" });
+      postWs(message.id, { event: "close", code: 1006, clean: false });
+    }
+  } else if (message.type === "orqella.ws.send") {
+    try {
+      sockets.get(message.id)?.send(message.data);
+    } catch (error) {
+      postWs(message.id, { event: "error" });
+    }
+  } else if (message.type === "orqella.ws.close") {
+    sockets.get(message.id)?.close(message.code, message.reason);
+  }
+});
+
+function postWs(id, event) {
+  $("shell").contentWindow?.postMessage(
+    { type: "orqella.ws.event", id, ...event },
+    location.origin,
+  );
+}
+
+$("connectForm").addEventListener("submit", (event) => {
+  event.preventDefault();
+  void start();
+});
+$("login").addEventListener("click", () => {
+  if (!loginUrl) return;
+  window.open(loginUrl, "orqella-tailscale-login", "popup,width=520,height=760");
+});
+const params = new URLSearchParams(location.search);
+if (params.get("hub")) $("hubUrl").value = params.get("hub");
+if (params.get("controlURL")) $("controlUrl").value = params.get("controlURL");

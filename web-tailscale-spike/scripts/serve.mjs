@@ -4,7 +4,8 @@ import { extname, join, normalize, relative } from "node:path";
 import { fileURLToPath } from "node:url";
 
 const root = fileURLToPath(new URL("..", import.meta.url)).replace(/\/+$/, "");
-const port = Number(process.env.PORT || 9095);
+const spikePort = Number(process.env.PORT || 9095);
+const gatewayPort = Number(process.env.GATEWAY_PORT || 9096);
 const types = {
   ".html": "text/html; charset=utf-8",
   ".js": "text/javascript; charset=utf-8",
@@ -16,33 +17,44 @@ const types = {
   ".md": "text/markdown; charset=utf-8",
 };
 
-const server = createServer(async (request, response) => {
-  try {
-    const url = new URL(request.url || "/", `http://${request.headers.host || "localhost"}`);
-    const path = decodeURIComponent(url.pathname === "/" ? "/index.html" : url.pathname);
-    const target = normalize(join(root, path));
-    if (!target.startsWith(root + "/")) {
-      response.writeHead(403).end("forbidden");
-      return;
+function handler(label) {
+  return async (request, response) => {
+    try {
+      const url = new URL(request.url || "/", `http://${request.headers.host || "localhost"}`);
+      const path = decodeURIComponent(url.pathname === "/" ? "/index.html" : url.pathname);
+      const target = normalize(join(root, path));
+      if (!target.startsWith(root + "/")) {
+        response.writeHead(403).end("forbidden");
+        return;
+      }
+      const info = await stat(target);
+      if (!info.isFile()) {
+        response.writeHead(404).end("not found");
+        return;
+      }
+      const body = await readFile(target);
+      const headers = {
+        "content-type": types[extname(target)] || "application/octet-stream",
+        "cache-control": "no-store",
+        "content-length": body.length,
+      };
+      if (path === "/gateway-sw.js") {
+        headers["service-worker-allowed"] = "/";
+      }
+      response.writeHead(200, headers);
+      response.end(body);
+    } catch (error) {
+      response.writeHead(404).end(String(error?.code || error));
     }
-    const info = await stat(target);
-    if (!info.isFile()) {
-      response.writeHead(404).end("not found");
-      return;
-    }
-    const body = await readFile(target);
-    response.writeHead(200, {
-      "content-type": types[extname(target)] || "application/octet-stream",
-      "cache-control": "no-store",
-      "content-length": body.length,
-    });
-    response.end(body);
-  } catch (error) {
-    response.writeHead(404).end(String(error?.code || error));
-  }
-});
+  };
+}
 
-server.listen(port, "127.0.0.1", () => {
-  console.log(`Orqella Tailscale browser spike: http://127.0.0.1:${port}/`);
-  console.log(`Serving ${relative(process.cwd(), root) || "."}`);
-});
+for (const [port, label, files] of [
+  [spikePort, "spike", "/"],
+  [gatewayPort, "gateway", "/gateway.html"],
+]) {
+  createServer(handler(label)).listen(port, "127.0.0.1", () => {
+    console.log(`Orqella Tailscale ${label}: http://127.0.0.1:${port}${files}`);
+  });
+}
+console.log(`Serving ${relative(process.cwd(), root) || "."}`);

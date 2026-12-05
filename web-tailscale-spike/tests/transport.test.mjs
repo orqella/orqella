@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import test from "node:test";
 import {
   TailnetTransport,
@@ -165,4 +166,36 @@ test("large WebSocket frames use extended length", () => {
   const decoded = decodeWebSocketFrame(frame);
   assert.equal(decoded.payload.length, 200);
   assert.deepEqual(decoded.payload, payload);
+});
+
+test("WebSocket handshake includes Hub Origin and cookies", async () => {
+  let request = "";
+  const ipn = {
+    dialTLS(host, port, callbacks) {
+      return Promise.resolve({
+        write(bytes) {
+          request += decoder.decode(bytes);
+          if (request.includes("\r\n\r\n") && !request.includes("HTTP/1.1 101")) {
+            const key = /Sec-WebSocket-Key: (.+)/i.exec(request)?.[1]?.trim();
+            const accept = createHash("sha1")
+              .update(`${key}258EAFA5-E914-47DA-95CA-C5AB0DC85B11`)
+              .digest("base64");
+            const response = `HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ${accept}\r\n\r\n`;
+            callbacks.onData(encoder.encode(response));
+          }
+          return true;
+        },
+        close() {
+          callbacks.onClose("");
+        },
+      });
+    },
+  };
+  const transport = new TailnetTransport({ ipn });
+  transport.cookies.set("https://hub.test", new Map([["sid", "abc"]]));
+  const socket = await transport.connectWebSocket("wss://hub.test/ws");
+  assert.equal(socket.readyState, 1);
+  assert.match(request, /Origin: https:\/\/hub\.test/);
+  assert.match(request, /Cookie: sid=abc/);
+  socket.close();
 });

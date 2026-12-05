@@ -446,11 +446,12 @@ export class TailnetTransport {
     };
   }
 
-  async connectWebSocket(url, protocols = []) {
+  async connectWebSocket(url, protocols = [], extraHeaders = {}) {
     const parsed = new URL(url);
     if (parsed.protocol !== "wss:") throw new Error("the Tailscale transport requires wss");
     const connection = await this.connect(parsed.toString().replace(/^wss:/, "https:"));
     const key = randomKey();
+    const origin = `https://${parsed.host}`;
     const headers = [
       `GET ${parsed.pathname}${parsed.search} HTTP/1.1`,
       `Host: ${parsed.host}`,
@@ -459,7 +460,13 @@ export class TailnetTransport {
       `Sec-WebSocket-Key: ${key}`,
       "Sec-WebSocket-Version: 13",
       "Accept-Encoding: identity",
+      `Origin: ${origin}`,
     ];
+    const cookie = cookieHeaderFor(this.cookies, origin);
+    if (cookie) headers.push(`Cookie: ${cookie}`);
+    for (const [name, value] of Object.entries(extraHeaders)) {
+      headers.push(`${name}: ${value}`);
+    }
     if (protocols.length) headers.push(`Sec-WebSocket-Protocol: ${protocols.join(", ")}`);
     connection.write(encoder.encode(`${headers.join("\r\n")}\r\n\r\n`));
     const headBytes = await connection.queue.readUntil(CRLFCRLF);

@@ -16,7 +16,8 @@ npm test
 npm run serve
 ```
 
-Open <http://127.0.0.1:9095/>.
+Open <http://127.0.0.1:9095/> for the direct status page, or
+<http://127.0.0.1:9096/gateway.html> for the shell gateway prototype.
 
 Enter:
 
@@ -57,14 +58,18 @@ second networking stack.
 - The hub probe requests `/healthz`, `/`, and `/api/v1/info`; the read-only
   Orqella session cookie is replayed automatically.
 - The page asks `/api/v1/tailnet/identity` for the browser node's identity.
+- `gateway.html` runs the controller page and `gateway-sw.js` proxies shell
+  requests through the controller; `gateway-ws-shim.js` bridges shell
+  WebSockets back to the controller.
 - No Orqella cloud service is involved.
 
 ## What it does not prove yet
 
 - Live Tailscale login in this environment.
 - SSE/streaming, upload/download streaming, abort/cancel.
-- Service-worker shell integration.
+- Live/real-browser validation of the shell gateway.
 - App-origin isolation.
+- EventSource/SSE shim in the shell gateway.
 - Privileged Orqella access.
 - Direct browser-to-peer WebRTC (Tailscale currently uses DERP).
 
@@ -86,6 +91,7 @@ The test suite covers:
 - chunked bodies
 - malformed response rejection
 - WebSocket frame round-tripping and extended lengths
+- gateway routing, hub mapping, HTML shim injection, and WebSocket handshake
 
 ## Manual acceptance evidence
 
