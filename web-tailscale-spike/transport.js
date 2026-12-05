@@ -354,6 +354,9 @@ export class TailnetTransport {
         if (connection.closed) return;
         connection.closed = true;
         clearTimeout(connection.idleTimer);
+        // Wake any pending body read. The peer may not send onClose for a
+        // locally aborted stream, and an aborted SSE read must not hang.
+        queue.close();
         session.close();
       },
     };

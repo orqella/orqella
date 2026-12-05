@@ -134,7 +134,7 @@ export async function proxyStream(transport, hub, request, onEvent, options = {}
     for await (const chunk of response.body) {
       onEvent({ type: "chunk", data: streamDecoder.decode(chunk, { stream: true }) });
     }
-    onEvent({ type: "done" });
+    if (!options.signal?.aborted) onEvent({ type: "done" });
   } catch (error) {
     if (error?.name !== "AbortError") {
       onEvent({ type: "error", error: String(error?.message || error) });

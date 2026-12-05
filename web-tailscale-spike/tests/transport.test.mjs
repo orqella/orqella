@@ -151,6 +151,38 @@ test("streaming bodies yield chunks without buffering the full response", async 
   assert.equal(chunks.join(""), "hello world");
 });
 
+test("aborting a streamed response closes the body iterator", async () => {
+  const ipn = {
+    dialTLS(host, port, callbacks) {
+      return Promise.resolve({
+        write(bytes) {
+          if (decoder.decode(bytes).startsWith("GET ")) {
+            queueMicrotask(() => {
+              callbacks.onData(
+                encoder.encode("HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\npartial"),
+              );
+            });
+          }
+          return true;
+        },
+        close() {},
+      });
+    },
+  };
+  const transport = new TailnetTransport({ ipn, poolIdleMs: 0 });
+  const controller = new AbortController();
+  const response = await transport.stream("https://hub.test/events", {
+    signal: controller.signal,
+  });
+  const iterator = response.body[Symbol.asyncIterator]();
+  const first = await iterator.next();
+  assert.equal(decoder.decode(first.value), "partial");
+  controller.abort();
+  const next = await iterator.next();
+  assert.equal(next.done, true);
+  response.close();
+});
+
 test("response headers and chunk decoder reject malformed input", () => {
   const head = parseResponseHead(
     encoder.encode("HTTP/1.1 404 Not Found\r\nContent-Type: text/plain\r\nX-A: one\r\nX-A: two\r\n\r\n"),
