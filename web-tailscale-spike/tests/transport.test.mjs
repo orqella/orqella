@@ -93,6 +93,53 @@ test("chunked bodies are decoded", async () => {
   assert.equal(await response.text(), "hello world");
 });
 
+test("redirects are followed and POST becomes GET on 303", async () => {
+  const responses = [
+    "HTTP/1.1 303 See Other\r\nLocation: /new\r\nContent-Length: 0\r\n\r\n",
+    "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok",
+  ];
+  const writes = [];
+  let index = 0;
+  const ipn = {
+    dialTLS(host, port, callbacks) {
+      const response = responses[index++];
+      return Promise.resolve({
+        write(bytes) {
+          writes.push(decoder.decode(bytes));
+          if (writes.length === 1 || writes.length === 2) {
+            queueMicrotask(() => {
+              callbacks.onData(encoder.encode(response));
+              callbacks.onClose("");
+            });
+          }
+          return true;
+        },
+        close() { callbacks.onClose(""); },
+      });
+    },
+  };
+  const transport = new TailnetTransport({ ipn });
+  const response = await transport.request("https://hub.test/old", {
+    method: "POST",
+    body: "x",
+  });
+  assert.equal(await response.text(), "ok");
+  assert.match(writes[0], /^POST \/old/);
+  assert.match(writes[1], /^GET \/new/);
+});
+
+test("streaming bodies yield chunks without buffering the full response", async () => {
+  const ipn = fakeIpn(
+    "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n6\r\n world\r\n0\r\n\r\n",
+  );
+  const transport = new TailnetTransport({ ipn });
+  const response = await transport.stream("https://hub.test/events");
+  const chunks = [];
+  for await (const chunk of response.body) chunks.push(decoder.decode(chunk));
+  assert.equal(response.status, 200);
+  assert.equal(chunks.join(""), "hello world");
+});
+
 test("response headers and chunk decoder reject malformed input", () => {
   const head = parseResponseHead(
     encoder.encode("HTTP/1.1 404 Not Found\r\nContent-Type: text/plain\r\nX-A: one\r\nX-A: two\r\n\r\n"),

@@ -76,6 +76,15 @@ export class ByteQueue {
     return out;
   }
 
+  async readSome(max = 32 * 1024) {
+    while (!this.length && !this.closed) await this.waitForChange();
+    if (!this.length) {
+      if (this.error) throw new Error(this.error);
+      return null;
+    }
+    return this.take(Math.min(max, this.length));
+  }
+
   async readExactly(count) {
     while (this.length < count && !this.closed) await this.waitForChange();
     if (this.length < count) {
@@ -224,6 +233,37 @@ function rememberCookies(cookies, origin, setCookie) {
   cookies.set(origin, jar);
 }
 
+async function* emptyBody() {}
+
+async function* readRaw(queue, length = null) {
+  let remaining = length;
+  while (remaining === null || remaining > 0) {
+    const chunk = await queue.readSome(remaining === null ? 32 * 1024 : remaining);
+    if (!chunk) return;
+    remaining = remaining === null ? null : remaining - chunk.length;
+    yield chunk;
+  }
+}
+
+async function* readChunked(queue) {
+  while (true) {
+    const lineBytes = await queue.readUntil("\r\n");
+    const line = decoder.decode(lineBytes).replace(/\r\n$/, "").trim();
+    const size = Number.parseInt(line.split(";", 1)[0], 16);
+    if (!Number.isFinite(size) || size < 0) throw new Error("invalid chunked stream size");
+    if (size === 0) {
+      // Consume the optional trailer section. readUntil returns at the next
+      // blank line, or all remaining data if the peer closes without one.
+      try {
+        await queue.readUntil("\r\n");
+      } catch {}
+      return;
+    }
+    yield await queue.readExactly(size);
+    await queue.readExactly(2);
+  }
+}
+
 export class TailnetTransport {
   constructor({ ipn, dialTLS, timeoutMs = 30_000 }) {
     if (!ipn && !dialTLS) throw new Error("TailnetTransport needs an IPN or dialTLS function");
@@ -264,6 +304,35 @@ export class TailnetTransport {
   }
 
   async request(url, init = {}) {
+    let current = new URL(url);
+    let request = { ...init };
+    for (let redirects = 0; redirects <= 5; redirects++) {
+      const response = await this.requestOnce(current, request);
+      const location = response.headers.get("location");
+      if (!location || ![301, 302, 303, 307, 308].includes(response.status)) {
+        return response;
+      }
+      const next = new URL(location, current);
+      if (next.origin !== current.origin) {
+        // Do not forward credentials across origins.
+        request = { ...request };
+        const headers = new Headers(request.headers || {});
+        headers.delete("authorization");
+        headers.delete("cookie");
+        request.headers = headers;
+      }
+      if (response.status === 303 || ((response.status === 301 || response.status === 302) && (request.method || "GET").toUpperCase() === "POST")) {
+        const headers = new Headers(request.headers || {});
+        headers.delete("content-length");
+        headers.delete("content-type");
+        request = { ...request, method: "GET", body: undefined, headers };
+      }
+      current = next;
+    }
+    throw new Error("too many redirects");
+  }
+
+  async requestOnce(url, init = {}) {
     const parsed = new URL(url);
     const origin = parsed.origin;
     const connection = await this.connect(parsed);
@@ -306,6 +375,45 @@ export class TailnetTransport {
       clearTimeout(timer);
       connection.close();
     }
+  }
+
+  async stream(url, init = {}) {
+    const parsed = new URL(url);
+    const connection = await this.connect(parsed);
+    const method = (init.method || "GET").toUpperCase();
+    const headers = new Headers(init.headers || {});
+    headers.set("Host", parsed.host);
+    headers.set("Connection", "close");
+    headers.set("Accept-Encoding", "identity");
+    const head = `${method} ${parsed.pathname}${parsed.search} HTTP/1.1\r\n${[
+      ...headers.entries(),
+    ]
+      .map(([name, value]) => `${name}: ${value}`)
+      .join("\r\n")}\r\n\r\n`;
+    connection.write(encoder.encode(head));
+    const headBytes = await connection.queue.readUntil(CRLFCRLF);
+    const parsedHead = parseResponseHead(headBytes);
+    const transfer = parsedHead.headers.get("transfer-encoding") || "";
+    const length = Number(parsedHead.headers.get("content-length") || "0");
+    let body;
+    if (method === "HEAD" || parsedHead.status === 204 || parsedHead.status === 304) {
+      body = emptyBody();
+    } else if (transfer.toLowerCase().includes("chunked")) {
+      body = readChunked(connection.queue);
+    } else if (Number.isFinite(length) && length > 0) {
+      body = readRaw(connection.queue, length);
+    } else {
+      body = readRaw(connection.queue);
+    }
+    return {
+      ok: parsedHead.status >= 200 && parsedHead.status < 300,
+      status: parsedHead.status,
+      statusText: parsedHead.statusText,
+      headers: parsedHead.headers,
+      setCookie: parsedHead.setCookie,
+      body,
+      close: () => connection.close(),
+    };
   }
 
   async readResponse(connection, method) {
