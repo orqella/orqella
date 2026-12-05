@@ -188,6 +188,7 @@ impl TailnetManager {
         }
         let daemon_port = state.config().server.port;
         let output = run_tailscale(&["serve", "status", "--json"]).await?;
+        serde_json::from_str::<Value>(&output).context("Tailscale Serve status was not JSON")?;
         if serve_port_configured(&output, port) && !serve_port_owned_by(&output, port, daemon_port)
         {
             bail!(
@@ -217,6 +218,7 @@ impl TailnetManager {
             Err(error) if is_missing_binary(&error) => return Ok(()),
             Err(error) => return Err(error),
         };
+        serde_json::from_str::<Value>(&output).context("Tailscale Serve status was not JSON")?;
         if !serve_port_configured(&output, port) {
             return Ok(());
         }
