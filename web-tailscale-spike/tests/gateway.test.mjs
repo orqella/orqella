@@ -22,6 +22,10 @@ test("gateway routing excludes controller assets and foreign origins", () => {
   assert.equal(shouldProxyRequest(`${origin}/api/v1/info`, origin), true);
   assert.equal(shouldProxyRequest(`${origin}/vendor/pkg.js`, origin), false);
   assert.equal(shouldProxyRequest(`${origin}/gateway.html`, origin), false);
+  assert.equal(shouldProxyRequest(`${origin}/gateway-app-resolver.js`, origin), false);
+  assert.equal(shouldProxyRequest(`${origin}/app-origin-relay.js`, origin), false);
+  assert.equal(shouldProxyRequest(`${origin}/app-origin-bootstrap.js`, origin), false);
+  assert.equal(shouldProxyRequest(`${origin}/__dial`, origin), false);
   assert.equal(shouldProxyRequest("https://elsewhere.test/", origin), false);
 });
 
@@ -67,6 +71,7 @@ test("app proxy requests override Host and inject the app relay", async () => {
   });
   assert.equal(seen.url, `${hub}/session/1`);
   assert.equal(seen.init.headers.host, "opencode.machine-1.orqella.localhost");
+  assert.equal(seen.init.hostHeader, "opencode.machine-1.orqella.localhost");
   assert.match(new TextDecoder().decode(result.body), /app-origin-relay\.js/);
 });
 
@@ -179,6 +184,28 @@ test("app-origin SSE streams override Host and keep the session cookie", async (
   assert.equal(seen.init.headers.host, "opencode.machine-1.orqella.localhost");
   assert.equal(seen.init.headers.cookie, "sid=abc");
   assert.equal(seen.init.headers.origin, undefined);
+});
+
+test("proxy strips hop-by-hop headers from service-worker responses", async () => {
+  const fake = {
+    async request() {
+      return {
+        status: 200,
+        statusText: "OK",
+        headers: new Headers({
+          "content-type": "text/plain",
+          connection: "keep-alive",
+          "keep-alive": "timeout=5",
+          "transfer-encoding": "chunked",
+          "content-length": "2",
+        }),
+        body: new TextEncoder().encode("ok"),
+      };
+    },
+  };
+  const result = await proxyRequest(fake, hub, { path: "/", headers: [] });
+  const names = result.headers.map(([name]) => name.toLowerCase());
+  assert.deepEqual(names, ["content-type"]);
 });
 
 test("app HTML gets the app relay shim", () => {

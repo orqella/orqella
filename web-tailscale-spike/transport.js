@@ -302,10 +302,12 @@ async function writeChunkedUpload(connection, stream) {
 }
 
 export class TailnetTransport {
-  constructor({ ipn, dialTLS, timeoutMs = 30_000, poolIdleMs = 30_000 }) {
-    if (!ipn && !dialTLS) throw new Error("TailnetTransport needs an IPN or dialTLS function");
+  constructor({ ipn, dialTLS, dialTCP, timeoutMs = 30_000, poolIdleMs = 30_000, allowHttp = false }) {
+    if (!ipn && !dialTLS && !dialTCP) throw new Error("TailnetTransport needs an IPN or dial functions");
     this.ipn = ipn;
-    this.dial = dialTLS || ((host, port, callbacks) => ipn.dialTLS(host, port, callbacks));
+    this.dialTLS = dialTLS || (ipn?.dialTLS ? (host, port, callbacks) => ipn.dialTLS(host, port, callbacks) : null);
+    this.dialTCP = dialTCP || (ipn?.dialTCP ? (host, port, callbacks) => ipn.dialTCP(host, port, callbacks) : null);
+    this.allowHttp = allowHttp;
     this.timeoutMs = timeoutMs;
     this.cookies = new Map();
     this.pool = new Map();
@@ -314,9 +316,16 @@ export class TailnetTransport {
 
   async connect(url, options = {}) {
     const parsed = new URL(url);
-    if (parsed.protocol !== "https:") {
-      throw new Error("the Tailscale transport requires https");
+    const secure = parsed.protocol === "https:";
+    if (!secure && !(parsed.protocol === "http:" && this.allowHttp)) {
+      throw new Error(
+        this.allowHttp
+          ? "the Tailnet transport requires http or https"
+          : "the Tailnet transport requires https",
+      );
     }
+    const dial = secure ? this.dialTLS : this.dialTCP;
+    if (!dial) throw new Error("the Tailnet transport has no dialer for this protocol");
     const key = `${parsed.origin}|${options.hostHeader || parsed.host}`;
     if (options.pool) {
       const idle = this.pool.get(key);
@@ -331,7 +340,7 @@ export class TailnetTransport {
       }
     }
     const queue = new ByteQueue();
-    const session = await this.dial(parsed.hostname, parsed.port || "443", {
+    const session = await dial(parsed.hostname, parsed.port || (secure ? "443" : "80"), {
       onData(chunk) {
         queue.push(new Uint8Array(chunk));
       },
@@ -567,11 +576,16 @@ export class TailnetTransport {
 
   async connectWebSocket(url, protocols = [], extraHeaders = {}, options = {}) {
     const parsed = new URL(url);
-    if (parsed.protocol !== "wss:") throw new Error("the Tailscale transport requires wss");
-    const connection = await this.connect(parsed.toString().replace(/^wss:/, "https:"));
+    const secure = parsed.protocol === "wss:";
+    if (!secure && !(parsed.protocol === "ws:" && this.allowHttp)) {
+      throw new Error(this.allowHttp ? "the Tailscale transport requires ws or wss" : "the Tailscale transport requires wss");
+    }
+    const connection = await this.connect(
+      parsed.toString().replace(/^wss:/, "https:").replace(/^ws:/, "http:"),
+    );
     const key = randomKey();
     const hostHeader = options.hostHeader || parsed.host;
-    const origin = `https://${hostHeader}`;
+    const origin = `${secure ? "https" : "http"}://${hostHeader}`;
     const headers = [
       `GET ${parsed.pathname}${parsed.search} HTTP/1.1`,
       `Host: ${hostHeader}`,
@@ -682,7 +696,13 @@ export class TailnetWebSocket extends EventTarget {
     this.onclose = null;
     this.buffer = new Uint8Array();
     void this.readLoop();
-    queueMicrotask(() => this.dispatch("open", new Event("open")));
+    // A caller attaches listeners after awaiting connectWebSocket(); deliver
+    // open on the next task so it cannot miss the event.
+    setTimeout(() => {
+      if (this.readyState === TailnetWebSocket.OPEN) {
+        this.dispatch("open", new Event("open"));
+      }
+    }, 0);
   }
 
   dispatch(type, event) {

@@ -27,7 +27,7 @@
  	"tailscale.com/net/netns"
  	"tailscale.com/net/tsdial"
  	"tailscale.com/safesocket"
-@@ -224,6 +228,13 @@
+@@ -224,6 +228,20 @@
  			url := args[0].String()
  			return jsIPN.fetch(url)
  		}),
@@ -38,16 +38,23 @@
 +			}
 +			return jsIPN.dialTLS(args[0].String(), args[1].String(), args[2])
 +		}),
++		"dialTCP": js.FuncOf(func(this js.Value, args []js.Value) any {
++			if len(args) != 3 {
++				log.Printf("Usage: dialTCP(host, port, {onData(data), onClose(err)})")
++				return nil
++			}
++			return jsIPN.dialTCP(args[0].String(), args[1].String(), args[2])
++		}),
  	}
  }
  
-@@ -554,6 +565,90 @@
+@@ -554,6 +572,114 @@
  	})
  }
  
-+// jsDialSession bridges a Tailscale netstack TLS connection to JavaScript.
-+// It lets a browser-side transport implement HTTP/1.1 and WebSocket without
-+// reimplementing Tailscale's WireGuard/DERP/netstack stack in JS.
++// jsDialSession bridges a Tailscale netstack TCP or TLS connection to
++// JavaScript. It lets a browser-side transport implement HTTP/1.1 and
++// WebSocket without reimplementing Tailscale's WireGuard/DERP stack in JS.
 +type jsDialSession struct {
 +	conn      net.Conn
 +	callbacks js.Value
@@ -56,14 +63,9 @@
 +
 +func (i *jsIPN) dialTLS(host, port string, callbacks js.Value) js.Value {
 +	return makePromise(func() (any, error) {
-+		host = strings.TrimSuffix(strings.TrimSpace(host), ".")
-+		port = strings.TrimSpace(port)
-+		if host == "" || port == "" {
-+			return nil, fmt.Errorf("dialTLS requires a host and port")
-+		}
 +		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 +		defer cancel()
-+		raw, err := i.dialer.UserDial(ctx, "tcp", net.JoinHostPort(host, port))
++		raw, host, err := i.dialHostPort(ctx, "dialTLS", host, port)
 +		if err != nil {
 +			return nil, err
 +		}
@@ -76,27 +78,56 @@
 +			_ = raw.Close()
 +			return nil, err
 +		}
-+		session := &jsDialSession{conn: tlsConn, callbacks: callbacks}
-+		go session.readLoop()
-+		return map[string]any{
-+			"write": js.FuncOf(func(this js.Value, args []js.Value) any {
-+				if len(args) != 1 {
-+					return false
-+				}
-+				data := make([]byte, args[0].Length())
-+				js.CopyBytesToGo(data, args[0])
-+				if _, err := session.conn.Write(data); err != nil {
-+					session.closeWithError(err)
-+					return false
-+				}
-+				return true
-+			}),
-+			"close": js.FuncOf(func(this js.Value, args []js.Value) any {
-+				session.closeWithError(io.EOF)
-+				return true
-+			}),
-+		}, nil
++		return newJSDialSession(tlsConn, callbacks), nil
 +	})
++}
++
++// dialTCP exposes a plain TCP stream through the tailnet. Tailscale already
++// encrypts the transport; this is used for Tailscale Serve HTTP endpoints and
++// for local acceptance testing without a publicly trusted certificate.
++func (i *jsIPN) dialTCP(host, port string, callbacks js.Value) js.Value {
++	return makePromise(func() (any, error) {
++		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
++		defer cancel()
++		conn, _, err := i.dialHostPort(ctx, "dialTCP", host, port)
++		if err != nil {
++			return nil, err
++		}
++		return newJSDialSession(conn, callbacks), nil
++	})
++}
++
++func (i *jsIPN) dialHostPort(ctx context.Context, name, host, port string) (net.Conn, string, error) {
++	host = strings.TrimSuffix(strings.TrimSpace(host), ".")
++	port = strings.TrimSpace(port)
++	if host == "" || port == "" {
++		return nil, "", fmt.Errorf("%s requires a host and port", name)
++	}
++	conn, err := i.dialer.UserDial(ctx, "tcp", net.JoinHostPort(host, port))
++	return conn, host, err
++}
++
++func newJSDialSession(conn net.Conn, callbacks js.Value) map[string]any {
++	session := &jsDialSession{conn: conn, callbacks: callbacks}
++	go session.readLoop()
++	return map[string]any{
++		"write": js.FuncOf(func(this js.Value, args []js.Value) any {
++			if len(args) != 1 {
++				return false
++			}
++			data := make([]byte, args[0].Length())
++			js.CopyBytesToGo(data, args[0])
++			if _, err := session.conn.Write(data); err != nil {
++				session.closeWithError(err)
++				return false
++			}
++			return true
++		}),
++		"close": js.FuncOf(func(this js.Value, args []js.Value) any {
++			session.closeWithError(io.EOF)
++			return true
++		}),
++	}
 +}
 +
 +func (s *jsDialSession) readLoop() {

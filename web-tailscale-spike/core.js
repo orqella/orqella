@@ -11,7 +11,7 @@ export const TAILNET_STATES = [
   "Running",
 ];
 
-export function normalizeHubUrl(value) {
+export function normalizeHubUrl(value, { allowHttp = false } = {}) {
   const text = String(value || "").trim();
   if (!text) throw new Error("a hub URL is required");
   let url;
@@ -27,7 +27,7 @@ export function normalizeHubUrl(value) {
     throw new Error("the hub URL must not contain credentials");
   }
   if (!url.hostname) throw new Error("the hub URL has no host");
-  if (url.protocol === "http:" && !["localhost", "127.0.0.1", "::1"].includes(url.hostname)) {
+  if (url.protocol === "http:" && !allowHttp && !["localhost", "127.0.0.1", "::1"].includes(url.hostname)) {
     throw new Error("use https for a remote hub");
   }
   url.hash = "";

@@ -43,7 +43,15 @@ ipn.dialTLS(host, port, { onData, onClose }): Promise<{
   write(bytes: Uint8Array): boolean;
   close(): boolean;
 }>;
+ipn.dialTCP(host, port, { onData, onClose }): Promise<{
+  write(bytes: Uint8Array): boolean;
+  close(): boolean;
+}>;
 ```
+
+`dialTLS` is the production path. `dialTCP` is an optional escape hatch for
+Tailscale Serve HTTP endpoints and local acceptance testing; the transport
+rejects plain HTTP unless explicitly allowed.
 
 That lets `transport.js` implement the browser transport without maintaining a
 second networking stack.
@@ -68,29 +76,43 @@ second networking stack.
   per-app-origin relay on `*.orqella.localhost`; the app resolver maps hub app
   payloads to those origins and the controller overrides the upstream Host
   header for each app.
+- A real Firefox end-to-end test runs the actual controller, service workers,
+  shell iframe, per-app origin, SSE, and WebSockets against a mock hub.
 - No Orqella cloud service is involved.
 
 ## What it does not prove yet
 
 - Live Tailscale login in this environment.
-- Live/real-browser validation of the shell gateway and the EventSource shim.
-- Live app-origin iframe/session validation (the relay requires browsers to
-  resolve `*.orqella.localhost` to loopback).
+- The real netstack path through a live tailnet or Serve endpoint. The
+  automated E2E test injects a test dialer; it proves the browser plumbing, not
+  Tailscale's live DERP path.
 - Privileged Orqella access through a live Serve endpoint.
 - Direct browser-to-peer WebRTC (Tailscale currently uses DERP).
 
-Those are Phase 1 and later work in the pivot plan.
+`npm run test:live` implements the live acceptance run. It needs a Tailscale
+auth key, a reachable hub URL, and a working Firefox; it records the result in
+`live-acceptance.json`.
 
 ## Tests
 
 ```bash
 npm test
+npm run test:e2e
 ```
 
-The test suite covers:
+`npm test` covers the pure transport and gateway logic. `npm run test:e2e`
+starts a local mock hub, launches Firefox, loads `gateway.html`, and verifies:
+
+- controller hub check and identity
+- shell iframe HTTP, WebSocket, and EventSource
+- `*.orqella.localhost` app origin with the app relay
+- app-origin Host override and session cookies
+- no browser console or page errors
+
+The unit/integration suite covers:
 
 - hub URL/state/netmap helpers
-- WASM bridge smoke test (`newIPN`, `fetch`, `dialTLS`)
+- WASM bridge smoke test (`newIPN`, `fetch`, `dialTLS`, `dialTCP`)
 - HTTP status/headers/body parsing
 - cookie replay
 - POST bodies
@@ -101,9 +123,20 @@ The test suite covers:
 - SSE open/chunk/done forwarding, abort/cancel, including app-origin Host/cookie handling
 - a real-socket integration test covering HTTP cookies, POST bodies, chunked uploads, keep-alive reuse, and WebSocket echo
 
-## Manual acceptance evidence
+## Live acceptance run
 
-Record the result of a live run here:
+```bash
+TS_AUTHKEY=tskey-auth-... \
+ORQELLA_HUB=https://hub.tailnet.ts.net:9443 \
+ORQELLA_WS_PATH=/ws \
+ORQELLA_SSE_PATH=/events \
+npm run test:live
+```
+
+The run starts the local gateway, joins the tailnet as an ephemeral browser
+node, measures `/healthz` latency and a download, and optionally checks a real
+shell WebSocket/EventSource. It writes `live-acceptance.json`. Record a
+completed run here:
 
 - Date:
 - Tailscale version:
@@ -112,6 +145,7 @@ Record the result of a live run here:
 - Auth mode:
 - State transitions:
 - `healthz` result:
+- Browser-to-hub latency:
 - DERP RTT/throughput:
 - Identity observed by the hub:
 - Notes:

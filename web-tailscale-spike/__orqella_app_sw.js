@@ -32,7 +32,9 @@ async function streamProxy(event) {
       streamController = controller;
     },
     cancel() {
-      channel.port2.postMessage({ type: "cancel" });
+      try {
+        channel.port2.postMessage({ type: "cancel" });
+      } catch {}
     },
   });
   channel.port2.onmessage = (message) => {

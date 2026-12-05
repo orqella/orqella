@@ -1,12 +1,13 @@
 // Builds the patched tsconnect WASM bridge used by the browser spike.
 //
-// The patch adds one API to the Tailscale browser client:
+// The patch adds two APIs to the Tailscale browser client:
 //
 //   ipn.dialTLS(host, port, { onData, onClose })
+//   ipn.dialTCP(host, port, { onData, onClose })
 //
-// It exposes a TLS stream through Tailscale's netstack. The JS transport in
-// transport.js uses it to implement HTTP/1.1 and WebSocket without putting a
-// second networking stack in the page.
+// They expose TLS and plain TCP streams through Tailscale's netstack. The JS
+// transport in transport.js uses them to implement HTTP/1.1 and WebSocket
+// without putting a second networking stack in the page.
 //
 // This is intentionally a build-time patch, not a vendored 37 MB binary. The
 // generated WASM and build directory are gitignored.

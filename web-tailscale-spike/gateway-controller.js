@@ -13,6 +13,7 @@ let netMapSummary = null;
 const sockets = new Map();
 const appSockets = new Map();
 const appTransports = new Map();
+const allowHttp = Boolean(globalThis.__ORQELLA_ALLOW_HTTP__);
 
 function showError(error) {
   const node = $("error");
@@ -106,13 +107,24 @@ async function start() {
   showError("");
   $("start").disabled = true;
   $("start").textContent = "Starting…";
-  hub = normalizeHubUrl($("hubUrl").value);
+  hub = normalizeHubUrl($("hubUrl").value, { allowHttp });
   $("hub").textContent = hub;
   $("shellSection").hidden = true;
   const authKey = $("authKey").value.trim();
   const controlURL = $("controlUrl").value.trim();
   try {
     await wireServiceWorkerAfterReady();
+    // Automated browser tests inject a raw dialer and netmap so the gateway,
+    // service workers, app origins, SSE, and WebSockets can be exercised
+    // without a Tailscale login. Production runs never set these globals.
+    const testDial = globalThis.__ORQELLA_TEST_DIAL__;
+    if (typeof testDial === "function") {
+      ipn = { dialTLS: testDial };
+      netMapSummary = globalThis.__ORQELLA_TEST_NETMAP__ || { selfAddress: "100.64.0.1/32" };
+      setState("Running");
+      await onRunning();
+      return;
+    }
     const { createIPN } = await import("./vendor/pkg.js");
     const config = {
       wasmURL: new URL("./vendor/main.wasm", location.href).href,
@@ -167,7 +179,7 @@ async function wireServiceWorkerAfterReady() {
 
 async function onRunning() {
   if (transport) return;
-  transport = new TailnetTransport({ ipn });
+  transport = new TailnetTransport({ ipn, allowHttp });
   const health = await transport.request(`${hub}/healthz`).catch((error) => {
     showError(`hub check failed: ${error?.message || error}`);
     return null;
@@ -184,7 +196,7 @@ async function onRunning() {
 
 function appTransport(origin) {
   if (!appTransports.has(origin)) {
-    const scoped = new TailnetTransport({ ipn });
+    const scoped = new TailnetTransport({ ipn, allowHttp });
     // Share the shell session cookie with app origins, but keep app-set
     // cookies isolated in this transport's own jar.
     if (transport) {
@@ -263,7 +275,7 @@ async function handleAppMessage(event) {
     if (message.type === "orqella.app.ws.open") {
       const route = appRouteFor(event.origin, message.url, hub);
       const target = new URL(route.url);
-      target.protocol = "wss:";
+      target.protocol = target.protocol === "https:" ? "wss:" : "ws:";
       const socket = await scoped.connectWebSocket(
         target.toString(),
         message.protocols || [],
@@ -327,7 +339,7 @@ function postAppWs(source, origin, id, event) {
 
 function wsUrlFor(path) {
   const target = new URL(mapToHub(path, hub));
-  target.protocol = "wss:";
+  target.protocol = target.protocol === "https:" ? "wss:" : "ws:";
   return target.toString();
 }
 

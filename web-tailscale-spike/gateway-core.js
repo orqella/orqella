@@ -18,9 +18,14 @@ const CONTROLLER_ASSETS = new Set([
   "/gateway-core.js",
   "/gateway-sw.js",
   "/gateway-ws-shim.js",
+  APP_RESOLVER,
+  APP_RELAY,
+  "/app-origin.html",
+  "/app-origin-bootstrap.js",
   "/core.js",
   "/transport.js",
   "/spike.css",
+  "/__dial",
 ]);
 
 /** Requests for the controller page and its assets must bypass the proxy. */
@@ -146,9 +151,22 @@ export async function proxyStream(transport, hub, request, onEvent, options = {}
 
 function headerArray(headers) {
   const values = [];
+  const forbidden = new Set([
+    "transfer-encoding",
+    "content-length",
+    "content-encoding",
+    "set-cookie",
+    "connection",
+    "keep-alive",
+    "proxy-authenticate",
+    "proxy-authorization",
+    "te",
+    "trailer",
+    "upgrade",
+  ]);
   for (const [name, value] of headers.entries()) {
     const lower = name.toLowerCase();
-    if (["transfer-encoding", "content-length", "content-encoding", "set-cookie"].includes(lower)) {
+    if (forbidden.has(lower)) {
       continue;
     }
     values.push([name, value]);
@@ -184,6 +202,7 @@ export async function proxyRequest(transport, hub, request, options = {}) {
     method,
     headers,
   };
+  if (route.hostHeader) init.hostHeader = route.hostHeader;
   if (request.body && request.body.byteLength) {
     init.body = new Uint8Array(request.body);
   }

@@ -43,6 +43,7 @@ const ipn = globalThis.newIPN({
   controlURL: "http://127.0.0.1:1",
 });
 assert.equal(typeof ipn.dialTLS, "function", "patched dialTLS API is missing");
+assert.equal(typeof ipn.dialTCP, "function", "patched dialTCP API is missing");
 assert.equal(typeof ipn.fetch, "function", "upstream fetch API is missing");
-console.log("patched WASM bridge exposes dialTLS and fetch");
+console.log("patched WASM bridge exposes dialTLS, dialTCP, and fetch");
 process.exit(0);

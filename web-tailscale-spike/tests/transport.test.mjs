@@ -183,6 +183,21 @@ test("aborting a streamed response closes the body iterator", async () => {
   response.close();
 });
 
+test("plain HTTP is rejected unless the transport explicitly allows it", async () => {
+  const ipn = {
+    dialTCP(host, port, callbacks) {
+      callbacks.onData(encoder.encode("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok"));
+      return Promise.resolve({ write() { return true; }, close() {} });
+    },
+  };
+  const strict = new TailnetTransport({ ipn, poolIdleMs: 0 });
+  await assert.rejects(strict.request("http://hub.test/healthz"), /requires https/);
+  const allowed = new TailnetTransport({ ipn, allowHttp: true, poolIdleMs: 0 });
+  const response = await allowed.request("http://hub.test/healthz");
+  assert.equal(response.status, 200);
+  assert.equal(await response.text(), "ok");
+});
+
 test("response headers and chunk decoder reject malformed input", () => {
   const head = parseResponseHead(
     encoder.encode("HTTP/1.1 404 Not Found\r\nContent-Type: text/plain\r\nX-A: one\r\nX-A: two\r\n\r\n"),
@@ -236,6 +251,8 @@ test("WebSocket handshake includes Hub Origin and cookies", async () => {
   const transport = new TailnetTransport({ ipn, poolIdleMs: 0 });
   transport.cookies.set("https://hub.test", new Map([["sid", "abc"]]));
   const socket = await transport.connectWebSocket("wss://hub.test/ws");
+  const opened = new Promise((resolve) => socket.addEventListener("open", resolve, { once: true }));
+  await opened;
   assert.equal(socket.readyState, 1);
   assert.match(request, /Origin: https:\/\/hub\.test/);
   assert.match(request, /Cookie: sid=abc/);
