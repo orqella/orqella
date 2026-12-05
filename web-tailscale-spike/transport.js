@@ -44,7 +44,10 @@ export class ByteQueue {
   }
 
   async waitForChange() {
-    if (this.length || this.closed) return;
+    // Always wait for the next push/close. The caller has already checked the
+    // condition it needs. Returning early when some unread bytes exist makes
+    // readUntil spin in a tight loop while a response header is split across
+    // tailnet packets.
     await new Promise((resolve) => this.waiters.push(resolve));
   }
 

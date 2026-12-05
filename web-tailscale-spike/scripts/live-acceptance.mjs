@@ -11,6 +11,7 @@
 //   ORQELLA_WS_PATH=/ws
 //   ORQELLA_SSE_PATH=/events
 //   ORQELLA_DOWNLOAD_PATH=/api/v1/info
+//   ORQELLA_TAILNET_SESSION=1            # require a privileged Serve session
 //
 // The run starts a local static gateway, joins the tailnet as an ephemeral
 // browser node, and measures end-to-end HTTP latency/throughput. It writes
@@ -166,6 +167,24 @@ try {
     result.checks.appText = (await appFrame.locator("body").innerText().catch(() => "")).slice(0, 500);
   } else if (process.env.ORQELLA_APP_ORIGIN) {
     throw new Error("ORQELLA_APP_ORIGIN was set but no app origin iframe appeared in the shell");
+  }
+
+  if (process.env.ORQELLA_TAILNET_SESSION === "1") {
+    result.checks.tailnet = await shellFrame.evaluate(async () => {
+      const read = async (response) => ({
+        status: response.status,
+        body: (await response.text()).slice(0, 1000),
+      });
+      const identity = await read(await fetch("/api/v1/tailnet/identity"));
+      const session = await read(await fetch("/__orqella/tailnet-session", {
+        method: "POST",
+        headers: { "x-orqella": "1" },
+      }));
+      return { identity, session };
+    });
+    if (result.checks.tailnet.session.status !== 200) {
+      throw new Error(`tailnet session exchange failed: ${result.checks.tailnet.session.body}`);
+    }
   }
 
   if (process.env.ORQELLA_WS_PATH) {

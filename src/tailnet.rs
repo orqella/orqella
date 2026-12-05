@@ -328,10 +328,14 @@ fn parse_whois(value: &Value) -> TailnetIdentity {
             .to_string(),
         addresses: strings("Addresses"),
         tags: strings("Tags"),
+        // Tailscale omits MachineAuthorized for ordinary authorized devices;
+        // Headscale includes it and can report false for a pending node. A
+        // node that whois can resolve is already in the netmap, so absence
+        // means authorized.
         machine_authorized: node
             .get("MachineAuthorized")
             .and_then(Value::as_bool)
-            .unwrap_or(false),
+            .unwrap_or(true),
     }
 }
 
@@ -627,6 +631,13 @@ async fn run_tailscale(args: &[&str]) -> Result<String> {
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
+    // The macOS Tailscale.app binary falls back to launching its GUI and
+    // prints a human-readable error instead of CLI output when TERM is
+    // unset (for example under a LaunchAgent). A terminal type keeps it in
+    // CLI mode; Linux ignores this.
+    if std::env::var_os("TERM").is_none() {
+        command.env("TERM", "xterm");
+    }
     let output = tokio::time::timeout(COMMAND_TIMEOUT, command.output())
         .await
         .context("Tailscale command timed out")??;
@@ -989,8 +1000,7 @@ mod tests {
                 "Name": "eoludesk.tail2be64f.ts.net.",
                 "Hostinfo": {"Hostname": "eoluDESK"},
                 "Addresses": ["100.80.80.91/32"],
-                "Tags": ["tag:orqella"],
-                "MachineAuthorized": true
+                "Tags": ["tag:orqella"]
             },
             "UserProfile": {
                 "ID": 2018412012356127_i64,
@@ -1007,5 +1017,18 @@ mod tests {
         assert_eq!(identity.addresses, vec!["100.80.80.91/32"]);
         assert_eq!(identity.tags, vec!["tag:orqella"]);
         assert!(identity.machine_authorized);
+    }
+
+    #[test]
+    fn explicit_unauthorized_whois_is_rejected() {
+        let value = json!({
+            "Node": {
+                "StableID": "nPending",
+                "Name": "pending.example.ts.net.",
+                "MachineAuthorized": false
+            },
+            "UserProfile": {"ID": 7, "LoginName": "user@example.com"}
+        });
+        assert!(!parse_whois(&value).machine_authorized);
     }
 }

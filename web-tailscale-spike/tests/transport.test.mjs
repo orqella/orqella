@@ -375,6 +375,18 @@ test("plain HTTP is rejected unless the transport explicitly allows it", async (
   assert.equal(await response.text(), "ok");
 });
 
+test("ByteQueue.readUntil waits for a delimiter split across packets", async () => {
+  const queue = new ByteQueue();
+  queue.push(encoder.encode("HTTP/1.1 200"));
+  const header = queue.readUntil("\r\n\r\n");
+  await nextTask();
+  queue.push(encoder.encode(" OK\r\nContent-Length: 2\r\n\r\n"));
+  assert.equal(
+    decoder.decode(await header),
+    "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n",
+  );
+});
+
 test("invalid content-length is rejected before body parsing", async () => {
   const ipn = fakeIpn("HTTP/1.1 200 OK\r\nContent-Length: nope\r\n\r\n");
   const transport = new TailnetTransport({ ipn, poolIdleMs: 0 });

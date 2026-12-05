@@ -93,7 +93,9 @@ second networking stack.
 
 `npm run test:live` implements the live acceptance run. It needs a Tailscale
 auth key, a reachable hub URL, and a working Firefox; it records the result in
-`live-acceptance.json`.
+`live-acceptance.json`. Set `ORQELLA_TAILNET_SESSION=1` to require the real
+Serve identity exchange at `/__orqella/tailnet-session`; the run fails unless
+the hub returns HTTP 200 with a privileged session.
 
 ## Tests
 
