@@ -74,7 +74,7 @@ The daemon accepts a local folder, git URL, or module index ID through
 platform, module API version, and installed module versions. The dashboard uses
 the machine selector: `GET /api/v1/nodes/{node}/module-index` and
 `POST /api/v1/nodes/{node}/modules/install` read installed state and install on
-the selected machine, including a Link peer. The hub forwards those requests to
+the selected machine, including a Tailscale peer. The hub forwards those requests to
 the peer's `/api/v1/peer/module-index` and `/api/v1/peer/modules/install`
 endpoints with its peer token.
 

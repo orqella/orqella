@@ -181,7 +181,7 @@ receives an unsafe path. Pass `wake: true` to allow an offline machine to use
 the shell's standard cancellable wake flow first. `node_name` is an optional
 unique-name fallback for
 cards rendered from a peer, whose inventory uses peer-relative node IDs; the
-shell also accepts another machine's `link_id` alias. This is navigation only
+shell also accepts the peer's machine id as a navigation alias. This is navigation only
 and does not grant access to the target module's data. Older shells do not
 implement it.
 

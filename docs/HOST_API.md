@@ -80,10 +80,7 @@ alias. There is no separate local-service inventory API.
 ## `nodes.list`
 
 Requires `nodes.read`. Returns the local machine plus peers with online state,
-last-checked timestamp, latency, and last error. When this hub is signed in to
-Link, its local entry also includes `link_id` — the peer ID other machines use
-for it. `modules.open` accepts that alias, which lets a card rendered from a
-peer jump back to the hub.
+last-checked timestamp, latency, and last error.
 
 ## `modules.list`
 
@@ -341,8 +338,8 @@ wake rejects the call without changing the selected machine.
 `node_name` is an optional fallback for cross-machine cards. Inventory fetched
 from a peer describes that peer as `local` and the shell's machine as a peer
 ID, so a card rendered from a peer can pass the display name it shows. When
-`node` is unknown, the shell first checks the other machines' `link_id` aliases,
-then falls back to the name when exactly one known machine matches. A card
+`node` is unknown, the shell falls back to the name when exactly one known
+machine matches. A card
 installed on a peer is also translated to that peer when it asks for `local`.
 
 This is a navigation action only: it does not grant the calling module access to

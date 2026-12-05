@@ -163,7 +163,7 @@ Params: `{ node?: string }`. Returns CPU, memory, load, uptime, process count, O
 
 ### `nodes.list`
 
-Returns the local machine and configured peers with online state. Requires `nodes.read`. A Link-signed local entry includes `link_id`, the alias other machines use for this hub.
+Returns the local machine and configured peers with online state. Requires `nodes.read`.
 
 ### `modules.list`
 
