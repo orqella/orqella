@@ -235,6 +235,12 @@ function rememberCookies(cookies, origin, setCookie) {
 
 async function* emptyBody() {}
 
+async function collect(iterable) {
+  const parts = [];
+  for await (const part of iterable) parts.push(part);
+  return concatBytes(parts);
+}
+
 async function* readRaw(queue, length = null) {
   let remaining = length;
   while (remaining === null || remaining > 0) {
@@ -429,17 +435,16 @@ export class TailnetTransport {
   async readResponse(connection, method) {
     const headBytes = await connection.queue.readUntil(CRLFCRLF);
     const head = parseResponseHead(headBytes);
-    const body = method === "HEAD" || head.status === 204 || head.status === 304
-      ? new Uint8Array()
-      : await connection.queue.readAll();
-    let bytes = body;
-    const transfer = head.headers.get("transfer-encoding") || "";
-    if (transfer.toLowerCase().includes("chunked")) {
-      bytes = decodeChunked(body);
-    } else if (head.headers.has("content-length")) {
-      const length = Number(head.headers.get("content-length"));
-      if (Number.isFinite(length) && length >= 0 && bytes.length > length) {
-        bytes = bytes.subarray(0, length);
+    let bytes = new Uint8Array();
+    if (method !== "HEAD" && head.status !== 204 && head.status !== 304) {
+      const transfer = head.headers.get("transfer-encoding") || "";
+      const length = Number(head.headers.get("content-length") || "0");
+      if (transfer.toLowerCase().includes("chunked")) {
+        bytes = await collect(readChunked(connection.queue));
+      } else if (Number.isFinite(length) && length > 0) {
+        bytes = await connection.queue.readExactly(length);
+      } else {
+        bytes = await connection.queue.readAll();
       }
     }
     return {
@@ -514,8 +519,10 @@ export function encodeWebSocketFrame(opcode, payload, { fin = true, mask = true 
     header.push(...new Uint8Array(view.buffer));
   }
   const maskKey = new Uint8Array(4);
-  if (mask) crypto.getRandomValues(maskKey);
-  header.push(...maskKey);
+  if (mask) {
+    crypto.getRandomValues(maskKey);
+    header.push(...maskKey);
+  }
   const out = new Uint8Array(header.length + data.length);
   out.set(header);
   for (let i = 0; i < data.length; i++) {
