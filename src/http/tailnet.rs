@@ -29,12 +29,21 @@ pub(super) async fn tailnet_identity(
         .and_then(|value| value.split(',').next())
         .map(str::trim)
         .filter(|value| !value.is_empty());
-    let source_ip = query
+    let requested_ip = query
         .ip
         .as_deref()
         .map(str::trim)
-        .filter(|value| !value.is_empty())
-        .or(forwarded);
+        .filter(|value| !value.is_empty());
+    if let (Some(requested), Some(forwarded)) = (requested_ip, forwarded)
+        && requested != forwarded
+    {
+        return (
+            StatusCode::BAD_REQUEST,
+            "ip must match the request's forwarded tailnet address",
+        )
+            .into_response();
+    }
+    let source_ip = forwarded.or(requested_ip);
     let serve_login = headers
         .get("tailscale-user-login")
         .and_then(|value| value.to_str().ok())

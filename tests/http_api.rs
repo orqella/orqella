@@ -2226,6 +2226,18 @@ async fn tailnet_identity_validates_its_input_before_running_whois() {
         )
         .await;
     assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+
+    let mut headers = harness.admin_headers();
+    headers.insert("x-forwarded-for", HeaderValue::from_static("100.64.0.1"));
+    let response = harness
+        .request(
+            Method::GET,
+            "/api/v1/tailnet/identity?ip=100.64.0.2",
+            headers,
+            None,
+        )
+        .await;
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
 }
 
 #[tokio::test]
