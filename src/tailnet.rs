@@ -842,7 +842,10 @@ mod tests {
         assert_eq!(identity.login_name, "test");
         assert_eq!(identity.display_name, "test");
         assert_eq!(identity.user_id, "1");
-        assert_eq!(identity.addresses, vec!["100.64.0.18/32", "fd7a:115c:a1e0::12/128"]);
+        assert_eq!(
+            identity.addresses,
+            vec!["100.64.0.18/32", "fd7a:115c:a1e0::12/128"]
+        );
         assert!(identity.machine_authorized);
     }
 
