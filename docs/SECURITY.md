@@ -86,9 +86,11 @@ the shell remains cross-origin and the module receives no shell cookie,
 bootstrap token, or admin token.
 
 The static public gateway is the exception: a root service worker cannot
-control an opaque module frame, so module frames share the gateway origin. The
-gateway page keeps the Tailscale node state in memory and exposes no IPN or
-auth key; module code is still treated as trusted hub code.
+control an opaque module frame or an app on an unresolvable app host, so module
+and forwarded-app frames share the gateway origin. The gateway page keeps the
+Tailscale node state in memory and exposes no IPN or auth key; module and app
+code is still treated as trusted hub code. Forwarded apps cannot register a
+root-scoped service worker or unregister the gateway worker.
 
 Module HTML, CSS, JavaScript, images, HTTP, and WebSockets are relayed through
 the shell-owned broker over the tailnet transport. The broker forwards only the

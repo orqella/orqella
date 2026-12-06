@@ -48,8 +48,10 @@ public page keeps no Tailscale node state, IPN, or auth key.
 
 The hub verifies Serve identity with `tailscale whois` and can exchange it for a
 privileged session when `[tailnet] browser_control` is on and the login is the
-hub owner or listed in `browser_users`. App surfaces use isolated
-`*.orqella.localhost` origins and the same tailnet transport.
+hub owner or listed in `browser_users`. Native clients use isolated
+`*.orqella.localhost` app origins and the same tailnet transport. The public
+browser gateway loads forwarded apps on the gateway origin and maps their
+document, assets, APIs, navigations, and WebSockets to the hub app host.
 
 ## Release updates
 

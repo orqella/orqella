@@ -18,6 +18,9 @@ and desktop client are recorded here.
 - App proxy: strip Tailscale and forwarded-identity headers before forwarding
   to an upstream app, so apps such as Home Assistant do not reject Serve
   requests through their trusted-proxy checks.
+- Public browser gateway: forwarded apps such as Home Assistant now load on
+  the gateway origin and proxy their assets, APIs, navigations, and WebSockets
+  to the hub app host.
 
 ## 0.12.0 — 2026-12-06
 
