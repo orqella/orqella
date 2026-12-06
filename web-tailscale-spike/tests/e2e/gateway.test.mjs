@@ -367,3 +367,50 @@ test("real browser gateway serves shell, app origin, SSE, and WebSockets", async
   );
   assert.deepEqual(pageErrors, []);
 });
+
+test("gateway surfaces and opens the interactive Tailscale login", async (t) => {
+  let gatewayServer;
+  let browser;
+  t.after(async () => {
+    await browser?.close().catch(() => {});
+    gatewayServer?.closeAllConnections?.();
+    if (gatewayServer) await closeServer(gatewayServer);
+  });
+
+  gatewayServer = createServer(staticHandler);
+  await listen(gatewayServer);
+  const gatewayPort = gatewayServer.address().port;
+
+  browser = await firefox.launch({ headless: true });
+  const page = await browser.newPage();
+  await page.addInitScript(() => {
+    window.__ORQELLA_TEST_LOGIN__ = { url: "https://login.tailscale.com/a/e2e" };
+  });
+  await page.goto(`http://127.0.0.1:${gatewayPort}/gateway.html`);
+  await page.fill("#hubUrl", "https://hub.test:9443");
+  await page.click("#start");
+
+  await page.locator("#login").waitFor({ state: "visible" });
+  await page.waitForFunction(
+    () => window.__orqellaGateway?.loginUrl === "https://login.tailscale.com/a/e2e",
+  );
+  assert.match(await page.textContent("#state"), /needs Tailscale login/);
+  assert.equal(
+    await page.evaluate(() => document.querySelector("#loginLink")?.getAttribute("href")),
+    "https://login.tailscale.com/a/e2e",
+  );
+  assert.ok((await page.evaluate(() => window.__ORQELLA_TEST_LOGIN_CALLS)) >= 1);
+
+  await page.evaluate(() => {
+    window.__ORQELLA_OPENED = [];
+    window.open = (url) => {
+      window.__ORQELLA_OPENED.push(String(url));
+      return null;
+    };
+  });
+  await page.click("#login");
+  assert.deepEqual(
+    await page.evaluate(() => window.__ORQELLA_OPENED),
+    ["https://login.tailscale.com/a/e2e"],
+  );
+});

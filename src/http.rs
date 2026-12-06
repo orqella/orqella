@@ -670,11 +670,12 @@ async fn host_and_csrf(
             .into_response();
     }
     if auth != AuthLevel::Privileged && privileged_api_path(&method, path) {
-        return (
-            StatusCode::FORBIDDEN,
-            "run `orqella open` to mint a privileged local session",
-        )
-            .into_response();
+        let message = if request.headers().contains_key("tailscale-user-login") {
+            "this Tailscale session is read-only; ask the hub owner to allow this login in [tailnet] browser_users"
+        } else {
+            "run `orqella open` to mint a privileged local session"
+        };
+        return (StatusCode::FORBIDDEN, message).into_response();
     }
     // Remote module documents attach the peer token and must only be reachable
     // from the shell's privileged session. Module scripts are CORS requests

@@ -12,6 +12,7 @@
     return value ? `__orqella_transport=${encodeURIComponent(value)}` : "";
   };
   let sessionReady = false;
+  let tailnetSessionError = null;
 
   async function tryTailnetSession() {
     // A browser reaching the hub through Tailscale Serve can exchange the
@@ -24,11 +25,23 @@
         headers: { "Content-Type": "application/json", "X-Orqella": "1" },
         body: "{}",
       });
-      if (!response.ok) return false;
-      sessionReady = true;
-      window.__orqellaSessionReady = true;
-      return true;
+      if (response.ok) {
+        tailnetSessionError = null;
+        window.__orqellaSessionError = null;
+        sessionReady = true;
+        window.__orqellaSessionReady = true;
+        return true;
+      }
+      try {
+        tailnetSessionError = await response.json();
+      } catch (_) {
+        tailnetSessionError = { code: `http_${response.status}` };
+      }
+      window.__orqellaSessionError = tailnetSessionError;
+      return false;
     } catch (_) {
+      tailnetSessionError = { code: "network" };
+      window.__orqellaSessionError = tailnetSessionError;
       return false;
     }
   }
@@ -1913,6 +1926,31 @@
     } catch (error) { toast("Could not save permissions", error.message, "bad"); }
   };
 
+  function sessionBannerText() {
+    const error = tailnetSessionError || {};
+    switch (error.code) {
+      case "browser_control_disabled":
+        return `<b>Read-only session.</b> This hub has not enabled privileged Tailscale sessions. On the hub, set <span class="mono">[tailnet] browser_control = true</span> and restart Orqella.`;
+      case "identity_not_allowed": {
+        const login = typeof error.login === "string" && error.login ? error.login : "";
+        const who = login ? `<b>${esc(login)}</b>` : "This Tailscale user";
+        return `<b>Read-only session.</b> ${who} is not allowed to control this hub. Add that Tailscale login to <span class="mono">[tailnet] browser_users</span> on the hub.`;
+      }
+      case "tailnet_disabled":
+        return `<b>Read-only session.</b> Direct over Tailscale is not enabled on this hub. Enable it in <span class="mono">Settings → General</span>, then reload.`;
+      case "not_serve_host":
+      case "missing_serve_identity":
+      case "missing_source_address":
+        return `<b>Read-only session.</b> Open this hub through its Tailscale Serve URL, or run <span class="mono">orqella open</span> on the hub to manage this machine.`;
+      case "device_unauthorized":
+      case "identity_mismatch":
+      case "identity_unverified":
+        return `<b>Read-only session.</b> This device's Tailscale identity could not be verified. Check that Tailscale is connected, then reload.`;
+      default:
+        return `<b>Read-only session.</b> Run <span class="mono">orqella open</span> on the hub to manage this machine.`;
+    }
+  }
+
   async function updateSessionBanner() {
     try {
       const response = await fetch("/__orqella/session", { cache: "no-store" });
@@ -1920,7 +1958,7 @@
       $("sessionBanner").hidden = Boolean(status.privileged) || !status.authenticated;
       const text = $("sessionBannerText");
       if (text) {
-        text.innerHTML = `<b>Read-only session.</b> Open this hub through Tailscale or run <span class="mono">orqella open</span> to manage this machine.`;
+        text.innerHTML = sessionBannerText();
       }
     } catch (_) {
       $("sessionBanner").hidden = true;

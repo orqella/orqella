@@ -205,12 +205,22 @@ pub(super) async fn tailnet_session(
         .and_then(|value| value.to_str().ok())
         != Some("1")
     {
-        return (StatusCode::FORBIDDEN, "missing X-Orqella header").into_response();
+        return (
+            StatusCode::FORBIDDEN,
+            Json(json!({
+                "code": "missing_csrf_header",
+                "error": "missing X-Orqella header",
+            })),
+        )
+            .into_response();
     }
     if super::api_auth_level(&state, &headers) == super::AuthLevel::None {
         return (
             StatusCode::UNAUTHORIZED,
-            "a local Orqella session is required",
+            Json(json!({
+                "code": "no_session",
+                "error": "a local Orqella session is required",
+            })),
         )
             .into_response();
     }
@@ -218,7 +228,11 @@ pub(super) async fn tailnet_session(
     if !config.tailnet.enabled {
         return (
             StatusCode::FORBIDDEN,
-            Json(json!({ "error": "Direct over Tailscale is not enabled on this hub" })),
+            Json(json!({
+                "code": "tailnet_disabled",
+                "error": "Direct over Tailscale is not enabled on this hub",
+                "hint": "enable Direct over Tailscale in Settings → General, then reload",
+            })),
         )
             .into_response();
     }
@@ -226,7 +240,11 @@ pub(super) async fn tailnet_session(
     if host.is_empty() || !state.tailnet_host_allowed(host) {
         return (
             StatusCode::FORBIDDEN,
-            Json(json!({ "error": "this request did not come through the hub's tailnet Serve host" })),
+            Json(json!({
+                "code": "not_serve_host",
+                "error": "this request did not come through the hub's tailnet Serve host",
+                "hint": "open the hub through its Tailscale Serve URL",
+            })),
         )
             .into_response();
     }
@@ -234,8 +252,9 @@ pub(super) async fn tailnet_session(
         return (
             StatusCode::FORBIDDEN,
             Json(json!({
+                "code": "browser_control_disabled",
                 "error": "privileged Tailscale browser sessions are disabled",
-                "hint": "set [tailnet] browser_control = true on the hub and set browser_users to the Tailscale login allowed to control the hub",
+                "hint": "set [tailnet] browser_control = true on the hub and restart Orqella; the hub owner's Tailscale login is allowed automatically",
             })),
         )
             .into_response();
@@ -250,6 +269,7 @@ pub(super) async fn tailnet_session(
         return (
             StatusCode::FORBIDDEN,
             Json(json!({
+                "code": "missing_serve_identity",
                 "error": "this request did not come through Tailscale Serve",
                 "hint": "open the hub through its Tailscale Serve URL",
             })),
@@ -269,6 +289,7 @@ pub(super) async fn tailnet_session(
         return (
             StatusCode::FORBIDDEN,
             Json(json!({
+                "code": "missing_source_address",
                 "error": "Tailscale did not forward a source address",
                 "hint": "open the hub through Tailscale Serve, not a loopback alias",
             })),
@@ -276,7 +297,14 @@ pub(super) async fn tailnet_session(
             .into_response();
     };
     if source_ip.parse::<std::net::IpAddr>().is_err() {
-        return (StatusCode::BAD_REQUEST, "invalid forwarded address").into_response();
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({
+                "code": "invalid_source_address",
+                "error": "invalid forwarded address",
+            })),
+        )
+            .into_response();
     }
     let identity = match crate::tailnet::whois(source_ip).await {
         Ok(identity) => identity,
@@ -284,6 +312,7 @@ pub(super) async fn tailnet_session(
             return (
                 StatusCode::FORBIDDEN,
                 Json(json!({
+                    "code": "identity_unverified",
                     "error": "could not verify the tailnet identity",
                     "detail": format!("{error:#}"),
                 })),
@@ -294,7 +323,10 @@ pub(super) async fn tailnet_session(
     if !identity.machine_authorized {
         return (
             StatusCode::FORBIDDEN,
-            Json(json!({ "error": "this tailnet device is not authorized" })),
+            Json(json!({
+                "code": "device_unauthorized",
+                "error": "this tailnet device is not authorized",
+            })),
         )
             .into_response();
     }
@@ -304,21 +336,31 @@ pub(super) async fn tailnet_session(
         return (
             StatusCode::FORBIDDEN,
             Json(json!({
+                "code": "identity_mismatch",
                 "error": "the forwarded identity did not match the tailnet node",
             })),
         )
             .into_response();
     }
+    let owner_login = state.tailnet_status().login_name;
     if !crate::tailnet::browser_identity_allowed(
         &config.tailnet,
         &identity.login_name,
-        &identity.display_name,
+        &owner_login,
     ) {
+        let hint = if owner_login.is_empty() {
+            "add this Tailscale login to [tailnet] browser_users on the hub"
+        } else {
+            "ask the hub owner to add this Tailscale login to [tailnet] browser_users"
+        };
         return (
             StatusCode::FORBIDDEN,
             Json(json!({
+                "code": "identity_not_allowed",
                 "error": "this Tailscale user is not allowed to control this hub",
                 "login": identity.login_name,
+                "owner_login": owner_login,
+                "hint": hint,
             })),
         )
             .into_response();

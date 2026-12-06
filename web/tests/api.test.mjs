@@ -45,6 +45,28 @@ test("api falls back to plain text and status errors", async () => {
   await assert.rejects(() => api("/api/v1/boom"), /boom/);
 });
 
+test("api reports the Tailscale session denial reason", async () => {
+  const api = load(
+    async () => ({ ok: false, status: 401, text: async () => "session required" }),
+    {
+      __orqellaSessionReady: false,
+      __orqellaSessionError: {
+        code: "identity_not_allowed",
+        error: "this Tailscale user is not allowed to control this hub",
+      },
+      location: { reload: () => {} },
+    },
+  );
+  await assert.rejects(
+    () => api("/api/v1/private"),
+    /not allowed to control this hub/,
+  );
+});
+
+test("api no longer advertises the removed Link service", () => {
+  assert.doesNotMatch(source, /sign in with Link|Orqella Link/);
+});
+
 test("api reloads the shell once when the session has expired", async () => {
   let reloads = 0;
   const api = load(

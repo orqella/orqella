@@ -64,11 +64,14 @@
 
 ## Tailscale browser access
 
-Browser access is opt-in (`[tailnet] browser_control = true`) and never binds a
-public TCP port. The daemon stays on loopback and publishes a dedicated
-Tailscale Serve HTTPS endpoint. Each request is attributed with `tailscale
-whois`, and a privileged session is issued only when the Serve login matches
-the whois login and is allowed by `browser_users`.
+Browser access is enabled by default while Direct over Tailscale is on
+(`[tailnet] browser_control = true`) and never binds a public TCP port. The
+daemon stays on loopback and publishes a dedicated Tailscale Serve HTTPS
+endpoint. Each request is attributed with `tailscale whois`, and a privileged
+session is issued only when the Serve login matches the whois login and is the
+hub owner or named in `browser_users`. Set `browser_control = false` to reject
+every privileged Tailscale session; an empty `browser_users` still denies
+other tailnet users.
 
 The browser gateway in `web-tailscale-spike/` joins the tailnet as an ephemeral
 WASM node. It uses the patched `@tailscale/connect` stream for HTTP and
