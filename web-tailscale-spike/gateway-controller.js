@@ -13,6 +13,7 @@ let lastState = "";
 let netMapSummary = null;
 let loginRequested = false;
 let discovering = false;
+let discoveryPending = false;
 let discoveredHubs = [];
 let connectedHub = "";
 const sockets = new Map();
@@ -24,7 +25,7 @@ const allowHttp = Boolean(globalThis.__ORQELLA_ALLOW_HTTP__);
 globalThis.__orqellaGateway = {
   get state() { return lastState; },
   get loginUrl() { return loginUrl; },
-  get ipn() { return ipn; },
+  get ipn() { return PUBLIC ? null : ipn; },
 };
 
 function showError(error) {
@@ -164,8 +165,14 @@ async function start() {
   $("machines").replaceChildren();
   discoveredHubs = [];
   connectedHub = "";
-  const authKey = $("authKey").value.trim();
-  const controlURL = $("controlUrl").value.trim();
+  const authKeyInput = $("authKey");
+  const controlUrlInput = $("controlUrl");
+  const authKey = authKeyInput?.value.trim() || "";
+  const controlURL = controlUrlInput?.value.trim() || "";
+  // The shell is same-origin with this controller. Do not leave a typed auth
+  // key or control URL in the DOM once the node has consumed it.
+  if (authKeyInput) authKeyInput.value = "";
+  if (controlUrlInput) controlUrlInput.value = "";
   try {
     await wireServiceWorkerAfterReady();
     // Test hook: exercise the interactive-login state machine without a real
@@ -219,15 +226,18 @@ async function start() {
       return;
     }
     const { createIPN } = await import("./vendor/pkg.js");
+    const ephemeralState = new Map();
     const config = {
       wasmURL: new URL("./vendor/main.wasm", location.href).href,
       hostname: `orqella-gateway-${Math.random().toString(36).slice(2, 8)}`,
       stateStorage: {
         getState(id) {
+          if (PUBLIC) return ephemeralState.get(id) || "";
           return sessionStorage.getItem(`orqella.tailscale.${id}`) || "";
         },
         setState(id, value) {
-          sessionStorage.setItem(`orqella.tailscale.${id}`, value);
+          if (PUBLIC) ephemeralState.set(id, value);
+          else sessionStorage.setItem(`orqella.tailscale.${id}`, value);
         },
       },
       panicHandler(error) {
@@ -330,6 +340,24 @@ function renderMachines(hubs, checking = false) {
   }
 }
 
+function closeHubResources() {
+  for (const socket of sockets.values()) {
+    try { socket.close(); } catch {}
+  }
+  sockets.clear();
+  for (const socket of appSockets.values()) {
+    try { socket.close(); } catch {}
+  }
+  appSockets.clear();
+  for (const scoped of appTransports.values()) {
+    try { scoped.close?.(); } catch {}
+  }
+  appTransports.clear();
+  const shell = $("shell");
+  if (shell) shell.src = "about:blank";
+  $("shellSection").hidden = true;
+}
+
 async function connectToHub(candidate) {
   let url;
   try {
@@ -347,6 +375,7 @@ async function connectToHub(candidate) {
     showError("That hub did not answer its health check.");
     return false;
   }
+  if (hub && hub !== url) closeHubResources();
   hub = url;
   connectedHub = url;
   $("hub").textContent = hub;
@@ -363,7 +392,11 @@ async function connectToHub(candidate) {
 }
 
 async function discoverAndConnect() {
-  if (discovering || !ipn) return;
+  if (!ipn) return;
+  if (discovering) {
+    discoveryPending = true;
+    return;
+  }
   if (hub && connectedHub === hub) return;
   discovering = true;
   try {
@@ -393,6 +426,10 @@ async function discoverAndConnect() {
     }
   } finally {
     discovering = false;
+    if (discoveryPending) {
+      discoveryPending = false;
+      void discoverAndConnect();
+    }
   }
 }
 
