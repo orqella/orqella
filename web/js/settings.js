@@ -1290,7 +1290,7 @@
         </form>` : ""}
       </article>
       <article class="card flat settings-ui-card">
-        ${harness?.has_settings && harness.enabled && moduleUsable(harness) ? `<iframe class="settings-frame" data-settings-frame="${esc(harness.id)}" data-agent-registry title="Agent registry" allow="clipboard-write; fullscreen" allowfullscreen sandbox="${moduleFrameSandbox(harness)}"></iframe>` : `<div style="padding:18px"><div class="row spread"><h2>Agent registry</h2><span class="small muted">Agents</span></div><p class="small muted" style="margin:8px 0 0">${!harness ? "Install Agent Harness to define the agents available in the workspace." : "Enable Agent Harness in Module details to manage the agent registry."}</p></div>`}
+        ${harness?.has_settings && harness.enabled && moduleUsable(harness) ? `<iframe class="settings-frame" data-settings-frame="${esc(harness.id)}" data-agent-registry name="agent-registry" title="Agent registry" allow="clipboard-write; fullscreen" allowfullscreen sandbox="${moduleFrameSandbox(harness)}"></iframe>` : `<div style="padding:18px"><div class="row spread"><h2>Agent registry</h2><span class="small muted">Agents</span></div><p class="small muted" style="margin:8px 0 0">${!harness ? "Install Agent Harness to define the agents available in the workspace." : "Enable Agent Harness in Module details to manage the agent registry."}</p></div>`}
       </article>
 
     </div>`;
@@ -1888,7 +1888,7 @@
     const fields = module.config_schema?.fields || [];
     const isAgentHarness = module.id === AGENT_HARNESS_ID && (state.node || "local") === "local";
     const showGenericSettings = fields.length > 0 && !isAgentHarness;
-    const showCustomSettings = module.has_settings && !isAgentHarness;
+    const showCustomSettings = module.has_settings;
     const dependencies = module.dependencies || [];
     const installedIds = new Set(selectedModules().map((entry) => entry.id));
     const dependencyChips = dependencies.map((dependency) => {
@@ -1934,15 +1934,10 @@
         <pre class="build-log" data-sidecar-log-panel="${esc(module.id)}" hidden style="margin-top:10px"></pre>
       </article>` : ""}
       ${showGenericSettings ? `<article class="card flat"><h2>Settings</h2><form class="form-grid config-form" data-config-form="${esc(module.id)}" style="margin-top:12px">${fields.map((field) => fieldControl(module, field)).join("")}<div class="row wrap"><button class="button" type="submit">Save</button><button class="button ghost" type="button" data-reset-config="${esc(module.id)}">Reset</button><span class="small muted" data-config-status="${esc(module.id)}"></span></div></form></article>` : ""}
-      ${isAgentHarness ? `<article class="card flat"><div class="row spread"><h2>Agent settings</h2><span class="small muted">Settings → Agents</span></div><p class="small muted" style="margin:8px 0 12px">Agent defaults, the agent registry, and workspace behavior are managed in Settings → Agents.</p><button class="button ghost small-button" type="button" data-open-agent-settings>Open Agents settings</button></article>` : ""}
       ${showCustomSettings ? `<article class="card flat settings-ui-card"><iframe class="settings-frame" data-settings-frame="${esc(module.id)}" title="${esc(module.name)} settings" allow="clipboard-write; fullscreen" allowfullscreen sandbox="allow-scripts allow-forms allow-popups"></iframe></article>` : ""}
     </div>`;
     mountSettingsFrames(panel);
     panel.querySelectorAll("[data-open]").forEach((button) => button.onclick = () => selectModule(button.dataset.open));
-    panel.querySelectorAll("[data-open-agent-settings]").forEach((button) => button.onclick = () => {
-      state.settingsTab = AGENTS_TAB;
-      renderSettings();
-    });
     panel.querySelectorAll("[data-page-toggle]").forEach((input) => input.onchange = () => {
       setPageVisible(input.dataset.pageToggle, input.checked);
       renderNav();
