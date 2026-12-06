@@ -547,6 +547,15 @@ fn skip_request_header(name: &str) -> bool {
             | "x-orqella-bridge-token"
             | "x-orqella-peer-token"
             | "x-orqella-app-mode"
+            | "forwarded"
+            | "x-forwarded-for"
+            | "x-forwarded-host"
+            | "x-forwarded-proto"
+            | "x-forwarded-port"
+            | "x-real-ip"
+            | "tailscale-user-login"
+            | "tailscale-user-name"
+            | "tailscale-user-profile-pic"
     )
 }
 
@@ -635,6 +644,24 @@ mod tests {
         assert!(skip_request_header("X-Orqella-Admin-Token"));
         assert!(skip_request_header("x-orqella-bootstrap"));
         assert!(skip_request_header("X-Orqella-Bootstrap"));
+    }
+
+    #[test]
+    fn strips_proxy_and_tailscale_identity_headers_before_apps() {
+        for name in [
+            "forwarded",
+            "x-forwarded-for",
+            "X-Forwarded-For",
+            "x-forwarded-host",
+            "x-forwarded-proto",
+            "x-real-ip",
+            "tailscale-user-login",
+            "Tailscale-User-Login",
+            "tailscale-user-name",
+            "tailscale-user-profile-pic",
+        ] {
+            assert!(skip_request_header(name), "{name} should not reach an app");
+        }
     }
 
     #[test]

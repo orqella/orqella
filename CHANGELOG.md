@@ -15,6 +15,9 @@ and desktop client are recorded here.
   memory-only and the IPN/auth key are not exposed.
 - Hardened hub discovery: rerun scans after netmap updates, tear down the old
   hub when switching, and clear auth-key/control fields before loading a shell.
+- App proxy: strip Tailscale and forwarded-identity headers before forwarding
+  to an upstream app, so apps such as Home Assistant do not reject Serve
+  requests through their trusted-proxy checks.
 
 ## 0.12.0 — 2026-12-06
 
