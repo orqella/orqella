@@ -3,6 +3,28 @@
 All notable changes to the open-source Orqella core, dashboard, browser client,
 and desktop client are recorded here.
 
+## 0.12.0 — 2026-12-06
+
+- Orqella is now Tailscale-native. Remote access uses the user's existing
+  tailnet: Tailscale supplies identity, ACLs, NAT traversal, DERP, and DNS,
+  while Orqella supplies the local app platform.
+- Added Direct over Tailscale: Serve lifecycle on a dedicated HTTPS port,
+  `tailscale whois` browser identity verification, explicit `browser_users`
+  allowlisting, tailnet peer routes, and pairing/native unlock.
+- Added the browser WASM gateway and transport for HTTP, WebSocket, SSE,
+  uploads, downloads, app origins, and privileged Serve sessions.
+- Removed Orqella Link and its cloud dependencies: Link runtime and SSH server,
+  Iroh/WebRTC browser bridge, Link and tunnel crates, Link APIs/settings, the old
+  browser client, Link installer/firewall steps, and Link documentation.
+- Desktop 0.4.0 is Tailscale-only and keeps pairing, native unlock, and the
+  loopback gateway.
+- Mobile apps are Tailscale-only and no longer include Link accounts, passkeys,
+  Link tunnels, or UniFFI/JNI native bindings.
+- Hardened the gateway and daemon: explicit browser-control allowlists, safer
+  forwarded-address handling, Serve retry, paired-device backup/restore,
+  reverse pairing tokens, peer-token rotation, and single-controller gateway
+  routing.
+
 ## 0.11.3 — 2026-12-03
 
 - Fixed full apps opened through Link. Link forwards dashboard traffic over the
