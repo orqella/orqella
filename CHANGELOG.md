@@ -3,8 +3,13 @@
 All notable changes to the open-source Orqella core, dashboard, browser client,
 and desktop client are recorded here.
 
-## Unreleased
+## 0.14.0 — 2026-12-06
 
+- Tailnet fleet: every Orqella hub on the tailnet is discovered automatically
+  over its Serve endpoint and appears in the machine selector without a pairing
+  code. Fleet requests are authorized by a verified Tailscale Serve identity
+  (`tailscale whois` plus the forwarded source address), so Tailscale ACLs are
+  the boundary. Pairing remains available for non-Tailscale/direct routes.
 - Install and setup now check whether Tailscale is installed, connected, and
   ready for Direct, and print the install or sign-in step when it is not. The
   check runs at the end of every installer and is available later as
