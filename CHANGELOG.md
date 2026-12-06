@@ -3,6 +3,19 @@
 All notable changes to the open-source Orqella core, dashboard, browser client,
 and desktop client are recorded here.
 
+## Unreleased
+
+- Browser gateway: interactive Tailscale login discovers Orqella hubs from the
+  netmap, auto-connects when one hub responds, and only shows the machine list
+  or Advanced Serve URL when discovery needs a choice.
+- Tailnet: the hub owner can control its dashboard without a `browser_users`
+  entry, and `browser_control` defaults on.
+- Browser gateway modules now share the gateway origin so the root service
+  worker proxies their assets, APIs, SSE, and WebSockets. Public node state is
+  memory-only and the IPN/auth key are not exposed.
+- Hardened hub discovery: rerun scans after netmap updates, tear down the old
+  hub when switching, and clear auth-key/control fields before loading a shell.
+
 ## 0.12.0 — 2026-12-06
 
 - Orqella is now Tailscale-native. Remote access uses the user's existing
