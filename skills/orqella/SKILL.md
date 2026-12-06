@@ -662,7 +662,7 @@ URL; artifact URLs are fetched without extra authentication headers.
   `orqella module import <file>`; imports verify the publisher signature.
   `orqella module verify <file>` checks signature and trust without installing.
 - Peer copy: `orqella module push <id> <peer>` exports a signed package to a
-  paired machine.
+  paired or discovered fleet machine.
 
 `orqella build "..."` and the Build page run the configured default agent against
 a staging directory and install a validated module. The Build page also edits
@@ -791,23 +791,30 @@ and module pages.
 
 ## Machines and Tailscale
 
-Orqella is local-first; local use is free and does not need an account. To reach
-another machine, enable **Direct over Tailscale** on the hub and pair the other
-device with a one-time code. The hub's Serve URL is
+Orqella is local-first; local use is free and does not need an account. Enable
+**Direct over Tailscale** on each hub. Machines running Orqella on the tailnet
+appear automatically in the machine selector; no pairing code is required for
+Tailscale routes. The hub's Serve URL is
 `https://<machine>.<tailnet>.ts.net:9443`. Tailscale supplies identity, ACLs,
 MagicDNS, NAT traversal, and DERP.
 
+Pairing is only for routes that do not use Tailscale, such as a direct LAN URL.
 Browsers, desktop clients, and mobile apps use the user's Tailscale client or
 the browser WASM node. No Orqella relay, account, activation code, or tunnel is
 used.
 
+- Fleet access is authorized by Tailscale ACLs plus a verified Serve identity.
+  Scope the Serve port with tags or user rules when the tailnet is shared.
 - Peer tokens never reach module pages or embedded applications.
-- `orqella rotate-peer` rotates this machine's peer secret; re-pair peers.
+- `orqella rotate-peer` rotates this machine's peer secret; re-pair direct
+  peers. Fleet machines do not use the peer secret.
 - Wake-on-LAN is available for peers that support it.
 - Browser access uses `[tailnet] browser_control = true` (the default) and a
   Tailscale Serve endpoint. The hub owner's Tailscale login is allowed
   automatically; add other users to `browser_users`. The daemon never binds a
   public TCP port.
+- Set `[tailnet] fleet = false` to disable automatic discovery and fleet
+  authorization on a hub.
 
 ## Troubleshooting
 

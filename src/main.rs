@@ -576,6 +576,10 @@ fn tailnet_status_lines(value: &serde_json::Value) -> Vec<String> {
         .iter()
         .filter(|peer| peer["paired"].as_bool().unwrap_or(false))
         .count();
+    let fleet = peers
+        .iter()
+        .filter(|peer| peer["fleet"].as_bool().unwrap_or(false))
+        .count();
     let online = peers
         .iter()
         .filter(|peer| peer["online"].as_bool().unwrap_or(false))
@@ -614,7 +618,7 @@ fn tailnet_status_lines(value: &serde_json::Value) -> Vec<String> {
         }
     }
     lines.push(format!(
-        "peers       {paired} paired · {online} online of {}",
+        "peers       {paired} paired · {fleet} fleet · {online} online of {}",
         peers.len()
     ));
     lines
@@ -677,7 +681,12 @@ async fn tailnet_command(paths: &Paths, config: &Config, command: TailnetCommand
                 } else {
                     ""
                 };
-                println!("{hostname:<24} {dns_name:<48} {state}{paired}");
+                let fleet = if peer["fleet"].as_bool().unwrap_or(false) {
+                    " fleet"
+                } else {
+                    ""
+                };
+                println!("{hostname:<24} {dns_name:<48} {state}{paired}{fleet}");
             }
         }
         TailnetCommand::Whois { ip, json } => {
@@ -2349,7 +2358,7 @@ mod tests {
         assert!(
             ready
                 .iter()
-                .any(|line| line.contains("1 paired · 1 online of 2"))
+                .any(|line| line.contains("1 paired · 0 fleet · 1 online of 2"))
         );
 
         let no_serve = tailnet_status_lines(&serde_json::json!({

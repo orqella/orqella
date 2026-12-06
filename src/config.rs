@@ -476,6 +476,13 @@ pub struct TailnetConfig {
     /// tailnet user. Display names are not authorization identities.
     #[serde(default)]
     pub browser_users: Vec<String>,
+    /// Discover every Orqella hub on the tailnet and authorize peer API
+    /// requests by verified Tailscale Serve identity. Tailscale ACLs decide
+    /// which machines can reach this hub's Serve port; Orqella pairing is not
+    /// required for fleet machines. Pairing remains available for routes that
+    /// do not use Tailscale.
+    #[serde(default = "default_true")]
+    pub fleet: bool,
 }
 
 impl Default for TailnetConfig {
@@ -486,6 +493,7 @@ impl Default for TailnetConfig {
             auto_serve: true,
             browser_control: true,
             browser_users: Vec::new(),
+            fleet: true,
         }
     }
 }
@@ -1016,6 +1024,7 @@ impl Config {
                 "auto_serve": self.tailnet.auto_serve,
                 "browser_control": self.tailnet.browser_control,
                 "browser_users": self.tailnet.browser_users,
+                "fleet": self.tailnet.fleet,
             },
             "mcp": {
                 "enabled": self.mcp.enabled,
@@ -1080,8 +1089,9 @@ mod tests {
         assert!(config.tailnet.auto_serve);
         assert!(config.tailnet.browser_control);
         assert!(config.tailnet.browser_users.is_empty());
+        assert!(config.tailnet.fleet);
         let config: Config = toml::from_str(
-            "[tailnet]\nenabled = true\nserve_port = 9444\nbrowser_control = true\nbrowser_users = [\"user@example.com\"]\n",
+            "[tailnet]\nenabled = true\nserve_port = 9444\nbrowser_control = true\nbrowser_users = [\"user@example.com\"]\nfleet = false\n",
         )
         .expect("config");
         assert!(config.tailnet.enabled);
@@ -1089,6 +1099,7 @@ mod tests {
         assert!(config.tailnet.auto_serve);
         assert!(config.tailnet.browser_control);
         assert_eq!(config.tailnet.browser_users, vec!["user@example.com"]);
+        assert!(!config.tailnet.fleet);
     }
 
     #[test]

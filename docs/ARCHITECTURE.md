@@ -69,13 +69,15 @@ are refused. No Cargo, installer script, or checkout is required.
 The daemon is the destination. Tailscale supplies identity, ACLs, NAT
 traversal, DERP, and DNS; Orqella supplies the app platform:
 
-- **Another Orqella daemon** uses a paired peer route over Tailscale Serve or
-  the peer API; the dashboard machine selector switches the page context.
+- **Another Orqella daemon** is discovered automatically over Tailscale Serve
+  when fleet mode is on, or reached through a paired peer route; the dashboard
+  machine selector switches the page context.
 - **A browser** uses the Tailscale browser gateway in
   `web-tailscale-spike/`. It joins the tailnet as an ephemeral WASM node and
   loads the shell through Serve.
 - **The desktop client** in `client/` loads the same shell through a local
-  loopback gateway and pairs hubs over Tailscale Direct.
+  loopback gateway and uses paired or discovered fleet hubs over Tailscale
+  Direct.
 - **The mobile shells** use the system Tailscale app, load the hub Serve URL in
   a native WebView, and do not start an Orqella tunnel.
 
@@ -115,17 +117,25 @@ own host allow-list on top of the shell's Host check.
 
 Tailscale is the transport for reaching another Orqella daemon. The daemon
 detects the local Tailscale node, publishes its Serve endpoint, and stores paired
-peer routes with Tailscale node ids and Serve URLs. `peers::probe` checks each
-peer through `/api/v1/peer/info`; the dashboard node selector uses this
-inventory. The System module can request metrics from a peer.
-`/n/<node>/p/<mount>` forwards app requests to the peer's
+peer routes with Tailscale node ids and Serve URLs. When `[tailnet] fleet` is
+on, it also probes every online tailnet peer on the Serve port through
+`/api/v1/peer/info` and merges the hubs that answer into the machine list. The
+fleet cache is what makes a new tailnet machine appear without an Orqella
+pairing. `peers::probe` checks each machine through the same endpoint; the
+dashboard node selector uses this inventory. The System module can request
+metrics from a peer. `/n/<node>/p/<mount>` forwards app requests to the peer's
 `/api/v1/peer/proxy/<mount>` endpoint. Legacy direct-URL, SSH, and Link entries
 are pruned from config on load.
 
-The tailnet manager refreshes status and peer routes periodically, and the
-resume watchdog refreshes it after a system suspend. Serve uses a dedicated
-HTTPS port (default 9443). The daemon never needs a public port or a
-router-forwarding rule.
+Fleet peer requests carry no pair token. The receiver authorizes them by
+requiring its Serve host, resolving the last forwarded address with
+`tailscale whois`, and checking that the source node is authorized and its
+login matches. Pair tokens remain for non-Tailscale and direct routes.
+
+The tailnet manager refreshes status, fleet discovery, and peer routes
+periodically, and the resume watchdog refreshes it after a system suspend.
+Serve uses a dedicated HTTPS port (default 9443). The daemon never needs a
+public port or a router-forwarding rule.
 
 ## Current test surface
 

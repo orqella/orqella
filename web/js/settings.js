@@ -983,11 +983,15 @@
         <div class="settings-section-body">
         <div class="stack-sm small muted"><span>Origin <b class="mono">${esc(config.origin || location.origin)}</b></span><span>Version <b class="mono">${esc(version)}</b></span><span>Build <b class="mono">${esc(build)}</b></span></div>
         <label class="row small" style="margin-top:14px;color:var(--muted)"><input type="checkbox" id="auditToggle" ${config.audit?.enabled ? "checked" : ""}> Log Events</label>
+        <p class="small muted" style="margin:12px 0 8px">Machines running Orqella on your tailnet appear automatically. No pairing is required.</p>
         <div class="peer-list" id="machineList"></div>
-        <div class="row wrap" style="margin-top:12px"><button class="button ghost small-button" id="pairThisMachine">Pair this machine</button></div>
+        <details class="small" style="margin-top:12px"><summary class="muted">Advanced: pair a non-Tailscale machine</summary>
+        <div class="row wrap" style="margin-top:8px"><button class="button ghost small-button" id="pairThisMachine">Pair this machine</button></div>
         <div class="small muted" id="pairCodeBox" style="margin-top:8px" hidden></div>
         <div class="row wrap" style="margin-top:8px"><input class="field" id="pairTargetUrl" placeholder="Target URL (http://host:9477)" autocomplete="off" spellcheck="false"><input class="field" id="pairCodeInput" placeholder="Pairing code" autocomplete="off" spellcheck="false"><select class="field" id="pairTransport" aria-label="Pair transport"><option value="direct">Direct</option><option value="tailnet">Tailnet</option></select><button class="button ghost small-button" id="pairConnect">Add machine</button></div>
         <div class="small muted" id="pairStatus" style="margin-top:6px" hidden></div>
+        <p class="small muted" style="margin:6px 0 0">Only needed when the route does not use Tailscale, such as a direct LAN URL.</p>
+        </details>
         <div style="margin-top:16px;padding-top:14px;border-top:1px solid var(--line)"><div class="row wrap"><b class="small">Direct over Tailscale</b><span class="small muted" id="tailnetStatusLine" style="margin-left:8px">Checking…</span></div>
         <div class="small muted" id="tailnetHint" style="margin-top:4px"></div>
         <div class="row wrap" style="margin-top:8px"><button class="button ghost small-button" id="tailnetRefresh">Refresh</button><button class="button" id="tailnetToggle">Enable Direct</button><button class="button ghost small-button" id="tailnetRepair" hidden>Retry setup</button><button class="button ghost small-button" id="tailnetAdmin" hidden>Finish setup</button></div>
@@ -1526,24 +1530,26 @@
     const list = $("machineList");
     if (!list) return;
     const nodes = state.nodes || [];
-    const health = new Map(nodes.map((node) => [node.id, node]));
     const local = nodes.find((node) => node.local) || {
       id: "local",
       name: "this machine",
       online: true,
       local: true,
     };
-    const machines = [
-      local,
-      ...(state.peers || []).map((peer) => {
-        const status = health.get(peer.id) || {};
-        return { ...peer, ...status, id: peer.id, name: status.name || peer.name };
-      }),
-    ];
+    const machines = nodes.length
+      ? nodes
+      : [local, ...(state.peers || [])];
     list.innerHTML = machines.map((node) => {
       const online = node.local || node.online;
       const checked = node.local ? "" : checkedAge(node.checked_at);
-      const meta = node.local ? "This machine" : `${node.id}${checked ? ` · checked ${checked}` : ""}`;
+      const transport = node.local
+        ? "This machine"
+        : node.active_transport === "tailnet"
+          ? "Tailnet"
+          : node.active_transport === "direct"
+            ? "Direct"
+            : "Machine";
+      const meta = `${transport}${checked ? ` · checked ${checked}` : ""}`;
       return `<article class="peer-card machine-row" data-machine="${esc(node.id)}"><div class="peer-main"><b>${esc(node.name || node.id)}</b><small>${esc(meta)}</small></div><div class="machine-actions"><span class="chip ${online ? "ok" : "bad"}">${online ? "online" : "offline"}</span><button class="button ghost small-button" data-machine-action="${esc(node.id)}" ${online ? "" : "disabled"}>Check for updates</button></div></article>`;
     }).join("");
     list.querySelectorAll("[data-machine-action]").forEach((button) => {
@@ -1687,13 +1693,13 @@
     const peers = Array.isArray(status.peers) ? status.peers : [];
     if (!peers.length) {
       list.innerHTML = status.enabled && status.running
-        ? `<p class="small muted" style="padding:8px 0">No other Tailscale devices are online. Pair this machine from the other device, then use its Tailscale URL here.</p>`
+        ? `<p class="small muted" style="padding:8px 0">No other Tailscale devices are online. Orqella machines appear here automatically when they come online.</p>`
         : "";
       return;
     }
     list.innerHTML = peers.map((peer) => {
       const url = peer.dns_name ? `https://${peer.dns_name}:${status.serve_port || 9443}` : "";
-      return `<article class="peer-card machine-row"><div class="peer-main"><b>${esc(peer.hostname || peer.dns_name || peer.node_id)}</b><small>${esc(peer.dns_name || peer.node_id)}</small></div><div class="machine-actions"><span class="chip ${peer.online ? "ok" : "bad"}">${peer.online ? "online" : "offline"}</span>${peer.paired ? `<span class="chip ok">paired</span>` : ""}${url ? `<button class="button ghost small-button" data-tailnet-url="${esc(url)}">Use URL</button>` : ""}</div></article>`;
+      return `<article class="peer-card machine-row"><div class="peer-main"><b>${esc(peer.hostname || peer.dns_name || peer.node_id)}</b><small>${esc(peer.dns_name || peer.node_id)}</small></div><div class="machine-actions"><span class="chip ${peer.online ? "ok" : "bad"}">${peer.online ? "online" : "offline"}</span>${peer.fleet ? `<span class="chip ok">Orqella</span>` : ""}${peer.paired ? `<span class="chip ok">paired</span>` : ""}${url && !peer.fleet ? `<button class="button ghost small-button" data-tailnet-url="${esc(url)}">Use URL</button>` : ""}</div></article>`;
     }).join("");
     list.querySelectorAll("[data-tailnet-url]").forEach((button) => {
       button.onclick = () => {

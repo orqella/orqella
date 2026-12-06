@@ -28,6 +28,8 @@ pub struct TailnetPeer {
     pub tags: Vec<String>,
     /// Whether this peer has an Orqella pairing route on this machine.
     pub paired: bool,
+    /// Whether this peer answered as an Orqella hub in fleet discovery.
+    pub fleet: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Default)]
@@ -133,6 +135,13 @@ impl TailnetManager {
         self.status.read().expect("tailnet status lock").clone()
     }
 
+    /// Keep the `fleet` marker on tailnet peers in sync with an out-of-band
+    /// discovery refresh.
+    pub fn set_fleet_status(&self, fleet: &[crate::fleet::FleetPeer]) {
+        let mut status = self.status.write().expect("tailnet status lock");
+        mark_fleet_peers(&mut status, fleet);
+    }
+
     pub async fn refresh(&self, state: &AppState) {
         if !state.config().tailnet.enabled {
             return;
@@ -179,6 +188,11 @@ impl TailnetManager {
             })
         {
             tracing::warn!(%error, "could not persist refreshed Tailscale route URLs");
+        }
+        if status.running {
+            let fleet = crate::fleet::discover(state, &status).await;
+            mark_fleet_peers(&mut status, &fleet);
+            state.set_fleet_peers(fleet);
         }
         *self.status.write().expect("tailnet status lock") = status.clone();
         state.set_tailnet_endpoints(
@@ -495,6 +509,16 @@ fn mark_paired_peers(status: &mut TailnetStatus, peers: &[PeerConfig]) {
     }
 }
 
+fn mark_fleet_peers(status: &mut TailnetStatus, fleet: &[crate::fleet::FleetPeer]) {
+    let nodes = fleet
+        .iter()
+        .map(|peer| peer.node_id.as_str())
+        .collect::<std::collections::HashSet<_>>();
+    for node in &mut status.peers {
+        node.fleet = nodes.contains(node.node_id.as_str());
+    }
+}
+
 fn preserve_transient_endpoints(status: &mut TailnetStatus, previous: &TailnetStatus) {
     status.dns_name = previous.dns_name.clone();
     status.serve_url = previous.serve_url.clone();
@@ -609,6 +633,7 @@ fn parse_status(value: &Value, config: &TailnetConfig) -> TailnetStatus {
                         })
                         .unwrap_or_default(),
                     paired: false,
+                    fleet: false,
                 })
                 .collect()
         })
@@ -769,6 +794,7 @@ mod tests {
             auto_serve: true,
             browser_control: true,
             browser_users: Vec::new(),
+            fleet: true,
         }
     }
 
@@ -930,6 +956,7 @@ mod tests {
                 os: "linux".into(),
                 tags: Vec::new(),
                 paired: false,
+                fleet: false,
             }],
             ..TailnetStatus::default()
         };
@@ -962,6 +989,7 @@ mod tests {
                 os: "linux".into(),
                 tags: Vec::new(),
                 paired: false,
+                fleet: false,
             }],
             ..TailnetStatus::default()
         };
@@ -983,6 +1011,7 @@ mod tests {
                     os: "linux".into(),
                     tags: Vec::new(),
                     paired: false,
+                    fleet: false,
                 },
                 TailnetPeer {
                     node_id: "n789".into(),
@@ -992,6 +1021,7 @@ mod tests {
                     os: "linux".into(),
                     tags: Vec::new(),
                     paired: false,
+                    fleet: false,
                 },
             ],
             ..TailnetStatus::default()
@@ -1006,6 +1036,52 @@ mod tests {
         );
         assert!(status.peers[0].paired);
         assert!(!status.peers[1].paired);
+    }
+
+    #[test]
+    fn marks_discovered_fleet_peers() {
+        let mut status = TailnetStatus {
+            peers: vec![
+                TailnetPeer {
+                    node_id: "n456".into(),
+                    hostname: "eoluSERV".into(),
+                    dns_name: "eoluserv.tail2be64f.ts.net".into(),
+                    online: true,
+                    os: "linux".into(),
+                    tags: Vec::new(),
+                    paired: false,
+                    fleet: false,
+                },
+                TailnetPeer {
+                    node_id: "n789".into(),
+                    hostname: "other".into(),
+                    dns_name: "other.tail2be64f.ts.net".into(),
+                    online: true,
+                    os: "linux".into(),
+                    tags: Vec::new(),
+                    paired: false,
+                    fleet: false,
+                },
+            ],
+            ..TailnetStatus::default()
+        };
+        mark_fleet_peers(
+            &mut status,
+            &[crate::fleet::FleetPeer {
+                node_id: "n456".into(),
+                machine_id: "machine-serv".into(),
+                name: "eoluSERV".into(),
+                dns_name: "eoluserv.tail2be64f.ts.net".into(),
+                url: "https://eoluserv.tail2be64f.ts.net:9443".into(),
+                online: true,
+                version: "0.13.0".into(),
+                latency_ms: 2,
+                checked_at: "2026-12-06T00:00:00Z".into(),
+                error: None,
+            }],
+        );
+        assert!(status.peers[0].fleet);
+        assert!(!status.peers[1].fleet);
     }
 
     #[test]

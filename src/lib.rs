@@ -4,6 +4,7 @@ pub mod agent;
 pub mod backup;
 pub mod config;
 pub mod downloads;
+pub mod fleet;
 pub mod hooks;
 pub mod hosts;
 pub mod http;

@@ -34,7 +34,8 @@ private mobile repository.
 ## Tailscale
 
 Orqella uses the user's existing Tailscale tailnet. The public daemon includes
-Tailscale status, Serve lifecycle, identity verification, and peer pairing. It
+Tailscale status, Serve lifecycle, identity verification, fleet discovery, and
+optional peer pairing. It
 does not include a separate control plane, relay broker, account system, or
 cloud backend.
 
