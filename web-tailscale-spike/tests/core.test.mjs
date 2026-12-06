@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import {
+  hubCandidates,
   hubCheckLabel,
   normalizeHubUrl,
   stateLabel,
@@ -40,12 +41,29 @@ test("netmap summaries tolerate strings and partial data", () => {
     selfAddress: "100.64.0.4",
     peerCount: 2,
     onlineCount: 1,
+    peers: [
+      { name: "hub", online: true, addresses: [] },
+      { name: "offline", online: false, addresses: [] },
+    ],
   });
   assert.deepEqual(summarizeNetMap("not json"), {
     self: "",
     peerCount: 0,
     onlineCount: 0,
   });
+});
+
+test("hub candidates skip offline peers and deduplicate", () => {
+  const candidates = hubCandidates({
+    peers: [
+      { name: "hub.tail.ts.net.", online: true, addresses: [] },
+      { name: "hub.tail.ts.net", online: true, addresses: [] },
+      { name: "offline.tail.ts.net.", online: false, addresses: [] },
+    ],
+  });
+  assert.deepEqual(candidates, [
+    { name: "hub.tail.ts.net", url: "https://hub.tail.ts.net:9443" },
+  ]);
 });
 
 test("hub check labels include HTTP status", () => {

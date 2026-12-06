@@ -1,8 +1,9 @@
 import { createIPN } from "./vendor/pkg.js";
-import { normalizeHubUrl, stateLabel, summarizeNetMap } from "./core.js";
+import { hubCandidates, normalizeHubUrl, stateLabel, summarizeNetMap } from "./core.js";
 import { appRouteFor, isAppHost, mapToHub, proxyRequest, proxyStream } from "./gateway-core.js";
 import { TailnetTransport } from "./transport.js";
 
+const PUBLIC = globalThis.__ORQELLA_PUBLIC_GATEWAY__ === true;
 const $ = (id) => document.getElementById(id);
 let ipn = null;
 let transport = null;
@@ -11,6 +12,8 @@ let loginUrl = "";
 let lastState = "";
 let netMapSummary = null;
 let loginRequested = false;
+let discovering = false;
+let discoveredHubs = [];
 const sockets = new Map();
 const appSockets = new Map();
 const appTransports = new Map();
@@ -144,17 +147,21 @@ async function probeIdentity() {
 async function start() {
   showError("");
   $("start").disabled = true;
-  $("start").textContent = "Starting…";
+  $("start").textContent = "Logging in…";
+  const manualHub = $("hubUrl")?.value.trim() || "";
   try {
-    hub = normalizeHubUrl($("hubUrl").value, { allowHttp });
+    hub = manualHub ? normalizeHubUrl(manualHub, { allowHttp }) : "";
   } catch (error) {
     showError(String(error?.message || error));
     $("start").disabled = false;
-    $("start").textContent = "Start gateway";
+    $("start").textContent = "Login to Tailscale";
     return;
   }
-  $("hub").textContent = hub;
+  $("hub").textContent = hub || "—";
   $("shellSection").hidden = true;
+  $("machinesSection").hidden = true;
+  $("machines").replaceChildren();
+  discoveredHubs = [];
   const authKey = $("authKey").value.trim();
   const controlURL = $("controlUrl").value.trim();
   try {
@@ -202,9 +209,11 @@ async function start() {
     const testDial = globalThis.__ORQELLA_TEST_DIAL__;
     if (typeof testDial === "function") {
       ipn = { dialTLS: testDial };
-      netMapSummary = globalThis.__ORQELLA_TEST_NETMAP__ || { selfAddress: "100.64.0.1/32" };
+      netMapSummary = summarizeNetMap(
+        globalThis.__ORQELLA_TEST_NETMAP__ || { selfAddress: "100.64.0.1/32" },
+      );
       setState("Running");
-      await onRunning();
+      await discoverAndConnect();
       return;
     }
     const { createIPN } = await import("./vendor/pkg.js");
@@ -238,11 +247,11 @@ async function start() {
           // 250ms fallback below.
           requestLogin();
         }
-        if (state === "Running") void onRunning();
+        if (state === "Running") void discoverAndConnect();
       },
       notifyNetMap(value) {
         netMapSummary = summarizeNetMap(value);
-        if (lastState === "Running") void probeIdentity();
+        if (lastState === "Running") void discoverAndConnect();
       },
       notifyBrowseToURL(url) {
         const safe = safeLoginUrl(url);
@@ -263,7 +272,7 @@ async function start() {
   } catch (error) {
     showError(String(error?.message || error));
     $("start").disabled = false;
-    $("start").textContent = "Start gateway";
+    $("start").textContent = "Login to Tailscale";
   }
 }
 
@@ -272,21 +281,114 @@ async function wireServiceWorkerAfterReady() {
   wireServiceWorker();
 }
 
-async function onRunning() {
-  if (transport) return;
-  transport = new TailnetTransport({ ipn, allowHttp });
-  const health = await transport.request(`${hub}/healthz`).catch((error) => {
+async function probeHub(url) {
+  try {
+    const response = await transport.request(`${url}/healthz`);
+    if (!response.ok) return false;
+    const text = await response.text();
+    return /"ok"\s*:\s*true/.test(text) || /Orqella/i.test(text);
+  } catch {
+    return false;
+  }
+}
+
+function renderMachines(hubs, checking = false) {
+  const list = $("machines");
+  const hint = $("machinesHint");
+  list.replaceChildren();
+  if (checking) {
+    hint.textContent = `Checking ${hubs.length} tailnet machine${hubs.length === 1 ? "" : "s"}…`;
+    return;
+  }
+  if (!hubs.length) {
+    hint.textContent = "No Orqella hub responded. Use Advanced to enter a Serve URL.";
+    return;
+  }
+  hint.textContent = hubs.length === 1
+    ? "Found one Orqella hub. Opening it…"
+    : "Choose a machine to open.";
+  for (const entry of hubs) {
+    const row = document.createElement("div");
+    row.className = "machine";
+    const copy = document.createElement("div");
+    const name = document.createElement("b");
+    name.textContent = entry.name || new URL(entry.url).hostname;
+    const detail = document.createElement("small");
+    detail.textContent = entry.url;
+    copy.append(name, detail);
+    const button = document.createElement("button");
+    button.type = "button";
+    button.textContent = "Connect";
+    button.addEventListener("click", () => {
+      void connectToHub(entry.url);
+    });
+    row.append(copy, button);
+    list.append(row);
+  }
+}
+
+async function connectToHub(candidate) {
+  let url;
+  try {
+    url = normalizeHubUrl(candidate, { allowHttp });
+  } catch (error) {
+    showError(String(error?.message || error));
+    return false;
+  }
+  if (!transport) transport = new TailnetTransport({ ipn, allowHttp });
+  const health = await transport.request(`${url}/healthz`).catch((error) => {
     showError(`hub check failed: ${error?.message || error}`);
     return null;
   });
-  if (health) $("hub").textContent = `${hub} · HTTP ${health.status}`;
-  await probeIdentity();
-  $("shellSection").hidden = false;
-  const shell = $("shell");
-  if (shell.getAttribute("src") !== "/") {
-    shell.src = "/";
+  if (!health || !health.ok) {
+    showError("That hub did not answer its health check.");
+    return false;
   }
+  hub = url;
+  $("hub").textContent = hub;
+  $("shellSection").hidden = false;
   $("start").textContent = "Connected";
+  $("start").disabled = false;
+  await probeIdentity();
+  const shell = $("shell");
+  const target = PUBLIC ? "/__orqella_shell/" : "/";
+  if (shell.getAttribute("src") !== target) {
+    shell.src = target;
+  }
+  return true;
+}
+
+async function discoverAndConnect() {
+  if (discovering || !ipn) return;
+  discovering = true;
+  try {
+    if (!transport) transport = new TailnetTransport({ ipn, allowHttp });
+    if (hub) {
+      await connectToHub(hub);
+      return;
+    }
+    $("machinesSection").hidden = false;
+    const candidates = hubCandidates(netMapSummary);
+    if (!candidates.length) {
+      renderMachines([], false);
+      $("start").disabled = false;
+      $("start").textContent = "Logged in";
+      return;
+    }
+    renderMachines(candidates, true);
+    const checks = await Promise.all(
+      candidates.map(async (entry) => (await probeHub(entry.url)) ? entry : null),
+    );
+    discoveredHubs = checks.filter(Boolean);
+    renderMachines(discoveredHubs, false);
+    $("start").disabled = false;
+    $("start").textContent = "Logged in";
+    if (discoveredHubs.length === 1) {
+      await connectToHub(discoveredHubs[0].url);
+    }
+  } finally {
+    discovering = false;
+  }
 }
 
 function appTransport(origin) {
@@ -522,6 +624,13 @@ $("connectForm").addEventListener("submit", (event) => {
 $("login").addEventListener("click", () => {
   if (!loginUrl) return;
   window.open(loginUrl, "orqella-tailscale-login", "popup,width=520,height=760,noopener");
+});
+$("manualConnect").addEventListener("click", () => {
+  if (!ipn || !transport) {
+    showError("Login to Tailscale first.");
+    return;
+  }
+  void connectToHub($("hubUrl").value.trim());
 });
 const params = new URLSearchParams(location.search);
 if (params.get("hub")) $("hubUrl").value = params.get("hub");

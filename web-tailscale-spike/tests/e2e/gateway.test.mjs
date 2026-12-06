@@ -172,8 +172,9 @@ test("real browser gateway serves shell, app origin, SSE, and WebSockets", async
       method: request.method || "GET",
     });
     if (url.pathname === "/healthz") {
-      response.writeHead(200, { "content-type": "text/plain", "content-length": "2" });
-      response.end("ok");
+      const body = JSON.stringify({ ok: true, name: "Orqella", version: "test" });
+      response.writeHead(200, { "content-type": "application/json", "content-length": body.length });
+      response.end(body);
       return;
     }
     if (url.pathname === "/api/v1/info") {
@@ -304,7 +305,10 @@ test("real browser gateway serves shell, app origin, SSE, and WebSockets", async
   });
 
   await page.addInitScript(({ hubPort: targetPort }) => {
-    window.__ORQELLA_TEST_NETMAP__ = { selfAddress: "100.64.0.1/32" };
+    window.__ORQELLA_TEST_NETMAP__ = {
+      selfAddress: "100.64.0.1/32",
+      peers: [{ name: "hub.test.", online: true, addresses: [] }],
+    };
     window.__ORQELLA_TEST_DIAL__ = (host, port, callbacks) => {
       const socket = new WebSocket(
         `ws://localhost:${location.port}/__dial?target=${targetPort}`,
@@ -329,12 +333,11 @@ test("real browser gateway serves shell, app origin, SSE, and WebSockets", async
   }, { hubPort });
 
   await page.goto(`http://127.0.0.1:${gatewayPort}/gateway.html`);
-  await page.fill("#hubUrl", "https://hub.test:9443");
   await page.click("#start");
 
   await page.waitForFunction(() => document.querySelector("#start")?.textContent === "Connected");
   await page.waitForFunction(() => document.querySelector("#identity")?.textContent?.includes("E2E Browser"));
-  assert.match(await page.textContent("#hub"), /HTTP 200/);
+  assert.equal(await page.textContent("#hub"), "https://hub.test:9443");
 
   const shell = page.frameLocator("#shell");
   await shell.locator("#info").filter({ hasText: "info:Orqella E2E" }).waitFor();
@@ -387,7 +390,6 @@ test("gateway surfaces and opens the interactive Tailscale login", async (t) => 
     window.__ORQELLA_TEST_LOGIN__ = { url: "https://login.tailscale.com/a/e2e" };
   });
   await page.goto(`http://127.0.0.1:${gatewayPort}/gateway.html`);
-  await page.fill("#hubUrl", "https://hub.test:9443");
   await page.click("#start");
 
   await page.locator("#login").waitFor({ state: "visible" });
