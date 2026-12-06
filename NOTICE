@@ -3,17 +3,14 @@ Copyright (c) 2026 Griffin O'Neill and Orqella contributors
 
 The Orqella core is licensed under the MIT License; see LICENSE.
 
-The proprietary parts of the platform are maintained separately from this
-repository:
+The following are maintained separately from this repository and are not
+covered by the core MIT license:
 
-- Hosted services (the Link control plane), hosted-service terms, privacy and
-  acceptable-use policies, cloud deployment code, and release signing material
-  live in separate private repositories.
-- Production infrastructure is not part of this distribution.
+- Hosted deployment automation, production configuration, and operations.
+- Release signing, notarization, app-store credentials, and update-signing keys.
+- Native iOS and Android application shells.
+- The public website source, legal pages, and deployment pipeline.
 
-They are not part of this distribution and are not covered by the core MIT
-license.
-
-First-party Orqella modules are separate repositories licensed under the MIT
-License. Third-party dependencies, vendored libraries, and assets remain under
+First-party Orqella modules are separate repositories and carry their own
+licenses. Third-party dependencies, vendored libraries, and assets remain under
 their own licenses.
