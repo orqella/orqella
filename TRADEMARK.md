@@ -1,8 +1,8 @@
 # Trademark policy
 
-The Orqella source code is licensed under the MIT License. That license does not
-grant permission to use the Orqella name or logo in a way that suggests
-endorsement, affiliation, or official status.
+The source code in this repository is licensed under the MIT License. That
+license does not grant permission to use the Orqella name or logo in a way that
+suggests endorsement, affiliation, or official status.
 
 You may:
 
