@@ -53,6 +53,18 @@ fn agent_does_not_inherit_the_daemon_environment() {
 }
 
 #[test]
+fn browser_session_copy_is_tailscale_native_and_reports_the_denial() {
+    let shell = include_str!("../web/app.js");
+    let api = include_str!("../web/js/api.js");
+    assert!(!shell.contains("sign in with Link"));
+    assert!(!api.contains("sign in with Link"));
+    assert!(!shell.contains("Orqella Link"));
+    assert!(shell.contains("browser_control_disabled"));
+    assert!(shell.contains("identity_not_allowed"));
+    assert!(api.contains("__orqellaSessionError"));
+}
+
+#[test]
 fn browser_surfaces_send_a_csp_and_do_not_relax_frames() {
     let shell = include_str!("../src/http/shell.rs");
     assert!(shell.contains("CONTENT_SECURITY_POLICY"));

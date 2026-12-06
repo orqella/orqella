@@ -466,12 +466,14 @@ pub struct TailnetConfig {
     #[serde(default = "default_true")]
     pub auto_serve: bool,
     /// Allow a browser arriving through Tailscale Serve to exchange a verified
-    /// tailnet identity for a privileged Orqella session.
-    #[serde(default)]
+    /// tailnet identity for a privileged Orqella session. The hub owner's own
+    /// Tailscale login is always allowed while this is on. Set it to false to
+    /// disable privileged Tailscale sessions entirely.
+    #[serde(default = "default_true")]
     pub browser_control: bool,
-    /// Login-name allowlist for browser control. Empty denies privileged
-    /// browser sessions, even when browser_control is enabled. Display names
-    /// are not authorization identities.
+    /// Login-name allowlist for additional browser-control users. The hub
+    /// owner does not need to list their own login. Empty denies every other
+    /// tailnet user. Display names are not authorization identities.
     #[serde(default)]
     pub browser_users: Vec<String>,
 }
@@ -482,7 +484,7 @@ impl Default for TailnetConfig {
             enabled: false,
             serve_port: default_tailnet_serve_port(),
             auto_serve: true,
-            browser_control: false,
+            browser_control: true,
             browser_users: Vec::new(),
         }
     }
@@ -1076,7 +1078,7 @@ mod tests {
         assert!(!config.tailnet.enabled);
         assert_eq!(config.tailnet.serve_port, 9443);
         assert!(config.tailnet.auto_serve);
-        assert!(!config.tailnet.browser_control);
+        assert!(config.tailnet.browser_control);
         assert!(config.tailnet.browser_users.is_empty());
         let config: Config = toml::from_str(
             "[tailnet]\nenabled = true\nserve_port = 9444\nbrowser_control = true\nbrowser_users = [\"user@example.com\"]\n",

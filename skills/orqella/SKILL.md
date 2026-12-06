@@ -799,8 +799,10 @@ used.
 - Peer tokens never reach module pages or embedded applications.
 - `orqella rotate-peer` rotates this machine's peer secret; re-pair peers.
 - Wake-on-LAN is available for peers that support it.
-- Browser access is opt-in with `[tailnet] browser_control = true` and a
-  Tailscale Serve endpoint. The daemon never binds a public TCP port.
+- Browser access uses `[tailnet] browser_control = true` (the default) and a
+  Tailscale Serve endpoint. The hub owner's Tailscale login is allowed
+  automatically; add other users to `browser_users`. The daemon never binds a
+  public TCP port.
 
 ## Troubleshooting
 

@@ -44,9 +44,9 @@ node, implements the HTTP/WebSocket transport over the patched
 per-origin service workers. No Orqella cloud, relay, or account is involved.
 
 The hub verifies Serve identity with `tailscale whois` and can exchange it for a
-privileged session when `[tailnet] browser_control` and `browser_users` allow
-the login. App surfaces use isolated `*.orqella.localhost` origins and the same
-tailnet transport.
+privileged session when `[tailnet] browser_control` is on and the login is the
+hub owner or listed in `browser_users`. App surfaces use isolated
+`*.orqella.localhost` origins and the same tailnet transport.
 
 ## Release updates
 

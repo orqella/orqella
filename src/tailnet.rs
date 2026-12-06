@@ -52,6 +52,11 @@ pub struct TailnetStatus {
     pub machine_id: String,
     pub tailnet: String,
     pub node_id: String,
+    /// Tailscale login that owns this hub. Empty for tagged nodes without a
+    /// user owner. The owner is allowed to control the hub without being
+    /// listed in `browser_users`.
+    pub login_name: String,
+    pub display_name: String,
     pub hostname: String,
     pub dns_name: String,
     pub ips: Vec<String>,
@@ -254,16 +259,20 @@ pub async fn detect_status(config: &TailnetConfig) -> Result<TailnetStatus> {
 }
 
 /// Whether a verified tailnet identity may open a privileged browser session.
-pub fn browser_identity_allowed(config: &TailnetConfig, login: &str, _display_name: &str) -> bool {
+///
+/// The hub owner is always allowed when `browser_control` is on. Other
+/// tailnet users must be named in `browser_users`; an empty list on a shared
+/// tailnet must not grant every member. Display names are never
+/// authorization identities.
+pub fn browser_identity_allowed(config: &TailnetConfig, login: &str, owner_login: &str) -> bool {
     if !config.browser_control || login.trim().is_empty() {
         return false;
     }
-    if config.browser_users.is_empty() {
-        // Privileged browser control must be explicitly allow-listed. An
-        // empty list on a shared tailnet would otherwise grant every member.
-        return false;
-    }
     let login = login.trim();
+    let owner_login = owner_login.trim();
+    if !owner_login.is_empty() && login.eq_ignore_ascii_case(owner_login) {
+        return true;
+    }
     config.browser_users.iter().any(|allowed| {
         let allowed = allowed.trim();
         !allowed.is_empty() && allowed.eq_ignore_ascii_case(login)
@@ -527,6 +536,29 @@ fn parse_status(value: &Value, config: &TailnetConfig) -> TailnetStatus {
         .and_then(Value::as_str)
         .unwrap_or_default()
         .to_string();
+    // `Self.UserID` indexes the top-level `User` map. Some Tailscale versions
+    // also expose `Self.LoginName`; accept that as a fallback for Headscale
+    // and older clients.
+    let owner_profile = self_node
+        .get("UserID")
+        .and_then(whois_scalar)
+        .and_then(|user_id| {
+            value
+                .get("User")
+                .and_then(Value::as_object)
+                .and_then(|users| users.get(&user_id))
+        });
+    let login_name = owner_profile
+        .and_then(|profile| profile.get("LoginName"))
+        .and_then(Value::as_str)
+        .or_else(|| self_node.get("LoginName").and_then(Value::as_str))
+        .unwrap_or_default()
+        .to_string();
+    let display_name = owner_profile
+        .and_then(|profile| profile.get("DisplayName"))
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_string();
     let peers = value
         .get("Peer")
         .and_then(Value::as_object)
@@ -579,6 +611,8 @@ fn parse_status(value: &Value, config: &TailnetConfig) -> TailnetStatus {
         machine_id: String::new(),
         tailnet,
         node_id,
+        login_name,
+        display_name,
         hostname,
         dns_name: dns_name.clone(),
         ips,
@@ -692,9 +726,17 @@ mod tests {
             "CurrentTailnet": {"Name": "tail2be64f.ts.net", "MagicDNSEnabled": true},
             "Self": {
                 "ID": "n123",
+                "UserID": 7,
                 "HostName": "eoluDESK",
                 "DNSName": "eoludesk.tail2be64f.ts.net.",
                 "TailscaleIPs": ["100.80.80.91"]
+            },
+            "User": {
+                "7": {
+                    "ID": 7,
+                    "LoginName": "owner@example.com",
+                    "DisplayName": "Hub Owner"
+                }
             },
             "CertDomains": ["eoludesk.tail2be64f.ts.net"],
             "Peer": {
@@ -713,6 +755,8 @@ mod tests {
         assert!(status.magic_dns);
         assert!(status.https_enabled);
         assert_eq!(status.version, "1.104.2");
+        assert_eq!(status.login_name, "owner@example.com");
+        assert_eq!(status.display_name, "Hub Owner");
         assert_eq!(status.dns_name, "eoludesk.tail2be64f.ts.net");
         assert_eq!(status.serve_url, "https://eoludesk.tail2be64f.ts.net:9443");
         assert_eq!(status.peers.len(), 1);
@@ -908,30 +952,40 @@ mod tests {
     }
 
     #[test]
-    fn browser_control_requires_enablement_and_honors_the_allowlist() {
+    fn browser_control_allows_the_owner_and_honors_the_allowlist() {
         let mut config = config();
         config.browser_control = false;
         assert!(!browser_identity_allowed(
             &config,
-            "user@example.com",
-            "User"
+            "owner@example.com",
+            "owner@example.com"
         ));
         config.browser_control = true;
+
+        // The hub owner does not need to list their own login.
+        assert!(browser_identity_allowed(
+            &config,
+            "OWNER@example.com",
+            "owner@example.com"
+        ));
+        assert!(browser_identity_allowed(
+            &config,
+            "owner@example.com",
+            "owner@example.com"
+        ));
         assert!(!browser_identity_allowed(
             &config,
-            "user@example.com",
-            "User"
+            "other@example.com",
+            "owner@example.com"
         ));
-        assert!(!browser_identity_allowed(&config, "", "User"));
+        assert!(!browser_identity_allowed(&config, "", "owner@example.com"));
+
+        // Tagged hubs have no owner; only the explicit allowlist applies.
         config.browser_users = vec!["user@example.com".into()];
         assert!(browser_identity_allowed(&config, "USER@example.com", ""));
         assert!(!browser_identity_allowed(&config, "other@example.com", ""));
         config.browser_users = vec!["Browser User".into()];
-        assert!(!browser_identity_allowed(
-            &config,
-            "other@example.com",
-            "Browser User"
-        ));
+        assert!(!browser_identity_allowed(&config, "other@example.com", ""));
     }
 
     #[test]
