@@ -14,6 +14,7 @@ let netMapSummary = null;
 let loginRequested = false;
 let discovering = false;
 let discoveredHubs = [];
+let connectedHub = "";
 const sockets = new Map();
 const appSockets = new Map();
 const appTransports = new Map();
@@ -162,6 +163,7 @@ async function start() {
   $("machinesSection").hidden = true;
   $("machines").replaceChildren();
   discoveredHubs = [];
+  connectedHub = "";
   const authKey = $("authKey").value.trim();
   const controlURL = $("controlUrl").value.trim();
   try {
@@ -345,6 +347,7 @@ async function connectToHub(candidate) {
     return false;
   }
   hub = url;
+  connectedHub = url;
   $("hub").textContent = hub;
   $("shellSection").hidden = false;
   $("start").textContent = "Connected";
@@ -360,6 +363,7 @@ async function connectToHub(candidate) {
 
 async function discoverAndConnect() {
   if (discovering || !ipn) return;
+  if (hub && connectedHub === hub) return;
   discovering = true;
   try {
     if (!transport) transport = new TailnetTransport({ ipn, allowHttp });
