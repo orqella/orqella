@@ -14,6 +14,6 @@
   },
   "devDependencies": {
     "playwright": "^1.64.1",
-    "ws": "^8.18.3"
+    "ws": "^8.23.0"
   }
 }
