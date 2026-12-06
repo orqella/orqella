@@ -63,7 +63,10 @@ if (-not $InstallAgentHarness) {
 
 if ($InstallAgentHarness -or $OpencodeMode -eq "install") {
     Write-Host "==> Setting up the agent workspace"
+    # The installer prints its own Tailscale check as the final step.
+    $env:ORQELLA_INSTALLER = "1"
     & $Orqella setup @SetupArgs
+    Remove-Item Env:\ORQELLA_INSTALLER -ErrorAction SilentlyContinue
     if ($LASTEXITCODE -ne 0) {
         Write-Warning "agent workspace setup did not finish; run '$Orqella setup' later."
     }
@@ -82,6 +85,9 @@ for ($i = 0; $i -lt 30; $i++) {
   try {
     Invoke-WebRequest -UseBasicParsing -TimeoutSec 2 $Health | Out-Null
     Write-Host "Orqella is running: $Origin"
+    Write-Host ""
+    & $Orqella tailnet check --help *> $null
+    if ($LASTEXITCODE -eq 0) { & $Orqella tailnet check }
     exit 0
   } catch {
     Start-Sleep -Milliseconds 500

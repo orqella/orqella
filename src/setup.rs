@@ -1,10 +1,12 @@
-//! First-run provisioning for the default agent workspace.
+//! First-run provisioning for the default agent workspace and Tailscale
+//! readiness check.
 //!
 //! `orqella setup` keeps the one-command installer small: the installer only
 //! places the binary, then this module installs the first-party Agent Harness
 //! module, installs the bundled agent skill, grants the access that module
-//! declares, detects the coding agents already on the machine, and points
-//! Orqella at a usable default. It deliberately does not require Git: the
+//! declares, detects the coding agents already on the machine, points
+//! Orqella at a usable default, and reports whether Tailscale is ready for
+//! remote access. It deliberately does not require Git: the
 //! module index resolves a pinned tree and GitHub commit archives are accepted
 //! when the index source is a git URL.
 
@@ -67,11 +69,29 @@ pub struct SetupReport {
     pub opencode: OpencodeReport,
     pub python: ToolReport,
     pub node: ToolReport,
+    /// Tailscale and Direct readiness, checked without the daemon.
+    pub tailscale: TailscaleReport,
     /// True when no usable coding agent was found and OpenCode is not
     /// installed. Installers use this to offer OpenCode.
     pub needs_opencode: bool,
     pub actions: Vec<String>,
     pub warnings: Vec<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct TailscaleReport {
+    pub installed: bool,
+    pub running: bool,
+    pub version: String,
+    pub login_name: String,
+    pub tailnet: String,
+    pub dns_name: String,
+    pub https_enabled: bool,
+    /// Whether `[tailnet] enabled` is on for this Orqella install.
+    pub direct_enabled: bool,
+    /// The Serve URL Orqella would publish when Direct is enabled.
+    pub serve_url: String,
+    pub error: String,
 }
 
 #[derive(Debug, Clone, Default, Serialize)]
@@ -235,6 +255,96 @@ pub fn needs_opencode(config: &Config) -> bool {
         && !harnesses.iter().any(|h| h.id == "opencode" && h.installed)
 }
 
+/// Check whether Tailscale can support Direct on this machine. This does not
+/// need a running Orqella daemon and never changes Tailscale or Orqella state.
+pub async fn detect_tailscale(config: &Config) -> TailscaleReport {
+    let probe = crate::tailnet::probe().await;
+    let serve_url = if probe.dns_name.is_empty() {
+        String::new()
+    } else if config.tailnet.serve_port == 443 {
+        format!("https://{}", probe.dns_name)
+    } else {
+        format!("https://{}:{}", probe.dns_name, config.tailnet.serve_port)
+    };
+    TailscaleReport {
+        installed: probe.installed,
+        running: probe.running,
+        version: probe.version,
+        login_name: probe.login_name,
+        tailnet: probe.tailnet,
+        dns_name: probe.dns_name,
+        https_enabled: probe.https_enabled,
+        direct_enabled: config.tailnet.enabled,
+        serve_url,
+        error: probe.error.unwrap_or_default(),
+    }
+}
+
+/// Human-readable lines for the post-install Tailscale check.
+pub fn tailscale_lines(report: &TailscaleReport) -> Vec<String> {
+    if !report.installed {
+        return vec![
+            "Tailscale       not installed".into(),
+            "Install         https://tailscale.com/download".into(),
+            "Then            sign in and run `orqella tailnet enable`".into(),
+        ];
+    }
+    if !report.running {
+        let mut lines = vec!["Tailscale       installed but not connected".into()];
+        let detail = report.error.lines().next().unwrap_or("").trim();
+        let detail = detail
+            .strip_prefix("tailscale status --json failed: ")
+            .unwrap_or(detail);
+        if !detail.is_empty() {
+            lines.push(format!("Detail          {detail}"));
+        }
+        lines.push(
+            "Start           Tailscale and sign in, then run `orqella tailnet enable`".into(),
+        );
+        return lines;
+    }
+
+    let mut identity = Vec::new();
+    if !report.login_name.is_empty() {
+        identity.push(report.login_name.clone());
+    }
+    if !report.tailnet.is_empty() && report.tailnet != report.login_name {
+        identity.push(report.tailnet.clone());
+    }
+    let identity = if identity.is_empty() {
+        "connected".to_string()
+    } else {
+        identity.join(" · ")
+    };
+    let mut lines = vec![format!("Tailscale       connected · {identity}")];
+
+    if !report.https_enabled {
+        lines.push("HTTPS           not enabled for this tailnet".into());
+        lines.push("Enable          Tailscale admin → DNS → HTTPS certificates".into());
+    }
+    if report.direct_enabled {
+        if report.https_enabled && !report.serve_url.is_empty() {
+            lines.push(format!("Direct          enabled · {}", report.serve_url));
+        } else if report.https_enabled {
+            lines.push("Direct          enabled".into());
+        } else {
+            lines.push("Direct          enabled · waiting for HTTPS certificates".into());
+        }
+    } else {
+        lines.push("Direct          not enabled".into());
+        lines.push(
+            "Enable          Settings → General → Direct over Tailscale, or `orqella tailnet enable`"
+                .into(),
+        );
+    }
+    lines
+}
+
+/// True when Tailscale, HTTPS certificates, and Orqella Direct are configured.
+pub fn tailscale_ready(report: &TailscaleReport) -> bool {
+    report.installed && report.running && report.https_enabled && report.direct_enabled
+}
+
 /// Read the current setup state without installing modules, changing Orqella
 /// config, or starting services.
 pub async fn status(paths: &Paths, config: &Config) -> Result<SetupReport> {
@@ -242,6 +352,7 @@ pub async fn status(paths: &Paths, config: &Config) -> Result<SetupReport> {
         harnesses: detect_harnesses(),
         python: detect_python().await,
         node: detect_node(),
+        tailscale: detect_tailscale(config).await,
         ..SetupReport::default()
     };
     report.agent = AgentReport {
@@ -339,6 +450,7 @@ async fn provision(
     let mut report = SetupReport {
         python: detect_python().await,
         node: detect_node(),
+        tailscale: detect_tailscale(config).await,
         ..SetupReport::default()
     };
     if !report.python.found {
@@ -1600,5 +1712,108 @@ mod tests {
         assert!(!python_too_old("3.12.16"));
         assert!(python_too_old("3.8.18"));
         assert!(python_too_old(""));
+    }
+
+    #[test]
+    fn missing_tailscale_prompts_to_install_it() {
+        let lines = tailscale_lines(&TailscaleReport::default());
+        assert!(lines.iter().any(|line| line.contains("not installed")));
+        assert!(
+            lines
+                .iter()
+                .any(|line| line.contains("https://tailscale.com/download"))
+        );
+        assert!(
+            lines
+                .iter()
+                .any(|line| line.contains("orqella tailnet enable"))
+        );
+    }
+
+    #[test]
+    fn stopped_tailscale_prompts_to_start_and_sign_in() {
+        let report = TailscaleReport {
+            installed: true,
+            error: "failed to connect to local tailscaled".into(),
+            ..TailscaleReport::default()
+        };
+        let lines = tailscale_lines(&report);
+        assert!(
+            lines
+                .iter()
+                .any(|line| line.contains("installed but not connected"))
+        );
+        assert!(
+            lines
+                .iter()
+                .any(|line| line.contains("failed to connect to local tailscaled"))
+        );
+        assert!(
+            lines
+                .iter()
+                .any(|line| line.contains("sign in, then run `orqella tailnet enable`"))
+        );
+    }
+
+    #[test]
+    fn connected_tailscale_reports_direct_readiness() {
+        let report = TailscaleReport {
+            installed: true,
+            running: true,
+            login_name: "user@example.com".into(),
+            tailnet: "tail2be64f.ts.net".into(),
+            dns_name: "hub.tail2be64f.ts.net".into(),
+            https_enabled: true,
+            direct_enabled: false,
+            serve_url: "https://hub.tail2be64f.ts.net:9443".into(),
+            ..TailscaleReport::default()
+        };
+        let lines = tailscale_lines(&report);
+        assert!(
+            lines
+                .iter()
+                .any(|line| line.contains("connected · user@example.com · tail2be64f.ts.net"))
+        );
+        assert!(
+            lines
+                .iter()
+                .any(|line| line.contains("Direct          not enabled"))
+        );
+        assert!(!tailscale_ready(&report));
+
+        let ready = TailscaleReport {
+            direct_enabled: true,
+            ..report
+        };
+        let lines = tailscale_lines(&ready);
+        assert!(
+            lines
+                .iter()
+                .any(|line| line.contains("enabled · https://hub.tail2be64f.ts.net:9443"))
+        );
+        assert!(tailscale_ready(&ready));
+    }
+
+    #[test]
+    fn connected_tailscale_without_https_certificates_is_not_ready() {
+        let report = TailscaleReport {
+            installed: true,
+            running: true,
+            https_enabled: false,
+            direct_enabled: true,
+            ..TailscaleReport::default()
+        };
+        let lines = tailscale_lines(&report);
+        assert!(
+            lines
+                .iter()
+                .any(|line| line.contains("HTTPS           not enabled"))
+        );
+        assert!(
+            lines
+                .iter()
+                .any(|line| line.contains("waiting for HTTPS certificates"))
+        );
+        assert!(!tailscale_ready(&report));
     }
 }

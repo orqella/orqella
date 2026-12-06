@@ -29,7 +29,7 @@ enum Command {
         #[arg(long)]
         no_open: bool,
     },
-    /// Install and connect the default agent workspace.
+    /// Install and connect the default agent workspace, then check Tailscale.
     Setup {
         /// Do not install the Agent Harness module.
         #[arg(long)]
@@ -180,7 +180,16 @@ enum HostsCommand {
 
 #[derive(Subcommand)]
 enum TailnetCommand {
-    /// Show Tailscale and Direct readiness.
+    /// Check Tailscale installation and sign-in without the Orqella daemon.
+    Check {
+        /// Print the result as JSON.
+        #[arg(long)]
+        json: bool,
+        /// Exit nonzero unless Tailscale, HTTPS certificates, and Direct are ready.
+        #[arg(long)]
+        require: bool,
+    },
+    /// Show Tailscale and Direct readiness through the running daemon.
     Status {
         /// Print the raw daemon status as JSON.
         #[arg(long)]
@@ -613,6 +622,19 @@ fn tailnet_status_lines(value: &serde_json::Value) -> Vec<String> {
 
 async fn tailnet_command(paths: &Paths, config: &Config, command: TailnetCommand) -> Result<()> {
     match command {
+        TailnetCommand::Check { json, require } => {
+            let report = orqella::setup::detect_tailscale(config).await;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&report)?);
+            } else {
+                for line in orqella::setup::tailscale_lines(&report) {
+                    println!("{line}");
+                }
+            }
+            if require && !orqella::setup::tailscale_ready(&report) {
+                std::process::exit(1);
+            }
+        }
         TailnetCommand::Status { json } => {
             let value =
                 daemon_json(paths, config, reqwest::Method::GET, "/api/v1/tailnet", None).await?;
@@ -1562,6 +1584,16 @@ async fn setup_command(
         println!();
         println!("No coding agent is installed. Install OpenCode with its free model:");
         println!("  orqella setup --install-opencode");
+    }
+    // Installers print this section themselves as their final step, after the
+    // service and desktop app are ready. A direct `orqella setup` prints it
+    // here so the check always follows setup.
+    if std::env::var_os("ORQELLA_INSTALLER").is_none() {
+        println!();
+        println!("==> Remote access");
+        for line in orqella::setup::tailscale_lines(&report.tailscale) {
+            println!("    {line}");
+        }
     }
     Ok(())
 }

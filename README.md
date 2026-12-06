@@ -89,7 +89,16 @@ the archive against `SHA256SUMS.txt`, extract it, then run:
 
 `setup` installs Agent Harness, connects a coding agent, and installs the
 Orqella agent skill for local agents. It restarts the managed service
-automatically; stop a manual `serve` first.
+automatically; stop a manual `serve` first. At the end it checks whether
+Tailscale is installed and connected, and prints the install or sign-in step
+when remote access is not ready.
+
+The one-command installer runs the same check as its final step. To repeat it
+later without the daemon:
+
+```bash
+orqella tailnet check
+```
 
 `orqella mcp` serves the same daemon to MCP clients over stdio. The default
 profile is read-only; `--profile dev` adds module install/control/configure,
@@ -226,8 +235,9 @@ Tailscale Serve HTTPS port and the rest of your devices use the normal Tailscale
 client, MagicDNS, and ACLs. No Orqella account, relay, or tunnel service is
 involved.
 
-On the hub, enable HTTPS certificates for the tailnet, install Orqella, and turn
-on Direct over Tailscale in Settings → General. The browser client and mobile
+On the hub, [install Tailscale](https://tailscale.com/download), enable HTTPS
+certificates for the tailnet, install Orqella, and turn on Direct over Tailscale
+in Settings → General. The browser client and mobile
 apps connect to the hub's Serve URL. A browser can also join the tailnet as an
 ephemeral WASM node without installing Tailscale on that computer.
 

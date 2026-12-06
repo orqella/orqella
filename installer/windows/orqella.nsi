@@ -161,6 +161,18 @@ Section "-Start Orqella"
   ExecShell "open" '"$INSTDIR\bin\orqella.exe"' "serve" SW_HIDE
 SectionEnd
 
+; Orqella needs Tailscale for remote access but cannot install it without a
+; separate admin prompt. Check at the end and tell the user what is missing.
+Section "-Check Tailscale"
+  nsExec::ExecToStack '"$INSTDIR\bin\orqella.exe" tailnet check --require'
+  Pop $0
+  Pop $1
+  ${If} $0 != 0
+    IfSilent +2
+    MessageBox MB_ICONINFORMATION "Orqella is installed and running locally.$\r$\n$\r$\nTo use it from other devices, install Tailscale from https://tailscale.com/download, sign in, enable HTTPS certificates for your tailnet, then turn on Direct over Tailscale in Settings -> General."
+  ${EndIf}
+SectionEnd
+
 !insertmacro MUI_FUNCTION_DESCRIPTION_BEGIN
   !insertmacro MUI_DESCRIPTION_TEXT ${SEC_DAEMON} "The Orqella daemon, command-line tools, per-user service, and dashboard."
   !ifdef DESKTOP_SETUP

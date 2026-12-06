@@ -220,15 +220,17 @@ updater keys stay outside the repository.
 20. On a clean Linux or macOS VM, run `install.sh --dry-run`, then run the
     installer. Confirm it verifies both checksums, installs the daemon and
     desktop app, installs Agent Harness, detects or offers OpenCode, installs
-    the per-user service, and reaches `/healthz`. Run it again over the
-    installed copy and confirm the upgrade succeeds. Repeat with a `PATH` that
-    has no Git to confirm the archive-backed Agent Harness install still
-    works.
+    the per-user service, and reaches `/healthz`. Confirm the final Tailscale
+    check prints install or sign-in instructions when Tailscale is missing and
+    reports readiness when it is connected. Run it again over the installed
+    copy and confirm the upgrade succeeds. Repeat with a `PATH` that has no Git
+    to confirm the archive-backed Agent Harness install still works.
 21. On a clean Windows VM, run `Orqella-Setup-<version>-windows-x86_64.exe`.
     Confirm it installs the daemon and desktop app, adds the CLI to the user
     PATH, installs Agent Harness, preselection of OpenCode matches the
-    installed coding agents, creates the startup entry, starts the daemon, and
-    uninstalls both apps and the startup entry.
+    installed coding agents, creates the startup entry, starts the daemon,
+    shows the Tailscale prompt when Tailscale is missing, and uninstalls both
+    apps and the startup entry.
 22. On a machine with an existing OpenCode, Claude Code, Codex, or Gemini CLI,
     run `orqella setup` and confirm the registry probes it, the default
     conversation opens it, and the headless default agent works. On a machine

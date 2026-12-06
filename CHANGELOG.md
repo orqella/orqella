@@ -3,6 +3,13 @@
 All notable changes to the open-source Orqella core, dashboard, browser client,
 and desktop client are recorded here.
 
+## Unreleased
+
+- Install and setup now check whether Tailscale is installed, connected, and
+  ready for Direct, and print the install or sign-in step when it is not. The
+  check runs at the end of every installer and is available later as
+  `orqella tailnet check`.
+
 ## 0.13.0 — 2026-12-06
 
 - Browser gateway: interactive Tailscale login discovers Orqella hubs from the

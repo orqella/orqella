@@ -69,6 +69,20 @@ pub struct TailnetStatus {
     pub error: Option<String>,
 }
 
+/// A lightweight Tailscale installation check that does not need an Orqella
+/// daemon and never changes Serve configuration.
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct TailscaleProbe {
+    pub installed: bool,
+    pub running: bool,
+    pub version: String,
+    pub login_name: String,
+    pub tailnet: String,
+    pub dns_name: String,
+    pub https_enabled: bool,
+    pub error: Option<String>,
+}
+
 pub struct TailnetManager {
     config: TailnetConfig,
     status: RwLock<TailnetStatus>,
@@ -654,8 +668,15 @@ fn tailnet_error_message(error: &anyhow::Error) -> String {
     }
 }
 
+fn tailscale_binary() -> String {
+    std::env::var("ORQELLA_TAILSCALE_BIN").unwrap_or_else(|_| "tailscale".into())
+}
+
 async fn run_tailscale(args: &[&str]) -> Result<String> {
-    let binary = std::env::var("ORQELLA_TAILSCALE_BIN").unwrap_or_else(|_| "tailscale".into());
+    run_tailscale_command(&tailscale_binary(), args).await
+}
+
+async fn run_tailscale_command(binary: &str, args: &[&str]) -> Result<String> {
     let mut command = Command::new(binary);
     command
         .args(args)
@@ -688,6 +709,52 @@ async fn run_tailscale(args: &[&str]) -> Result<String> {
         );
     }
     Ok(String::from_utf8_lossy(&output.stdout).to_string())
+}
+
+/// Check whether Tailscale is installed, running, and signed in. This only
+/// runs `tailscale status --json`; it does not need an Orqella daemon.
+pub async fn probe() -> TailscaleProbe {
+    probe_binary(&tailscale_binary()).await
+}
+
+async fn probe_binary(binary: &str) -> TailscaleProbe {
+    let output = match run_tailscale_command(binary, &["status", "--json"]).await {
+        Ok(output) => output,
+        Err(error) if is_missing_binary(&error) => {
+            return TailscaleProbe {
+                error: Some("Tailscale is not installed".into()),
+                ..TailscaleProbe::default()
+            };
+        }
+        Err(error) => {
+            return TailscaleProbe {
+                installed: true,
+                error: Some(tailnet_error_message(&error)),
+                ..TailscaleProbe::default()
+            };
+        }
+    };
+    let value: Value = match serde_json::from_str(&output) {
+        Ok(value) => value,
+        Err(error) => {
+            return TailscaleProbe {
+                installed: true,
+                error: Some(format!("Tailscale returned invalid status: {error}")),
+                ..TailscaleProbe::default()
+            };
+        }
+    };
+    let status = parse_status(&value, &TailnetConfig::default());
+    TailscaleProbe {
+        installed: true,
+        running: status.running,
+        version: status.version,
+        login_name: status.login_name,
+        tailnet: status.tailnet,
+        dns_name: status.dns_name,
+        https_enabled: status.https_enabled,
+        error: None,
+    }
 }
 
 #[cfg(test)]
@@ -1063,5 +1130,69 @@ mod tests {
             "UserProfile": {"ID": 7, "LoginName": "user@example.com"}
         });
         assert!(!parse_whois(&value).machine_authorized);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn probe_reports_a_connected_tailscale_node() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = tempfile::tempdir().unwrap();
+        let binary = root.path().join("tailscale");
+        std::fs::write(
+            &binary,
+            r#"#!/bin/sh
+cat <<'JSON'
+{"BackendState":"Running","Version":"1.80.0","Self":{"DNSName":"hub.tail2be64f.ts.net.","HostName":"hub","ID":"n1","UserID":1},"User":{"1":{"LoginName":"user@example.com","DisplayName":"User"}},"CurrentTailnet":{"Name":"tail2be64f.ts.net","MagicDNSEnabled":true},"CertDomains":["hub.tail2be64f.ts.net"]}
+JSON
+"#,
+        )
+        .unwrap();
+        std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let probe = probe_binary(binary.to_str().unwrap()).await;
+        assert!(probe.installed);
+        assert!(probe.running);
+        assert_eq!(probe.version, "1.80.0");
+        assert_eq!(probe.login_name, "user@example.com");
+        assert_eq!(probe.tailnet, "tail2be64f.ts.net");
+        assert_eq!(probe.dns_name, "hub.tail2be64f.ts.net");
+        assert!(probe.https_enabled);
+        assert!(probe.error.is_none());
+    }
+
+    #[tokio::test]
+    async fn probe_marks_a_missing_binary_as_not_installed() {
+        let root = tempfile::tempdir().unwrap();
+        let binary = root.path().join("missing-tailscale");
+        let probe = probe_binary(binary.to_str().unwrap()).await;
+        assert!(!probe.installed);
+        assert!(!probe.running);
+        assert!(probe.error.unwrap_or_default().contains("not installed"));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn probe_keeps_installed_when_the_service_is_not_connected() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = tempfile::tempdir().unwrap();
+        let binary = root.path().join("tailscale");
+        std::fs::write(
+            &binary,
+            "#!/bin/sh\necho 'failed to connect to local tailscaled' >&2\nexit 1\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let probe = probe_binary(binary.to_str().unwrap()).await;
+        assert!(probe.installed);
+        assert!(!probe.running);
+        assert!(
+            probe
+                .error
+                .unwrap_or_default()
+                .contains("failed to connect")
+        );
     }
 }

@@ -474,7 +474,7 @@ fi
 if [ "$INSTALL_AGENT_HARNESS" = yes ] || [ "$OPENCODE_MODE" = install ]; then
   say "Setting up the agent workspace"
   # shellcheck disable=SC2086
-  if ! "$DAEMON_BIN" setup $setup_args; then
+  if ! ORQELLA_INSTALLER=1 "$DAEMON_BIN" setup $setup_args; then
     warn "agent workspace setup did not finish; run '$DAEMON_BIN setup' later"
   fi
 fi
@@ -561,3 +561,21 @@ printf 'Useful commands:\n'
 printf '  %s doctor\n' "$DAEMON_BIN"
 printf '  %s open\n' "$DAEMON_BIN"
 printf '  %s uninstall\n' "$DAEMON_BIN"
+printf '\n'
+# Check the one dependency Orqella cannot install for the user. This runs even
+# when the agent workspace was skipped, and does not need the daemon. The
+# fallback keeps pinned releases without `tailnet check` useful.
+if "$DAEMON_BIN" tailnet check --help >/dev/null 2>&1; then
+  "$DAEMON_BIN" tailnet check || true
+elif command -v tailscale >/dev/null 2>&1; then
+  if tailscale status >/dev/null 2>&1; then
+    printf 'Tailscale       connected\n'
+  else
+    printf 'Tailscale       installed but not connected\n'
+    printf 'Start           Tailscale and sign in, then run "%s" tailnet enable\n' "$DAEMON_BIN"
+  fi
+else
+  printf 'Tailscale       not installed\n'
+  printf 'Install         https://tailscale.com/download\n'
+  printf 'Then            sign in and run "%s" tailnet enable\n' "$DAEMON_BIN"
+fi

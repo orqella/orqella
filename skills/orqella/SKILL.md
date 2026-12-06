@@ -196,6 +196,8 @@ orqella open                   # print and open the dashboard URL
 orqella setup                  # install Agent Harness and connect a coding agent
 orqella setup --install-opencode
 orqella setup --status --json
+orqella tailnet check          # check Tailscale without the daemon
+orqella tailnet status         # Direct Serve state from the daemon
 orqella mcp                    # MCP gateway over stdio (read-only)
 orqella mcp --profile dev      # add module install/dev/config/build tools
 orqella skill                  # print this guide as text
@@ -209,9 +211,12 @@ orqella doctor
 `orqella setup` updates the module store and config on disk. It stops and
 restarts a managed per-user service automatically; stop a manual `orqella
 serve` first. `--status` does not install modules or change Orqella config.
-`--needs-opencode` exits 0 when no usable coding agent was found. **Settings → Agents** also has an **Install
-OpenCode** action that downloads the official build and selects a free default
-model while the daemon is running.
+`--needs-opencode` exits 0 when no usable coding agent was found. Setup and the
+installers end with a Tailscale check that reports whether it is installed,
+connected, and ready for Direct.
+
+**Settings → Agents** also has an **Install OpenCode** action that downloads the
+official build and selects a free default model while the daemon is running.
 
 `orqella setup` installs this skill into the standard agent discovery paths.
 Install or refresh it separately with:

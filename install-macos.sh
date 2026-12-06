@@ -111,7 +111,7 @@ fi
 
 if [[ "$install_agent_harness" == yes || "$opencode_mode" == install ]]; then
   echo "==> Setting up the agent workspace"
-  if ! "$ORQELLA" setup "${setup_args[@]}"; then
+  if ! ORQELLA_INSTALLER=1 "$ORQELLA" setup "${setup_args[@]}"; then
     echo "warning: agent workspace setup did not finish; run '$ORQELLA setup' later." >&2
   fi
 fi
@@ -152,6 +152,10 @@ for ((attempt = 0; attempt < 30; attempt++)); do
     echo "Safari: run '$ORQELLA hosts install' once for the canonical origin and full app surfaces."
     echo "Logs: ~/Library/Logs/Orqella/"
     echo "Stop or remove the service with: orqella service uninstall"
+    echo
+    if "$ORQELLA" tailnet check --help >/dev/null 2>&1; then
+      "$ORQELLA" tailnet check || true
+    fi
     exit 0
   fi
   sleep 0.5
