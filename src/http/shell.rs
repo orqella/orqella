@@ -235,7 +235,7 @@ pub(super) async fn tailnet_session(
             StatusCode::FORBIDDEN,
             Json(json!({
                 "error": "privileged Tailscale browser sessions are disabled",
-                "hint": "set [tailnet] browser_control = true on the hub and allow the user in browser_users if needed",
+                "hint": "set [tailnet] browser_control = true on the hub and set browser_users to the Tailscale login allowed to control the hub",
             })),
         )
             .into_response();
@@ -256,10 +256,13 @@ pub(super) async fn tailnet_session(
         )
             .into_response();
     }
+    // Tailscale Serve appends the immediate peer to X-Forwarded-For. Use the
+    // last entry so a client-supplied value earlier in the chain cannot choose
+    // which address is checked by `tailscale whois`.
     let Some(source_ip) = headers
         .get("x-forwarded-for")
         .and_then(|value| value.to_str().ok())
-        .and_then(|value| value.split(',').next())
+        .and_then(|value| value.split(',').next_back())
         .map(str::trim)
         .filter(|value| !value.is_empty())
     else {

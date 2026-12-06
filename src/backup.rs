@@ -451,6 +451,7 @@ enum EntryKind {
     ThemeOverride,
     Theme,
     State,
+    Pairing,
     Dashboards,
     Audit,
     ModuleSigningKey,
@@ -671,6 +672,7 @@ fn classify_entry(name: &str) -> Result<(EntryKind, PathBuf)> {
         "theme.css" if parts.len() == 1 => EntryKind::ThemeOverride,
         "themes" if parts.len() >= 2 => EntryKind::Theme,
         "state.json" if parts.len() == 1 => EntryKind::State,
+        "paired-devices.json" if parts.len() == 1 => EntryKind::Pairing,
         "dashboards.json" if parts.len() == 1 => EntryKind::Dashboards,
         "audit.jsonl" if parts.len() == 1 => EntryKind::Audit,
         "module-signing.key" if parts.len() == 1 => EntryKind::ModuleSigningKey,
@@ -701,6 +703,7 @@ fn summarize(planned: &[PlannedEntry]) -> BackupSummary {
                 }
             }
             EntryKind::State => summary.has_state = true,
+            EntryKind::Pairing => {}
             EntryKind::Dashboards => summary.has_dashboards = true,
             EntryKind::Audit => summary.has_audit = true,
             EntryKind::ModuleSigningKey => summary.has_signing_key = true,
@@ -964,6 +967,7 @@ mod tests {
         std::fs::write(paths.config_dir.join("themes/custom-demo.css"), ":root {}").unwrap();
         std::fs::write(paths.config_dir.join("themes/custom-demo.json"), "{}").unwrap();
         std::fs::write(&paths.state_file, "{}").unwrap();
+        std::fs::write(paths.data_dir.join("paired-devices.json"), "{}").unwrap();
         std::fs::write(paths.data_dir.join("dashboards.json"), "{}").unwrap();
         std::fs::write(paths.data_dir.join("audit.jsonl"), "{}\n").unwrap();
         std::fs::write(paths.data_dir.join("module-signing.key"), "signing").unwrap();
@@ -989,6 +993,7 @@ mod tests {
             "themes/custom-demo.css",
             "themes/custom-demo.json",
             "state.json",
+            "paired-devices.json",
             "dashboards.json",
             "audit.jsonl",
             "module-signing.key",
@@ -1023,6 +1028,11 @@ mod tests {
         )
         .unwrap();
         std::fs::write(&source.state_file, "{\"modules\":{}}").unwrap();
+        std::fs::write(
+            source.data_dir.join("paired-devices.json"),
+            "{\"version\":1}",
+        )
+        .unwrap();
         std::fs::write(source.data_dir.join("dashboards.json"), "{\"version\":1}").unwrap();
         std::fs::write(source.data_dir.join("audit.jsonl"), "{\"event\":1}\n").unwrap();
         std::fs::write(source.data_dir.join("module-signing.key"), "signing-secret").unwrap();
@@ -1092,6 +1102,10 @@ mod tests {
         assert_eq!(
             std::fs::read_to_string(&target.state_file).unwrap(),
             "{\"modules\":{}}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(target.data_dir.join("paired-devices.json")).unwrap(),
+            "{\"version\":1}"
         );
         assert_eq!(
             std::fs::read_to_string(target.data_dir.join("dashboards.json")).unwrap(),

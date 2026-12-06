@@ -62,6 +62,11 @@ function injectBeforeHead(html, tag) {
   return `${tag}${html}`;
 }
 
+export function isModuleSurfacePath(path) {
+  const value = String(path || "");
+  return value.startsWith("/m/") || (value.startsWith("/n/") && value.includes("/m/"));
+}
+
 export function injectGatewayShim(html) {
   if (html.includes(GATEWAY_SHIM)) return html;
   return injectBeforeHead(
@@ -232,7 +237,13 @@ export async function proxyRequest(transport, hub, request, options = {}) {
   const contentType = response.headers.get("content-type") || "";
   if (contentType.toLowerCase().includes("text/html")) {
     const html = decoder.decode(bytes);
-    bytes = encoder.encode(options.appOrigin ? injectAppRelay(html) : injectGatewayShim(html));
+    bytes = encoder.encode(
+      options.appOrigin
+        ? injectAppRelay(html)
+        : isModuleSurfacePath(request.path)
+          ? html
+          : injectGatewayShim(html),
+    );
   }
   const responseHeaders = headerArray(response.headers);
   return {

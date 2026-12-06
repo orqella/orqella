@@ -1414,7 +1414,36 @@ async fn peer_rotate(paths: Paths, mut config: Config) -> Result<()> {
     let token = uuid::Uuid::new_v4().simple().to_string();
     config.peer_token = Some(token);
     config.save(&paths)?;
-    println!("peer secret rotated; restart running daemons and re-pair peers");
+    let url = format!("{}/api/v1/pairing/revoke-all", config.origin());
+    let response = local_client()
+        .post(url)
+        .header("X-Orqella", "1")
+        .header("X-Orqella-Admin-Token", admin_header(&paths))
+        .send()
+        .await;
+    let revoked = match response {
+        Ok(response) if response.status().is_success() => {
+            response.json::<serde_json::Value>().await.ok()
+        }
+        _ => None,
+    };
+    if let Some(value) = revoked {
+        println!(
+            "peer secret rotated; revoked {} paired device token(s)",
+            value["revoked"].as_u64().unwrap_or(0)
+        );
+    } else {
+        let store =
+            orqella::pairing::PairingStore::load(paths.data_dir.join("paired-devices.json"));
+        match store.revoke_all() {
+            Ok(count) => println!(
+                "peer secret rotated; revoked {count} paired device token(s) in the saved store; restart running daemons"
+            ),
+            Err(error) => println!(
+                "peer secret rotated; could not revoke paired device tokens: {error:#}; restart running daemons and re-pair peers"
+            ),
+        }
+    }
     Ok(())
 }
 

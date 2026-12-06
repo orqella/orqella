@@ -200,7 +200,7 @@ pub async fn tailnet_resume_watchdog(state: Arc<AppState>) {
                 paused_secs = paused.as_secs(),
                 "system resume detected; refreshing Tailscale Direct"
             );
-            tailnet.refresh(&state).await;
+            tailnet.refresh_and_ensure_serve(&state).await;
         }
     }
 }

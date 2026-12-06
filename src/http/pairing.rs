@@ -101,12 +101,18 @@ pub(super) async fn pairing_claim(
     {
         return (StatusCode::BAD_REQUEST, "invalid pairing source").into_response();
     }
-    let Some(claim) = state.pairing.claim(body.code.trim(), &source) else {
-        return (
-            StatusCode::GONE,
-            "pairing code is invalid, expired, or already used",
-        )
-            .into_response();
+    let claim = match state.pairing.claim(body.code.trim(), &source) {
+        Ok(Some(claim)) => claim,
+        Ok(None) => {
+            return (
+                StatusCode::GONE,
+                "pairing code is invalid, expired, or already used",
+            )
+                .into_response();
+        }
+        Err(error) => {
+            return (StatusCode::INTERNAL_SERVER_ERROR, error.to_string()).into_response();
+        }
     };
     if source.kind == "hub"
         && let Some(url) = source.url.as_deref()
@@ -236,6 +242,16 @@ pub(super) async fn pairing_connect(
     let Some(token) = value.get("token").and_then(Value::as_str) else {
         return (StatusCode::BAD_GATEWAY, "target returned no pair token").into_response();
     };
+    if let Err(error) = state.pairing.register_peer(
+        machine_id,
+        name,
+        "hub",
+        &source.transport,
+        token,
+        Some(target_url),
+    ) {
+        return (StatusCode::INTERNAL_SERVER_ERROR, error.to_string()).into_response();
+    }
     if let Err(error) = upsert_pair_route(
         &state,
         machine_id,
@@ -259,6 +275,16 @@ pub(super) async fn pairing_connect(
         }
     }))
     .into_response()
+}
+
+pub(super) async fn pairing_revoke_all(State(state): State<Arc<AppState>>) -> Response {
+    match state.pairing.revoke_all() {
+        Ok(revoked) => {
+            state.audit("pairing.revoke_all", json!({ "revoked": revoked }));
+            Json(json!({ "ok": true, "revoked": revoked })).into_response()
+        }
+        Err(error) => (StatusCode::INTERNAL_SERVER_ERROR, error.to_string()).into_response(),
+    }
 }
 
 pub(super) async fn pairing_list(State(state): State<Arc<AppState>>) -> Response {

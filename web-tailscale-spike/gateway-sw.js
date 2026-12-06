@@ -15,19 +15,23 @@ self.addEventListener("activate", (event) => {
 
 async function controllerClient() {
   const clients = await self.clients.matchAll({ type: "window", includeUncontrolled: true });
-  return clients.find((client) => {
+  const controllers = clients.filter((client) => {
     try {
       return new URL(client.url).pathname === "/gateway.html";
     } catch {
       return false;
     }
   });
+  // One service worker serves every gateway tab on this origin. Refuse to
+  // route when two hubs are open at once rather than silently sending one
+  // tab's cookies and requests through the other tab's Tailscale node.
+  return controllers.length === 1 ? controllers[0] : null;
 }
 
 async function streamProxy(event) {
   const request = event.request;
   const controller = await controllerClient();
-  if (!controller) return new Response("gateway controller is not ready", { status: 503 });
+  if (!controller) return new Response("open exactly one gateway controller tab", { status: 503 });
   const headers = [];
   request.headers.forEach((value, name) => headers.push([name, value]));
   const channel = new MessageChannel();

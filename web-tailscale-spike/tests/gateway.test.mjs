@@ -8,6 +8,7 @@ import {
   injectAppRelay,
   injectGatewayShim,
   isAppHost,
+  isModuleSurfacePath,
   mapToHub,
   proxyRequest,
   proxyStream,
@@ -60,6 +61,27 @@ test("HTML responses get the WebSocket shim once", () => {
   const injected = injectGatewayShim(html);
   assert.match(injected, new RegExp(`<head><script src="${GATEWAY_SHIM}"></script>`));
   assert.equal(injectGatewayShim(injected), injected);
+});
+
+test("module HTML is not given the shell WebSocket shim", async () => {
+  assert.equal(isModuleSurfacePath("/m/demo/"), true);
+  assert.equal(isModuleSurfacePath("/n/machine-1/m/demo/page"), true);
+  assert.equal(isModuleSurfacePath("/api/v1/info"), false);
+  const fake = {
+    async request() {
+      const body = new TextEncoder().encode("<html><head></head><body>module</body></html>");
+      return {
+        status: 200,
+        statusText: "OK",
+        headers: new Headers({ "content-type": "text/html" }),
+        body,
+      };
+    },
+  };
+  const result = await proxyRequest(fake, hub, { path: "/m/demo/", headers: [] });
+  const html = new TextDecoder().decode(result.body);
+  assert.equal(html.includes(GATEWAY_SHIM), false);
+  assert.match(html, /module/);
 });
 
 test("app proxy requests override Host and inject the app relay", async () => {

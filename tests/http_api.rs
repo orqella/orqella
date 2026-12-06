@@ -355,6 +355,7 @@ fn enable_tailnet_session(harness: &Harness) {
         .update_config(|config| {
             config.tailnet.enabled = true;
             config.tailnet.browser_control = true;
+            config.tailnet.browser_users = vec!["user@example.com".into()];
         })
         .unwrap();
     harness.state.set_tailnet_endpoints(
@@ -1906,7 +1907,49 @@ async fn pairing_connect_adds_routes_on_both_machines() {
     let target_peers = target.state.config().peers.clone();
     assert_eq!(target_peers.len(), 1);
     assert_eq!(target_peers[0].machine_id, source.state.config().machine_id);
+    assert_eq!(
+        source
+            .state
+            .pairing
+            .verify_peer_token(&target_peers[0].token)
+            .as_deref(),
+        Some(target.state.config().machine_id.as_str()),
+        "the source must accept the reverse-route token"
+    );
     target_task.abort();
+}
+
+#[tokio::test]
+async fn pairing_revoke_all_clears_every_paired_token() {
+    let harness = Harness::new().await;
+    let code = harness.state.pairing.start_pairing("target-1", "Target");
+    let claim = harness
+        .state
+        .pairing
+        .claim(
+            &code.code,
+            &orqella::pairing::PairingSource {
+                machine_id: "source-1".into(),
+                name: "Source".into(),
+                kind: "hub".into(),
+                url: Some("http://127.0.0.1:9478".into()),
+                transport: "direct".into(),
+            },
+        )
+        .expect("claim result")
+        .expect("claim");
+    let response = harness
+        .json(Method::POST, "/api/v1/pairing/revoke-all", json!({}))
+        .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(body_json(response).await["revoked"], 1);
+    assert!(
+        harness
+            .state
+            .pairing
+            .verify_peer_token(&claim.token)
+            .is_none()
+    );
 }
 
 #[tokio::test]
@@ -2181,7 +2224,10 @@ async fn tailnet_browser_session_requires_policy_and_serve_identity() {
         "tailscale-user-login",
         HeaderValue::from_static("user@example.com"),
     );
-    headers.insert("x-forwarded-for", HeaderValue::from_static("100.64.0.9"));
+    headers.insert(
+        "x-forwarded-for",
+        HeaderValue::from_static("203.0.113.9, 100.64.0.9"),
+    );
     headers.insert(
         header::CONTENT_TYPE,
         HeaderValue::from_static("application/json"),
@@ -2205,7 +2251,10 @@ async fn tailnet_browser_session_requires_policy_and_serve_identity() {
         "tailscale-user-login",
         HeaderValue::from_static("user@example.com"),
     );
-    headers.insert("x-forwarded-for", HeaderValue::from_static("100.64.0.9"));
+    headers.insert(
+        "x-forwarded-for",
+        HeaderValue::from_static("203.0.113.9, 100.64.0.9"),
+    );
     headers.insert(
         header::CONTENT_TYPE,
         HeaderValue::from_static("application/json"),
@@ -2276,7 +2325,10 @@ esac
         "tailscale-user-login",
         HeaderValue::from_static("user@example.com"),
     );
-    headers.insert("x-forwarded-for", HeaderValue::from_static("100.64.0.9"));
+    headers.insert(
+        "x-forwarded-for",
+        HeaderValue::from_static("203.0.113.9, 100.64.0.9"),
+    );
     headers.insert(
         header::CONTENT_TYPE,
         HeaderValue::from_static("application/json"),
@@ -2357,7 +2409,10 @@ esac
         "tailscale-user-login",
         HeaderValue::from_static("user@example.com"),
     );
-    headers.insert("x-forwarded-for", HeaderValue::from_static("100.64.0.9"));
+    headers.insert(
+        "x-forwarded-for",
+        HeaderValue::from_static("203.0.113.9, 100.64.0.9"),
+    );
     headers.insert(
         header::CONTENT_TYPE,
         HeaderValue::from_static("application/json"),

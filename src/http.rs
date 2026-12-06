@@ -522,6 +522,10 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/api/v1/pairing", get(pairing::pairing_list))
         .route("/api/v1/pairing/revoke", post(pairing::pairing_revoke))
         .route(
+            "/api/v1/pairing/revoke-all",
+            post(pairing::pairing_revoke_all),
+        )
+        .route(
             "/api/v1/pairing/native/start",
             post(pairing::pairing_native_start),
         )
@@ -766,6 +770,7 @@ fn privileged_api_path(method: &Method, path: &str) -> bool {
                 | "/api/v1/pairing/start"
                 | "/api/v1/pairing/connect"
                 | "/api/v1/pairing/revoke"
+                | "/api/v1/pairing/revoke-all"
                 | "/api/v1/tailnet/enable"
                 | "/api/v1/tailnet/disable"
                 | "/api/v1/trusted-keys"

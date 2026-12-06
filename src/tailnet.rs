@@ -91,16 +91,7 @@ impl TailnetManager {
             task: Mutex::new(None),
         });
         if config.enabled {
-            manager.refresh(&state).await;
-            if config.auto_serve {
-                match manager.enable_serve(&state).await {
-                    Ok(()) => {}
-                    Err(error) => {
-                        tracing::warn!(%error, "could not configure Tailscale Serve");
-                        manager.set_error(error.to_string());
-                    }
-                }
-            }
+            manager.refresh_and_ensure_serve(&state).await;
             let weak_state: Weak<AppState> = Arc::downgrade(&state);
             let weak_manager: Weak<TailnetManager> = Arc::downgrade(&manager);
             let task = tokio::spawn(async move {
@@ -111,7 +102,7 @@ impl TailnetManager {
                     else {
                         break;
                     };
-                    manager.refresh(&state).await;
+                    manager.refresh_and_ensure_serve(&state).await;
                 }
             });
             *manager.task.lock().expect("tailnet task lock") = Some(task);
@@ -175,6 +166,24 @@ impl TailnetManager {
             (!status.dns_name.is_empty()).then_some(status.dns_name.as_str()),
             (!status.serve_url.is_empty()).then_some(status.serve_url.as_str()),
         );
+    }
+
+    /// Refresh status and retry the owned Serve entry when Tailscale was not
+    /// ready at startup. Without this, a failed startup setup leaves the hub
+    /// unreachable until the daemon restarts.
+    pub async fn refresh_and_ensure_serve(&self, state: &AppState) {
+        self.refresh(state).await;
+        if !self.config.auto_serve {
+            return;
+        }
+        let status = self.status();
+        if status.running
+            && !status.serve_configured
+            && let Err(error) = self.enable_serve(state).await
+        {
+            tracing::warn!(%error, "could not configure Tailscale Serve; will retry");
+            self.set_error(error.to_string());
+        }
     }
 
     pub async fn enable_serve(&self, state: &AppState) -> Result<()> {
@@ -250,7 +259,9 @@ pub fn browser_identity_allowed(config: &TailnetConfig, login: &str, _display_na
         return false;
     }
     if config.browser_users.is_empty() {
-        return true;
+        // Privileged browser control must be explicitly allow-listed. An
+        // empty list on a shared tailnet would otherwise grant every member.
+        return false;
     }
     let login = login.trim();
     config.browser_users.iter().any(|allowed| {
@@ -906,7 +917,7 @@ mod tests {
             "User"
         ));
         config.browser_control = true;
-        assert!(browser_identity_allowed(
+        assert!(!browser_identity_allowed(
             &config,
             "user@example.com",
             "User"

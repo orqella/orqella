@@ -168,14 +168,17 @@ impl PairingStore {
 
     /// Claim a target-side pairing code. Returns the target identity and the
     /// shared token the source must store.
-    pub fn claim(&self, code: &str, source: &PairingSource) -> Option<PairingClaim> {
-        let pending = self
+    pub fn claim(&self, code: &str, source: &PairingSource) -> Result<Option<PairingClaim>> {
+        let Some(pending) = self
             .pending
             .write()
             .expect("pairing pending lock")
-            .remove(code.trim())?;
+            .remove(code.trim())
+        else {
+            return Ok(None);
+        };
         if pending.expires <= Instant::now() {
-            return None;
+            return Ok(None);
         }
         let token = random_token();
         let token_hash = hash_token(&token);
@@ -196,7 +199,7 @@ impl PairingStore {
             existing.revoked_at = None;
         } else {
             if data.devices.len() >= MAX_PAIRED_DEVICES {
-                return None;
+                return Ok(None);
             }
             data.devices.push(PairedDevice {
                 machine_id: source.machine_id.clone(),
@@ -211,12 +214,83 @@ impl PairingStore {
                 revoked_at: None,
             });
         }
-        let _ = self.save(&data);
-        Some(PairingClaim {
+        self.save(&data)?;
+        Ok(Some(PairingClaim {
             target_machine_id: pending.target_machine_id,
             target_name: pending.target_name,
             token,
-        })
+        }))
+    }
+
+    /// Record a token learned from a pairing target. The token is stored as a
+    /// hash for incoming peer requests and retained for outbound calls.
+    pub fn register_peer(
+        &self,
+        machine_id: &str,
+        name: &str,
+        kind: &str,
+        transport: &str,
+        token: &str,
+        source_url: Option<&str>,
+    ) -> Result<()> {
+        let machine_id = machine_id.trim();
+        let token = token.trim();
+        if machine_id.is_empty() || token.is_empty() {
+            anyhow::bail!("a machine id and pair token are required");
+        }
+        let token_hash = hash_token(token);
+        let now = crate::util::now_iso();
+        let mut data = self.data.write().expect("pairing data lock");
+        if let Some(existing) = data
+            .devices
+            .iter_mut()
+            .find(|device| device.machine_id == machine_id)
+        {
+            existing.name = name.to_string();
+            existing.kind = kind.to_string();
+            existing.transport = transport.to_string();
+            existing.token_hash = token_hash;
+            existing.token = Some(token.to_string());
+            existing.source_url = source_url.map(str::to_string);
+            existing.last_seen_at = Some(now);
+            existing.revoked_at = None;
+        } else {
+            if data.devices.len() >= MAX_PAIRED_DEVICES {
+                anyhow::bail!("too many paired devices");
+            }
+            data.devices.push(PairedDevice {
+                machine_id: machine_id.to_string(),
+                name: name.to_string(),
+                kind: kind.to_string(),
+                transport: transport.to_string(),
+                token_hash,
+                token: Some(token.to_string()),
+                source_url: source_url.map(str::to_string),
+                created_at: now.clone(),
+                last_seen_at: Some(now),
+                revoked_at: None,
+            });
+        }
+        self.save(&data)
+    }
+
+    /// Revoke every paired device token. Used when the local peer secret is
+    /// rotated.
+    pub fn revoke_all(&self) -> Result<usize> {
+        let mut data = self.data.write().expect("pairing data lock");
+        let now = crate::util::now_iso();
+        let mut revoked = 0;
+        for device in &mut data.devices {
+            if device.revoked_at.is_none() {
+                device.revoked_at = Some(now.clone());
+                device.token = None;
+                revoked += 1;
+            }
+        }
+        if revoked > 0 {
+            self.save(&data)?;
+        }
+        Ok(revoked)
     }
 
     /// Verify a per-pair token used by a peer API request.
@@ -346,11 +420,34 @@ mod tests {
     }
 
     #[test]
+    fn registered_peer_tokens_verify_and_revoke_together() {
+        let (_root, store) = store();
+        store
+            .register_peer(
+                "target-1",
+                "Target",
+                "hub",
+                "direct",
+                "pair-token",
+                Some("http://127.0.0.1:9478"),
+            )
+            .expect("register peer");
+        assert_eq!(
+            store.verify_peer_token("pair-token").as_deref(),
+            Some("target-1")
+        );
+        assert_eq!(store.revoke_all().expect("revoke all"), 1);
+        assert!(store.verify_peer_token("pair-token").is_none());
+        assert!(store.revoke_all().expect("second revoke").eq(&0));
+    }
+
+    #[test]
     fn pairing_code_is_one_time_and_tokens_verify() {
         let (_root, store) = store();
         let code = store.start_pairing("target-1", "Target");
         let claim = store
             .claim(&code.code, &source("source-1", "hub"))
+            .expect("claim result")
             .expect("claim");
         assert_eq!(claim.target_machine_id, "target-1");
         assert_eq!(claim.target_name, "Target");
@@ -358,6 +455,7 @@ mod tests {
         assert!(
             store
                 .claim(&code.code, &source("source-2", "hub"))
+                .expect("claim result")
                 .is_none()
         );
         assert_eq!(store.list().len(), 1);
@@ -377,6 +475,7 @@ mod tests {
         assert!(
             store
                 .claim(&code.code, &source("source-1", "hub"))
+                .expect("claim result")
                 .is_none()
         );
     }
@@ -405,6 +504,7 @@ mod tests {
         let code = store.start_pairing("target-1", "Target");
         let claim = store
             .claim(&code.code, &source("desktop-1", "desktop"))
+            .expect("claim result")
             .expect("claim");
         let native = store.start_native(&claim.token).expect("native code");
         assert_eq!(
@@ -421,6 +521,7 @@ mod tests {
         let code = store.start_pairing("target-1", "Target");
         let claim = store
             .claim(&code.code, &source("source-1", "hub"))
+            .expect("claim result")
             .expect("claim");
         assert!(store.revoke("source-1"));
         assert!(store.verify_peer_token(&claim.token).is_none());
@@ -435,6 +536,7 @@ mod tests {
         let code = store.start_pairing("target-1", "Target");
         let claim = store
             .claim(&code.code, &source("source-1", "hub"))
+            .expect("claim result")
             .expect("claim");
         let json = serde_json::to_string(&store.list()).unwrap();
         assert!(!json.contains(&claim.token));
