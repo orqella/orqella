@@ -1,7 +1,6 @@
 # Orqella documentation
 
 - [Public scope](PUBLIC_SCOPE.md) — what is in this repository and what is not.
-- [Orqella Link](LINK.md) — the managed remote-access service.
 - [Architecture](ARCHITECTURE.md) — daemon boundaries and transports.
 - [Module specification](MODULE_SPEC.md) — module package and surfaces.
 - [Module author guide](MODULE_AGENT.md) — build a module with an AI agent.

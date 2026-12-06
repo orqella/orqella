@@ -80,10 +80,7 @@ alias. There is no separate local-service inventory API.
 ## `nodes.list`
 
 Requires `nodes.read`. Returns the local machine plus peers with online state,
-last-checked timestamp, latency, and last error. When this hub is signed in to
-Link, its local entry also includes `link_id` — the peer ID other machines use
-for it. `modules.open` accepts that alias, which lets a card rendered from a
-peer jump back to the hub.
+last-checked timestamp, latency, and last error.
 
 ## `modules.list`
 
@@ -299,9 +296,7 @@ WebKit stalls WebSockets on literal IP origins. This hook is optional; browser
 and desktop clients do not need it.
 
 The browser client uses a separate origin per app and maps that origin’s HTTP,
-WebSocket, and SSE traffic through one authenticated WebRTC transport. App data
-is **direct WebRTC only**; managed relay credentials are used only for bootstrap
-signaling, and the hub rejects relayed application connections. Apps must be
+WebSocket, and SSE traffic through one authenticated Tailscale transport. Apps must be
 root-relative and same-origin on their app origin; apps requiring their own
 service worker are not currently supported. App origin assignment is deployment
 configuration (`__ORQELLA_APP_ORIGINS` or `__ORQELLA_APP_ORIGIN_SUFFIX`), not
@@ -343,8 +338,8 @@ wake rejects the call without changing the selected machine.
 `node_name` is an optional fallback for cross-machine cards. Inventory fetched
 from a peer describes that peer as `local` and the shell's machine as a peer
 ID, so a card rendered from a peer can pass the display name it shows. When
-`node` is unknown, the shell first checks the other machines' `link_id` aliases,
-then falls back to the name when exactly one known machine matches. A card
+`node` is unknown, the shell falls back to the name when exactly one known
+machine matches. A card
 installed on a peer is also translated to that peer when it asks for `local`.
 
 This is a navigation action only: it does not grant the calling module access to

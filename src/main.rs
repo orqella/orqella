@@ -23,9 +23,6 @@ enum Command {
         port: Option<u16>,
         #[arg(long)]
         no_dashboard: bool,
-        /// Enable the browser WebRTC bridge for this process.
-        #[arg(long)]
-        web: bool,
     },
     /// Print and optionally open the dashboard URL.
     Open {
@@ -62,10 +59,30 @@ enum Command {
         #[command(subcommand)]
         command: HostsCommand,
     },
-    /// Inspect or install the host firewall rule for the Link UDP port.
-    Firewall {
+    /// Inspect or configure Direct over Tailscale.
+    Tailnet {
         #[command(subcommand)]
-        command: FirewallCommand,
+        command: TailnetCommand,
+    },
+    /// Pair this machine with another machine over Direct.
+    Pair {
+        /// Pair with this one-time code instead of creating a code.
+        #[arg(long, value_name = "CODE")]
+        connect: Option<String>,
+        /// Target URL used with --connect.
+        #[arg(long, value_name = "URL")]
+        url: Option<String>,
+        /// Optional source URL to publish for a reverse route.
+        #[arg(long, value_name = "URL")]
+        source_url: Option<String>,
+        /// Route transport: direct or tailnet.
+        #[arg(long, default_value = "direct")]
+        transport: String,
+    },
+    /// List machines or remove a paired Direct machine.
+    Machines {
+        #[command(subcommand)]
+        command: MachinesCommand,
     },
     /// Module authoring and installation.
     Module {
@@ -110,7 +127,7 @@ enum Command {
     },
     /// Check the local installation.
     Doctor,
-    /// Rotate this machine's peer API secret and refresh Link registration.
+    /// Rotate this machine's peer API secret.
     RotatePeer,
     /// Remove the background service and optionally local Orqella state.
     Uninstall {
@@ -162,17 +179,42 @@ enum HostsCommand {
 }
 
 #[derive(Subcommand)]
-enum FirewallCommand {
-    /// Show whether the configured Link UDP port is allowed from the LAN.
+enum TailnetCommand {
+    /// Show Tailscale and Direct readiness.
     Status {
-        /// Exit non-zero when the Link port is not allowed.
+        /// Print the raw daemon status as JSON.
         #[arg(long)]
-        check: bool,
+        json: bool,
     },
-    /// Add a LAN-scoped rule for the configured Link UDP port.
-    Install,
-    /// Remove the Orqella Link firewall rule.
-    Uninstall,
+    /// List visible Tailscale devices and whether they are paired.
+    Peers {
+        /// Print the raw peer list as JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Resolve a tailnet IP to its Tailscale identity.
+    Whois {
+        ip: String,
+        /// Print the raw whois data as JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Enable Direct and configure Orqella's Tailscale Serve entry.
+    Enable,
+    /// Remove Orqella's Serve entry and disable Direct.
+    Disable,
+}
+
+#[derive(Subcommand)]
+enum MachinesCommand {
+    /// List machines and their active transport.
+    List {
+        /// Print the raw machine list as JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Remove a paired Direct machine.
+    Remove { id: String },
 }
 
 #[derive(Subcommand)]
@@ -215,7 +257,7 @@ enum ModuleCommand {
     Export { id: String, output: PathBuf },
     /// Import a module package file.
     Import { file: PathBuf },
-    /// Push an installed module to a machine connected through Link.
+    /// Push an installed module to a paired machine.
     Push { id: String, peer: String },
     /// Print this daemon's module signing public key and fingerprint.
     Key,
@@ -321,16 +363,8 @@ async fn main() -> Result<()> {
     match cli.command.unwrap_or(Command::Serve {
         port: None,
         no_dashboard: false,
-        web: false,
     }) {
-        Command::Serve {
-            port,
-            no_dashboard,
-            web,
-        } => {
-            if web {
-                config.web.enabled = true;
-            }
+        Command::Serve { port, no_dashboard } => {
             http::serve(config, paths, port, no_dashboard).await?;
         }
         Command::Open { no_open } => {
@@ -382,7 +416,14 @@ async fn main() -> Result<()> {
         }
         #[cfg(unix)]
         Command::Hosts { command } => hosts_command(command, &config)?,
-        Command::Firewall { command } => firewall_command(command, &config)?,
+        Command::Tailnet { command } => tailnet_command(&paths, &config, command).await?,
+        Command::Pair {
+            connect,
+            url,
+            source_url,
+            transport,
+        } => pair_command(&paths, &config, connect, url, source_url, transport).await?,
+        Command::Machines { command } => machines_command(&paths, &config, command).await?,
         Command::Module { command } => module_command(command, paths, config).await?,
         // Handled before path discovery so printing or installing the skill
         // does not create Orqella config or data directories.
@@ -457,39 +498,6 @@ fn hosts_command(command: HostsCommand, config: &Config) -> Result<()> {
     Ok(())
 }
 
-fn firewall_command(command: FirewallCommand, config: &Config) -> Result<()> {
-    let port = config.link.port;
-    if port == 0 {
-        bail!(
-            "[link] port is not set; choose a fixed UDP port (for example 7843) and restart the service"
-        );
-    }
-    match command {
-        FirewallCommand::Status { check } => {
-            let report = orqella::firewall::status(port);
-            println!("{}", report.summary());
-            if !report.is_allowed() {
-                println!("run `orqella firewall install` to add a LAN-scoped rule");
-                if check {
-                    std::process::exit(1);
-                }
-            }
-        }
-        FirewallCommand::Install => {
-            let report = orqella::firewall::install(port)?;
-            println!("{}", report.summary());
-            if !report.is_allowed() {
-                bail!("firewall setup did not report the Link port as allowed");
-            }
-        }
-        FirewallCommand::Uninstall => {
-            orqella::firewall::remove(port)?;
-            println!("removed the Orqella Link firewall rule for UDP {port}");
-        }
-    }
-    Ok(())
-}
-
 fn local_client() -> reqwest::Client {
     reqwest::Client::builder()
         .no_proxy()
@@ -503,6 +511,316 @@ fn admin_header(paths: &Paths) -> String {
         .map(|value| value.trim().to_string())
         .filter(|value| !value.is_empty())
         .unwrap_or_default()
+}
+
+async fn daemon_json(
+    paths: &Paths,
+    config: &Config,
+    method: reqwest::Method,
+    path: &str,
+    body: Option<serde_json::Value>,
+) -> Result<serde_json::Value> {
+    let url = format!(
+        "{}{}",
+        config.loopback_origin().trim_end_matches('/'),
+        if path.starts_with('/') {
+            path.to_string()
+        } else {
+            format!("/{path}")
+        }
+    );
+    let mut request = local_client()
+        .request(method, &url)
+        .header("X-Orqella", "1")
+        .header("X-Orqella-Admin-Token", admin_header(paths));
+    if let Some(body) = body {
+        request = request.json(&body);
+    }
+    let response = request
+        .send()
+        .await
+        .with_context(|| format!("could not reach the daemon at {url}"))?;
+    let status = response.status();
+    let text = response.text().await.unwrap_or_default();
+    if !status.is_success() {
+        bail!("daemon returned {status}: {}", text.trim());
+    }
+    if text.trim().is_empty() {
+        return Ok(serde_json::Value::Null);
+    }
+    serde_json::from_str(&text).context("daemon returned invalid JSON")
+}
+
+fn tailnet_status_lines(value: &serde_json::Value) -> Vec<String> {
+    let enabled = value["enabled"].as_bool().unwrap_or(false);
+    if !enabled {
+        return vec!["tailnet     disabled".into()];
+    }
+    let installed = value["installed"].as_bool().unwrap_or(true);
+    let running = value["running"].as_bool().unwrap_or(false);
+    let serve_configured = value["serve_configured"].as_bool().unwrap_or(false);
+    let serve_url = value["serve_url"].as_str().unwrap_or("").trim();
+    let tailnet = value["tailnet"].as_str().unwrap_or("").trim();
+    let error = value["error"].as_str().unwrap_or("").trim();
+    let peers = value["peers"].as_array().cloned().unwrap_or_default();
+    let paired = peers
+        .iter()
+        .filter(|peer| peer["paired"].as_bool().unwrap_or(false))
+        .count();
+    let online = peers
+        .iter()
+        .filter(|peer| peer["online"].as_bool().unwrap_or(false))
+        .count();
+    let port = value["serve_port"].as_u64().unwrap_or(9443);
+
+    let mut lines = Vec::new();
+    if !installed {
+        lines.push("tailnet     Tailscale is not installed".into());
+        lines.push("hint        install Tailscale, sign in, then enable Direct".into());
+        return lines;
+    }
+    if !running {
+        lines.push("tailnet     enabled but Tailscale is not connected".into());
+        if !error.is_empty() {
+            lines.push(format!("detail      {error}"));
+        }
+        lines.push("hint        start Tailscale, then retry setup in Settings → General".into());
+    } else if !error.is_empty() {
+        lines.push(format!("tailnet     unavailable: {error}"));
+        lines.push("hint        finish Tailscale setup, then retry in Settings → General".into());
+    } else {
+        let label = if tailnet.is_empty() {
+            "connected".to_string()
+        } else {
+            format!("connected · {tailnet}")
+        };
+        lines.push(format!("tailnet     {label}"));
+        if serve_configured {
+            lines.push(format!("serve       {serve_url}"));
+        } else {
+            lines.push(format!(
+                "serve       not configured (Orqella uses port {port})"
+            ));
+            lines.push("hint        retry setup in Settings → General".into());
+        }
+    }
+    lines.push(format!(
+        "peers       {paired} paired · {online} online of {}",
+        peers.len()
+    ));
+    lines
+}
+
+async fn tailnet_command(paths: &Paths, config: &Config, command: TailnetCommand) -> Result<()> {
+    match command {
+        TailnetCommand::Status { json } => {
+            let value =
+                daemon_json(paths, config, reqwest::Method::GET, "/api/v1/tailnet", None).await?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&value)?);
+            } else {
+                for line in tailnet_status_lines(&value) {
+                    println!("{line}");
+                }
+            }
+        }
+        TailnetCommand::Peers { json } => {
+            let value = daemon_json(
+                paths,
+                config,
+                reqwest::Method::GET,
+                "/api/v1/tailnet/peers",
+                None,
+            )
+            .await?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&value)?);
+                return Ok(());
+            }
+            let peers = value.as_array().cloned().unwrap_or_default();
+            if peers.is_empty() {
+                println!("no Tailscale peers are visible");
+                return Ok(());
+            }
+            for peer in peers {
+                let hostname = peer["hostname"].as_str().unwrap_or("").trim();
+                let dns_name = peer["dns_name"].as_str().unwrap_or("").trim();
+                let state = if peer["online"].as_bool().unwrap_or(false) {
+                    "online"
+                } else {
+                    "offline"
+                };
+                let paired = if peer["paired"].as_bool().unwrap_or(false) {
+                    " paired"
+                } else {
+                    ""
+                };
+                println!("{hostname:<24} {dns_name:<48} {state}{paired}");
+            }
+        }
+        TailnetCommand::Whois { ip, json } => {
+            let identity = orqella::tailnet::whois(&ip).await?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&identity)?);
+            } else {
+                println!("node        {} ({})", identity.hostname, identity.node_id);
+                println!("dns         {}", identity.dns_name);
+                println!(
+                    "user        {} <{}>",
+                    identity.display_name, identity.login_name
+                );
+                println!("addresses   {}", identity.addresses.join(", "));
+                if !identity.tags.is_empty() {
+                    println!("tags        {}", identity.tags.join(", "));
+                }
+                println!("authorized  {}", identity.machine_authorized);
+            }
+        }
+        kind @ (TailnetCommand::Enable | TailnetCommand::Disable) => {
+            let enable = matches!(kind, TailnetCommand::Enable);
+            let value = daemon_json(
+                paths,
+                config,
+                reqwest::Method::POST,
+                if enable {
+                    "/api/v1/tailnet/enable"
+                } else {
+                    "/api/v1/tailnet/disable"
+                },
+                Some(serde_json::json!({})),
+            )
+            .await?;
+            for line in tailnet_status_lines(&value) {
+                println!("{line}");
+            }
+        }
+    }
+    Ok(())
+}
+
+async fn pair_command(
+    paths: &Paths,
+    config: &Config,
+    connect: Option<String>,
+    url: Option<String>,
+    source_url: Option<String>,
+    transport: String,
+) -> Result<()> {
+    let transport = transport.trim().to_ascii_lowercase();
+    if !matches!(transport.as_str(), "direct" | "tailnet") {
+        bail!("--transport must be direct or tailnet");
+    }
+    if let Some(code) = connect {
+        let target_url = url.context("--url is required with --connect")?;
+        let mut body = serde_json::json!({
+            "code": code,
+            "target_url": target_url,
+            "transport": transport,
+        });
+        if let Some(source_url) = source_url {
+            body["source_url"] = serde_json::Value::String(source_url);
+        }
+        let value = daemon_json(
+            paths,
+            config,
+            reqwest::Method::POST,
+            "/api/v1/pairing/connect",
+            Some(body),
+        )
+        .await?;
+        let target = &value["target"];
+        println!(
+            "paired      {} ({})",
+            target["name"].as_str().unwrap_or("machine"),
+            target["machine_id"].as_str().unwrap_or("unknown")
+        );
+        return Ok(());
+    }
+    if url.is_some() || source_url.is_some() {
+        bail!("--url and --source-url require --connect");
+    }
+    let value = daemon_json(
+        paths,
+        config,
+        reqwest::Method::POST,
+        "/api/v1/pairing/start",
+        Some(serde_json::json!({})),
+    )
+    .await?;
+    println!("code        {}", value["code"].as_str().unwrap_or(""));
+    println!(
+        "expires     {} seconds",
+        value["expires_in_secs"].as_u64().unwrap_or(300)
+    );
+    println!(
+        "machine     {} ({})",
+        value["name"].as_str().unwrap_or("this machine"),
+        value["machine_id"].as_str().unwrap_or("unknown")
+    );
+    if let Ok(tailnet) =
+        daemon_json(paths, config, reqwest::Method::GET, "/api/v1/tailnet", None).await
+        && tailnet["serve_configured"].as_bool().unwrap_or(false)
+    {
+        println!(
+            "url         {}",
+            tailnet["serve_url"].as_str().unwrap_or("")
+        );
+    }
+    println!(
+        "next        on the other machine: orqella pair --connect <code> --url <url> --transport {transport}"
+    );
+    Ok(())
+}
+
+async fn machines_command(paths: &Paths, config: &Config, command: MachinesCommand) -> Result<()> {
+    match command {
+        MachinesCommand::List { json } => {
+            let value =
+                daemon_json(paths, config, reqwest::Method::GET, "/api/v1/peers", None).await?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&value)?);
+                return Ok(());
+            }
+            let machines = value.as_array().cloned().unwrap_or_default();
+            if machines.is_empty() {
+                println!("no machines configured");
+                return Ok(());
+            }
+            for machine in machines {
+                let id = machine["id"].as_str().unwrap_or("");
+                let name = machine["name"].as_str().unwrap_or("");
+                let online = if machine["online"].as_bool().unwrap_or(false) {
+                    "online"
+                } else {
+                    "offline"
+                };
+                let transports = machine["transports"]
+                    .as_array()
+                    .map(|values| {
+                        values
+                            .iter()
+                            .filter_map(serde_json::Value::as_str)
+                            .collect::<Vec<_>>()
+                            .join(",")
+                    })
+                    .unwrap_or_default();
+                let active = machine["active_transport"].as_str().unwrap_or("");
+                println!("{id:<24} {name:<28} {online:<7} {transports:<16} {active}");
+            }
+        }
+        MachinesCommand::Remove { id } => {
+            daemon_json(
+                paths,
+                config,
+                reqwest::Method::POST,
+                "/api/v1/pairing/revoke",
+                Some(serde_json::json!({ "machine_id": id })),
+            )
+            .await?;
+            println!("removed     {id}");
+        }
+    }
+    Ok(())
 }
 
 /// Resolve a local module source against the CLI caller's directory.
@@ -1092,30 +1410,38 @@ fn run_status(command: &mut std::process::Command) -> Result<()> {
     Ok(())
 }
 
-async fn peer_rotate(paths: Paths, config: Config) -> Result<()> {
-    let client = local_client();
-    let url = format!("{}/api/v1/link/peer/rotate", config.origin());
-    let response = client
+async fn peer_rotate(paths: Paths, mut config: Config) -> Result<()> {
+    let token = uuid::Uuid::new_v4().simple().to_string();
+    config.peer_token = Some(token);
+    config.save(&paths)?;
+    let url = format!("{}/api/v1/pairing/revoke-all", config.origin());
+    let response = local_client()
         .post(url)
         .header("X-Orqella", "1")
         .header("X-Orqella-Admin-Token", admin_header(&paths))
         .send()
         .await;
-    match response {
+    let revoked = match response {
         Ok(response) if response.status().is_success() => {
-            println!("peer secret rotated and Link registration refreshed");
-            println!("other machines refresh the new token on their next Link restart");
+            response.json::<serde_json::Value>().await.ok()
         }
-        Ok(response) => bail!(
-            "peer rotation failed: {} {}",
-            response.status(),
-            response.text().await.unwrap_or_default()
-        ),
-        Err(_) => {
-            let mut config = config;
-            config.peer_token = Some(uuid::Uuid::new_v4().simple().to_string());
-            config.save(&paths)?;
-            println!("peer secret rotated; start the daemon so Link can re-register it");
+        _ => None,
+    };
+    if let Some(value) = revoked {
+        println!(
+            "peer secret rotated; revoked {} paired device token(s)",
+            value["revoked"].as_u64().unwrap_or(0)
+        );
+    } else {
+        let store =
+            orqella::pairing::PairingStore::load(paths.data_dir.join("paired-devices.json"));
+        match store.revoke_all() {
+            Ok(count) => println!(
+                "peer secret rotated; revoked {count} paired device token(s) in the saved store; restart running daemons"
+            ),
+            Err(error) => println!(
+                "peer secret rotated; could not revoke paired device tokens: {error:#}; restart running daemons and re-pair peers"
+            ),
         }
     }
     Ok(())
@@ -1255,20 +1581,6 @@ async fn doctor(paths: Paths, config: Config) -> Result<()> {
     );
     println!("origin      {}", config.origin());
     println!("loopback    {}", config.loopback_origin());
-    if config.link.enabled {
-        if config.link.port == 0 {
-            println!(
-                "link port   ephemeral (set `[link] port` to a fixed UDP port for a stable firewall rule)"
-            );
-        } else {
-            println!("link port   {}", config.link.port);
-            let report = orqella::firewall::status(config.link.port);
-            println!("firewall    {}", report.summary());
-            if !report.is_allowed() {
-                println!("warning: Link's UDP port may be blocked; run `orqella firewall install`");
-            }
-        }
-    }
     let health_url = format!("{}healthz", config.loopback_origin());
     match local_client()
         .get(&health_url)
@@ -1298,42 +1610,21 @@ async fn doctor(paths: Paths, config: Config) -> Result<()> {
                     env!("CARGO_PKG_VERSION")
                 );
             }
-            let link_url = format!("{}api/v1/link", config.loopback_origin());
-            match local_client()
-                .get(&link_url)
-                .header("X-Orqella", "1")
-                .header("X-Orqella-Admin-Token", admin_header(&paths))
-                .timeout(std::time::Duration::from_secs(2))
-                .send()
-                .await
+            match daemon_json(
+                &paths,
+                &config,
+                reqwest::Method::GET,
+                "/api/v1/tailnet",
+                None,
+            )
+            .await
             {
-                Ok(response) if response.status().is_success() => {
-                    let value: serde_json::Value = response.json().await.unwrap_or_default();
-                    let status = &value["status"];
-                    let running = status["enabled"].as_bool().unwrap_or(false);
-                    let configured = value["config"]["enabled"].as_bool().unwrap_or(false);
-                    let error = value["error"].as_str().unwrap_or("").trim();
-                    if running {
-                        println!(
-                            "link        connected as {} · {}",
-                            status["device_name"].as_str().unwrap_or("this machine"),
-                            status["link_plan"].as_str().unwrap_or("free")
-                        );
-                    } else if !error.is_empty() {
-                        println!("link        not connected: {error}");
-                        println!("hint        open Settings → General and sign in to Link");
-                    } else if configured {
-                        println!("link        configured but not running");
-                        println!("hint        open Settings → General and sign in again");
-                    } else {
-                        println!("link        not signed in (local dashboard still works)");
+                Ok(value) => {
+                    for line in tailnet_status_lines(&value) {
+                        println!("{line}");
                     }
                 }
-                Ok(response) => println!(
-                    "link        status unavailable (HTTP {})",
-                    response.status()
-                ),
-                Err(_) => println!("link        status unavailable"),
+                Err(_) => println!("tailnet     status unavailable"),
             }
         }
         Ok(response) => println!("daemon      responded with HTTP {}", response.status()),
@@ -1479,7 +1770,7 @@ fn backup_create(paths: &Paths, output: Option<PathBuf>) -> Result<()> {
     let written = backup::create_backup(paths, &destination)?;
     println!("backup written to {}", written.display());
     println!(
-        "warning: this archive contains live Link/peer credentials, identity keys, and module data; store it like a password."
+        "warning: this archive contains live peer credentials, identity keys, and module data; store it like a password."
     );
     Ok(())
 }
@@ -1796,14 +2087,9 @@ mod tests {
 
         let cli = Cli::try_parse_from(["orqella", "serve", "--port", "9478"]).unwrap();
         match cli.command {
-            Some(Command::Serve {
-                port,
-                no_dashboard,
-                web,
-            }) => {
+            Some(Command::Serve { port, no_dashboard }) => {
                 assert_eq!(port, Some(9478));
                 assert!(!no_dashboard);
-                assert!(!web);
             }
             _ => panic!("unexpected command"),
         }
@@ -1937,6 +2223,111 @@ mod tests {
             let name = path.file_name().unwrap().to_string_lossy();
             assert!(name.starts_with(&format!("orqella-{kind}-")), "{name}");
         }
+    }
+
+    #[test]
+    fn cli_parses_direct_commands() {
+        let cli = Cli::try_parse_from(["orqella", "tailnet", "status", "--json"]).unwrap();
+        assert!(matches!(
+            cli.command,
+            Some(Command::Tailnet {
+                command: TailnetCommand::Status { json: true }
+            })
+        ));
+        let cli = Cli::try_parse_from(["orqella", "tailnet", "disable"]).unwrap();
+        assert!(matches!(
+            cli.command,
+            Some(Command::Tailnet {
+                command: TailnetCommand::Disable
+            })
+        ));
+        let cli =
+            Cli::try_parse_from(["orqella", "tailnet", "whois", "100.80.80.91", "--json"]).unwrap();
+        assert!(matches!(
+            cli.command,
+            Some(Command::Tailnet {
+                command: TailnetCommand::Whois { ip, json: true }
+            }) if ip == "100.80.80.91"
+        ));
+        let cli = Cli::try_parse_from([
+            "orqella",
+            "pair",
+            "--connect",
+            "code-1",
+            "--url",
+            "https://hub.example.ts.net:9443",
+            "--transport",
+            "tailnet",
+        ])
+        .unwrap();
+        match cli.command {
+            Some(Command::Pair {
+                connect,
+                url,
+                transport,
+                ..
+            }) => {
+                assert_eq!(connect.as_deref(), Some("code-1"));
+                assert_eq!(url.as_deref(), Some("https://hub.example.ts.net:9443"));
+                assert_eq!(transport, "tailnet");
+            }
+            _ => panic!("unexpected command"),
+        }
+        let cli = Cli::try_parse_from(["orqella", "machines", "remove", "machine-1"]).unwrap();
+        assert!(matches!(
+            cli.command,
+            Some(Command::Machines {
+                command: MachinesCommand::Remove { id }
+            }) if id == "machine-1"
+        ));
+    }
+
+    #[test]
+    fn tailnet_status_lines_explain_the_next_action() {
+        let disabled = tailnet_status_lines(&serde_json::json!({"enabled": false}));
+        assert_eq!(disabled, vec!["tailnet     disabled"]);
+
+        let missing = tailnet_status_lines(&serde_json::json!({
+            "enabled": true,
+            "installed": false,
+            "running": false
+        }));
+        assert!(missing[0].contains("not installed"));
+        assert!(missing[1].contains("install Tailscale"));
+
+        let ready = tailnet_status_lines(&serde_json::json!({
+            "enabled": true,
+            "installed": true,
+            "running": true,
+            "serve_configured": true,
+            "serve_url": "https://hub.tail2be64f.ts.net:9443",
+            "tailnet": "tail2be64f.ts.net",
+            "serve_port": 9443,
+            "peers": [
+                {"online": true, "paired": true},
+                {"online": false, "paired": false}
+            ]
+        }));
+        assert!(ready[0].contains("tail2be64f.ts.net"));
+        assert!(
+            ready
+                .iter()
+                .any(|line| line.contains("https://hub.tail2be64f.ts.net:9443"))
+        );
+        assert!(
+            ready
+                .iter()
+                .any(|line| line.contains("1 paired · 1 online of 2"))
+        );
+
+        let no_serve = tailnet_status_lines(&serde_json::json!({
+            "enabled": true,
+            "installed": true,
+            "running": true,
+            "serve_configured": false,
+            "serve_port": 9443
+        }));
+        assert!(no_serve.iter().any(|line| line.contains("not configured")));
     }
 
     fn test_paths(root: &Path) -> Paths {

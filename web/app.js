@@ -13,10 +13,51 @@
   };
   let sessionReady = false;
 
+  async function tryTailnetSession() {
+    // A browser reaching the hub through Tailscale Serve can exchange the
+    // verified tailnet identity for a privileged session when the hub policy
+    // allows it. A local browser gets a harmless 403.
+    try {
+      const response = await fetch("/__orqella/tailnet-session", {
+        method: "POST",
+        cache: "no-store",
+        headers: { "Content-Type": "application/json", "X-Orqella": "1" },
+        body: "{}",
+      });
+      if (!response.ok) return false;
+      sessionReady = true;
+      window.__orqellaSessionReady = true;
+      return true;
+    } catch (_) {
+      return false;
+    }
+  }
+
   async function bootstrapSession() {
     const params = new URLSearchParams(location.hash.replace(/^#/, ""));
+    const nativeCode = params.get("orqella_native") || "";
+    if (nativeCode) {
+      // A paired native gateway mints a one-time code and passes it in the
+      // fragment. Remove it immediately so it never appears in history, then
+      // exchange it for a privileged session cookie.
+      history.replaceState(null, "", location.pathname + location.search);
+      try {
+        const response = await fetch("/__orqella/native-session", {
+          method: "POST",
+          cache: "no-store",
+          headers: { "Content-Type": "application/json", "X-Orqella": "1" },
+          body: JSON.stringify({ code: nativeCode }),
+        });
+        if (response.ok) {
+          sessionReady = true;
+          window.__orqellaSessionReady = true;
+          return true;
+        }
+      } catch (_) {}
+      return false;
+    }
     const token = params.get("orqella_bootstrap") || "";
-    if (!token) return false;
+    if (!token) return tryTailnetSession();
     try {
       const response = await fetch("/__orqella/bootstrap", {
         method: "POST",
@@ -1417,9 +1458,6 @@
     // name is a safe fallback for those cross-machine cards.
     const requestedName = typeof params.node_name === "string" ? params.node_name.trim() : "";
     let target = state.nodes.find((entry) => entry.id === node);
-    if (!target) {
-      target = state.nodes.find((entry) => entry.link_id && entry.link_id === node);
-    }
     if (!target && requestedName) {
       const matches = state.nodes.filter(
         (entry) => String(entry.name || "").toLowerCase() === requestedName.toLowerCase(),
@@ -1875,103 +1913,20 @@
     } catch (error) { toast("Could not save permissions", error.message, "bad"); }
   };
 
-  const linkAccountOrigin = window.__ORQELLA_LINK_ACCOUNT_URL || "https://link.orqella.io";
-  let linkRuntime = null;
-  let linkCanonicalOrigin = "http://orqella.localhost:9477";
-
   async function updateSessionBanner() {
     try {
-      const [sessionResponse, linkResponse, infoResponse] = await Promise.all([
-        fetch("/__orqella/session", { cache: "no-store" }),
-        fetch("/api/v1/link", { cache: "no-store" }),
-        fetch("/api/v1/info", { cache: "no-store" }),
-      ]);
-      const status = sessionResponse.ok ? await sessionResponse.json() : {};
-      linkRuntime = linkResponse.ok ? await linkResponse.json() : null;
-      const info = infoResponse.ok ? await infoResponse.json() : null;
-      linkCanonicalOrigin = String(info?.config?.origin || linkCanonicalOrigin).replace(/\/+$/, "");
+      const response = await fetch("/__orqella/session", { cache: "no-store" });
+      const status = response.ok ? await response.json() : {};
       $("sessionBanner").hidden = Boolean(status.privileged) || !status.authenticated;
-      const linked = Boolean(linkRuntime?.status?.enabled);
-      const onCanonical = location.origin === linkCanonicalOrigin;
-      const currentUrl = new URL(location.origin);
-      let canonicalUrl = null;
-      try { canonicalUrl = new URL(linkCanonicalOrigin); } catch (_) {}
-      const localAlias = ["127.0.0.1", "localhost", "[::1]", "orqella.localhost"].includes(currentUrl.hostname);
-      const samePort = Boolean(canonicalUrl && currentUrl.port === canonicalUrl.port);
-      const localHandoff = samePort && localAlias;
       const text = $("sessionBannerText");
-      const button = $("linkUnlockOpen");
-      if (!text || !button) return;
-      if (!linked) {
-        button.hidden = true;
-        text.innerHTML = `<b>Read-only session.</b> This machine isn't linked to Orqella Link yet. Run <span class="mono">orqella open</span> and sign in from Settings → General.`;
-      } else if (onCanonical || localHandoff) {
-        button.hidden = false;
-        button.textContent = onCanonical ? "Sign in with Link" : "Open linked dashboard";
-        text.innerHTML = onCanonical
-          ? `<b>Read-only session.</b> Sign in with Orqella Link or run <span class="mono">orqella open</span> to manage this machine.`
-          : `<b>Read-only session.</b> Sign in with Link on the canonical origin <a href="${esc(linkCanonicalOrigin)}/">${esc(linkCanonicalOrigin)}</a>.`;
-      } else {
-        button.hidden = true;
-        text.innerHTML = `<b>Read-only session.</b> Manage Link from this machine's own Settings → General, or run <span class="mono">orqella open</span> on the machine.`;
+      if (text) {
+        text.innerHTML = `<b>Read-only session.</b> Open this hub through Tailscale or run <span class="mono">orqella open</span> to manage this machine.`;
       }
     } catch (_) {
       $("sessionBanner").hidden = true;
     }
   }
 
-  $("linkUnlockOpen").onclick = () => {
-    if (!linkRuntime?.status?.enabled) {
-      toast("Link is not connected", "Run `orqella open` and sign in from Settings → General.", "bad");
-      return;
-    }
-    if (location.origin !== linkCanonicalOrigin) {
-      let samePort = false;
-      let localAlias = false;
-      try {
-        const current = new URL(location.origin);
-        const canonical = new URL(linkCanonicalOrigin);
-        samePort = current.port === canonical.port;
-        localAlias = ["127.0.0.1", "localhost", "[::1]", "orqella.localhost"].includes(current.hostname);
-      } catch (_) {}
-      if (!samePort || !localAlias) {
-        toast("Manage Link on the machine", "Open Settings → General on the machine itself.", "bad");
-        return;
-      }
-      location.href = `${linkCanonicalOrigin}/`;
-      return;
-    }
-    const url = `${linkAccountOrigin}/login?origin=${encodeURIComponent(linkCanonicalOrigin)}`;
-    window.open(url, "orqella-link-login", "popup,width=520,height=760");
-  };
-  const unlockLink = async (code) => {
-    try {
-      const response = await fetch("/__orqella/link-session", {
-        method: "POST",
-        cache: "no-store",
-        headers: { "Content-Type": "application/json", "X-Orqella": "1" },
-        body: JSON.stringify({ code }),
-      });
-      if (!response.ok) {
-        const text = await response.text().catch(() => "");
-        let detail = text;
-        try { detail = JSON.parse(text).error || text; } catch (_) {}
-        throw new Error(detail || `Link unlock failed (HTTP ${response.status})`);
-      }
-      window.__orqellaSessionReady = true;
-      location.reload();
-    } catch (error) {
-      toast("Could not unlock", error.message, "bad");
-    }
-  };
-  window.addEventListener("message", (event) => {
-    if (event.origin !== linkAccountOrigin) return;
-    const data = event.data;
-    if (!data) return;
-    if (data.type === "orqella-link-handoff" && typeof data.code === "string") {
-      unlockLink(data.code);
-    }
-  });
   window.addEventListener("focus", () => {
     updateSessionBanner().catch(() => {});
   });

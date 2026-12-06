@@ -1,17 +1,16 @@
 use crate::agent::BuildManager;
-use crate::config::{Config, Paths};
+use crate::config::{Config, Paths, PeerConfig};
 use crate::downloads::DownloadStore;
-use crate::link::{LinkManager, LinkStatus};
-use crate::link_ssh::LinkSshServer;
 use crate::modules::SidecarManager;
 use crate::modules::signing;
 use crate::modules::store::ModuleStore;
-use crate::peers::PeerHealth;
+use crate::pairing::PairingStore;
+use crate::peers::{MachineView, PeerHealth};
+use crate::tailnet::TailnetManager;
 use crate::util;
-use crate::web::WebBridge;
 use anyhow::Result;
 use serde_json::{Value, json};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
@@ -28,10 +27,10 @@ pub struct AppState {
     pub sidecars: Arc<SidecarManager>,
     pub downloads: DownloadStore,
     pub builder: Arc<BuildManager>,
-    pub link: RwLock<Option<Arc<LinkManager>>>,
-    pub link_ssh: RwLock<Option<Arc<LinkSshServer>>>,
-    pub web: RwLock<Option<Arc<WebBridge>>>,
-    pub link_error: RwLock<Option<String>>,
+    pub pairing: Arc<PairingStore>,
+    pub tailnet: RwLock<Option<Arc<TailnetManager>>>,
+    pub tailnet_hosts: RwLock<HashSet<String>>,
+    pub tailnet_origins: RwLock<HashSet<String>>,
     pub peer_health: RwLock<HashMap<String, PeerHealth>>,
     pub wake_cache: RwLock<crate::wake::WakeCache>,
     /// Last user-driven wake attempt per peer. Asset requests for an offline
@@ -41,7 +40,6 @@ pub struct AppState {
     ws_tokens: RwLock<HashMap<String, String>>,
     audit_lock: Mutex<()>,
     pub update_lock: tokio::sync::Mutex<()>,
-    pub link_restart_lock: tokio::sync::Mutex<()>,
     pub dashboards_lock: tokio::sync::Mutex<()>,
     pub client: reqwest::Client,
     /// Client for the module index and its release archives. Unlike the
@@ -49,9 +47,6 @@ pub struct AppState {
     /// release assets.
     pub index_client: reqwest::Client,
     pub started: Instant,
-    /// Per-daemon bearer for the browser WebRTC bridge. It is not the CLI
-    /// admin token and cannot change the module trust store.
-    pub bridge_token: String,
     /// Local CLI capability for trust-store changes and privileged local API
     /// mutations. It is stored outside the module sandbox and is never returned
     /// by the HTTP API.
@@ -71,6 +66,7 @@ impl AppState {
         let modules = Arc::new(ModuleStore::load(paths.clone()).await?);
         let signing_key = signing::load_or_create_key(&paths)?;
         let public_key = signing::public_key_hex(&signing_key);
+        let mut config_changed = config.ensure_machine_id();
         if !config
             .trusted_module_keys
             .iter()
@@ -80,6 +76,9 @@ impl AppState {
                 public_key,
                 label: "this machine".into(),
             });
+            config_changed = true;
+        }
+        if config_changed {
             config.save(&paths)?;
         }
         modules.set_trusted_keys(config.trusted_module_keys.clone());
@@ -117,7 +116,9 @@ impl AppState {
         } else {
             None
         };
-        let bridge_token = uuid::Uuid::new_v4().simple().to_string();
+        let pairing = Arc::new(PairingStore::load(
+            paths.data_dir.join("paired-devices.json"),
+        ));
         let state = Arc::new(Self {
             paths,
             config: RwLock::new(Arc::new(config)),
@@ -125,10 +126,10 @@ impl AppState {
             sidecars,
             downloads: DownloadStore::new(),
             builder,
-            link: RwLock::new(None),
-            link_ssh: RwLock::new(None),
-            web: RwLock::new(None),
-            link_error: RwLock::new(None),
+            pairing,
+            tailnet: RwLock::new(None),
+            tailnet_hosts: RwLock::new(HashSet::new()),
+            tailnet_origins: RwLock::new(HashSet::new()),
             peer_health: RwLock::new(HashMap::new()),
             wake_cache: RwLock::new(wake_cache),
             wake_attempts: Mutex::new(HashMap::new()),
@@ -136,122 +137,85 @@ impl AppState {
             ws_tokens: RwLock::new(HashMap::new()),
             audit_lock: Mutex::new(()),
             update_lock: tokio::sync::Mutex::new(()),
-            link_restart_lock: tokio::sync::Mutex::new(()),
             dashboards_lock: tokio::sync::Mutex::new(()),
             client,
             index_client,
             started: Instant::now(),
-            bridge_token,
             admin_token,
             bootstrap_token,
             mcp_token,
         });
-        let link_config = state.config().link.clone();
-        if link_config.enabled && link_config.token.is_some() {
-            match restart_link(Arc::clone(&state)).await {
-                Ok(()) => {}
-                Err(error) => {
-                    *state.link_error.write().expect("link error lock") =
-                        Some(link_error_message(&error));
-                    tracing::warn!(%error, "could not start Link");
-                    if link_error_should_retry(&error) {
-                        spawn_link_retry(Arc::clone(&state));
-                    }
-                }
-            }
-        }
-        if state.config().web.enabled {
-            let web_secret =
-                crate::link::load_or_create_secret(&state.paths.data_dir.join("web/iroh.key"))?;
-            let web_endpoint_id = web_secret.public().to_string();
-            let link = state.link.read().expect("link lock").clone();
-            let relay = if let Some(link) = link {
-                match link.web_relay_credentials(&web_endpoint_id, None).await {
-                    Ok(credentials) => Some(credentials),
-                    Err(error) => {
-                        tracing::warn!(%error, "could not fetch managed relays for browser WebRTC bridge");
-                        None
-                    }
-                }
-            } else {
-                None
-            };
-            match WebBridge::start(
-                &state.paths,
-                &state.config().web,
-                state.config().server.port,
-                web_secret,
-                relay.as_ref(),
-                state.bridge_token.clone(),
-            )
-            .await
-            {
-                Ok(web) => {
-                    let web = Arc::new(web);
-                    *state.web.write().expect("web bridge lock") = Some(web.clone());
-                    let link = state.link.read().expect("link lock").clone();
-                    if let Some(link) = link {
-                        web.set_link_manager(link).await;
-                    }
-                    let refresh_state = Arc::clone(&state);
-                    let refresh_web = web.clone();
-                    tokio::spawn(async move {
-                        loop {
-                            tokio::time::sleep(std::time::Duration::from_secs(300)).await;
-                            let link = refresh_state.link.read().expect("link lock").clone();
-                            let Some(link) = link else {
-                                continue;
-                            };
-                            match link
-                                .web_relay_credentials(refresh_web.endpoint_id(), None)
-                                .await
-                            {
-                                Ok(credentials) => {
-                                    if let Err(error) =
-                                        refresh_web.install_relay_credentials(&credentials).await
-                                    {
-                                        tracing::warn!(%error, "could not refresh browser bridge relay credentials");
-                                    }
-                                }
-                                Err(error) => {
-                                    tracing::warn!(%error, "could not refresh browser bridge relay credentials");
-                                }
-                            }
-                        }
-                    });
-                }
-                Err(error) => {
-                    tracing::warn!(%error, "could not start browser WebRTC bridge");
-                }
-            }
+        if state.config().tailnet.enabled {
+            // Tailscale detection and Serve setup can block on the admin
+            // console or a slow daemon; keep startup non-blocking.
+            let tailnet_state = Arc::clone(&state);
+            tokio::spawn(async move {
+                tailnet_state.start_tailnet().await;
+            });
         }
         Ok(state)
     }
 
-    pub fn link_status(&self) -> LinkStatus {
-        let config = self.config();
-        self.link
+    pub fn set_tailnet_endpoints(&self, dns_name: Option<&str>, serve_url: Option<&str>) {
+        let mut hosts = HashSet::new();
+        let mut origins = HashSet::new();
+        if let Some(dns_name) = dns_name.map(str::trim).filter(|name| !name.is_empty()) {
+            hosts.insert(dns_name.trim_end_matches('.').to_ascii_lowercase());
+        }
+        if let Some(serve_url) = serve_url.map(str::trim).filter(|url| !url.is_empty()) {
+            origins.insert(serve_url.trim_end_matches('/').to_ascii_lowercase());
+            if let Ok(url) = url::Url::parse(serve_url)
+                && let Some(host) = url.host_str()
+            {
+                hosts.insert(host.to_ascii_lowercase());
+            }
+        }
+        *self.tailnet_hosts.write().expect("tailnet hosts lock") = hosts;
+        *self.tailnet_origins.write().expect("tailnet origins lock") = origins;
+    }
+
+    pub fn tailnet_host_allowed(&self, host: &str) -> bool {
+        self.tailnet_hosts
             .read()
-            .expect("link lock")
+            .expect("tailnet hosts lock")
+            .contains(&host.trim_end_matches('.').to_ascii_lowercase())
+    }
+
+    pub fn tailnet_origin_allowed(&self, origin: &str) -> bool {
+        self.tailnet_origins
+            .read()
+            .expect("tailnet origins lock")
+            .contains(&origin.trim_end_matches('/').to_ascii_lowercase())
+    }
+
+    pub fn tailnet_status(&self) -> crate::tailnet::TailnetStatus {
+        let config = self.config();
+        self.tailnet
+            .read()
+            .expect("tailnet lock")
             .as_ref()
-            .map(|link| link.status())
-            .unwrap_or_else(|| LinkStatus {
-                enabled: false,
-                device_id: config.link.device_id.clone().unwrap_or_default(),
-                device_name: config.link.device_name.clone().unwrap_or_default(),
-                endpoint_id: String::new(),
-                direct_addresses: Vec::new(),
-                ssh_port: config.link.ssh_port,
-                ssh_user: config.link.ssh_user.clone().unwrap_or_default(),
-                ssh_host_key_fingerprint: config.link.ssh_host_key_fingerprint.clone(),
-                relay_active: false,
-                active_forward_streams: 0,
-                ssh_ca_configured: false,
-                link_entitled: false,
-                link_plan: "free".into(),
-                trial_end: None,
-                billing_url: String::new(),
+            .map(|tailnet| tailnet.status())
+            .unwrap_or_else(|| crate::tailnet::TailnetStatus {
+                enabled: config.tailnet.enabled,
+                // The manager is still starting; do not report Tailscale as
+                // missing before the first probe finishes.
+                installed: config.tailnet.enabled,
+                serve_port: config.tailnet.serve_port,
+                ..Default::default()
             })
+    }
+
+    pub async fn start_tailnet(self: &Arc<Self>) {
+        if !self.config().tailnet.enabled {
+            return;
+        }
+        let manager = crate::tailnet::TailnetManager::start(Arc::clone(self)).await;
+        *self.tailnet.write().expect("tailnet lock") = Some(manager);
+    }
+
+    pub fn stop_tailnet(&self) {
+        self.tailnet.write().expect("tailnet lock").take();
+        self.set_tailnet_endpoints(None, None);
     }
 
     pub fn config(&self) -> Arc<Config> {
@@ -268,6 +232,151 @@ impl AppState {
 
     pub fn peer_url(&self, peer: &crate::config::PeerConfig) -> Option<String> {
         peer.url.clone()
+    }
+
+    /// All routes for one machine, sorted by preference.
+    pub fn routes_for_machine(&self, id: &str) -> Vec<PeerConfig> {
+        let config = self.config();
+        let mut routes = config
+            .peers
+            .iter()
+            .filter(|peer| peer.effective_machine_id() == id || peer.id == id)
+            .cloned()
+            .collect::<Vec<_>>();
+        routes.sort_by_key(|peer| (peer.priority, peer.name.clone()));
+        routes
+    }
+
+    /// Resolve a machine id to the best currently healthy route. The returned
+    /// record uses the machine id as `id` so callers can keep treating peers as
+    /// a flat endpoint.
+    pub fn resolve_peer(&self, id: &str) -> Option<PeerConfig> {
+        let routes = self.routes_for_machine(id);
+        if routes.is_empty() {
+            return None;
+        }
+        let health = self.peer_health.read().expect("peer health lock");
+        let online = routes
+            .iter()
+            .filter(|peer| health.get(&peer.id).is_some_and(|health| health.online))
+            .min_by_key(|peer| {
+                (
+                    peer.priority,
+                    health
+                        .get(&peer.id)
+                        .map(|health| health.latency_ms)
+                        .unwrap_or(u128::MAX),
+                )
+            });
+        let best = online.or_else(|| routes.first())?;
+        Some(PeerConfig {
+            id: best.effective_machine_id().to_string(),
+            machine_id: best.effective_machine_id().to_string(),
+            name: best.name.clone(),
+            transport: best.transport,
+            url: best.url.clone(),
+            token: best.token.clone(),
+            priority: best.priority,
+            tailnet_node_id: best.tailnet_node_id.clone(),
+        })
+    }
+
+    /// One UI-facing machine entry aggregating all of its routes.
+    pub fn machine_views(&self) -> Vec<MachineView> {
+        let config = self.config();
+        let health = self.peer_health.read().expect("peer health lock");
+        let mut groups: BTreeMap<String, Vec<&PeerConfig>> = BTreeMap::new();
+        for route in &config.peers {
+            groups
+                .entry(route.effective_machine_id().to_string())
+                .or_default()
+                .push(route);
+        }
+        let mut views = groups
+            .into_iter()
+            .map(|(id, mut routes)| {
+                routes.sort_by_key(|peer| (peer.priority, peer.name.clone()));
+                let online_routes = routes
+                    .iter()
+                    .copied()
+                    .filter(|peer| health.get(&peer.id).is_some_and(|health| health.online))
+                    .collect::<Vec<_>>();
+                let active = online_routes
+                    .iter()
+                    .copied()
+                    .min_by_key(|peer| {
+                        (
+                            peer.priority,
+                            health
+                                .get(&peer.id)
+                                .map(|health| health.latency_ms)
+                                .unwrap_or(u128::MAX),
+                        )
+                    })
+                    .or_else(|| routes.first().copied());
+                let active_health = active.and_then(|peer| health.get(&peer.id));
+                let mut transports = Vec::new();
+                for route in &routes {
+                    let transport = route.transport.as_str().to_string();
+                    if !transports.contains(&transport) {
+                        transports.push(transport);
+                    }
+                }
+                let error = if online_routes.is_empty() {
+                    routes
+                        .iter()
+                        .filter_map(|route| health.get(&route.id))
+                        .find_map(|health| health.error.clone())
+                } else {
+                    None
+                };
+                let checked_at = routes
+                    .iter()
+                    .filter_map(|route| health.get(&route.id))
+                    .max_by(|left, right| left.checked_at.cmp(&right.checked_at))
+                    .map(|health| health.checked_at.clone())
+                    .unwrap_or_default();
+                let name = active
+                    .map(|route| route.name.clone())
+                    .unwrap_or_else(|| id.clone());
+                MachineView {
+                    id,
+                    name,
+                    online: !online_routes.is_empty(),
+                    local: false,
+                    transports,
+                    active_transport: active.map(|route| route.transport.as_str().to_string()),
+                    latency_ms: active_health.map(|health| health.latency_ms).unwrap_or(0),
+                    error,
+                    checked_at,
+                }
+            })
+            .collect::<Vec<_>>();
+        views.sort_by(|left, right| {
+            left.name
+                .to_lowercase()
+                .cmp(&right.name.to_lowercase())
+                .then_with(|| left.id.cmp(&right.id))
+        });
+        views
+    }
+
+    /// One resolved route per machine. Used by update and inventory loops so a
+    /// machine with multiple routes is contacted once, not twice.
+    pub fn machine_peers(&self) -> Vec<PeerConfig> {
+        self.machine_views()
+            .into_iter()
+            .filter_map(|view| self.resolve_peer(&view.id))
+            .collect()
+    }
+
+    pub fn machine_online(&self, id: &str) -> bool {
+        let config = self.config();
+        let health = self.peer_health.read().expect("peer health lock");
+        config.peers.iter().any(|peer| {
+            peer.effective_machine_id() == id
+                && health.get(&peer.id).is_some_and(|health| health.online)
+        })
     }
 
     pub fn wake_cache_fresh(&self, node: &str) -> bool {
@@ -294,13 +403,7 @@ impl AppState {
     /// Attempts are throttled because a single page can fan out into many peer
     /// requests.
     pub async fn wake_peer_best_effort(&self, peer: &crate::config::PeerConfig) {
-        let online = self
-            .peer_health
-            .read()
-            .expect("peer health lock")
-            .get(&peer.id)
-            .map(|health| health.online)
-            .unwrap_or(false);
+        let online = self.machine_online(&peer.id);
         if online {
             return;
         }
@@ -417,230 +520,6 @@ impl AppState {
     }
 }
 
-/// Return the HTTP status carried by a Link account request failure.
-pub(crate) fn link_error_status(error: &anyhow::Error) -> Option<reqwest::StatusCode> {
-    error.chain().find_map(|cause| {
-        cause
-            .downcast_ref::<reqwest::Error>()
-            .and_then(reqwest::Error::status)
-    })
-}
-
-/// Turn a Link startup failure into a message a person can act on.
-pub(crate) fn link_error_message(error: &anyhow::Error) -> String {
-    match link_error_status(error) {
-        Some(reqwest::StatusCode::UNAUTHORIZED) => {
-            "Orqella Link rejected this machine's saved sign-in. Sign in again from Settings → General to re-enroll this machine.".into()
-        }
-        Some(status) if status.is_client_error() => format!(
-            "Orqella Link rejected the request ({status}). Sign out and sign in again from Settings → General if this continues. {error:#}"
-        ),
-        _ => format!("{error:#}"),
-    }
-}
-
-/// A rejected credential or a bad request will not fix itself. Only retry
-/// transport and server failures.
-pub(crate) fn link_error_should_retry(error: &anyhow::Error) -> bool {
-    link_error_status(error).is_none_or(|status| status.is_server_error())
-}
-
-fn clear_link_credentials(state: &AppState) {
-    if let Err(error) = state.update_config(|config| {
-        config.link.enabled = false;
-        config.link.token = None;
-        config.link.device_id = None;
-        config.peers.clear();
-    }) {
-        tracing::warn!(%error, "could not clear rejected Link credentials");
-    }
-}
-
-/// Link startup can race the network after a reboot. Retry with backoff until
-/// the daemon connects, the account is disabled, or a manual restart wins.
-fn spawn_link_retry(state: Arc<AppState>) {
-    tokio::spawn(async move {
-        let mut delay = Duration::from_secs(5);
-        loop {
-            tokio::time::sleep(delay).await;
-            if state.link.read().expect("link lock").is_some() {
-                return;
-            }
-            let config = state.config().link.clone();
-            if !config.enabled || config.token.as_deref().is_none_or(|token| token.is_empty()) {
-                return;
-            }
-            match restart_link(Arc::clone(&state)).await {
-                Ok(()) => {
-                    tracing::info!("Link connected after startup retry");
-                    return;
-                }
-                Err(error) => {
-                    *state.link_error.write().expect("link error lock") =
-                        Some(link_error_message(&error));
-                    if !link_error_should_retry(&error) {
-                        return;
-                    }
-                    tracing::warn!(
-                        %error,
-                        retry_in_secs = delay.as_secs(),
-                        "Link retry failed"
-                    );
-                    delay = (delay * 2).min(Duration::from_secs(60));
-                }
-            }
-        }
-    });
-}
-
-pub async fn restart_link(state: Arc<AppState>) -> Result<()> {
-    // A resume watchdog and the settings/account handlers can all request a
-    // restart. Keep them from tearing down and rebuilding Link concurrently.
-    let _restart = state.link_restart_lock.lock().await;
-    // Drop the bridge's reference first so the old iroh endpoint can release
-    // its fixed UDP port before the replacement binds it.
-    let web = state.web.read().expect("web bridge lock").clone();
-    if let Some(web) = &web {
-        web.clear_link_manager().await;
-    }
-    let old = state.link.write().expect("link lock").take();
-    if let Some(link) = old {
-        link.shutdown().await;
-    }
-    let config = state.config().link.clone();
-    if !config.enabled {
-        return Ok(());
-    }
-    let Some(token) = config.token.filter(|token| !token.is_empty()) else {
-        anyhow::bail!("Link account token is missing");
-    };
-    let name = config.device_name.unwrap_or_else(|| {
-        hostname::get()
-            .ok()
-            .and_then(|name| name.into_string().ok())
-            .unwrap_or_else(|| "orqella-device".into())
-    });
-    let ssh_user = config
-        .ssh_user
-        .or_else(|| std::env::var("USER").ok())
-        .or_else(|| std::env::var("USERNAME").ok())
-        .unwrap_or_else(|| "orqella".into());
-    let secret_path = state.paths.data_dir.join("link/iroh.key");
-    let peer_token = state.config().peer_token.clone().unwrap_or_default();
-    let old_ssh = state.link_ssh.write().expect("link ssh lock").take();
-    if let Some(old) = old_ssh {
-        old.stop();
-    }
-    #[cfg(unix)]
-    let dashboard_socket = Some(state.paths.runtime_dir.join("orqella.sock"));
-    #[cfg(not(unix))]
-    let dashboard_socket = None;
-    let link_ssh = LinkSshServer::start(
-        &state.paths.data_dir,
-        dashboard_socket,
-        state.config().server.port,
-    )
-    .await?;
-    let embedded_ssh_port = link_ssh.port();
-    let embedded_ssh_fingerprint = link_ssh.fingerprint().to_string();
-    let web_endpoint_id = if state.config().web.enabled {
-        WebBridge::prepared_endpoint_id(&state.paths).unwrap_or_default()
-    } else {
-        String::new()
-    };
-    let manager = match LinkManager::start(
-        token,
-        config.device_id,
-        name,
-        ssh_user,
-        embedded_ssh_port,
-        embedded_ssh_fingerprint,
-        peer_token,
-        state.config().server.port,
-        web_endpoint_id,
-        config.port,
-        &secret_path,
-    )
-    .await
-    {
-        Ok(manager) => manager,
-        Err(error) => {
-            if link_error_status(&error) == Some(reqwest::StatusCode::UNAUTHORIZED) {
-                clear_link_credentials(&state);
-            }
-            return Err(error);
-        }
-    };
-    let device_id = manager.status().device_id;
-    link_ssh.set_target_device_id(device_id.clone());
-    *state.link_ssh.write().expect("link ssh lock") = Some(Arc::new(link_ssh));
-    let device_token = manager.token().to_string();
-    let link_peers = manager.peers();
-    state.update_config(|config| {
-        config.link.device_id = Some(device_id);
-        config.link.token = Some(device_token);
-        config.peers.clear();
-        for peer in link_peers {
-            config.peers.push(crate::config::PeerConfig {
-                id: format!("link-{}", peer.id),
-                name: peer.name,
-                url: Some(peer.url),
-                token: peer.token,
-            });
-        }
-    })?;
-    *state.link.write().expect("link lock") = Some(Arc::new(manager));
-    *state.link_error.write().expect("link error lock") = None;
-    let web = state.web.read().expect("web bridge lock").clone();
-    let link = state.link.read().expect("link lock").clone();
-    if let (Some(web), Some(link)) = (web, link) {
-        web.set_link_manager(link.clone()).await;
-        if let Err(error) = web.install_managed_relay(&link).await {
-            tracing::warn!(%error, "could not install managed relay on browser WebRTC bridge");
-        }
-    }
-    Ok(())
-}
-
-/// Replace the persisted peer list with the current Link forwards. Used after
-/// a manual refresh and by the periodic peer refresh.
-pub fn persist_link_peers(state: &AppState, link: &LinkManager) -> Result<()> {
-    let peers = link.peers();
-    state.update_config(|config| {
-        config.peers.clear();
-        for peer in peers {
-            config.peers.push(crate::config::PeerConfig {
-                id: format!("link-{}", peer.id),
-                name: peer.name,
-                url: Some(peer.url),
-                token: peer.token,
-            });
-        }
-    })
-}
-
-pub async fn stop_link(state: Arc<AppState>) {
-    let _restart = state.link_restart_lock.lock().await;
-    // Release the bridge's hold on the manager so the endpoint and its fixed
-    // UDP port are actually dropped.
-    let web = state.web.read().expect("web bridge lock").clone();
-    if let Some(web) = &web {
-        web.clear_link_manager().await;
-    }
-    let old = state.link.write().expect("link lock").take();
-    if let Some(link) = old {
-        link.shutdown().await;
-    }
-    if let Some(ssh) = state.link_ssh.write().expect("link ssh lock").take() {
-        ssh.stop();
-    }
-    if !state.config().peers.is_empty() {
-        let _ = state.update_config(|config| {
-            config.peers.clear();
-        });
-    }
-}
-
 fn load_or_create_admin_token(paths: &Paths) -> Result<String> {
     load_or_create_token(&paths.data_dir.join("admin.token"))
 }
@@ -673,8 +552,6 @@ fn tighten_runtime_permissions(paths: &Paths) {
         paths.data_dir.join("update.log"),
         paths.data_dir.join("wake.json"),
         paths.data_dir.join("module-signing.key"),
-        paths.data_dir.join("link/iroh.key"),
-        paths.data_dir.join("web/iroh.key"),
         paths.config_file.clone(),
         paths.data_dir.join("admin.token"),
         paths.data_dir.join("bootstrap.token"),
@@ -731,6 +608,7 @@ fn prune_audit(path: &std::path::Path) {
 #[cfg(test)]
 mod coverage_tests {
     use super::*;
+    use crate::config::PeerTransport;
 
     fn paths(root: &std::path::Path) -> Paths {
         Paths {
@@ -849,10 +727,10 @@ mod coverage_tests {
             broadcast: "192.168.68.255".parse().unwrap(),
         };
         state
-            .record_wake_interfaces("link-peer", "Peer", vec![interface])
+            .record_wake_interfaces("peer-1", "Peer", vec![interface])
             .unwrap();
         assert!(paths.data_dir.join("wake.json").is_file());
-        assert!(state.wake_cache_fresh("link-peer"));
+        assert!(state.wake_cache_fresh("peer-1"));
 
         state
             .update_config(|config| config.theme = "signal".into())
@@ -862,21 +740,133 @@ mod coverage_tests {
         assert!(saved.contains("theme = \"signal\""));
     }
 
+    fn route(
+        id: &str,
+        machine_id: &str,
+        name: &str,
+        transport: PeerTransport,
+        priority: u8,
+        url: &str,
+    ) -> PeerConfig {
+        PeerConfig {
+            id: id.into(),
+            machine_id: machine_id.into(),
+            name: name.into(),
+            transport,
+            url: Some(url.into()),
+            token: format!("{id}-token"),
+            priority,
+            tailnet_node_id: String::new(),
+        }
+    }
+
+    fn route_health(peer: &PeerConfig, online: bool, latency_ms: u128) -> PeerHealth {
+        PeerHealth {
+            id: peer.id.clone(),
+            machine_id: peer.effective_machine_id().into(),
+            name: peer.name.clone(),
+            online,
+            latency_ms,
+            error: (!online).then(|| "offline".into()),
+            url: peer.url.clone(),
+            checked_at: crate::util::now_iso(),
+            transport: peer.transport.as_str().into(),
+            priority: peer.priority,
+        }
+    }
+
     #[tokio::test]
-    async fn stopping_an_unstarted_link_is_safe_and_resets_peers() {
+    async fn machine_routes_resolve_by_priority_and_health() {
         let root = tempfile::tempdir().unwrap();
         let paths = paths(root.path());
         paths.ensure().unwrap();
-        let mut config = Config::default();
-        config.peers.push(crate::config::PeerConfig {
-            id: "link-test".into(),
-            name: "Test".into(),
-            url: None,
-            token: "t".into(),
-        });
+        let direct = route(
+            "direct-peer",
+            "machine-1",
+            "Peer",
+            PeerTransport::Direct,
+            100,
+            "http://127.0.0.1:41000",
+        );
+        let tailnet = route(
+            "tailnet-peer",
+            "machine-1",
+            "Peer",
+            PeerTransport::Tailnet,
+            10,
+            "https://peer.example.ts.net:9443",
+        );
+        let config = Config {
+            machine_id: "local-machine".into(),
+            peers: vec![direct.clone(), tailnet.clone()],
+            ..Config::default()
+        };
         let state = AppState::new(paths, config).await.unwrap();
-        stop_link(Arc::clone(&state)).await;
-        assert!(state.config().peers.is_empty());
-        assert!(!state.link_status().relay_active);
+        {
+            let mut health = state.peer_health.write().expect("peer health lock");
+            health.insert(direct.id.clone(), route_health(&direct, true, 40));
+            health.insert(tailnet.id.clone(), route_health(&tailnet, true, 5));
+        }
+
+        let views = state.machine_views();
+        assert_eq!(views.len(), 1, "{views:?}");
+        assert_eq!(views[0].id, "machine-1");
+        assert_eq!(
+            views[0].transports,
+            vec!["tailnet".to_string(), "direct".to_string()]
+        );
+        assert_eq!(views[0].active_transport.as_deref(), Some("tailnet"));
+        assert!(views[0].online);
+        assert_eq!(state.machine_peers().len(), 1);
+
+        let resolved = state.resolve_peer("machine-1").expect("resolved route");
+        assert_eq!(resolved.id, "machine-1");
+        assert_eq!(resolved.transport, PeerTransport::Tailnet);
+        assert_eq!(
+            resolved.url.as_deref(),
+            Some("https://peer.example.ts.net:9443")
+        );
+
+        // A failed preferred route falls back to the next healthy route.
+        state
+            .peer_health
+            .write()
+            .expect("peer health lock")
+            .insert(tailnet.id.clone(), route_health(&tailnet, false, 0));
+        let fallback = state.resolve_peer("machine-1").expect("fallback route");
+        assert_eq!(fallback.transport, PeerTransport::Direct);
+        let view = &state.machine_views()[0];
+        assert_eq!(view.active_transport.as_deref(), Some("direct"));
+
+        // With no healthy route, the highest-priority route is still returned
+        // so callers get a useful error instead of "unknown machine".
+        state
+            .peer_health
+            .write()
+            .expect("peer health lock")
+            .insert(direct.id.clone(), route_health(&direct, false, 0));
+        let offline = state.resolve_peer("machine-1").expect("offline route");
+        assert_eq!(offline.transport, PeerTransport::Tailnet);
+        assert!(!state.machine_views()[0].online);
+    }
+
+    #[tokio::test]
+    async fn tailnet_endpoints_allow_the_active_dns_name_and_origin() {
+        let root = tempfile::tempdir().unwrap();
+        let paths = paths(root.path());
+        paths.ensure().unwrap();
+        let state = AppState::new(paths, Config::default()).await.unwrap();
+        state.set_tailnet_endpoints(
+            Some("eoludesk.tail2be64f.ts.net."),
+            Some("https://eoludesk.tail2be64f.ts.net:9443/"),
+        );
+        assert!(state.tailnet_host_allowed("eoludesk.tail2be64f.ts.net"));
+        assert!(state.tailnet_host_allowed("EOLUDESK.tail2be64f.ts.net."));
+        assert!(state.tailnet_origin_allowed("https://eoludesk.tail2be64f.ts.net:9443"));
+        assert!(!state.tailnet_origin_allowed("https://evil.tail2be64f.ts.net:9443"));
+        assert!(!state.tailnet_host_allowed("eoluserv.tail2be64f.ts.net"));
+        state.stop_tailnet();
+        assert!(!state.tailnet_host_allowed("eoludesk.tail2be64f.ts.net"));
+        assert!(!state.tailnet_origin_allowed("https://eoludesk.tail2be64f.ts.net:9443"));
     }
 }

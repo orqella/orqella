@@ -27,7 +27,8 @@
   receive it.
 - Native endpoints require the native token, a shell-matching `Origin` when the
   browser sends one, and a non-cross-site `Sec-Fetch-Site`.
-- Does not expose the Link account token to the dashboard or app origins.
+- Does not expose the paired Tailscale device token to the dashboard or app
+  origins.
 
 ## Native shell
 
@@ -58,28 +59,29 @@
 
 ## Credentials
 
-- Link account tokens, SSH private keys, and iroh identity secrets live in the
-  OS keychain.
-- No plaintext fallback is implemented.
-- Sign-out clears the account token and dashboard browsing data; the device
-  identity stays in the keychain so signing back in does not create a new device.
+- Paired Tailscale device tokens live in the OS keychain. If the keychain is
+  unavailable, the token falls back to the profile file, which is created with
+  owner-only permissions (`0600`).
+- No plaintext fallback is implemented beyond that owner-only profile file.
+- Disconnecting a session leaves paired machines intact so reconnecting does
+  not require another pairing code.
 - Tokens are omitted from logs and diagnostics. Log files and the profile are
   created with owner-only permissions (`0600`/`0700` on Unix); console and file
   writers both redact credentials, including multiline private keys.
 
-## Link authentication
+## Tailscale Direct
 
-- The dashboard unlock popup returns a one-time handoff code, never the full
-  account session. The hub exchanges the code with its own device token, so a
-  browser session is not copied into a machine page.
-- SSH certificates are signed by the target machine's local CA. The account
-  service and relay broker hold no SSH signing key; a target signs only the
-  public key registered to the source device named by the Link ticket.
+- Pairing claims a short-lived code from the hub's `/api/v1/pairing/claim`
+  endpoint and stores the returned device token.
+- Native unlock exchanges that token locally for a one-time code handed to the
+  webview; the token never enters the page.
+- Paired devices require an HTTPS tailnet URL. Plain HTTP is accepted only for
+  loopback addresses used by tests and the local daemon.
 
 ## Transport
 
-- Remote links use the core direct-only SSH/iroh path.
-- Host-key pinning is mandatory; the client refuses a target without an
-  advertised host-key fingerprint.
-- A relay-only SSH path must fail before application bytes are opened.
-- Managed relay credentials are control-plane/bootstrap only.
+- Remote hubs are reached over the user's Tailscale tailnet through the same
+  loopback origin gateway used for local sessions.
+- The gateway terminates the browser-facing connection locally; the upstream is
+  the hub's Tailscale Serve URL.
+- The client does not run a relay or expose a public listener.

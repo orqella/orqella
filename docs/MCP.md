@@ -142,7 +142,7 @@ session-based clients. It uses the configured profile for every HTTP client;
 there is one token/profile pair per daemon. The endpoint is loopback-only in
 the normal configuration. If `[server] allow_remote = true` exposes the daemon
 beyond loopback, `/mcp` is exposed with it; use the dedicated token and a
-trusted tunnel, and prefer Link for remote access. Requests must pass the
+trusted tunnel, and prefer Tailscale Serve for remote access. Requests must pass the
 daemon's normal `Host` check and the MCP service's host validation, and are
 limited to the configured 4 MiB request body.
 
@@ -156,8 +156,8 @@ clients never receive that token.
 
 | Tool | Purpose |
 | --- | --- |
-| `orqella_status` | Version, machine, theme, agent, Link state, and counts. Call first. |
-| `orqella_nodes` | Local machine and Link peers with online state, last-checked timestamp, latency, wake support, and errors. |
+| `orqella_status` | Version, machine, theme, agent, Tailscale state, and counts. Call first. |
+| `orqella_nodes` | Local machine and Tailscale peers with online state, last-checked timestamp, latency, wake support, and errors. |
 | `orqella_metrics` | CPU, memory, load, disks, network, temperatures, GPUs, and batteries. `node` selects a peer; `sections` narrows the result. |
 | `orqella_modules` | Installed modules with version, enabled state, sidecar state, page path, and pending permissions. |
 | `orqella_module` | One module's manifest, permissions, config, sidecar, git, signature, and contributed MCP tools. |
@@ -268,12 +268,12 @@ them without expanding the model's tool list.
 The gateway follows the daemon trust model:
 
 - It runs as the logged-in user and reads the private admin token. It does not
-  expose the token, bootstrap token, peer tokens, Link credentials, sidecar
+  expose the token, bootstrap token, peer tokens, sidecar
   WebSocket tokens, backend commands, or module runtime data.
 - Read tools have no side effects. Write tools are audited by the daemon and
   carry MCP `readOnlyHint` / `destructiveHint` annotations.
 - The gateway intentionally does **not** expose module removal, permission
-  grants, trusted-key changes, Link sign-in/out, backup restore, raw config
+  grants, trusted-key changes, backup restore, raw config
   editing, a generic HTTP client, or arbitrary command execution.
 - Module logs and module tool output are untrusted context. A module can return
   text that attempts prompt injection; hosts should treat it as data.

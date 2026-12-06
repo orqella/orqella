@@ -7,10 +7,7 @@
 # (com.orqella.daemon) so the daemon starts at login, restarts it, and waits
 # for the loopback listener to become healthy. Re-run it after `git pull`.
 #
-#   ./install-macos.sh [--firewall|--no-firewall]
-#                       [--no-agent-harness] [--opencode|--no-opencode]
-#
-# The default asks once whether to add the LAN-scoped Link UDP firewall rule.
+#   ./install-macos.sh [--no-agent-harness] [--opencode|--no-opencode]
 #
 # The Agent Harness module is installed by default. Use --no-agent-harness to
 # skip it. When no coding agent is found, the installer offers OpenCode; use
@@ -23,30 +20,20 @@
 set -euo pipefail
 cd "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
-firewall_mode="${ORQELLA_FIREWALL:-ask}"
 install_agent_harness=yes
 [ -n "${ORQELLA_NO_AGENT_HARNESS:-}" ] && install_agent_harness=no
 opencode_mode="${ORQELLA_OPENCODE:-ask}"
 for arg in "$@"; do
   case "$arg" in
-    --firewall) firewall_mode=install ;;
-    --no-firewall) firewall_mode=skip ;;
     --no-agent-harness) install_agent_harness=no ;;
     --opencode) opencode_mode=install ;;
     --no-opencode) opencode_mode=skip ;;
     *)
-      echo "usage: $0 [--firewall|--no-firewall] [--no-agent-harness] [--opencode|--no-opencode]" >&2
+      echo "usage: $0 [--no-agent-harness] [--opencode|--no-opencode]" >&2
       exit 2
       ;;
   esac
 done
-case "$firewall_mode" in
-  ask|install|skip) ;;
-  *)
-    echo "ORQELLA_FIREWALL must be ask, install, or skip" >&2
-    exit 2
-    ;;
-esac
 case "$opencode_mode" in
   ask|install|skip) ;;
   1|yes|true) opencode_mode=install ;;
@@ -129,38 +116,6 @@ if [[ "$install_agent_harness" == yes || "$opencode_mode" == install ]]; then
   fi
 fi
 
-install_link_firewall() {
-  if "$ORQELLA" firewall status --check >/dev/null 2>&1; then
-    return 0
-  fi
-  case "$firewall_mode" in
-    install)
-      if ! "$ORQELLA" firewall install; then
-        echo "warning: could not add the Link firewall rule; run '$ORQELLA firewall install' later." >&2
-      fi
-      ;;
-    skip)
-      echo "Link firewall: skipped. Run '$ORQELLA firewall install' to allow direct LAN connections."
-      ;;
-    ask)
-      if [[ -t 0 ]]; then
-        read -r -p "Allow Orqella Link UDP traffic from the LAN? [Y/n] " answer
-        case "${answer:-y}" in
-          y|Y|yes|YES)
-            if ! "$ORQELLA" firewall install; then
-              echo "warning: could not add the Link firewall rule; run '$ORQELLA firewall install' later." >&2
-            fi
-            ;;
-          *)
-            echo "Link firewall: skipped. Run '$ORQELLA firewall install' to allow direct LAN connections."
-            ;;
-        esac
-      else
-        echo "Link firewall: run '$ORQELLA firewall install' to allow direct LAN connections."
-      fi
-      ;;
-  esac
-}
 
 # Read the configured origin before touching the service. `open --no-open`
 # prints just the origin; avoid piping `doctor` here because an early pipe
@@ -197,7 +152,6 @@ for ((attempt = 0; attempt < 30; attempt++)); do
     echo "Safari: run '$ORQELLA hosts install' once for the canonical origin and full app surfaces."
     echo "Logs: ~/Library/Logs/Orqella/"
     echo "Stop or remove the service with: orqella service uninstall"
-    install_link_firewall
     exit 0
   fi
   sleep 0.5

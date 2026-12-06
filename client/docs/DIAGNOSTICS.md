@@ -40,7 +40,6 @@ The summary includes:
 
 - client version, OS/architecture, and WebView user agent;
 - connection mode, shell origin, hub version;
-- identity/account-token presence (booleans only, never values);
 - the log-file path.
 
 The exported bundle also contains the most recent 5,000 log lines, redacted.

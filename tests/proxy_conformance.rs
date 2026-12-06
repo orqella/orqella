@@ -351,13 +351,16 @@ async fn proxies_remote_http_and_websocket_through_peer_api() {
     }];
     hub_config.peers = vec![orqella::config::PeerConfig {
         id: "node".into(),
+        machine_id: "node".into(),
         name: "node".into(),
+        transport: orqella::config::PeerTransport::Direct,
         url: Some(format!("http://{node_address}")),
         token: "test-peer-token".into(),
+        priority: 100,
+        tailnet_node_id: String::new(),
     }];
     let hub_state = AppState::new(hub_paths, hub_config).await.unwrap();
     let hub_admin = hub_state.admin_token.clone();
-    let hub_bridge = hub_state.bridge_token.clone();
     let hub_app = router(hub_state);
     let hub_listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
     let hub_address = hub_listener.local_addr().unwrap();
@@ -369,7 +372,7 @@ async fn proxies_remote_http_and_websocket_through_peer_api() {
     let root = client
         .get(format!("http://{hub_address}/n/node/p/mock/"))
         .header("x-orqella-app-mode", "1")
-        .header("x-orqella-bridge-token", &hub_bridge)
+        .header("x-orqella-admin-token", &hub_admin)
         .send()
         .await
         .unwrap();
@@ -416,8 +419,8 @@ async fn proxies_remote_http_and_websocket_through_peer_api() {
         .headers_mut()
         .insert("x-orqella-app-mode", HeaderValue::from_static("1"));
     ws_request.headers_mut().insert(
-        "x-orqella-bridge-token",
-        HeaderValue::from_str(&hub_bridge).unwrap(),
+        "x-orqella-admin-token",
+        HeaderValue::from_str(&hub_admin).unwrap(),
     );
     let (mut socket, _) = tokio_tungstenite::connect_async(ws_request).await.unwrap();
     socket

@@ -9,17 +9,8 @@ const SHELL_CSP_FALLBACK: &str = "default-src 'self'; script-src 'self'; style-s
 fn shell_csp(port: u16) -> String {
     let mut frame_src = String::from(
         "'self' http://*.orqella.localhost:* http://*.modules.orqella.localhost:* \
-         http://127.0.0.1:* http://localhost:* \
-         https://*.modules.orqella.io https://*.apps.orqella.io",
+         http://127.0.0.1:* http://localhost:*",
     );
-    if cfg!(debug_assertions) {
-        // Staging module/app origins are development-only. Release builds do
-        // not need to allow a staging page to frame the production shell.
-        frame_src.push_str(
-            " https://*.modules.staging.orqella.io \
-             https://*.apps.staging.orqella.io",
-        );
-    }
     for last in 2..=127u8 {
         frame_src.push_str(&format!(" http://127.0.0.{last}:{port}"));
     }
@@ -61,7 +52,7 @@ pub(super) async fn shell(State(state): State<Arc<AppState>>, headers: HeaderMap
     };
     // A direct browser visit must remain usable without a local CLI. Mint a
     // read-only session on document navigation; privileged actions still
-    // require the bootstrap capability or an explicit Link unlock.
+    // require the bootstrap capability or the Tailscale Serve exchange.
     if super::api_auth_level(&state, &headers) == super::AuthLevel::None {
         let session = state.issue_session(false);
         let secure = request_is_https(&headers);
@@ -109,10 +100,6 @@ mod tests {
         assert!(csp.contains("http://127.0.0.1:*"));
         assert!(csp.contains("http://localhost:*"));
         assert!(csp.contains("http://*.modules.orqella.localhost:*"));
-        assert!(csp.contains("https://*.modules.orqella.io"));
-        assert!(csp.contains("https://*.modules.staging.orqella.io"));
-        assert!(csp.contains("https://*.apps.orqella.io"));
-        assert!(csp.contains("https://*.apps.staging.orqella.io"));
         assert!(csp.len() < 8 * 1024, "CSP is too large: {}", csp.len());
     }
 
@@ -159,16 +146,17 @@ pub(super) async fn bootstrap(State(state): State<Arc<AppState>>, headers: Heade
 }
 
 #[derive(Deserialize)]
-pub(super) struct LinkSessionRequest {
+pub(super) struct NativeSessionRequest {
     code: String,
 }
 
-/// Exchange a one-time Link handoff code for a privileged local shell session.
-/// The code is bound to the account and consumed with this hub's device token.
-pub(super) async fn link_session(
+/// Exchange a one-time native-client code for a privileged local shell
+/// session. The code is minted by `/api/v1/pairing/native/start`, which
+/// requires a paired desktop token; browsers never have that token.
+pub(super) async fn native_session(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
-    Json(body): Json<LinkSessionRequest>,
+    Json(body): Json<NativeSessionRequest>,
 ) -> Response {
     if headers
         .get("x-orqella")
@@ -179,59 +167,14 @@ pub(super) async fn link_session(
     }
     let code = body.code.trim();
     if code.is_empty() {
-        return (StatusCode::BAD_REQUEST, "a Link handoff code is required").into_response();
+        return (StatusCode::BAD_REQUEST, "an activation code is required").into_response();
     }
-    if state.link.read().expect("link lock").is_none() {
+    let Some(machine_id) = state.pairing.claim_native(code) else {
         return (
-            StatusCode::SERVICE_UNAVAILABLE,
-            "this machine is not connected to Orqella Link; sign in from Settings → General first",
+            StatusCode::UNAUTHORIZED,
+            "native activation code is invalid or expired",
         )
             .into_response();
-    }
-    let link = state.config().link.clone();
-    let hub_signed_in = link
-        .token
-        .as_deref()
-        .is_some_and(|value| !value.trim().is_empty());
-    if !hub_signed_in {
-        return (
-            StatusCode::SERVICE_UNAVAILABLE,
-            "this machine is not signed in to Orqella Link",
-        )
-            .into_response();
-    }
-    let account = match AccountClient::production() {
-        Ok(account) => account,
-        Err(error) => return (StatusCode::BAD_REQUEST, format!("{error:#}")).into_response(),
-    };
-    let device_token = link.token.as_deref().unwrap_or("").trim();
-    if device_token.is_empty() {
-        return (
-            StatusCode::SERVICE_UNAVAILABLE,
-            "this machine is not signed in to Link",
-        )
-            .into_response();
-    }
-    let browser_user = match account.exchange_web_handoff(device_token, code).await {
-        Ok(user) => user,
-        Err(error) => {
-            tracing::debug!(%error, "link handoff exchange rejected");
-            return match crate::state::link_error_status(&error) {
-                Some(StatusCode::FORBIDDEN) => (
-                    StatusCode::FORBIDDEN,
-                    "this Link account does not own this machine",
-                )
-                    .into_response(),
-                Some(StatusCode::BAD_REQUEST) | Some(StatusCode::UNAUTHORIZED) => {
-                    (StatusCode::UNAUTHORIZED, "invalid or expired handoff code").into_response()
-                }
-                _ => (
-                    StatusCode::BAD_GATEWAY,
-                    "could not reach Orqella Link; try again",
-                )
-                    .into_response(),
-            };
-        }
     };
     let session = state.issue_session(true);
     let secure = request_is_https(&headers);
@@ -239,11 +182,173 @@ pub(super) async fn link_session(
         "orqella_session={session}; Path=/; HttpOnly; SameSite=Strict; Max-Age=86400{}",
         if secure { "; Secure" } else { "" }
     );
-    let mut response = Json(json!({ "ok": true, "privileged": true })).into_response();
+    let mut response = Json(json!({ "ok": true, "machine_id": machine_id })).into_response();
     if let Ok(value) = HeaderValue::from_str(&cookie) {
         response.headers_mut().insert(header::SET_COOKIE, value);
     }
-    state.audit("session.link_unlock", json!({ "user": browser_user.id }));
+    state.audit("session.native_unlock", json!({ "machine_id": machine_id }));
+    response
+}
+
+/// Exchange a Tailscale Serve identity for a privileged Orqella session.
+///
+/// This is deliberately stricter than reading the Serve identity headers
+/// directly: the forwarded source address must resolve through `tailscale
+/// whois` to the same login, the node must be authorized, and the local
+/// `[tailnet] browser_control` policy must allow that identity.
+pub(super) async fn tailnet_session(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+) -> Response {
+    if headers
+        .get("x-orqella")
+        .and_then(|value| value.to_str().ok())
+        != Some("1")
+    {
+        return (StatusCode::FORBIDDEN, "missing X-Orqella header").into_response();
+    }
+    if super::api_auth_level(&state, &headers) == super::AuthLevel::None {
+        return (
+            StatusCode::UNAUTHORIZED,
+            "a local Orqella session is required",
+        )
+            .into_response();
+    }
+    let config = state.config();
+    if !config.tailnet.enabled {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(json!({ "error": "Direct over Tailscale is not enabled on this hub" })),
+        )
+            .into_response();
+    }
+    let host = host_name(&headers).unwrap_or("");
+    if host.is_empty() || !state.tailnet_host_allowed(host) {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(json!({ "error": "this request did not come through the hub's tailnet Serve host" })),
+        )
+            .into_response();
+    }
+    if !config.tailnet.browser_control {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(json!({
+                "error": "privileged Tailscale browser sessions are disabled",
+                "hint": "set [tailnet] browser_control = true on the hub and set browser_users to the Tailscale login allowed to control the hub",
+            })),
+        )
+            .into_response();
+    }
+    let login = headers
+        .get("tailscale-user-login")
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    if login.is_empty() {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(json!({
+                "error": "this request did not come through Tailscale Serve",
+                "hint": "open the hub through its Tailscale Serve URL",
+            })),
+        )
+            .into_response();
+    }
+    // Tailscale Serve appends the immediate peer to X-Forwarded-For. Use the
+    // last entry so a client-supplied value earlier in the chain cannot choose
+    // which address is checked by `tailscale whois`.
+    let Some(source_ip) = headers
+        .get("x-forwarded-for")
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.split(',').next_back())
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    else {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(json!({
+                "error": "Tailscale did not forward a source address",
+                "hint": "open the hub through Tailscale Serve, not a loopback alias",
+            })),
+        )
+            .into_response();
+    };
+    if source_ip.parse::<std::net::IpAddr>().is_err() {
+        return (StatusCode::BAD_REQUEST, "invalid forwarded address").into_response();
+    }
+    let identity = match crate::tailnet::whois(source_ip).await {
+        Ok(identity) => identity,
+        Err(error) => {
+            return (
+                StatusCode::FORBIDDEN,
+                Json(json!({
+                    "error": "could not verify the tailnet identity",
+                    "detail": format!("{error:#}"),
+                })),
+            )
+                .into_response();
+        }
+    };
+    if !identity.machine_authorized {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(json!({ "error": "this tailnet device is not authorized" })),
+        )
+            .into_response();
+    }
+    if identity.login_name.trim().is_empty()
+        || !identity.login_name.eq_ignore_ascii_case(login.trim())
+    {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(json!({
+                "error": "the forwarded identity did not match the tailnet node",
+            })),
+        )
+            .into_response();
+    }
+    if !crate::tailnet::browser_identity_allowed(
+        &config.tailnet,
+        &identity.login_name,
+        &identity.display_name,
+    ) {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(json!({
+                "error": "this Tailscale user is not allowed to control this hub",
+                "login": identity.login_name,
+            })),
+        )
+            .into_response();
+    }
+    let session = state.issue_session(true);
+    let secure = request_is_https(&headers);
+    let cookie = format!(
+        "orqella_session={session}; Path=/; HttpOnly; SameSite=Strict; Max-Age=86400{}",
+        if secure { "; Secure" } else { "" }
+    );
+    state.audit(
+        "session.tailnet_unlock",
+        json!({
+            "login": identity.login_name,
+            "node_id": identity.node_id,
+            "source_ip": source_ip,
+        }),
+    );
+    let mut response = Json(json!({
+        "ok": true,
+        "privileged": true,
+        "login": identity.login_name,
+        "display_name": identity.display_name,
+        "node_id": identity.node_id,
+        "source_ip": source_ip,
+    }))
+    .into_response();
+    if let Ok(value) = HeaderValue::from_str(&cookie) {
+        response.headers_mut().insert(header::SET_COOKIE, value);
+    }
     response
 }
 
@@ -319,8 +424,8 @@ pub(super) async fn sdk() -> Response {
 
 /// The module bootstrap is served on every per-module origin. It is deliberately
 /// generic and carries no module content or credentials.
-const MODULE_ORIGIN_CSP_PRODUCTION: &str = "default-src 'self'; script-src 'self' 'unsafe-inline' 'unsafe-eval' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self' data:; media-src 'self' blob: data:; connect-src 'self'; worker-src 'self' blob:; frame-src 'self'; base-uri 'self'; form-action 'self'; frame-ancestors 'self' http://orqella.localhost:* http://*.orqella.localhost:* http://127.0.0.1:* http://localhost:* https://web.orqella.io https://orqella-web.fly.dev";
-const MODULE_ORIGIN_CSP_DEVELOPMENT: &str = "default-src 'self'; script-src 'self' 'unsafe-inline' 'unsafe-eval' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self' data:; media-src 'self' blob: data:; connect-src 'self'; worker-src 'self' blob:; frame-src 'self'; base-uri 'self'; form-action 'self'; frame-ancestors 'self' http://orqella.localhost:* http://*.orqella.localhost:* http://127.0.0.1:* http://localhost:* https://web.orqella.io https://orqella-web.fly.dev https://orqella-web-staging.fly.dev";
+const MODULE_ORIGIN_CSP_PRODUCTION: &str = "default-src 'self'; script-src 'self' 'unsafe-inline' 'unsafe-eval' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self' data:; media-src 'self' blob: data:; connect-src 'self'; worker-src 'self' blob:; frame-src 'self'; base-uri 'self'; form-action 'self'; frame-ancestors 'self' http://orqella.localhost:* http://*.orqella.localhost:* http://127.0.0.1:* http://localhost:*";
+const MODULE_ORIGIN_CSP_DEVELOPMENT: &str = "default-src 'self'; script-src 'self' 'unsafe-inline' 'unsafe-eval' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self' data:; media-src 'self' blob: data:; connect-src 'self'; worker-src 'self' blob:; frame-src 'self'; base-uri 'self'; form-action 'self'; frame-ancestors 'self' http://orqella.localhost:* http://*.orqella.localhost:* http://127.0.0.1:* http://localhost:*";
 
 fn module_origin_csp() -> &'static str {
     if cfg!(debug_assertions) {

@@ -112,19 +112,23 @@ fn module_data_and_private_files_are_not_assets() {
 fn maps_remote_mount_hosts_without_a_local_mount() {
     let mut config = config();
     config.peers.push(crate::config::PeerConfig {
-        id: "link-laptop".into(),
+        id: "route-laptop".into(),
+        machine_id: "machine-laptop".into(),
         name: "Laptop".into(),
+        transport: crate::config::PeerTransport::Direct,
         url: Some("http://127.0.0.1:9478".into()),
         token: "test".into(),
+        priority: 100,
+        tailnet_node_id: String::new(),
     });
     let mut headers = HeaderMap::new();
     headers.insert(
         header::HOST,
-        HeaderValue::from_static("opencode.link-laptop.orqella.localhost:9477"),
+        HeaderValue::from_static("opencode.machine-laptop.orqella.localhost:9477"),
     );
     assert_eq!(
         app_route_for_host(&headers, &config),
-        Some(("opencode".to_string(), Some("link-laptop".to_string())))
+        Some(("opencode".to_string(), Some("machine-laptop".to_string())))
     );
 }
 

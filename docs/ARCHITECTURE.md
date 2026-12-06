@@ -16,10 +16,10 @@ browser / native WebView
 │  /api/v1/modules/<id>/rpc bridge             │
 │  /p/<mount>/* local reverse proxy            │
 │  /n/<node>/p/<mount>/* remote proxy          │
-│  Link peer API + peer health                 │
+│  Tailscale Serve / peer API + peer health    │
 │  build jobs + sidecar supervisor             │
 └───────────────┬─────────────────────────────┘
-                │ Link: authenticated iroh peer-forward
+                │ Tailscale tailnet (Serve HTTPS or peer API)
                 ▼
         another Orqella daemon
 ```
@@ -34,19 +34,19 @@ browser / native WebView
 
 The top-level host rewrite maps an app host to `/p/<mount>/...` or `/n/<node>/p/<mount>/...` before Axum routing. This gives full apps a distinct browser origin instead of sharing the shell origin.
 
-## Browser WebRTC bridge
+## Tailscale browser gateway
 
-`src/web.rs` optionally starts a second iroh endpoint with the
-`iroh-webrtc-transport` custom transport. It accepts `orqella/web/1`,
-authenticates with an authorized Orqella Link browser session, and proxies HTTP
-and WebSocket traffic to the loopback daemon. The endpoint never binds a public
-TCP port. A browser client under `web-client/` owns the WebRTC connection; a
-service worker and WebSocket shim make the existing dashboard shell
-transport-aware.
+The daemon stays bound to loopback. When Direct over Tailscale is enabled, the
+daemon publishes itself through a dedicated Tailscale Serve HTTPS port. The
+browser gateway in `web-tailscale-spike/` joins the tailnet as an ephemeral WASM
+node, implements the HTTP/WebSocket transport over the patched
+`@tailscale/connect` stream, and runs the shell through controller and
+per-origin service workers. No Orqella cloud, relay, or account is involved.
 
-The browser endpoint can use endpoint-bound managed relay credentials issued by
-Link. The browser signs in to Link, selects a machine, and receives its own
-relay credentials before connecting. Hub signaling uses the managed relay set.
+The hub verifies Serve identity with `tailscale whois` and can exchange it for a
+privileged session when `[tailnet] browser_control` and `browser_users` allow
+the login. App surfaces use isolated `*.orqella.localhost` origins and the same
+tailnet transport.
 
 ## Release updates
 
@@ -61,23 +61,21 @@ are refused. No Cargo, installer script, or checkout is required.
 
 ## Client paths
 
-The daemon is the destination. Link helps four kinds of clients find a direct
-path to it:
+The daemon is the destination. Tailscale supplies identity, ACLs, NAT
+traversal, DERP, and DNS; Orqella supplies the app platform:
 
-- **Another Orqella daemon** uses the Link peer forward and peer API; the
-  dashboard machine selector switches the page context.
-- **A browser** uses the optional WebRTC bridge in `src/web.rs`, authorized by
-  an Orqella Link browser session. The browser client lives in `web-client/`.
+- **Another Orqella daemon** uses a paired peer route over Tailscale Serve or
+  the peer API; the dashboard machine selector switches the page context.
+- **A browser** uses the Tailscale browser gateway in
+  `web-tailscale-spike/`. It joins the tailnet as an ephemeral WASM node and
+  loads the shell through Serve.
 - **The desktop client** in `client/` loads the same shell through a local
-  loopback gateway, or reaches a remote machine through Link's native direct
-  tunnel.
-- **The mobile shells** use the shared tunnel core in
-  `crates/orqella-tunnel-core`, keep the tunnel in the foreground, and load the
-  dashboard in a native WebView.
+  loopback gateway and pairs hubs over Tailscale Direct.
+- **The mobile shells** use the system Tailscale app, load the hub Serve URL in
+  a native WebView, and do not start an Orqella tunnel.
 
-Application data stays on the direct path for every client. Link relays assist
-path setup and signaling; relayed application connections are rejected. See
-[`LINK.md`](LINK.md) for the managed-service boundary.
+Application data stays on the user's tailnet. The daemon never creates a second
+control plane or a relay service.
 
 ## Module bridge
 
@@ -102,31 +100,27 @@ own host allow-list on top of the shell's Host check.
 
 ## State and supervisors
 
-`AppState` is owned in `src/state.rs`: config, module store, sidecars, builder, Link manager, peer health, and the shared HTTP client. `src/supervisors.rs` owns the peer-health and sidecar-supervision loops. This keeps proxy and HTTP code from owning process lifecycles.
+`AppState` is owned in `src/state.rs`: config, module store, sidecars, builder, Tailscale manager, peer health, and the shared HTTP client. `src/supervisors.rs` owns the peer-health and sidecar-supervision loops. This keeps proxy and HTTP code from owning process lifecycles.
 
 ## Sidecars
 
 `ModuleStore` owns module metadata. `SidecarManager` starts sidecar processes, allocates a loopback port, injects a sidecar module token, waits for health, and proxies `backend.request` calls. Sandboxing and memory limits are daemon defaults under `[sidecar]`; a module can opt out of filesystem sandboxing with `[backend] sandbox = false`, which is called out in the `backend` permission description in the review. A failed update restores the previous module directory.
 
-## Machines and Link
+## Machines and Tailscale
 
-Link is the only transport for reaching another Orqella daemon. The daemon signs
-in to the Link account, receives short-lived device tickets, and opens
-token-authenticated loopback forwards to each peer's Orqella port.
-`peers::probe` checks each Link-managed peer through `/api/v1/peer/info`; the
-dashboard node selector uses this inventory. The System module can request metrics from a peer.
+Tailscale is the transport for reaching another Orqella daemon. The daemon
+detects the local Tailscale node, publishes its Serve endpoint, and stores paired
+peer routes with Tailscale node ids and Serve URLs. `peers::probe` checks each
+peer through `/api/v1/peer/info`; the dashboard node selector uses this
+inventory. The System module can request metrics from a peer.
 `/n/<node>/p/<mount>` forwards app requests to the peer's
-`/api/v1/peer/proxy/<mount>` endpoint. Manual direct-URL and static SSH peer
-configuration is removed; legacy entries are pruned from config on load.
-A background watchdog compares wall-clock and monotonic time; after a system
-suspend/resume it restarts the Link manager so the iroh endpoint, SSH bridge,
-and peer forwards are rebound instead of staying stale. It reacts only to a
-sleep-sized gap, at most once per minute, and retries a failed rebuild twice.
-Each peer-forward connection also fetches a fresh ticket and target descriptor,
-so a peer that restarts onto a new direct address is reachable without
-restarting Link on the other machine. The Link iroh endpoint uses UDP 7843 by
-default; `[link] port` changes it and `port = 0` requests an ephemeral port.
-SSH remains direct-only and is closed if the selected path becomes relay-only.
+`/api/v1/peer/proxy/<mount>` endpoint. Legacy direct-URL, SSH, and Link entries
+are pruned from config on load.
+
+The tailnet manager refreshes status and peer routes periodically, and the
+resume watchdog refreshes it after a system suspend. Serve uses a dedicated
+HTTPS port (default 9443). The daemon never needs a public port or a
+router-forwarding rule.
 
 ## Current test surface
 
@@ -136,17 +130,15 @@ SSH remains direct-only and is closed if the selected path becomes relay-only.
 - Module lifecycle, permission gating, and config updates.
 - Live configured app host proxy.
 - Sidecar supervision and permission gating.
-- Link peer health and remote metrics.
-- Link resume detection and peer-forward rebinding.
+- Tailscale peer health and remote metrics.
+- Tailscale resume detection and peer-route refresh.
 - Remote app host HTML proxy.
 - Remote module pages, assets, RPC, and WebSocket bridges.
 
 ## Deferred
 
 Native mobile shells are maintained in a separate private repository.
-Production account/relay deployment, a signed module index, Windows filesystem
-isolation for sidecars, and full re-consent/permission upgrade UX remain
-deferred. Linux bubblewrap, macOS sandbox-exec, and Windows Job Object
-containment exist; see `SECURITY.md` for the per-platform guarantees. The
-client-side Link transport lives in `crates/orqella-link-core`; the hosted
-control plane and managed relay service are not part of this repository.
+A signed module index, Windows filesystem isolation for sidecars, and full
+re-consent/permission upgrade UX remain deferred. Linux bubblewrap, macOS
+sandbox-exec, and Windows Job Object containment exist; see `SECURITY.md` for
+the per-platform guarantees.

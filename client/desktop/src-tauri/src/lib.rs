@@ -2,10 +2,7 @@ use anyhow::{Context, Result};
 use orqella_desktop_gateway::{
     AppOriginConfig, FullscreenSetter, Gateway, GatewayConfig, SettingsOpener, Upstream,
 };
-use orqella_desktop_transport::{
-    ClientIdentity, LoginChallenge, RemoteTunnel, begin_login, connect_remote, list_devices,
-    poll_login_status, register_client,
-};
+use orqella_desktop_transport::{TailnetHub, native_unlock_code, pair_tailnet};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::Write;
@@ -480,11 +477,6 @@ fn write_diagnostics_bundle(path: &Path, diagnostics: &Diagnostics, logs: &str) 
 #[derive(Default)]
 struct AppState {
     gateway: Mutex<Option<Gateway>>,
-    tunnel: Mutex<Option<RemoteTunnel>>,
-    identity: Mutex<Option<ClientIdentity>>,
-    account_token: Mutex<Option<String>>,
-    challenge: Mutex<Option<LoginChallenge>>,
-    local_challenge: Mutex<Option<LoginChallenge>>,
     mode: Mutex<String>,
     profile: Mutex<Profile>,
     /// Exact origin of the running desktop gateway, used by the sync
@@ -720,20 +712,13 @@ pub fn run() {
         })
         .invoke_handler(tauri::generate_handler![
             desktop_status,
-            local_link_status,
-            begin_local_link_login,
-            poll_local_link_login,
-            sign_out_local_link,
             connect_local,
-            begin_link_login,
-            poll_link_login,
-            list_machines,
-            connect_link_machine,
+            pair_tailnet_machine,
+            connect_tailnet_machine,
             disconnect_session,
             test_notification,
             diagnostics,
             export_diagnostics,
-            sign_out,
             updater_configured,
             check_updates,
             install_update,
@@ -752,9 +737,6 @@ pub fn run() {
             let handle = app.handle().clone();
             tauri::async_runtime::spawn(async move {
                 let settings_requested = state.settings_open.load(Ordering::SeqCst);
-                if let Err(error) = restore_saved_account(state.clone()).await {
-                    tracing::debug!(%error, "could not restore saved Link account");
-                }
                 if let Ok(profile) = load_profile(&handle) {
                     tracing::info!(path = ?profile_path(&handle), "loaded desktop profile");
                     *state.profile.lock().await = profile;
@@ -762,19 +744,22 @@ pub fn run() {
                 let profile = state.profile.lock().await.clone();
                 let mut connected = false;
                 if profile.auto_connect
-                    && profile.mode == "remote"
+                    && profile.mode == "tailnet"
                     && let Some(target) = profile.last_target.clone()
-                    && let Err(error) = connect_link_inner(
+                {
+                    match connect_tailnet_inner(
                         &handle,
                         state.clone(),
                         target,
                         !settings_requested,
                     )
                     .await
-                {
-                    tracing::warn!(error = %format!("{error:#}"), "could not restore remote Orqella session");
-                } else if profile.auto_connect && profile.mode == "remote" {
-                    connected = true;
+                    {
+                        Ok(_) => connected = true,
+                        Err(error) => {
+                            tracing::warn!(error = %format!("{error:#}"), "could not restore Tailscale Direct session")
+                        }
+                    }
                 }
                 if !connected
                     && let Err(error) =
@@ -1165,18 +1150,6 @@ fn handle_deep_links(app: &tauri::AppHandle, args: &[String]) {
         }
         match url.host_str() {
             Some("settings") => show_settings(app),
-            Some("hub") => {
-                let target = url.path().trim_matches('/').to_string();
-                if !target.is_empty() {
-                    let state = app.state::<Arc<AppState>>().inner().clone();
-                    let app = app.clone();
-                    tauri::async_runtime::spawn(async move {
-                        if let Err(error) = connect_link_inner(&app, state, target, true).await {
-                            tracing::warn!(error = %format!("{error:#}"), "deep link connect failed");
-                        }
-                    });
-                }
-            }
             Some("app") | Some("module") => {
                 // The shell owns app/module routing. Deep links focus the
                 // dashboard until the shell exposes a route event.
@@ -1302,16 +1275,6 @@ async fn close_settings_inner(app: &tauri::AppHandle, state: &Arc<AppState>) -> 
     Ok(())
 }
 
-async fn restore_saved_account(state: Arc<AppState>) -> Result<()> {
-    if let Ok(Some(identity)) = load_identity() {
-        *state.identity.lock().await = Some(identity);
-    }
-    if let Ok(Some(token)) = load_account_token() {
-        *state.account_token.lock().await = Some(token);
-    }
-    Ok(())
-}
-
 #[derive(Debug, Clone, Serialize)]
 struct DownloadRecord {
     url: String,
@@ -1322,6 +1285,9 @@ struct DownloadRecord {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct Profile {
+    /// Stable identity for this desktop installation when pairing with hubs.
+    #[serde(default)]
+    machine_id: String,
     #[serde(default = "default_shell_port")]
     shell_port: u16,
     /// Stable loopback shell port per hub profile. A distinct origin per hub
@@ -1360,11 +1326,31 @@ struct SavedHub {
     name: String,
     #[serde(default)]
     last_connected_at: String,
+    #[serde(default)]
+    machine_id: String,
+    #[serde(default)]
+    tailnet_url: String,
+    #[serde(default)]
+    tailnet_node_id: String,
+    /// Fallback when the OS keychain is unavailable; the profile file is 0600.
+    #[serde(default)]
+    tailnet_token: String,
+}
+
+impl SavedHub {
+    fn token(&self) -> String {
+        if self.tailnet_token.trim().is_empty() {
+            load_tailnet_token(&self.machine_id).unwrap_or_default()
+        } else {
+            self.tailnet_token.clone()
+        }
+    }
 }
 
 impl Default for Profile {
     fn default() -> Self {
         Self {
+            machine_id: uuid::Uuid::new_v4().to_string(),
             shell_port: default_shell_port(),
             shell_ports: BTreeMap::new(),
             mode: "local".into(),
@@ -1398,6 +1384,48 @@ fn profile_path(app: &tauri::AppHandle) -> Result<PathBuf> {
     Ok(dir.join("profile.json"))
 }
 
+/// Drop saved hubs that no longer carry a Tailscale Serve URL and prune the
+/// profile state that belonged to the removed Link transport. Profiles from
+/// that transport had no tailnet URL, so their hubs do not survive.
+fn retain_tailnet_hubs(profile: &mut Profile) -> bool {
+    let before_hubs = profile.hubs.len();
+    profile
+        .hubs
+        .retain(|hub| !hub.tailnet_url.trim().is_empty());
+    let hub_ids = profile
+        .hubs
+        .iter()
+        .map(|hub| hub.id.clone())
+        .collect::<BTreeSet<_>>();
+    let before_ports = profile.shell_ports.len();
+    profile
+        .shell_ports
+        .retain(|key, _| key == "local" || hub_ids.contains(key));
+    let before_origins = profile.app_origins.len();
+    profile.app_origins.retain(|key, _| {
+        key.split('|')
+            .next()
+            .is_some_and(|profile_key| profile_key == "local" || hub_ids.contains(profile_key))
+    });
+    let mut changed = profile.hubs.len() != before_hubs
+        || profile.shell_ports.len() != before_ports
+        || profile.app_origins.len() != before_origins;
+    if profile.mode == "remote" {
+        profile.mode = "local".into();
+        changed = true;
+    }
+    if profile
+        .last_target
+        .as_ref()
+        .is_some_and(|target| !hub_ids.contains(target))
+    {
+        profile.last_target = None;
+        profile.last_target_name = None;
+        changed = true;
+    }
+    changed
+}
+
 fn load_profile(app: &tauri::AppHandle) -> Result<Profile> {
     let path = profile_path(app)?;
     if !path.exists() {
@@ -1405,7 +1433,16 @@ fn load_profile(app: &tauri::AppHandle) -> Result<Profile> {
     }
     let _ = set_private_file(&path);
     let value = std::fs::read_to_string(path)?;
-    let profile: Profile = serde_json::from_str(&value)?;
+    let mut profile: Profile = serde_json::from_str(&value)?;
+    let mut changed = false;
+    if profile.machine_id.trim().is_empty() {
+        profile.machine_id = uuid::Uuid::new_v4().to_string();
+        changed = true;
+    }
+    changed |= retain_tailnet_hubs(&mut profile);
+    if changed {
+        save_profile(app, &profile)?;
+    }
     Ok(profile)
 }
 
@@ -1419,7 +1456,6 @@ fn save_profile(app: &tauri::AppHandle, profile: &Profile) -> Result<()> {
 struct StatusPayload {
     mode: String,
     shell_url: Option<String>,
-    link_signed_in: bool,
 }
 
 #[tauri::command]
@@ -1431,11 +1467,7 @@ async fn desktop_status(state: tauri::State<'_, Arc<AppState>>) -> Result<Status
         .await
         .as_ref()
         .map(|gateway| gateway.base_url.clone());
-    Ok(StatusPayload {
-        mode,
-        shell_url,
-        link_signed_in: state.account_token.lock().await.is_some(),
-    })
+    Ok(StatusPayload { mode, shell_url })
 }
 
 fn loopback_http_client() -> reqwest::Client {
@@ -1443,139 +1475,6 @@ fn loopback_http_client() -> reqwest::Client {
         .no_proxy()
         .build()
         .expect("build loopback HTTP client")
-}
-
-async fn local_gateway_base(state: &Arc<AppState>) -> Result<String> {
-    if *state.mode.lock().await != "local" {
-        anyhow::bail!("the local daemon is not connected");
-    }
-    state
-        .gateway
-        .lock()
-        .await
-        .as_ref()
-        .map(|gateway| gateway.base_url.clone())
-        .context("the local daemon is not connected")
-}
-
-fn local_bootstrap_auth() -> Result<String, String> {
-    local_bootstrap_token().ok_or_else(|| {
-        "the local Orqella bootstrap token is unavailable; run `orqella open`".to_string()
-    })
-}
-
-#[derive(Debug, Serialize)]
-struct LocalLinkStatus {
-    signed_in: bool,
-    device_name: String,
-    error: Option<String>,
-}
-
-#[tauri::command]
-async fn local_link_status(
-    state: tauri::State<'_, Arc<AppState>>,
-) -> Result<LocalLinkStatus, String> {
-    let base = local_gateway_base(state.inner())
-        .await
-        .map_err(|error| error.to_string())?;
-    let response = loopback_http_client()
-        .get(format!("{base}api/v1/link"))
-        .header("x-orqella-bootstrap", local_bootstrap_auth()?)
-        .send()
-        .await
-        .map_err(|error| error.to_string())?;
-    if !response.status().is_success() {
-        return Err(format!("local daemon returned {}", response.status()));
-    }
-    let value: serde_json::Value = response.json().await.map_err(|error| error.to_string())?;
-    let status = &value["status"];
-    Ok(LocalLinkStatus {
-        signed_in: status["enabled"].as_bool().unwrap_or(false),
-        device_name: status["device_name"].as_str().unwrap_or("").to_string(),
-        error: value["error"].as_str().map(str::to_string),
-    })
-}
-
-#[tauri::command]
-async fn begin_local_link_login(
-    app: tauri::AppHandle,
-    state: tauri::State<'_, Arc<AppState>>,
-) -> Result<LoginChallenge, String> {
-    let base = local_gateway_base(state.inner())
-        .await
-        .map_err(|error| error.to_string())?;
-    let response = loopback_http_client()
-        .post(format!("{base}api/v1/link/device/start"))
-        .header("X-Orqella", "1")
-        .header("x-orqella-bootstrap", local_bootstrap_auth()?)
-        .json(&serde_json::json!({}))
-        .send()
-        .await
-        .map_err(|error| error.to_string())?;
-    if !response.status().is_success() {
-        return Err(format!("local daemon returned {}", response.status()));
-    }
-    let challenge: LoginChallenge = response.json().await.map_err(|error| error.to_string())?;
-    open_external(&challenge.verification_uri);
-    *state.local_challenge.lock().await = Some(challenge.clone());
-    let _ = app;
-    Ok(challenge)
-}
-
-#[tauri::command]
-async fn poll_local_link_login(
-    state: tauri::State<'_, Arc<AppState>>,
-) -> Result<LoginPoll, String> {
-    let challenge = state
-        .local_challenge
-        .lock()
-        .await
-        .clone()
-        .ok_or_else(|| "no local Link login is in progress".to_string())?;
-    let base = local_gateway_base(state.inner())
-        .await
-        .map_err(|error| error.to_string())?;
-    let response = loopback_http_client()
-        .post(format!("{base}api/v1/link/device/poll"))
-        .header("X-Orqella", "1")
-        .header("x-orqella-bootstrap", local_bootstrap_auth()?)
-        .json(&serde_json::json!({
-            "device_code": challenge.device_code,
-        }))
-        .send()
-        .await
-        .map_err(|error| error.to_string())?;
-    if !response.status().is_success() {
-        return Err(format!("local daemon returned {}", response.status()));
-    }
-    let value: serde_json::Value = response.json().await.map_err(|error| error.to_string())?;
-    let status = value["status"].as_str().unwrap_or("pending").to_string();
-    if status == "approved" {
-        *state.local_challenge.lock().await = None;
-    }
-    Ok(LoginPoll {
-        status,
-        email: None,
-        entitled: value["status_detail"]["link_entitled"].as_bool(),
-    })
-}
-
-#[tauri::command]
-async fn sign_out_local_link(state: tauri::State<'_, Arc<AppState>>) -> Result<(), String> {
-    let base = local_gateway_base(state.inner())
-        .await
-        .map_err(|error| error.to_string())?;
-    let response = loopback_http_client()
-        .post(format!("{base}api/v1/link/logout"))
-        .header("X-Orqella", "1")
-        .header("x-orqella-bootstrap", local_bootstrap_auth()?)
-        .send()
-        .await
-        .map_err(|error| error.to_string())?;
-    if !response.status().is_success() {
-        return Err(format!("local daemon returned {}", response.status()));
-    }
-    Ok(())
 }
 
 #[tauri::command]
@@ -1588,96 +1487,85 @@ async fn connect_local(
         .map_err(|error| error.to_string())
 }
 
+fn desktop_name() -> String {
+    hostname::get()
+        .ok()
+        .and_then(|name| name.into_string().ok())
+        .filter(|name| !name.trim().is_empty())
+        .unwrap_or_else(|| "Orqella Desktop".into())
+}
+
 #[tauri::command]
-async fn begin_link_login(
+async fn pair_tailnet_machine(
     app: tauri::AppHandle,
     state: tauri::State<'_, Arc<AppState>>,
-) -> Result<LoginChallenge, String> {
-    let challenge = begin_login().await.map_err(|error| error.to_string())?;
-    *state.challenge.lock().await = Some(challenge.clone());
-    open_external(&challenge.verification_uri);
-    let _ = app; // keep command signature stable for future UI events
-    Ok(challenge)
-}
-
-#[derive(Debug, Serialize)]
-struct LoginPoll {
-    status: String,
-    email: Option<String>,
-    entitled: Option<bool>,
-}
-
-#[tauri::command]
-async fn poll_link_login(state: tauri::State<'_, Arc<AppState>>) -> Result<LoginPoll, String> {
-    let challenge = state
-        .challenge
-        .lock()
-        .await
-        .clone()
-        .ok_or_else(|| "no Link login is in progress".to_string())?;
-    let (status, session) = poll_login_status(&challenge)
-        .await
-        .map_err(|error| error.to_string())?;
-    let Some(session) = session else {
-        return Ok(LoginPoll {
-            status,
-            email: None,
-            entitled: None,
-        });
+    url: String,
+    code: String,
+) -> Result<SavedHubPayload, String> {
+    let machine_id = {
+        let profile = state.profile.lock().await;
+        profile.machine_id.clone()
     };
-    save_account_token(&session.token).map_err(|error| error.to_string())?;
-    *state.account_token.lock().await = Some(session.token);
-    *state.challenge.lock().await = None;
-    Ok(LoginPoll {
-        status: "approved".into(),
-        email: Some(session.email),
-        entitled: Some(session.entitled),
-    })
-}
-
-#[derive(Debug, Serialize)]
-struct MachinePayload {
-    id: String,
-    name: String,
-    kind: String,
-    last_seen_at: String,
-    ssh_user: String,
-    ssh_port: u16,
-    peer_port: u16,
+    if machine_id.trim().is_empty() {
+        return Err("this desktop has no pairing identity; reopen Settings and retry".into());
+    }
+    let hub = pair_tailnet(&url, &code, &machine_id, &desktop_name())
+        .await
+        .map_err(|error| error.to_string())?;
+    let token_in_keychain = save_tailnet_token(&hub.machine_id, &hub.token);
+    let id = format!("tailnet-{}", hub.machine_id);
+    let payload = {
+        let mut profile = state.profile.lock().await;
+        let fallback_token = if token_in_keychain {
+            String::new()
+        } else {
+            hub.token.clone()
+        };
+        if let Some(existing) = profile.hubs.iter_mut().find(|saved| saved.id == id) {
+            existing.name = hub.name.clone();
+            existing.machine_id = hub.machine_id.clone();
+            existing.tailnet_url = hub.base_url.clone();
+            existing.tailnet_node_id = hub.tailnet_node_id.clone();
+            existing.tailnet_token = fallback_token;
+        } else {
+            profile.hubs.push(SavedHub {
+                id: id.clone(),
+                name: hub.name.clone(),
+                last_connected_at: String::new(),
+                machine_id: hub.machine_id.clone(),
+                tailnet_url: hub.base_url.clone(),
+                tailnet_node_id: hub.tailnet_node_id.clone(),
+                tailnet_token: fallback_token,
+            });
+        }
+        if let Err(error) = save_profile(&app, &profile) {
+            return Err(format!("could not save the paired machine: {error}"));
+        }
+        let saved = profile
+            .hubs
+            .iter()
+            .find(|saved| saved.id == id)
+            .expect("paired hub exists");
+        SavedHubPayload {
+            id: saved.id.clone(),
+            name: saved.name.clone(),
+            last_connected_at: saved.last_connected_at.clone(),
+            machine_id: saved.machine_id.clone(),
+            tailnet_url: saved.tailnet_url.clone(),
+            tailnet_node_id: saved.tailnet_node_id.clone(),
+            has_tailnet_token: !saved.token().is_empty(),
+        }
+    };
+    Ok(payload)
 }
 
 #[tauri::command]
-async fn list_machines(
-    state: tauri::State<'_, Arc<AppState>>,
-) -> Result<Vec<MachinePayload>, String> {
-    let token = account_token(&state)
-        .await
-        .map_err(|error| error.to_string())?;
-    let devices = list_devices(&token)
-        .await
-        .map_err(|error| error.to_string())?;
-    Ok(devices
-        .into_iter()
-        .filter(|device| !device.ssh_user.trim().is_empty())
-        .map(|device| MachinePayload {
-            id: device.id,
-            name: device.name,
-            kind: device.kind,
-            last_seen_at: device.last_seen_at,
-            ssh_user: device.ssh_user,
-            ssh_port: device.ssh_port,
-            peer_port: device.peer_port,
-        })
-        .collect())
-}
-
-#[tauri::command]
-async fn connect_link_machine(
+async fn connect_tailnet_machine(
     app: tauri::AppHandle,
     state: tauri::State<'_, Arc<AppState>>,
     target_id: String,
 ) -> Result<StatusPayload, String> {
-    connect_link_inner(&app, state.inner().clone(), target_id, true)
+    connect_tailnet_inner(&app, state.inner().clone(), target_id, true)
         .await
         .map_err(|error| error.to_string())
 }
@@ -1688,7 +1576,6 @@ async fn disconnect_session(
     state: tauri::State<'_, Arc<AppState>>,
 ) -> Result<StatusPayload, String> {
     state.session.fetch_add(1, Ordering::SeqCst);
-    stop_tunnel(&state).await;
     stop_gateway(&state).await;
     *state.mode.lock().await = "disconnected".into();
     {
@@ -1702,7 +1589,6 @@ async fn disconnect_session(
     Ok(StatusPayload {
         mode: "disconnected".into(),
         shell_url: None,
-        link_signed_in: state.account_token.lock().await.is_some(),
     })
 }
 
@@ -1712,8 +1598,6 @@ struct Diagnostics {
     platform: String,
     mode: String,
     shell_url: Option<String>,
-    has_identity: bool,
-    has_account_token: bool,
     hub_version: Option<String>,
     webview: Option<String>,
     log_file: Option<String>,
@@ -1724,6 +1608,10 @@ struct SavedHubPayload {
     id: String,
     name: String,
     last_connected_at: String,
+    machine_id: String,
+    tailnet_url: String,
+    tailnet_node_id: String,
+    has_tailnet_token: bool,
 }
 
 #[tauri::command]
@@ -1738,6 +1626,10 @@ async fn saved_hubs(
             id: hub.id.clone(),
             name: hub.name.clone(),
             last_connected_at: hub.last_connected_at.clone(),
+            machine_id: hub.machine_id.clone(),
+            tailnet_url: hub.tailnet_url.clone(),
+            tailnet_node_id: hub.tailnet_node_id.clone(),
+            has_tailnet_token: !hub.token().is_empty(),
         })
         .collect())
 }
@@ -1847,10 +1739,6 @@ async fn collect_diagnostics(state: &AppState, webview: Option<String>) -> Diagn
         platform: format!("{} {}", std::env::consts::OS, std::env::consts::ARCH),
         mode: state.mode.lock().await.clone(),
         shell_url,
-        has_identity: state.identity.lock().await.is_some()
-            || load_identity().ok().flatten().is_some(),
-        has_account_token: state.account_token.lock().await.is_some()
-            || load_account_token().ok().flatten().is_some(),
         hub_version: hub_version(state).await,
         webview,
         log_file: Some(log_dir().join(LOG_FILE_NAME).to_string_lossy().into_owned()),
@@ -1880,47 +1768,6 @@ async fn export_diagnostics(
 }
 
 #[tauri::command]
-async fn sign_out(
-    app: tauri::AppHandle,
-    state: tauri::State<'_, Arc<AppState>>,
-) -> Result<StatusPayload, String> {
-    state.session.fetch_add(1, Ordering::SeqCst);
-    stop_tunnel(&state).await;
-    stop_gateway(&state).await;
-    clear_main_browsing_data(&app);
-    *state.account_token.lock().await = None;
-    *state.challenge.lock().await = None;
-    *state.local_challenge.lock().await = None;
-    let mut keychain_error = None;
-    if let Err(error) = delete_keyring_entry("account-token") {
-        tracing::warn!(%error, "could not delete Link token from keychain");
-        keychain_error = Some(error);
-    }
-    {
-        let mut profile = state.profile.lock().await;
-        profile.mode = "disconnected".into();
-        profile.auto_connect = false;
-        profile.last_target = None;
-        profile.last_target_name = None;
-        profile.hubs.clear();
-        profile.shell_ports.clear();
-        if let Err(error) = save_profile(&app, &profile) {
-            tracing::warn!(%error, "could not save signed-out profile");
-        }
-    }
-    if let Some(error) = keychain_error {
-        return Err(format!(
-            "Local state was cleared, but the OS keychain could not be updated: {error}"
-        ));
-    }
-    Ok(StatusPayload {
-        mode: "disconnected".into(),
-        shell_url: None,
-        link_signed_in: state.account_token.lock().await.is_some(),
-    })
-}
-
-#[tauri::command]
 async fn test_notification(app: tauri::AppHandle) -> Result<(), String> {
     use tauri_plugin_notification::NotificationExt;
     app.notification()
@@ -1944,12 +1791,11 @@ async fn connect_local_inner(
     navigate: bool,
 ) -> Result<StatusPayload> {
     let session = state.session.load(Ordering::SeqCst);
-    tracing::info!("connect_local_inner: stopping tunnel and starting local");
-    stop_tunnel(&state).await;
+    tracing::info!("connect_local_inner: starting local session");
     let local_hub = local_hub();
     let hub = probe_hub(&local_hub).await?;
     ensure_session_current(&state, session)?;
-    start_gateway(app, &state, "local", "127.0.0.1", 9477, &hub).await?;
+    start_gateway(app, &state, "local", "127.0.0.1", 9477, None, &hub).await?;
     if ensure_session_current(&state, session).is_err() {
         stop_gateway(&state).await;
         anyhow::bail!("connection attempt was cancelled");
@@ -1975,107 +1821,69 @@ async fn connect_local_inner(
             .await
             .as_ref()
             .map(|gateway| gateway.base_url.clone()),
-        link_signed_in: state.account_token.lock().await.is_some(),
     })
 }
 
-async fn connect_link_inner(
+async fn connect_tailnet_inner(
     app: &tauri::AppHandle,
     state: Arc<AppState>,
     target_id: String,
     navigate: bool,
 ) -> Result<StatusPayload> {
     let session = state.session.load(Ordering::SeqCst);
-    let token = account_token(&state).await?;
-    let devices = list_devices(&token).await?;
-    ensure_session_current(&state, session)?;
-    let target = devices
-        .iter()
-        .find(|device| device.id == target_id)
-        .cloned()
-        .context("selected machine is no longer available")?;
-    if target.ssh_host_key_fingerprint.trim().is_empty() {
-        anyhow::bail!(
-            "machine {} did not advertise an SSH host-key fingerprint; refusing to connect",
-            target.name
-        );
-    }
-
-    let identity = ensure_identity(&state).await?;
-    ensure_session_current(&state, session)?;
-    let client = register_client(
-        &token,
-        format!(
-            "Orqella Desktop ({})",
-            hostname::get()
-                .ok()
-                .and_then(|name| name.into_string().ok())
-                .unwrap_or_else(|| "desktop".into())
-        ),
-        &identity,
-    )
-    .await?;
-
-    stop_tunnel(&state).await;
-    let tunnel = connect_remote(
-        &token,
-        &client.device_id,
-        &target.id,
-        target.peer_port.max(1),
-        &identity,
-        0,
-    )
-    .await?;
-    let local_url = tunnel.local_url.clone();
-    let port = url::Url::parse(&local_url)?
-        .port()
-        .context("Link tunnel has no local port")?;
-    if let Err(error) = ensure_session_current(&state, session) {
-        tunnel.stop().await;
-        return Err(error);
-    }
-
-    let hub = match probe_hub(&local_url).await {
-        Ok(hub) => hub,
-        Err(error) => {
-            tunnel.stop().await;
-            return Err(error);
-        }
+    let saved = {
+        let profile = state.profile.lock().await;
+        profile
+            .hubs
+            .iter()
+            .find(|hub| hub.id == target_id)
+            .cloned()
+            .context("paired machine is no longer available")?
     };
-    if let Err(error) = ensure_session_current(&state, session) {
-        tunnel.stop().await;
-        return Err(error);
+    let token = saved.token();
+    if token.trim().is_empty() {
+        anyhow::bail!("this paired machine has no saved token; pair it again");
     }
-    if let Err(error) = start_gateway(app, &state, &target.id, "127.0.0.1", port, &hub).await {
-        tunnel.stop().await;
-        return Err(error);
+    let parsed = url::Url::parse(&saved.tailnet_url).context("invalid paired machine URL")?;
+    if parsed.scheme() != "https" {
+        anyhow::bail!("paired machines must use an https tailnet URL");
     }
+    let host = parsed
+        .host_str()
+        .context("paired machine URL has no host")?
+        .to_string();
+    let port = parsed.port_or_known_default().unwrap_or(443);
+    let hub_info = probe_hub(&saved.tailnet_url).await?;
+    ensure_session_current(&state, session)?;
+    start_gateway(
+        app,
+        &state,
+        &saved.id,
+        &host,
+        port,
+        Some(&saved.tailnet_url),
+        &hub_info,
+    )
+    .await?;
     if ensure_session_current(&state, session).is_err() {
         stop_gateway(&state).await;
-        tunnel.stop().await;
         anyhow::bail!("connection attempt was cancelled");
     }
-    *state.tunnel.lock().await = Some(tunnel);
-    tracing::info!("connect_link_inner: remote tunnel stored");
-    *state.mode.lock().await = "remote".into();
+    *state.mode.lock().await = "tailnet".into();
     {
         let mut profile = state.profile.lock().await;
-        profile.mode = "remote".into();
-        profile.last_target = Some(target.id.clone());
-        profile.last_target_name = Some(target.name.clone());
+        profile.mode = "tailnet".into();
+        profile.last_target = Some(saved.id.clone());
+        profile.last_target_name = Some(saved.name.clone());
         profile.auto_connect = true;
-        if let Some(hub) = profile.hubs.iter_mut().find(|hub| hub.id == target.id) {
-            hub.name = target.name.clone();
+        if let Some(hub) = profile.hubs.iter_mut().find(|hub| hub.id == saved.id) {
             hub.last_connected_at = chrono_like_now();
-        } else {
-            profile.hubs.push(SavedHub {
-                id: target.id.clone(),
-                name: target.name.clone(),
-                last_connected_at: chrono_like_now(),
-            });
+            if hub.token().is_empty() {
+                hub.tailnet_token = token;
+            }
         }
         if let Err(error) = save_profile(app, &profile) {
-            tracing::warn!(%error, "could not save remote profile");
+            tracing::warn!(%error, "could not save tailnet profile");
         }
     }
     if navigate {
@@ -2084,18 +1892,17 @@ async fn connect_link_inner(
     begin_health_monitor(
         app.clone(),
         state.clone(),
-        "remote".into(),
-        Some(target.id.clone()),
+        "tailnet".into(),
+        Some(saved.id.clone()),
     );
     Ok(StatusPayload {
-        mode: "remote".into(),
+        mode: "tailnet".into(),
         shell_url: state
             .gateway
             .lock()
             .await
             .as_ref()
             .map(|gateway| gateway.base_url.clone()),
-        link_signed_in: state.account_token.lock().await.is_some(),
     })
 }
 
@@ -2261,6 +2068,7 @@ async fn start_gateway(
     profile_key: &str,
     upstream_host: &str,
     upstream_port: u16,
+    tailnet_url: Option<&str>,
     hub: &HubInfo,
 ) -> Result<()> {
     stop_gateway(state).await;
@@ -2275,6 +2083,16 @@ async fn start_gateway(
     } else {
         tracing::warn!(host = %canonical, "hub canonical host is outside the supported namespace");
         "orqella.localhost".to_string()
+    };
+    let upstream = match tailnet_url {
+        Some(url) => {
+            let parsed = url::Url::parse(url).context("invalid tailnet hub URL")?;
+            let host = parsed.host_str().context("tailnet hub URL has no host")?;
+            let port = parsed.port_or_known_default().unwrap_or(443);
+            Upstream::https(host, port)
+        }
+        None => Upstream::http(canonical.clone(), upstream_host, upstream_port)
+            .with_canonical_port(hub.config.port.unwrap_or(9477)),
     };
     let app_origin_specs = allocate_app_origins(app, state, profile_key, hub, &canonical).await;
     let app_origins = app_origin_specs
@@ -2306,8 +2124,7 @@ async fn start_gateway(
             bind: IpAddr::from([127, 0, 0, 1]),
             port,
             shell_host: canonical.clone(),
-            upstream: Upstream::http(canonical.clone(), upstream_host, upstream_port)
-                .with_canonical_port(hub.config.port.unwrap_or(9477)),
+            upstream: upstream.clone(),
             app_origins: app_origins.clone(),
             origin_namespace: profile_origin_namespace(profile_key),
         })
@@ -2377,14 +2194,6 @@ async fn start_gateway(
     Err(last_error.unwrap_or_else(|| anyhow::anyhow!("no loopback shell port available")))
 }
 
-fn clear_main_browsing_data(app: &tauri::AppHandle) {
-    if let Some(window) = app.get_webview_window("main")
-        && let Err(error) = window.clear_all_browsing_data()
-    {
-        tracing::warn!(%error, "could not clear main webview browsing data");
-    }
-}
-
 fn local_bootstrap_token() -> Option<String> {
     let data_dir = if let Some(home) = std::env::var_os("ORQELLA_HOME") {
         PathBuf::from(home).join("data")
@@ -2428,10 +2237,39 @@ async fn navigate_main(app: &tauri::AppHandle, state: &Arc<AppState>) -> Result<
         .as_ref()
         .map(|gateway| gateway.base_url.clone())
         .context("gateway is not running")?;
-    let local = state.mode.lock().await.as_str() == "local";
-    if local && let Some(token) = local_bootstrap_token() {
+    let mode = state.mode.lock().await.clone();
+    if mode == "local"
+        && let Some(token) = local_bootstrap_token()
+    {
         url.push_str("#orqella_bootstrap=");
         url.push_str(&token);
+    }
+    if mode == "tailnet" {
+        let saved = {
+            let profile = state.profile.lock().await;
+            profile
+                .hubs
+                .iter()
+                .find(|hub| Some(&hub.id) == profile.last_target.as_ref())
+                .cloned()
+                .context("paired machine is no longer available")?
+        };
+        let token = saved.token();
+        if token.trim().is_empty() {
+            anyhow::bail!("this paired machine has no saved token; pair it again");
+        }
+        let hub = TailnetHub {
+            machine_id: saved.machine_id.clone(),
+            name: saved.name.clone(),
+            base_url: saved.tailnet_url.clone(),
+            token,
+            tailnet_node_id: saved.tailnet_node_id.clone(),
+        };
+        let native = native_unlock_code(&hub)
+            .await
+            .context("request a native unlock code")?;
+        url.push_str("#orqella_native=");
+        url.push_str(&native.code);
     }
     let window = app
         .get_webview_window("main")
@@ -2456,34 +2294,6 @@ async fn stop_gateway(state: &Arc<AppState>) {
     if let Some(gateway) = gateway {
         gateway.stop().await;
     }
-}
-
-async fn stop_tunnel(state: &Arc<AppState>) {
-    let tunnel = state.tunnel.lock().await.take();
-    if let Some(tunnel) = tunnel {
-        tunnel.stop().await;
-    }
-}
-
-async fn account_token(state: &Arc<AppState>) -> Result<String> {
-    if let Some(token) = state.account_token.lock().await.clone() {
-        return Ok(token);
-    }
-    if let Some(token) = load_account_token()? {
-        *state.account_token.lock().await = Some(token.clone());
-        return Ok(token);
-    }
-    anyhow::bail!("sign in to Link first")
-}
-
-async fn ensure_identity(state: &Arc<AppState>) -> Result<ClientIdentity> {
-    if let Some(identity) = state.identity.lock().await.clone() {
-        return Ok(identity);
-    }
-    let identity = ClientIdentity::generate()?;
-    save_identity(&identity)?;
-    *state.identity.lock().await = Some(identity.clone());
-    Ok(identity)
 }
 
 fn interface_signature() -> Vec<String> {
@@ -2569,9 +2379,9 @@ fn begin_health_monitor(
             let reconnect_navigate = !state.settings_open.load(Ordering::SeqCst);
             for attempt in 0..3u32 {
                 let result = match mode.as_str() {
-                    "remote" => {
+                    "tailnet" => {
                         if let Some(target) = target.clone() {
-                            connect_link_inner(&app, state.clone(), target, reconnect_navigate)
+                            connect_tailnet_inner(&app, state.clone(), target, reconnect_navigate)
                                 .await
                         } else {
                             connect_local_inner(&app, state.clone(), reconnect_navigate).await
@@ -2618,20 +2428,14 @@ async fn start_local_session(
             return Ok(());
         }
     };
-    start_gateway(&handle, &state, "local", "127.0.0.1", 9477, &hub).await?;
+    start_gateway(&handle, &state, "local", "127.0.0.1", 9477, None, &hub).await?;
     *state.mode.lock().await = "local".into();
     {
         let mut profile = state.profile.lock().await;
-        if profile.mode == "remote" {
-            // Keep the saved remote preference for the next explicit Link
-            // connection, but the current session is local.
-            profile.auto_connect = true;
-        } else {
-            profile.mode = "local".into();
-            profile.auto_connect = true;
-            if let Err(error) = save_profile(&handle, &profile) {
-                tracing::warn!(%error, "could not save local profile");
-            }
+        profile.mode = "local".into();
+        profile.auto_connect = true;
+        if let Err(error) = save_profile(&handle, &profile) {
+            tracing::warn!(%error, "could not save local profile");
         }
     }
     if navigate {
@@ -2673,7 +2477,7 @@ async fn probe_hub(base: &str) -> Result<HubInfo> {
     let base = base.trim_end_matches('/');
     let info_url = format!("{base}/api/v1/info");
 
-    // The daemon requires a browser session for /api. A remote Link tunnel
+    // The daemon requires a browser session for /api. A paired tailnet hub
     // does not expose the remote admin token, so bootstrap the same way the
     // webview does: a document navigation to / mints a session cookie.
     let mut response = client.get(&info_url).send().await?;
@@ -2811,44 +2615,25 @@ fn keyring_entry(name: &str) -> Result<keyring::Entry> {
     keyring::Entry::new(KEYCHAIN_SERVICE, name).context("open OS keychain")
 }
 
-fn delete_keyring_entry(name: &str) -> Result<()> {
-    match keyring_entry(name)?.delete_credential() {
-        Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),
-        Err(error) => Err(anyhow::anyhow!(error)),
+fn save_tailnet_token(machine_id: &str, token: &str) -> bool {
+    keyring_entry(&format!("tailnet-token-{machine_id}"))
+        .and_then(|entry| {
+            entry
+                .set_password(token)
+                .map_err(|error| anyhow::anyhow!(error))
+        })
+        .is_ok()
+}
+
+fn load_tailnet_token(machine_id: &str) -> Option<String> {
+    if machine_id.trim().is_empty() {
+        return None;
     }
-}
-
-fn load_identity() -> Result<Option<ClientIdentity>> {
-    let entry = keyring_entry("identity")?;
-    match entry.get_password() {
-        Ok(value) => Ok(Some(
-            serde_json::from_str(&value).context("decode stored identity")?,
-        )),
-        Err(keyring::Error::NoEntry) => Ok(None),
-        Err(error) => Err(error).context("read identity from keychain"),
-    }
-}
-
-fn save_identity(identity: &ClientIdentity) -> Result<()> {
-    let value = serde_json::to_string(identity)?;
-    keyring_entry("identity")?
-        .set_password(&value)
-        .context("store identity in keychain")
-}
-
-fn load_account_token() -> Result<Option<String>> {
-    let entry = keyring_entry("account-token")?;
-    match entry.get_password() {
-        Ok(value) => Ok(Some(value)),
-        Err(keyring::Error::NoEntry) => Ok(None),
-        Err(error) => Err(error).context("read Link token from keychain"),
-    }
-}
-
-fn save_account_token(token: &str) -> Result<()> {
-    keyring_entry("account-token")?
-        .set_password(token)
-        .context("store Link token in keychain")
+    keyring_entry(&format!("tailnet-token-{machine_id}"))
+        .ok()?
+        .get_password()
+        .ok()
+        .filter(|token| !token.trim().is_empty())
 }
 
 #[cfg(test)]
@@ -2902,6 +2687,82 @@ mod tests {
             linux_webkit_transport(true, false, true, true, false, false, false),
             DmaBufWithoutExplicitSync
         );
+    }
+
+    #[test]
+    fn old_link_profiles_lose_their_hubs_without_breaking() {
+        let mut profile: Profile = serde_json::from_str(
+            r#"{
+                "shell_port": 19477,
+                "mode": "remote",
+                "hubs": [{"id": "link-1", "name": "Hub", "last_connected_at": "now"}]
+            }"#,
+        )
+        .expect("profile");
+        assert!(profile.machine_id.is_empty());
+        assert_eq!(profile.hubs.len(), 1);
+        assert!(profile.hubs[0].tailnet_url.is_empty());
+        assert!(profile.hubs[0].tailnet_token.is_empty());
+        profile.last_target = Some("link-1".into());
+        profile.last_target_name = Some("Hub".into());
+        profile.app_origins.insert(
+            "link-1|opencode|opencode.orqella.localhost".into(),
+            AppOriginLease { ip: 2, port: None },
+        );
+        assert!(retain_tailnet_hubs(&mut profile));
+        assert!(profile.hubs.is_empty());
+        assert_eq!(profile.mode, "local");
+        assert!(profile.last_target.is_none());
+        assert!(profile.last_target_name.is_none());
+        assert!(profile.app_origins.is_empty());
+    }
+
+    #[test]
+    fn paired_tailnet_hubs_survive_profile_cleanup() {
+        let mut profile = Profile::default();
+        profile.hubs.push(SavedHub {
+            id: "tailnet-hub-1".into(),
+            name: "eoluDESK".into(),
+            last_connected_at: String::new(),
+            machine_id: "hub-1".into(),
+            tailnet_url: "https://eoludesk.tail2be64f.ts.net:9443".into(),
+            tailnet_node_id: "n123".into(),
+            tailnet_token: String::new(),
+        });
+        profile.shell_ports.insert("local".into(), 19477);
+        profile.shell_ports.insert("tailnet-hub-1".into(), 20477);
+        profile
+            .shell_ports
+            .insert("orphaned-link-hub".into(), 21477);
+        profile.app_origins.insert(
+            "tailnet-hub-1|opencode|opencode.orqella.localhost".into(),
+            AppOriginLease { ip: 2, port: None },
+        );
+        profile.app_origins.insert(
+            "orphaned-link-hub|opencode|opencode.orqella.localhost".into(),
+            AppOriginLease { ip: 3, port: None },
+        );
+        assert!(retain_tailnet_hubs(&mut profile));
+        assert_eq!(profile.hubs.len(), 1);
+        assert!(profile.shell_ports.contains_key("local"));
+        assert!(profile.shell_ports.contains_key("tailnet-hub-1"));
+        assert!(!profile.shell_ports.contains_key("orphaned-link-hub"));
+        assert_eq!(profile.app_origins.len(), 1);
+        assert!(
+            profile
+                .app_origins
+                .contains_key("tailnet-hub-1|opencode|opencode.orqella.localhost")
+        );
+        assert!(!retain_tailnet_hubs(&mut profile));
+    }
+
+    #[test]
+    fn default_profiles_get_a_stable_pairing_identity() {
+        let first = Profile::default();
+        let second = Profile::default();
+        assert!(!first.machine_id.is_empty());
+        assert_ne!(first.machine_id, second.machine_id);
+        assert_eq!(first.mode, "local");
     }
 
     #[test]
@@ -2978,8 +2839,6 @@ mod tests {
             platform: "linux x86_64".into(),
             mode: "local".into(),
             shell_url: Some("http://127.0.0.1:19477/".into()),
-            has_identity: true,
-            has_account_token: false,
             hub_version: Some("0.1.0".into()),
             webview: Some("WebKitGTK".into()),
             log_file: Some("/tmp/orqella.log".into()),
@@ -3006,8 +2865,6 @@ mod tests {
             platform: "linux x86_64".into(),
             mode: "local".into(),
             shell_url: None,
-            has_identity: false,
-            has_account_token: false,
             hub_version: None,
             webview: None,
             log_file: None,

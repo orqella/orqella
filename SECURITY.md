@@ -13,9 +13,9 @@ investigate, and coordinate disclosure after a fix is available.
 
 ## Scope
 
-Orqella's local daemon and browser shell are in scope. The hosted Orqella Link
-service, its control plane, managed relays, and deployment infrastructure are
-operated separately and are not part of this repository.
+Orqella's local daemon and browser shell are in scope. The user's Tailscale
+tailnet, Tailscale's control plane, and DERP relays are operated by Tailscale
+and are not part of this repository.
 
 See [docs/SECURITY.md](docs/SECURITY.md) for the threat model, sandbox
 guarantees, and the project's security assumptions.

@@ -42,7 +42,6 @@
   let moduleUsable;
   let moduleOriginFor;
   let closeModuleBroker;
-  let linkSignInFlow = 0;
   let themeAgentJob = null;
   let themeAgentTimer = null;
   let moduleIndexData = null;
@@ -978,19 +977,23 @@
       : "";
     const version = state.info?.version || "unknown";
     const build = state.info?.commit && state.info.commit !== "unknown" ? state.info.commit : "unknown";
-    const linkEnabled = !!config.link?.enabled;
     panel.innerHTML = `<div class="stack">
       <article class="card flat settings-section" id="generalSettings">
         <div class="card-title settings-section-head"><h2>General</h2></div>
         <div class="settings-section-body">
         <div class="stack-sm small muted"><span>Origin <b class="mono">${esc(config.origin || location.origin)}</b></span><span>Version <b class="mono">${esc(version)}</b></span><span>Build <b class="mono">${esc(build)}</b></span></div>
         <label class="row small" style="margin-top:14px;color:var(--muted)"><input type="checkbox" id="auditToggle" ${config.audit?.enabled ? "checked" : ""}> Log Events</label>
-        <div class="row wrap" style="margin-top:12px"><button class="button ghost small-button" id="linkRefresh">Refresh</button><button class="button" id="linkSignIn" ${linkEnabled ? "hidden" : ""}>Sign In</button><button class="button ghost small-button" id="linkRestart" ${linkEnabled ? "" : "hidden"}>Restart Link</button><button class="button ghost small-button" id="linkSignOut" ${linkEnabled ? "" : "hidden"}>Sign Out</button></div>
-        <div class="small muted" id="linkStatusLine" style="margin-top:9px">Checking Link…</div>
-        <div class="small muted" id="linkHint" style="margin-top:4px"></div>
-        <div class="small" id="linkError" style="margin-top:6px;color:var(--red)" hidden></div>
-        <div class="small muted" id="linkSignInStatus" style="margin-top:9px" hidden></div>
         <div class="peer-list" id="machineList"></div>
+        <div class="row wrap" style="margin-top:12px"><button class="button ghost small-button" id="pairThisMachine">Pair this machine</button></div>
+        <div class="small muted" id="pairCodeBox" style="margin-top:8px" hidden></div>
+        <div class="row wrap" style="margin-top:8px"><input class="field" id="pairTargetUrl" placeholder="Target URL (http://host:9477)" autocomplete="off" spellcheck="false"><input class="field" id="pairCodeInput" placeholder="Pairing code" autocomplete="off" spellcheck="false"><select class="field" id="pairTransport" aria-label="Pair transport"><option value="direct">Direct</option><option value="tailnet">Tailnet</option></select><button class="button ghost small-button" id="pairConnect">Add machine</button></div>
+        <div class="small muted" id="pairStatus" style="margin-top:6px" hidden></div>
+        <div style="margin-top:16px;padding-top:14px;border-top:1px solid var(--line)"><div class="row wrap"><b class="small">Direct over Tailscale</b><span class="small muted" id="tailnetStatusLine" style="margin-left:8px">Checking…</span></div>
+        <div class="small muted" id="tailnetHint" style="margin-top:4px"></div>
+        <div class="row wrap" style="margin-top:8px"><button class="button ghost small-button" id="tailnetRefresh">Refresh</button><button class="button" id="tailnetToggle">Enable Direct</button><button class="button ghost small-button" id="tailnetRepair" hidden>Retry setup</button><button class="button ghost small-button" id="tailnetAdmin" hidden>Finish setup</button></div>
+        <div class="small" id="tailnetError" style="margin-top:6px;color:var(--red)" hidden></div>
+        <div class="peer-list" id="tailnetPeerList"></div>
+        </div>
         </div>
       </article>
       <article class="card flat settings-section" id="themeSettings">
@@ -1069,16 +1072,18 @@
         );
       };
     }
-    $("linkRefresh").onclick = refreshLinkedDevices;
-    $("linkSignIn").onclick = signInLink;
-    $("linkRestart").onclick = restartLink;
-    $("linkSignOut").onclick = signOutLink;
+    $("pairThisMachine").onclick = pairThisMachine;
+    $("pairConnect").onclick = pairConnect;
+    $("tailnetRefresh").onclick = refreshTailnetStatus;
+    $("tailnetToggle").onclick = toggleTailnet;
+    $("tailnetRepair").onclick = repairTailnet;
+    $("tailnetAdmin").onclick = openTailscaleAdmin;
     $("newModule").onclick = () => selectView("build");
     $("moduleIndexRefresh").onclick = () => void loadModuleIndex();
     $("moduleSearch").oninput = () => renderModuleIndex();
     void loadModuleIndex();
     renderMachineList();
-    void refreshLinkStatus();
+    void refreshTailnetStatus();
     $("installButton").onclick = async () => {
       const source = $("installPath").value.trim();
       const branch = $("installBranch").value.trim();
@@ -1556,238 +1561,200 @@
     renderMachineList();
   }
 
-  async function refreshLinkStatus() {
-    try {
-      state.linkView = await api("/api/v1/link");
-    } catch (error) {
-      state.linkView = {
-        error: error.message,
-        status: { enabled: false },
-        config: state.info?.config?.link || {},
-      };
-    }
-    renderLinkStatus();
-  }
-
-  function renderLinkStatus() {
-    const view = state.linkView || {};
-    const status = view.status || {};
-    const config = view.config || state.info?.config?.link || {};
-    const running = Boolean(status.enabled);
-    const configured = Boolean(config.enabled);
-    const error = String(view.error || "");
-    const needsAttention = Boolean(error) || configured;
-    const readOnly = /read-only|privileged|HTTP 401/i.test(error);
-    const signIn = $("linkSignIn");
-    const restart = $("linkRestart");
-    const signOut = $("linkSignOut");
-    const refresh = $("linkRefresh");
-    if (signIn) {
-      signIn.hidden = running;
-      signIn.disabled = false;
-      signIn.textContent = needsAttention ? "Sign In Again" : "Sign In";
-    }
-    if (restart) {
-      restart.hidden = !(configured || running);
-      restart.disabled = !(configured || running);
-      restart.textContent = "Restart Link";
-    }
-    if (signOut) {
-      signOut.hidden = !(configured || running);
-      signOut.disabled = !(configured || running);
-    }
-    if (refresh) {
-      refresh.hidden = !running;
-      refresh.disabled = !running;
-      refresh.textContent = "Refresh";
-    }
-    const line = $("linkStatusLine");
-    if (line) {
-      const plan = status.link_plan || "free";
-      const trial = status.trial_end
-        ? ` · trial ends ${new Date(status.trial_end).toLocaleDateString()}`
-        : "";
-      line.textContent = running
-        ? `Connected${status.device_name ? ` as ${status.device_name}` : ""} · ${plan}${trial}`
-        : needsAttention ? "Sign-in needs attention" : "Not signed in";
-    }
-    const hint = $("linkHint");
-    if (hint) {
-      hint.textContent = running
-        ? "This machine is registered with Orqella Link."
-        : readOnly
-          ? "Run `orqella open` on the hub to manage Link."
-          : needsAttention
-            ? "Link rejected this machine's saved credentials. Sign in again to re-enroll it."
-            : "Sign in to Link to reach this machine from your phone, browser, or another computer.";
-    }
-    const errorNode = $("linkError");
-    if (errorNode) {
-      errorNode.hidden = !error;
-      errorNode.textContent = error;
-    }
-  }
-
-  async function signInLink(event) {
+  async function pairThisMachine(event) {
     const button = event.currentTarget;
-    const status = $("linkSignInStatus");
-    const flow = ++linkSignInFlow;
+    const box = $("pairCodeBox");
     button.disabled = true;
-    button.textContent = "Signing in…";
-    if (status) {
-      status.hidden = false;
-      status.textContent = "Starting sign-in…";
-    }
-    let popup = null;
+    button.textContent = "Creating code…";
     try {
-      popup = window.open("", "_blank");
-      const start = await api("/api/v1/link/device/start", {
+      const result = await api("/api/v1/pairing/start", {
         method: "POST",
         body: "{}",
       });
-      if (flow !== linkSignInFlow) {
-        if (popup) popup.close();
-        return;
+      if (box) {
+        box.hidden = false;
+        const tailnet = state.tailnetStatus || {};
+        const url = tailnet.serve_configured && tailnet.serve_url
+          ? `${tailnet.serve_url} · transport Tailnet`
+          : `${state.info?.config?.origin || location.origin} · transport Direct`;
+        box.textContent = `Code ${result.code} · expires in ${Math.round(result.expires_in_secs / 60)} min. On the other machine: Add machine, target URL ${url}.`;
       }
-      if (status) {
-        status.innerHTML = `Code <b class="mono">${esc(start.user_code || "")}</b> · <a href="${esc(start.verification_uri)}" target="_blank" rel="noopener noreferrer">approve in browser</a>`;
-      }
-      if (popup) {
-        popup.opener = null;
-        popup.location.href = start.verification_uri;
-      } else {
-        window.open(start.verification_uri, "_blank", "noopener,noreferrer");
-      }
-      const deadline = Date.now() + Math.max(1, Number(start.expires_in) || 600) * 1000;
-      const interval = Math.max(1, Number(start.interval) || 2) * 1000;
-      while (Date.now() < deadline) {
-        await new Promise((resolve) => setTimeout(resolve, interval));
-        if (flow !== linkSignInFlow) {
-          if (popup) popup.close();
-          return;
-        }
-        const result = await api("/api/v1/link/device/poll", {
-          method: "POST",
-          body: JSON.stringify({ device_code: start.device_code }),
-        });
-        if (flow !== linkSignInFlow) {
-          if (popup) popup.close();
-          return;
-        }
-        if (result.status === "approved") {
-          if (popup) {
-            popup.close();
-            popup = null;
-          }
-          if (state.info?.config?.link) state.info.config.link.enabled = true;
-          await refreshLinkStatus();
-          toast("Link signed in", "This machine is registered.", "ok");
-          if (status) {
-            status.textContent = "Signed in.";
-            setTimeout(() => {
-              if (status.isConnected) status.hidden = true;
-            }, 2500);
-          }
-          await reloadMachines().catch(() => {});
-          return;
-        }
-        if (result.status === "denied" || result.status === "expired") {
-          throw new Error(`Link sign-in ${result.status}.`);
-        }
-      }
-      throw new Error("The browser sign-in code expired. Try again.");
+      toast("Pairing code ready", "Enter it on the other machine.", "ok");
     } catch (error) {
-      if (flow !== linkSignInFlow) return;
-      if (popup) popup.close();
+      toast("Could not create a pairing code", error.message, "bad");
+    } finally {
       button.disabled = false;
-      renderLinkStatus();
-      if (status) {
-        status.hidden = false;
-        status.textContent = error.message;
-      }
-      toast("Could not sign in to Link", error.message, "bad");
+      button.textContent = "Pair this machine";
     }
   }
 
-  async function refreshLinkedDevices(event) {
+  async function pairConnect(event) {
     const button = event.currentTarget;
+    const code = String($("pairCodeInput")?.value || "").trim();
+    const targetUrl = String($("pairTargetUrl")?.value || "").trim();
+    const transport = String($("pairTransport")?.value || "direct");
+    const status = $("pairStatus");
+    if (!code || !targetUrl) {
+      toast("Pairing details required", "Enter the target URL and pairing code.", "bad");
+      return;
+    }
     button.disabled = true;
-    button.textContent = "Refreshing…";
-    let error = null;
-    try {
-      await api("/api/v1/link/devices");
-    } catch (caught) {
-      error = caught;
+    button.textContent = "Adding…";
+    if (status) {
+      status.hidden = false;
+      status.textContent = "Claiming the code…";
     }
     try {
-      await api("/api/v1/nodes/refresh", { method: "POST", body: "{}" });
-    } catch (caught) {
-      if (!error) error = caught;
-    }
-    try {
+      const result = await api("/api/v1/pairing/connect", {
+        method: "POST",
+        body: JSON.stringify({
+          code,
+          target_url: targetUrl,
+          transport,
+        }),
+      });
+      if (status) status.textContent = `Added ${result.target?.name || result.target?.machine_id || "machine"}.`;
+      $("pairCodeInput").value = "";
       await reloadMachines();
-    } catch (caught) {
-      if (!error) error = caught;
-    }
-    await refreshLinkStatus();
-    if (error) toast("Could not refresh linked devices", error.message, "bad");
-    else toast("Machines refreshed", "Probed all machines.", "ok");
-    const current = $("linkRefresh");
-    if (current) {
-      current.disabled = false;
-      current.textContent = "Refresh";
+      toast("Machine paired", "The machine is available in the selector.", "ok");
+    } catch (error) {
+      if (status) status.textContent = error.message;
+      toast("Could not pair machine", error.message, "bad");
+    } finally {
+      button.disabled = false;
+      button.textContent = "Add machine";
     }
   }
 
-  async function restartLink(event) {
-    const configured = Boolean(state.linkView?.config?.enabled ?? state.info?.config?.link?.enabled);
-    if (!configured && !state.linkView?.status?.enabled) {
-      toast("Link is not signed in", "Sign in from Settings → General.", "bad");
-      return;
-    }
-    const button = event.currentTarget;
-    button.disabled = true;
-    button.textContent = "Restarting…";
+
+  async function refreshTailnetStatus() {
     try {
-      await api("/api/v1/link/start", { method: "POST", body: "{}" });
+      state.tailnetStatus = await api("/api/v1/tailnet");
     } catch (error) {
-      button.disabled = false;
-      button.textContent = "Restart Link";
-      await refreshLinkStatus();
-      toast("Could not restart Link", error.message, "bad");
-      return;
+      state.tailnetStatus = { enabled: false, error: error.message };
     }
-    toast("Link restarted", "This device is re-registered.", "ok");
-    await refreshLinkStatus();
-    await reloadMachines().catch(() => {});
-    button.disabled = false;
-    button.textContent = "Restart Link";
+    renderTailnetStatus();
   }
 
-  async function signOutLink(event) {
-    const configured = Boolean(state.linkView?.config?.enabled ?? state.info?.config?.link?.enabled);
-    if (!configured && !state.linkView?.status?.enabled) {
-      toast("Link is not signed in", "There are no account credentials to remove.", "ok");
+  function renderTailnetStatus() {
+    const status = state.tailnetStatus || {};
+    const line = $("tailnetStatusLine");
+    const hint = $("tailnetHint");
+    const errorNode = $("tailnetError");
+    const toggle = $("tailnetToggle");
+    const repair = $("tailnetRepair");
+    const admin = $("tailnetAdmin");
+    const list = $("tailnetPeerList");
+    if (!line) return;
+    const serving = Boolean(status.enabled && status.running && status.serve_configured);
+    const missing = Boolean(status.enabled && status.installed === false);
+    line.textContent = missing
+      ? "Tailscale not installed"
+      : !status.enabled
+        ? "Off"
+        : !status.running
+          ? "Tailscale is not connected"
+          : serving
+            ? "Serving this dashboard on your tailnet"
+            : "Enabled, but Serve is not configured";
+    if (hint) {
+      hint.textContent = missing
+        ? "Install Tailscale, sign in, then enable Direct."
+        : !status.enabled
+          ? "Free transport for your own devices. Remote browsers and mobile use Tailscale Serve and your tailnet identity."
+          : serving
+            ? `${status.dns_name || "This machine"} · ${status.serve_url || ""}`
+            : status.https_enabled
+              ? "Tailscale is running. Enable Direct to configure Orqella's Serve entry on port " + (status.serve_port || 9443) + "."
+              : "HTTPS certificates are not enabled for this tailnet. Finish Tailscale setup, then refresh.";
+    }
+    if (errorNode) {
+      const error = String(status.error || "");
+      errorNode.hidden = !error;
+      errorNode.textContent = error;
+    }
+    if (toggle) {
+      toggle.disabled = missing;
+      toggle.textContent = status.enabled ? "Disable Direct" : "Enable Direct";
+    }
+    if (repair) {
+      repair.hidden = !status.enabled || serving;
+    }
+    if (admin) {
+      admin.hidden = !status.enabled || Boolean(status.https_enabled);
+    }
+    if (!list) return;
+    const peers = Array.isArray(status.peers) ? status.peers : [];
+    if (!peers.length) {
+      list.innerHTML = status.enabled && status.running
+        ? `<p class="small muted" style="padding:8px 0">No other Tailscale devices are online. Pair this machine from the other device, then use its Tailscale URL here.</p>`
+        : "";
       return;
     }
+    list.innerHTML = peers.map((peer) => {
+      const url = peer.dns_name ? `https://${peer.dns_name}:${status.serve_port || 9443}` : "";
+      return `<article class="peer-card machine-row"><div class="peer-main"><b>${esc(peer.hostname || peer.dns_name || peer.node_id)}</b><small>${esc(peer.dns_name || peer.node_id)}</small></div><div class="machine-actions"><span class="chip ${peer.online ? "ok" : "bad"}">${peer.online ? "online" : "offline"}</span>${peer.paired ? `<span class="chip ok">paired</span>` : ""}${url ? `<button class="button ghost small-button" data-tailnet-url="${esc(url)}">Use URL</button>` : ""}</div></article>`;
+    }).join("");
+    list.querySelectorAll("[data-tailnet-url]").forEach((button) => {
+      button.onclick = () => {
+        const target = $("pairTargetUrl");
+        const transport = $("pairTransport");
+        if (target) target.value = button.dataset.tailnetUrl;
+        if (transport) transport.value = "tailnet";
+        toast("Target URL filled", "Enter the pairing code from the other machine, then Add machine.", "ok");
+      };
+    });
+  }
+
+  async function toggleTailnet(event) {
+    const button = event.currentTarget;
+    const enabled = Boolean(state.tailnetStatus?.enabled);
+    if (enabled && !confirm("Disable Direct and remove Orqella's Tailscale Serve entry? Local access is unaffected.")) return;
+    button.disabled = true;
+    button.textContent = enabled ? "Disabling…" : "Enabling…";
+    try {
+      const status = await api(`/api/v1/tailnet/${enabled ? "disable" : "enable"}`, {
+        method: "POST",
+        body: "{}",
+      });
+      state.tailnetStatus = status;
+      renderTailnetStatus();
+      toast(enabled ? "Direct disabled" : "Direct enabled", enabled ? "The Serve entry was removed." : "Machines on your tailnet can reach this dashboard.", "ok");
+    } catch (error) {
+      toast(enabled ? "Could not disable Direct" : "Could not enable Direct", error.message, "bad");
+      await refreshTailnetStatus();
+    } finally {
+      button.disabled = false;
+      renderTailnetStatus();
+    }
+  }
+
+  async function repairTailnet(event) {
     const button = event.currentTarget;
     button.disabled = true;
+    button.textContent = "Configuring…";
     try {
-      await api("/api/v1/link/logout", { method: "POST", body: "{}" });
+      state.tailnetStatus = await api("/api/v1/tailnet/enable", {
+        method: "POST",
+        body: "{}",
+      });
+      renderTailnetStatus();
+      const error = state.tailnetStatus?.error;
+      toast(error ? "Tailscale setup still needs attention" : "Direct configured", error || "Orqella's Serve entry is active.", error ? "bad" : "ok");
     } catch (error) {
+      toast("Could not configure Direct", error.message, "bad");
+      await refreshTailnetStatus();
+    } finally {
       button.disabled = false;
-      await refreshLinkStatus();
-      toast("Could not sign out", error.message, "bad");
-      return;
+      button.textContent = "Retry setup";
+      renderTailnetStatus();
     }
-    linkSignInFlow += 1;
-    if (state.info?.config?.link) state.info.config.link.enabled = false;
-    await refreshLinkStatus();
-    const status = $("linkSignInStatus");
-    if (status) status.hidden = true;
-    toast("Link signed out", "Account credentials removed.", "ok");
-    await reloadMachines().catch(() => {});
   }
+
+  function openTailscaleAdmin() {
+    window.open("https://login.tailscale.com/admin/dns", "orqella-tailscale-admin", "noopener,noreferrer");
+  }
+
 
   async function machineAction(nodeId, button) {
     if (button.dataset.phase === "update") return updateMachine(nodeId, button);

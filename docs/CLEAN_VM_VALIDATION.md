@@ -90,7 +90,7 @@ cargo fmt --all --check
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
 node --check web/app.js
-node --test web/tests/*.test.mjs web-client/tests/*.test.mjs
+node --test web/tests/*.test.mjs
 ```
 
 Expected: all tests pass and no check requires a private repository or
@@ -205,9 +205,7 @@ private release credentials.
 3. Start Orqella again.
 4. Confirm the local dashboard, local modules, Settings, backups, and doctor
    still work without network access.
-5. Reconnect the network only when you intentionally test Link.
-
-Link is a managed hosted service and is not required for local use.
+5. Reconnect the network only when you intentionally test Tailscale Serve.
 
 ## 8. Test module installation
 

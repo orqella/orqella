@@ -120,6 +120,12 @@ pub fn create_backup(paths: &Paths, destination: &Path) -> Result<PathBuf> {
         add_file(
             zip,
             options,
+            "paired-devices.json",
+            &paths.data_dir.join("paired-devices.json"),
+        )?;
+        add_file(
+            zip,
+            options,
             "audit.jsonl",
             &paths.data_dir.join("audit.jsonl"),
         )?;
@@ -128,24 +134,6 @@ pub fn create_backup(paths: &Paths, destination: &Path) -> Result<PathBuf> {
             options,
             "module-signing.key",
             &paths.data_dir.join("module-signing.key"),
-        )?;
-        add_file(
-            zip,
-            options,
-            "link/iroh.key",
-            &paths.data_dir.join("link/iroh.key"),
-        )?;
-        add_file(
-            zip,
-            options,
-            "link/ssh_host_ed25519_key",
-            &paths.data_dir.join("link/ssh_host_ed25519_key"),
-        )?;
-        add_file(
-            zip,
-            options,
-            "web/iroh.key",
-            &paths.data_dir.join("web/iroh.key"),
         )?;
         Ok(())
     })
@@ -161,7 +149,6 @@ pub fn create_support_bundle(
     for peer in &mut redacted.peers {
         peer.token = "[redacted]".into();
     }
-    redacted.link.token = Some("[redacted]".into());
     for value in redacted.agent.env.values_mut() {
         *value = "[redacted]".into();
     }
@@ -187,7 +174,11 @@ pub fn create_support_bundle(
         }
     ));
     doctor.push_str(&format!("proxy mounts: {}\n", config.proxy.len()));
-    doctor.push_str(&format!("link peers: {}\n", config.peers.len()));
+    doctor.push_str(&format!(
+        "machines: {} ({} routes)\n",
+        config.machine_ids().len(),
+        config.peers.len()
+    ));
     create_archive(destination, |zip| {
         let options = deflated();
         write_bytes(zip, options, "config.redacted.toml", config_text.as_bytes())?;
@@ -460,12 +451,10 @@ enum EntryKind {
     ThemeOverride,
     Theme,
     State,
+    Pairing,
     Dashboards,
     Audit,
     ModuleSigningKey,
-    LinkSecret,
-    LinkSshKey,
-    WebSecret,
     Module,
     ModuleData,
 }
@@ -566,24 +555,17 @@ pub fn restore_backup(paths: &Paths, source: &Path) -> Result<RestoreReport> {
         &paths.data_dir.join("audit.jsonl"),
         false,
     )?;
+    install_file(
+        &staging_root.join("paired-devices.json"),
+        &paths.data_dir.join("paired-devices.json"),
+        false,
+    )?;
 
     // Machine identity keys are only replaced when the archive has them.
     // Older backups and deliberate key rotations should keep the local key.
     install_key(
         &staging_root.join("module-signing.key"),
         &paths.data_dir.join("module-signing.key"),
-    )?;
-    install_key(
-        &staging_root.join("link/iroh.key"),
-        &paths.data_dir.join("link/iroh.key"),
-    )?;
-    install_key(
-        &staging_root.join("link/ssh_host_ed25519_key"),
-        &paths.data_dir.join("link/ssh_host_ed25519_key"),
-    )?;
-    install_key(
-        &staging_root.join("web/iroh.key"),
-        &paths.data_dir.join("web/iroh.key"),
     )?;
 
     replace_directory(
@@ -690,12 +672,10 @@ fn classify_entry(name: &str) -> Result<(EntryKind, PathBuf)> {
         "theme.css" if parts.len() == 1 => EntryKind::ThemeOverride,
         "themes" if parts.len() >= 2 => EntryKind::Theme,
         "state.json" if parts.len() == 1 => EntryKind::State,
+        "paired-devices.json" if parts.len() == 1 => EntryKind::Pairing,
         "dashboards.json" if parts.len() == 1 => EntryKind::Dashboards,
         "audit.jsonl" if parts.len() == 1 => EntryKind::Audit,
         "module-signing.key" if parts.len() == 1 => EntryKind::ModuleSigningKey,
-        "link" if parts.len() == 2 && parts[1] == "iroh.key" => EntryKind::LinkSecret,
-        "link" if parts.len() == 2 && parts[1] == "ssh_host_ed25519_key" => EntryKind::LinkSshKey,
-        "web" if parts.len() == 2 && parts[1] == "iroh.key" => EntryKind::WebSecret,
         "modules" if parts.len() >= 2 => EntryKind::Module,
         "module-data" if parts.len() >= 2 => EntryKind::ModuleData,
         "config.redacted.toml" | "doctor.txt" | "logs" => {
@@ -723,10 +703,10 @@ fn summarize(planned: &[PlannedEntry]) -> BackupSummary {
                 }
             }
             EntryKind::State => summary.has_state = true,
+            EntryKind::Pairing => {}
             EntryKind::Dashboards => summary.has_dashboards = true,
             EntryKind::Audit => summary.has_audit = true,
             EntryKind::ModuleSigningKey => summary.has_signing_key = true,
-            EntryKind::LinkSecret | EntryKind::LinkSshKey | EntryKind::WebSecret => {}
             EntryKind::Module => {
                 if let Some(id) = module_id(&entry.relative) {
                     modules.insert(id);
@@ -924,7 +904,6 @@ mod tests {
         .unwrap();
         std::fs::write(module.join("sidecar.log"), "ready\nAuthorization: secret\n").unwrap();
         let mut config = Config::default();
-        config.link.token = Some("link-secret".into());
         config.agent.args = vec!["--token".into(), "agent-arg-secret".into()];
         config
             .agent
@@ -955,7 +934,6 @@ mod tests {
             .unwrap()
             .read_to_string(&mut config_text)
             .unwrap();
-        assert!(!config_text.contains("link-secret"));
         assert!(!config_text.contains("agent-secret"));
         assert!(!config_text.contains("agent-arg-secret"));
         assert!(!config_text.contains("proxy-secret"));
@@ -989,12 +967,10 @@ mod tests {
         std::fs::write(paths.config_dir.join("themes/custom-demo.css"), ":root {}").unwrap();
         std::fs::write(paths.config_dir.join("themes/custom-demo.json"), "{}").unwrap();
         std::fs::write(&paths.state_file, "{}").unwrap();
+        std::fs::write(paths.data_dir.join("paired-devices.json"), "{}").unwrap();
         std::fs::write(paths.data_dir.join("dashboards.json"), "{}").unwrap();
         std::fs::write(paths.data_dir.join("audit.jsonl"), "{}\n").unwrap();
         std::fs::write(paths.data_dir.join("module-signing.key"), "signing").unwrap();
-        std::fs::create_dir_all(paths.data_dir.join("link")).unwrap();
-        std::fs::write(paths.data_dir.join("link/iroh.key"), "link").unwrap();
-        std::fs::write(paths.data_dir.join("link/ssh_host_ed25519_key"), "ssh-host").unwrap();
         let module = paths.modules_dir.join("demo");
         std::fs::create_dir_all(module.join("ui")).unwrap();
         std::fs::create_dir_all(module.join("data")).unwrap();
@@ -1017,11 +993,10 @@ mod tests {
             "themes/custom-demo.css",
             "themes/custom-demo.json",
             "state.json",
+            "paired-devices.json",
             "dashboards.json",
             "audit.jsonl",
             "module-signing.key",
-            "link/iroh.key",
-            "link/ssh_host_ed25519_key",
             "modules/demo/ui/index.html",
             "modules/demo/data/private.json",
             "module-data/demo/state.json",
@@ -1053,16 +1028,14 @@ mod tests {
         )
         .unwrap();
         std::fs::write(&source.state_file, "{\"modules\":{}}").unwrap();
+        std::fs::write(
+            source.data_dir.join("paired-devices.json"),
+            "{\"version\":1}",
+        )
+        .unwrap();
         std::fs::write(source.data_dir.join("dashboards.json"), "{\"version\":1}").unwrap();
         std::fs::write(source.data_dir.join("audit.jsonl"), "{\"event\":1}\n").unwrap();
         std::fs::write(source.data_dir.join("module-signing.key"), "signing-secret").unwrap();
-        std::fs::create_dir_all(source.data_dir.join("link")).unwrap();
-        std::fs::write(source.data_dir.join("link/iroh.key"), "link-secret").unwrap();
-        std::fs::write(
-            source.data_dir.join("link/ssh_host_ed25519_key"),
-            "ssh-host-secret",
-        )
-        .unwrap();
         std::fs::create_dir_all(source.modules_dir.join("demo/ui")).unwrap();
         std::fs::write(
             source.modules_dir.join("demo/ui/index.html"),
@@ -1131,6 +1104,10 @@ mod tests {
             "{\"modules\":{}}"
         );
         assert_eq!(
+            std::fs::read_to_string(target.data_dir.join("paired-devices.json")).unwrap(),
+            "{\"version\":1}"
+        );
+        assert_eq!(
             std::fs::read_to_string(target.data_dir.join("dashboards.json")).unwrap(),
             "{\"version\":1}"
         );
@@ -1141,14 +1118,6 @@ mod tests {
         assert_eq!(
             std::fs::read_to_string(target.data_dir.join("module-signing.key")).unwrap(),
             "signing-secret"
-        );
-        assert_eq!(
-            std::fs::read_to_string(target.data_dir.join("link/iroh.key")).unwrap(),
-            "link-secret"
-        );
-        assert_eq!(
-            std::fs::read_to_string(target.data_dir.join("link/ssh_host_ed25519_key")).unwrap(),
-            "ssh-host-secret"
         );
         #[cfg(unix)]
         {

@@ -61,7 +61,7 @@ jobs:
       - name: Dashboard and browser tests
         run: |
           node --check web/app.js
-          node --test web/tests/*.test.mjs web-client/tests/*.test.mjs
+          node --test web/tests/*.test.mjs
       - name: Installer checks
         run: |
           set -euo pipefail

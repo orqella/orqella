@@ -88,7 +88,7 @@ intact.
 Before beta:
 
 - sign with an Authenticode certificate;
-- verify deep-link registration and firewall behavior for direct iroh endpoints;
+- verify deep-link registration and Tailscale Serve reachability;
 - validate the bootstrapper on a machine without WebView2.
 
 ## Updates

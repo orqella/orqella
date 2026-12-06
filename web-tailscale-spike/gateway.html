@@ -1,0 +1,60 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Orqella Tailscale gateway</title>
+  <link rel="stylesheet" href="./spike.css">
+  <style>
+    main { max-width: 1080px; }
+    #shell { width: 100%; height: 70vh; min-height: 520px; border: 1px solid var(--line); border-radius: 10px; background: var(--bg); margin-top: 16px; }
+    #gatewayPanel { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
+    @media (max-width: 720px) { #gatewayPanel { grid-template-columns: 1fr; } }
+  </style>
+</head>
+<body>
+  <main>
+    <header>
+      <h1>Tailscale shell gateway</h1>
+      <p class="muted">
+        The controller page owns the Tailscale WASM node. The iframe is the
+        Orqella shell, served through a service worker and the tailnet.
+      </p>
+    </header>
+
+    <section id="loginSection">
+      <h2>Connect</h2>
+      <form id="connectForm">
+        <div id="gatewayPanel">
+          <div>
+            <label for="hubUrl">Orqella hub URL</label>
+            <input id="hubUrl" type="url" placeholder="https://hub.tailnet.ts.net:9443" spellcheck="false" autocomplete="url" required>
+            <label for="authKey">Tailscale auth key <span class="muted">(optional)</span></label>
+            <input id="authKey" type="password" placeholder="tskey-auth-…" autocomplete="off" spellcheck="false">
+            <label for="controlUrl">Control server <span class="muted">(optional)</span></label>
+            <input id="controlUrl" type="url" placeholder="https://controlplane.tailscale.com" spellcheck="false" autocomplete="url">
+          </div>
+          <div>
+            <p class="hint">Leave the key blank for interactive Tailscale login. Nothing is written to the URL or local storage.</p>
+            <button id="start" type="submit">Start gateway</button>
+            <button id="login" type="button" class="secondary" hidden>Open Tailscale login</button>
+            <a id="loginLink" class="hint" target="_blank" rel="noopener" hidden></a>
+          </div>
+        </div>
+      </form>
+      <dl class="facts">
+        <dt>State</dt><dd id="state">not started</dd>
+        <dt>Hub</dt><dd id="hub">—</dd>
+        <dt>Identity</dt><dd id="identity">—</dd>
+      </dl>
+      <p id="error" class="error" role="alert" aria-live="assertive" hidden></p>
+    </section>
+
+    <section id="shellSection" hidden>
+      <h2>Orqella shell</h2>
+      <iframe id="shell" title="Orqella shell" src="about:blank"></iframe>
+    </section>
+  </main>
+  <script type="module" src="./gateway-controller.js"></script>
+</body>
+</html>

@@ -55,7 +55,6 @@
     input[type="checkbox"] { accent-color: var(--mint); }
     label { display: block; font-size: 12px; color: var(--muted); margin: 0 0 6px; }
     .status { font-size: 12px; color: var(--muted); }
-    .code { font: 600 28px var(--font-mono); letter-spacing: .12em; color: var(--mint); margin: 10px 0; }
     .machine { display: flex; justify-content: space-between; gap: 12px; align-items: center; padding: 11px 0; border-top: 1px solid var(--line); }
     .machine:first-of-type { border-top: 0; }
     .machine b { display: block; font-size: 14px; }
@@ -70,7 +69,7 @@
   <div class="page-head">
     <div>
       <h1 id="pageTitle">Welcome to Orqella</h1>
-      <p id="subtitle">Use the local Orqella service on this computer, or connect through Orqella Link.</p>
+      <p id="subtitle">Use the local Orqella service on this computer, or pair a hub over Tailscale.</p>
     </div>
     <button id="close" class="icon-button" type="button" aria-label="Close settings" title="Close settings" hidden>×</button>
   </div>
@@ -82,18 +81,17 @@
     </div>
   </section>
 
-  <section id="linkSection">
+  <section id="tailnetSection">
     <div class="row spread">
-      <div><h2>Orqella Link</h2><p id="linkDetail">Checking…</p></div>
-      <button id="auth" class="primary">Connect with Link</button>
+      <div><h2>Direct over Tailscale</h2><p id="tailnetDetail">Pair with a hub on your own tailnet. Free, with no Orqella relay.</p></div>
     </div>
-    <div id="challenge" class="hidden">
-      <label>Verification code</label>
-      <div id="code" class="code"></div>
-      <p class="status">A browser window should open. If it did not, visit <span id="uri"></span> and enter the code.</p>
-      <div class="row"><span id="pollStatus" class="status">Waiting for approval…</span></div>
+    <div class="row" style="align-items:stretch">
+      <input id="tailnetUrl" placeholder="https://hub.tailnet.ts.net:9443" autocomplete="off" spellcheck="false" style="flex:1 1 220px">
+      <input id="tailnetCode" placeholder="Pairing code" autocomplete="off" spellcheck="false" style="flex:0 1 170px">
+      <button id="tailnetPair">Pair machine</button>
     </div>
-    <div id="machines"></div>
+    <p class="status">On the hub, open Settings → General → Direct over Tailscale → Pair this machine.</p>
+    <div id="tailnetMachines"></div>
   </section>
 
   <section id="connectionSection" hidden>
@@ -118,9 +116,6 @@
 <script>
   const invoke = window.__TAURI__?.core?.invoke;
   const $ = (id) => document.getElementById(id);
-  let pollTimer = null;
-  let statusCache = null;
-  let linkState = { source: "client", signed_in: false };
 
   function showError(error) {
     $("error").textContent = String(error?.message || error || "");
@@ -133,7 +128,8 @@
   }
 
   function isConnected(status) {
-    return status?.mode === "local" || status?.mode === "remote"
+    return status?.mode === "local"
+      || status?.mode === "tailnet"
       || status?.mode === "reconnecting"
       || (status?.mode === "starting" && Boolean(status?.shell_url));
   }
@@ -145,26 +141,22 @@
     document.title = connected ? "Orqella Settings" : "Orqella";
     $("pageTitle").textContent = connected ? "Orqella Settings" : "Welcome to Orqella";
     $("subtitle").textContent = connected
-      ? "Manage your connection, Orqella Link account, and updates."
-      : "Use the local Orqella service on this computer, or connect through Orqella Link.";
+      ? "Manage your connection, Tailscale Direct pairing, and updates."
+      : "Use the local Orqella service on this computer, or pair a hub over Tailscale.";
     $("close").hidden = !connected;
     $("connectionSection").hidden = !connected;
-    $("auth").textContent = linkState.signed_in
-      ? "Sign out"
-      : connected ? "Sign in" : "Connect with Link";
   }
 
   async function refreshStatus() {
     try {
       const status = await call("desktop_status");
-      statusCache = status;
       const connected = isConnected(status);
       setMode(connected);
       $("localSection").hidden = status.mode === "local";
       $("connection").textContent = status.mode === "local" ? "Local daemon" :
-        status.mode === "remote" ? "Link remote connection" :
+        status.mode === "tailnet" ? "Tailscale Direct connection" :
         status.mode === "disconnected" ? "Disconnected" : status.mode;
-      await refreshLinkAccount(status);
+      await listTailnetMachines();
       setMode(connected);
       if (status.mode === "starting" || status.mode === "reconnecting") {
         setTimeout(() => refreshStatus().catch(() => {}), 1000);
@@ -172,92 +164,37 @@
     } catch (error) { showError(error); }
   }
 
-  async function refreshLinkAccount(status = statusCache) {
-    if (!status) return;
-    if (status.mode === "local") {
-      try {
-        const local = await call("local_link_status");
-        linkState = {
-          source: "daemon",
-          signed_in: !!local.signed_in,
-          device_name: local.device_name || "",
-          error: local.error || null,
-        };
-      } catch (error) {
-        linkState = { source: "daemon", signed_in: false, error: String(error) };
-      }
-    } else {
-      linkState = {
-        source: "client",
-        signed_in: !!status.link_signed_in,
-      };
-    }
-    renderLinkAccount();
-  }
-
-  function renderLinkAccount() {
-    const connected = isConnected(statusCache);
-    $("auth").textContent = linkState.signed_in
-      ? "Sign out"
-      : connected ? "Sign in" : "Connect with Link";
-    $("auth").classList.toggle("primary", !linkState.signed_in);
-    $("machines").replaceChildren();
-    if (linkState.error) {
-      $("linkDetail").textContent = linkState.error;
-      return;
-    }
-    if (linkState.source === "daemon") {
-      if (linkState.signed_in) {
-        const name = linkState.device_name ? ` as ${linkState.device_name}` : "";
-        $("linkDetail").textContent = `Signed in on this computer${name}. Switch machines from the dashboard's machine selector.`;
-      } else {
-        $("linkDetail").textContent = "Sign in here to connect Orqella Link on this computer.";
-      }
-      return;
-    }
-    $("linkDetail").textContent = linkState.signed_in
-      ? "Signed in to this desktop client. Choose a machine to connect."
-      : "Sign in to reach a machine in your Orqella Link account.";
-    if (linkState.signed_in) listMachines();
-  }
-
-  async function listMachines() {
-    if (linkState.source !== "client" || !linkState.signed_in) return;
-    const root = $("machines");
+  async function listTailnetMachines() {
+    const root = $("tailnetMachines");
     root.replaceChildren();
     try {
-      const machines = await call("list_machines");
-      if (!machines.length) {
-        const p = document.createElement("p");
-        p.className = "status";
-        p.textContent = "No Link-enrolled hubs were found.";
-        root.append(p);
-        return;
-      }
-      for (const machine of machines) {
+      const hubs = await call("saved_hubs");
+      if (!hubs.length) return;
+      for (const hub of hubs) {
         const row = document.createElement("div");
         row.className = "machine";
         const info = document.createElement("div");
         const name = document.createElement("b");
-        name.textContent = machine.name;
+        name.textContent = hub.name;
         const detail = document.createElement("small");
-        detail.textContent = `${machine.kind} · ${machine.last_seen_at || "not seen yet"}`;
+        detail.textContent = `${hub.tailnet_url}${hub.has_tailnet_token ? "" : " · token missing, pair again"}`;
         info.append(name, detail);
         const button = document.createElement("button");
         button.textContent = "Connect";
-        button.onclick = () => connectMachine(machine);
+        button.disabled = !hub.has_tailnet_token;
+        button.onclick = () => connectTailnetMachine(hub);
         row.append(info, button);
         root.append(row);
       }
     } catch (error) { showError(error); }
   }
 
-  async function connectMachine(machine) {
+  async function connectTailnetMachine(hub) {
     clearError();
-    const buttons = [...document.querySelectorAll("#machines button")];
+    const buttons = [...document.querySelectorAll("#tailnetMachines button")];
     buttons.forEach((button) => { button.disabled = true; });
     try {
-      await call("connect_link_machine", { targetId: machine.id });
+      await call("connect_tailnet_machine", { targetId: hub.id });
       // Successful connections navigate the main window to the dashboard.
     } catch (error) {
       showError(error);
@@ -265,54 +202,26 @@
     }
   }
 
-  function pollLinkLogin() {
-    return linkState.source === "daemon"
-      ? call("poll_local_link_login")
-      : call("poll_link_login");
-  }
-
-  function beginLinkLogin() {
-    return linkState.source === "daemon"
-      ? call("begin_local_link_login")
-      : call("begin_link_login");
-  }
-
-  $("auth").onclick = async () => {
+  async function pairTailnetMachine() {
     clearError();
-    $("auth").disabled = true;
+    const url = $("tailnetUrl").value.trim();
+    const code = $("tailnetCode").value.trim();
+    if (!url || !code) {
+      showError("Enter the hub's Tailscale URL and its pairing code.");
+      return;
+    }
+    $("tailnetPair").disabled = true;
     try {
-      if (linkState.signed_in) {
-        if (linkState.source === "daemon") await call("sign_out_local_link");
-        else await call("sign_out");
-        $("challenge").classList.add("hidden");
-        clearInterval(pollTimer); pollTimer = null;
-        await refreshStatus();
-        return;
-      }
-      const challenge = await beginLinkLogin();
-      $("challenge").classList.remove("hidden");
-      $("code").textContent = challenge.user_code;
-      $("uri").textContent = challenge.verification_uri;
-      $("pollStatus").textContent = "Waiting for approval…";
-      clearInterval(pollTimer);
-      pollTimer = setInterval(async () => {
-        try {
-          const result = await pollLinkLogin();
-          if (result.status === "approved") {
-            clearInterval(pollTimer); pollTimer = null;
-            $("challenge").classList.add("hidden");
-            $("pollStatus").textContent = result.email ? `Signed in as ${result.email}` : "Signed in.";
-            await refreshStatus();
-          } else if (result.status === "expired" || result.status === "denied") {
-            clearInterval(pollTimer); pollTimer = null;
-            $("challenge").classList.add("hidden");
-            showError(`Link sign-in ${result.status}.`);
-          }
-        } catch (error) { showError(error); }
-      }, 2000);
-    } catch (error) { showError(error); }
-    finally { $("auth").disabled = false; }
-  };
+      await call("pair_tailnet_machine", { url, code });
+      $("tailnetCode").value = "";
+      await listTailnetMachines();
+      $("tailnetDetail").textContent = "Paired. Select Connect to open the hub.";
+    } catch (error) {
+      showError(error);
+    } finally {
+      $("tailnetPair").disabled = false;
+    }
+  }
 
   $("local").onclick = async () => {
     clearError();
@@ -325,6 +234,7 @@
       $("local").disabled = false;
     }
   };
+  $("tailnetPair").onclick = pairTailnetMachine;
   $("close").onclick = async () => {
     clearError();
     try { await call("close_settings"); }

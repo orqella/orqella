@@ -163,7 +163,7 @@ Params: `{ node?: string }`. Returns CPU, memory, load, uptime, process count, O
 
 ### `nodes.list`
 
-Returns the local machine and configured peers with online state. Requires `nodes.read`. A Link-signed local entry includes `link_id`, the alias other machines use for this hub.
+Returns the local machine and configured peers with online state. Requires `nodes.read`.
 
 ### `modules.list`
 
@@ -206,9 +206,8 @@ be embedded.
 If your module wraps a web app, use the configured proxy mount; do not add a
 second reverse proxy or product-specific core route. The shell assigns an
 isolated app origin from deployment config or a wildcard suffix, and the app
-must be root-relative on that origin. Current browser app data is direct WebRTC
-only — managed relay is signaling only and relayed application connections are
-rejected. Apps that require their own service worker are not supported yet.
+must be root-relative on that origin. Current browser app data uses the user's
+Tailscale tailnet. Apps that require their own service worker are not supported yet.
 Test the app surface on a dedicated origin, including any WebSocket/SSE flows.
 
 `ready` runs once per page document. When a page opens an app surface, the

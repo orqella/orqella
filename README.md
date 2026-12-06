@@ -27,14 +27,11 @@ can't do much. The two ideas that matter most:
   agent for a page, and Orqella validates and installs the module. The Agent
   Harness module also gives ACP agents such as Claude Code, Codex, Gemini CLI,
   and OpenCode one workspace for sessions, approvals, plans, and diffs.
-- **Reach is peer-to-peer.** The Orqella Link service signs devices in and helps
-  them find each other, then gets out of the way. The dashboard and app traffic
-  use authenticated SSH over iroh/QUIC, established with UDP hole punching and
-  encrypted end to end. This works from a browser, a mobile app, a desktop app,
-  or another Orqella instance. It does not require router port forwarding in the
-  common case; on a host with an active firewall, allow Orqella's Link UDP port
-  from the LAN (`orqella firewall install`). SSH is never sent over a relay. It
-  does not require sshd or an equivalent SSH service.
+- **Reach is peer-to-peer.** Orqella rides the Tailscale tailnet you already
+  use. Tailscale supplies identity, ACLs, NAT traversal, DERP, and the browser
+  WASM client; Orqella supplies the local app platform. This works from a
+  browser, a mobile app, a desktop app, or another Orqella instance. It does not
+  require router port forwarding, a separate account, or an Orqella relay.
 
 ## Screenshots
 
@@ -174,12 +171,10 @@ also available for development:
 .\install-windows.ps1
 ```
 
-The installers ask once to add the LAN-scoped Link firewall rule, and they run
-the same agent workspace setup as the prebuilt installer. Use `--firewall` or
-`--no-firewall` for unattended Linux/macOS installs, and `-Firewall` or
-`-NoFirewall` on Windows. Use `--no-agent-harness`, `--opencode`, and
-`--no-opencode` (or the Windows switches `-NoAgentHarness`, `-InstallOpenCode`,
-and `-NoOpenCode`) to control the agent setup.
+The installers run the same agent workspace setup as the prebuilt installer.
+Use `--no-agent-harness`, `--opencode`, and `--no-opencode` (or the Windows
+switches `-NoAgentHarness`, `-InstallOpenCode`, and `-NoOpenCode`) to control
+the agent setup.
 
 On macOS, Chrome, Firefox, and the desktop client need no extra setup. Safari does not resolve `*.localhost` through the system resolver; if you want the canonical `orqella.localhost` URL and full app surfaces in Safari, run `orqella hosts install` once. The dashboard also works directly at `http://127.0.0.1:9477/`.
 
@@ -223,31 +218,28 @@ Start with the [module specification](docs/MODULE_SPEC.md), the
 The shell serves module pages in a sandboxed iframe and enforces every declared
 permission on the daemon, not in the browser.
 
-## Remote machines and Orqella Link
+## Remote machines and Tailscale
 
-Orqella is local-first. When you want to reach another machine, **Orqella Link**
-provides managed, account-assisted connectivity: sign in on each computer you
-want to reach, enroll it as a hub, and select it from the dashboard. Signing in
-on a phone, browser, or desktop app registers that client, not a hub. Link is a
-paid hosted service; local Orqella remains free.
+Orqella is local-first. When you want to reach another machine, enable **Direct
+over Tailscale** on the hub. Orqella publishes itself through a dedicated
+Tailscale Serve HTTPS port and the rest of your devices use the normal Tailscale
+client, MagicDNS, and ACLs. No Orqella account, relay, or tunnel service is
+involved.
 
-The Link control plane issues short-lived tickets and managed relay credentials
-to entitled devices. Application traffic stays direct whenever a path can be
-established; if the direct path disappears, SSH is closed rather than falling
-back to the relay. Link listens on UDP 7843 by default. On a hub with an active
-host firewall, run `orqella firewall install`; the platform installers ask once
-and do this automatically. The command adds a LAN-scoped rule without exposing
-the port to the internet. `orqella firewall status` shows the current state and
-`orqella firewall uninstall` removes it. Link still attempts NAT hole punching
-when no LAN path is available.
+On the hub, enable HTTPS certificates for the tailnet, install Orqella, and turn
+on Direct over Tailscale in Settings → General. The browser client and mobile
+apps connect to the hub's Serve URL. A browser can also join the tailnet as an
+ephemeral WASM node without installing Tailscale on that computer.
 
-See [docs/LINK.md](docs/LINK.md) for the managed-service boundary.
+See [TAILSCALE_VALIDATION.md](TAILSCALE_VALIDATION.md) for the live acceptance
+record and [TAILSCALE_NATIVE_PIVOT_PLAN.md](TAILSCALE_NATIVE_PIVOT_PLAN.md) for
+the architecture.
 
 ## Desktop client
 
 The native desktop client lives in [`client/`](client/). It loads the same
 Orqella dashboard in a Tauri window, adds native app windows, notifications, and
-updates, and uses the shared Link transport for remote machines.
+updates, and pairs hubs over Tailscale Direct.
 
 Desktop bundles are published from `desktop-v*` tags on
 [GitHub Releases](https://github.com/orqella/orqella/releases?q=desktop-v).
@@ -280,11 +272,10 @@ cargo test --workspace
 ```
 
 The dashboard is plain HTML/CSS/JavaScript in `web/`. The browser transport
-client is in `web-client/`. The native desktop client is in `client/`, with the
-shared Link and tunnel crates in `crates/`. See [the architecture
-notes](docs/ARCHITECTURE.md) for the daemon boundaries, [the public
-scope](docs/PUBLIC_SCOPE.md) for what is and is not in this repository, and
-[the release checklist](docs/RELEASE.md) for packaging.
+spike is in `web-tailscale-spike/`. The native desktop client is in `client/`.
+See [the architecture notes](docs/ARCHITECTURE.md) for the daemon boundaries,
+[the public scope](docs/PUBLIC_SCOPE.md) for what is and is not in this
+repository, and [the release checklist](docs/RELEASE.md) for packaging.
 
 ## Security
 
@@ -300,9 +291,9 @@ rather than a public issue.
 ## Status
 
 Orqella is in active early development. The local dashboard, module runtime,
-browser client, and desktop builds are usable today; APIs and packaging are still
-evolving before a 1.0 release. Expect changes, and pin to a release tag if you
-need stability. See
+Tailscale browser gateway, and desktop builds are usable today; APIs and
+packaging are still evolving before a 1.0 release. Expect changes, and pin to a
+release tag if you need stability. See
 [docs/CLEAN_VM_VALIDATION.md](docs/CLEAN_VM_VALIDATION.md) for the clean-machine
 release validation guide.
 
@@ -320,6 +311,4 @@ The Orqella core is licensed under the MIT License. See [LICENSE](LICENSE) and
 
 First-party modules are separate repositories under the
 [orqella organization](https://github.com/orqella) and are licensed
-independently. The hosted Orqella Link service, its control plane, managed
-relays, and deployment infrastructure are proprietary and are not part of this
-repository.
+independently.

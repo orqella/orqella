@@ -1,5 +1,4 @@
 use crate::config::{AgentConfig, AgentViewerConfig, Config, Paths};
-use crate::link::AccountClient;
 use crate::metrics::{self};
 use crate::modules::manifest::BackendKind;
 use crate::peers;
@@ -41,6 +40,7 @@ mod downloads;
 mod mcp;
 mod module_pages;
 mod modules;
+mod pairing;
 mod paths;
 mod peer_routes;
 
@@ -50,10 +50,10 @@ mod rpc;
 mod settings;
 mod setup;
 mod shell;
+mod tailnet;
 mod updates;
 
 pub use crate::state::AppState;
-use crate::state::{restart_link, stop_link};
 
 pub async fn serve(
     mut config: Config,
@@ -194,9 +194,6 @@ pub async fn serve(
     };
     state.builder.shutdown();
     state.sidecars.stop_all();
-    if let Some(web) = state.web.read().expect("web bridge lock").clone() {
-        web.stop();
-    }
     result
 }
 
@@ -204,7 +201,6 @@ pub fn router(state: Arc<AppState>) -> Router {
     let mut router = Router::new()
         .route("/", get(shell::shell))
         .route("/__orqella/bootstrap", post(shell::bootstrap))
-        .route("/__orqella/link-session", post(shell::link_session))
         .route("/__orqella/session", get(shell::session_status))
         .route("/assets/theme.css", get(shell::theme_css))
         .route("/assets/{*path}", get(shell::asset))
@@ -404,7 +400,6 @@ pub fn router(state: Arc<AppState>) -> Router {
         )
         .route("/api/v1/peer/ping", get(peer_routes::peer_ping))
         .route("/api/v1/peer/info", get(peer_routes::peer_info))
-        .route("/api/v1/peer/ssh/cert", post(peer_routes::peer_ssh_cert))
         .route("/api/v1/peer/wake", get(peer_wake))
         .route("/api/v1/peer/system", get(peer_routes::peer_system))
         .route("/api/v1/peer/update/check", get(updates::peer_update_check))
@@ -521,16 +516,26 @@ pub fn router(state: Arc<AppState>) -> Router {
         )
         .route("/api/v1/config/agent", post(settings::set_agent))
         .route("/api/v1/setup/opencode", post(setup::install_opencode))
-        .route("/api/v1/link", get(settings::link_view))
+        .route("/api/v1/pairing/start", post(pairing::pairing_start))
+        .route("/api/v1/pairing/claim", post(pairing::pairing_claim))
+        .route("/api/v1/pairing/connect", post(pairing::pairing_connect))
+        .route("/api/v1/pairing", get(pairing::pairing_list))
+        .route("/api/v1/pairing/revoke", post(pairing::pairing_revoke))
         .route(
-            "/api/v1/link/device/start",
-            post(settings::link_device_start),
+            "/api/v1/pairing/revoke-all",
+            post(pairing::pairing_revoke_all),
         )
-        .route("/api/v1/link/device/poll", post(settings::link_device_poll))
-        .route("/api/v1/link/start", post(settings::link_start))
-        .route("/api/v1/link/logout", post(settings::link_logout))
-        .route("/api/v1/link/peer/rotate", post(settings::rotate_peer))
-        .route("/api/v1/link/devices", get(settings::link_devices))
+        .route(
+            "/api/v1/pairing/native/start",
+            post(pairing::pairing_native_start),
+        )
+        .route("/__orqella/native-session", post(shell::native_session))
+        .route("/__orqella/tailnet-session", post(shell::tailnet_session))
+        .route("/api/v1/tailnet", get(tailnet::tailnet_status))
+        .route("/api/v1/tailnet/peers", get(tailnet::tailnet_peers))
+        .route("/api/v1/tailnet/identity", get(tailnet::tailnet_identity))
+        .route("/api/v1/tailnet/enable", post(tailnet::tailnet_enable))
+        .route("/api/v1/tailnet/disable", post(tailnet::tailnet_disable))
         .route(
             "/api/v1/onboarding/complete",
             post(settings::complete_onboarding),
@@ -600,10 +605,9 @@ async fn host_and_csrf(
     request: Request<Body>,
     next: Next,
 ) -> Response {
-    let config = state.config();
     let method = request.method().clone();
     let path = request.uri().path();
-    if !host_allowed(request.headers(), &config, path) {
+    if !host_allowed_state(&state, request.headers(), path) {
         return (StatusCode::MISDIRECTED_REQUEST, "unrecognized Host header").into_response();
     }
     if matches!(
@@ -619,12 +623,11 @@ async fn host_and_csrf(
     {
         return (StatusCode::FORBIDDEN, "missing X-Orqella header").into_response();
     }
-    // These GETs perform network work or expose Link metadata; require the
-    // same header as state-changing calls so an <img>/iframe cannot trigger
-    // them cross-site.
+    // These GETs perform network work or expose metadata; require the same
+    // header as state-changing calls so an <img>/iframe cannot trigger them
+    // cross-site.
     if method == Method::GET
         && (path == "/api/v1/update/check"
-            || path == "/api/v1/link/devices"
             || path == "/api/v1/fs/dirs"
             || path.ends_with("/fs/dirs")
             || path == "/api/v1/module-index"
@@ -643,10 +646,11 @@ async fn host_and_csrf(
         .get(header::ORIGIN)
         .and_then(|v| v.to_str().ok())
     {
-        if module_websocket_path(path) && origin != "null" && !shell_origin(origin, &config) {
+        if module_websocket_path(path) && origin != "null" && !shell_origin_state(&state, origin) {
             return (StatusCode::FORBIDDEN, "origin is not allowed").into_response();
         }
-        if !origin_allowed(origin, &config) && !(origin == "null" && module_sandbox_path(path)) {
+        if !origin_allowed_state(&state, origin) && !(origin == "null" && module_sandbox_path(path))
+        {
             return (StatusCode::FORBIDDEN, "origin is not allowed").into_response();
         }
     }
@@ -654,7 +658,11 @@ async fn host_and_csrf(
     // under /api requires either this browser's session cookie or the private
     // CLI admin token. X-Orqella is only CSRF protection.
     let auth = api_auth_level(&state, request.headers());
-    if path.starts_with("/api/") && !path.starts_with("/api/v1/peer/") && auth == AuthLevel::None {
+    if path.starts_with("/api/")
+        && !path.starts_with("/api/v1/peer/")
+        && !pairing_public_path(path)
+        && auth == AuthLevel::None
+    {
         return (
             StatusCode::UNAUTHORIZED,
             "a local Orqella session is required",
@@ -675,6 +683,7 @@ async fn host_and_csrf(
     // routes) are exempt. Local /p app surfaces are allowed only on their
     // configured app host; the shell's app frame and the browser bridge use
     // that path.
+    let config = state.config();
     let app_host = app_route_for_host(request.headers(), &config).is_some();
     let local_app_path =
         path.starts_with("/p/") || (path.starts_with("/n/") && path.split('/').nth(3) == Some("p"));
@@ -698,13 +707,6 @@ pub(super) enum AuthLevel {
 }
 
 pub(super) fn api_auth_level(state: &AppState, headers: &HeaderMap) -> AuthLevel {
-    let bridge = headers
-        .get("x-orqella-bridge-token")
-        .and_then(|value| value.to_str().ok())
-        .unwrap_or_default();
-    if constant_time_eq(bridge.as_bytes(), state.bridge_token.as_bytes()) {
-        return AuthLevel::Privileged;
-    }
     let bootstrap = headers
         .get("x-orqella-bootstrap")
         .and_then(|value| value.to_str().ok())
@@ -738,10 +740,18 @@ pub(super) fn api_auth_level(state: &AppState, headers: &HeaderMap) -> AuthLevel
     AuthLevel::None
 }
 
+fn pairing_public_path(path: &str) -> bool {
+    matches!(
+        path,
+        "/api/v1/pairing/claim" | "/api/v1/pairing/native/start"
+    )
+}
+
 fn privileged_api_path(method: &Method, path: &str) -> bool {
     if method == Method::GET
         && (path == "/api/v1/fs/dirs"
             || path == "/api/v1/mcp/tools"
+            || path == "/api/v1/pairing"
             || (path.starts_with("/api/v1/nodes/") && path.ends_with("/fs/dirs")))
     {
         return true;
@@ -757,10 +767,12 @@ fn privileged_api_path(method: &Method, path: &str) -> bool {
                 | "/api/v1/config/audit"
                 | "/api/v1/config/theme/agent"
                 | "/api/v1/update/apply"
-                | "/api/v1/link/device/start"
-                | "/api/v1/link/device/poll"
-                | "/api/v1/link/logout"
-                | "/api/v1/link/peer/rotate"
+                | "/api/v1/pairing/start"
+                | "/api/v1/pairing/connect"
+                | "/api/v1/pairing/revoke"
+                | "/api/v1/pairing/revoke-all"
+                | "/api/v1/tailnet/enable"
+                | "/api/v1/tailnet/disable"
                 | "/api/v1/trusted-keys"
         ) {
             return true;
@@ -859,6 +871,13 @@ fn is_loopback_host(host: &str) -> bool {
         .is_ok_and(|address| address.is_loopback())
 }
 
+fn host_allowed_state(state: &AppState, headers: &HeaderMap, path: &str) -> bool {
+    if host_allowed(headers, &state.config(), path) {
+        return true;
+    }
+    host_name(headers).is_some_and(|host| state.tailnet_host_allowed(host))
+}
+
 fn host_allowed(headers: &HeaderMap, config: &Config, path: &str) -> bool {
     let Some(host) = host_name(headers) else {
         return false;
@@ -929,7 +948,11 @@ fn app_route_for_host(headers: &HeaderMap, config: &Config) -> Option<(String, O
     if !valid_host_label(mount) || !valid_host_label(node) {
         return None;
     }
-    if !config.peers.iter().any(|peer| peer.id == node) {
+    if !config
+        .peers
+        .iter()
+        .any(|peer| peer.effective_machine_id() == node || peer.id == node)
+    {
         return None;
     }
     Some((mount.to_string(), Some(node.to_string())))
@@ -977,6 +1000,10 @@ fn module_websocket_path(path: &str) -> bool {
     module_sandbox_path(path) && (path.ends_with("/ws") || path.contains("/ws/"))
 }
 
+fn shell_origin_state(state: &AppState, origin: &str) -> bool {
+    shell_origin(origin, &state.config()) || state.tailnet_origin_allowed(origin)
+}
+
 fn shell_origin(origin: &str, config: &Config) -> bool {
     let Ok(url) = url::Url::parse(origin) else {
         return false;
@@ -985,6 +1012,10 @@ fn shell_origin(origin: &str, config: &Config) -> bool {
         return false;
     };
     is_loopback_host(host) || host.eq_ignore_ascii_case(config.canonical_host())
+}
+
+fn origin_allowed_state(state: &AppState, origin: &str) -> bool {
+    origin_allowed(origin, &state.config()) || state.tailnet_origin_allowed(origin)
 }
 
 fn origin_allowed(origin: &str, config: &Config) -> bool {
@@ -1009,7 +1040,7 @@ async fn refresh_nodes(State(state): State<Arc<AppState>>) -> Response {
 }
 
 /// How long the explicit wake flow waits for a peer to answer. Sleep-resumed
-/// machines can take half a minute to re-establish Link; the dashboard
+/// machines can take half a minute to re-establish Tailscale; the dashboard
 /// continues polling after this, so the total modal timeout is a little longer.
 const WAKE_RETRY_SECS: u64 = 45;
 
@@ -1027,33 +1058,27 @@ async fn probe_node(State(state): State<Arc<AppState>>, Path(node): Path<String>
 async fn nodes(State(state): State<Arc<AppState>>) -> Response {
     let local = crate::wake::local_interfaces();
     let cache = state.wake_cache.read().expect("wake cache lock");
-    // Other machines see this hub as `link-<device id>`. Expose the same alias
-    // locally so cross-machine cards can ask the shell to open a page here.
-    let link_id = state
-        .config()
-        .link
-        .device_id
-        .as_ref()
-        .map(|id| format!("link-{id}"));
     let mut nodes = vec![json!({
         "id": "local",
         "name": local_name(),
         "online": true,
         "local": true,
         "latency_ms": 0,
-        "link_id": link_id,
     })];
-    for peer in state.peer_health.read().expect("peer health lock").values() {
-        let wake = !crate::wake::matching_targets(&cache.interfaces(&peer.id, &peer.name), &local)
-            .is_empty();
+    for machine in state.machine_views() {
+        let wake =
+            !crate::wake::matching_targets(&cache.interfaces(&machine.id, &machine.name), &local)
+                .is_empty();
         nodes.push(json!({
-            "id": peer.id,
-            "name": peer.name,
-            "online": peer.online,
+            "id": machine.id,
+            "name": machine.name,
+            "online": machine.online,
             "local": false,
-            "latency_ms": peer.latency_ms,
-            "error": peer.error,
-            "checked_at": peer.checked_at,
+            "latency_ms": machine.latency_ms,
+            "error": machine.error,
+            "checked_at": machine.checked_at,
+            "transports": machine.transports,
+            "active_transport": machine.active_transport,
             "wake": wake,
         }));
     }
@@ -1082,8 +1107,7 @@ async fn node_system(State(state): State<Arc<AppState>>, Path(node): Path<String
 }
 
 async fn wake_node(State(state): State<Arc<AppState>>, Path(node): Path<String>) -> Response {
-    let config = state.config();
-    let Some(peer) = config.peers.iter().find(|peer| peer.id == node).cloned() else {
+    let Some(peer) = state.resolve_peer(&node) else {
         return (StatusCode::NOT_FOUND, format!("unknown machine: {node}")).into_response();
     };
     let targets = state.wake_targets(&peer.id, &peer.name);
@@ -1183,23 +1207,7 @@ async fn services(State(state): State<Arc<AppState>>) -> Response {
 }
 
 async fn list_peers(State(state): State<Arc<AppState>>) -> Response {
-    let config = state.config();
-    let health = state.peer_health.read().expect("peer health lock");
-    let peers: Vec<_> = config
-        .peers
-        .iter()
-        .map(|peer| {
-            let mut value = serde_json::to_value(peers::PeerView::from(peer)).unwrap_or_default();
-            if let Some(status) = health.get(&peer.id) {
-                value["online"] = json!(status.online);
-                value["latency_ms"] = json!(status.latency_ms);
-                value["error"] = json!(status.error);
-                value["checked_at"] = json!(status.checked_at);
-            }
-            value
-        })
-        .collect();
-    Json(peers).into_response()
+    Json(state.machine_views()).into_response()
 }
 
 fn app_url_for_node(state: &AppState, mount: &str, node: &str) -> Option<String> {
@@ -1211,7 +1219,11 @@ fn app_url_for_node(state: &AppState, mount: &str, node: &str) -> Option<String>
             .as_ref()
             .map(|host| format!("http://{host}:{}/", config.server.port));
     }
-    if !config.peers.iter().any(|peer| peer.id == node) {
+    if !config
+        .peers
+        .iter()
+        .any(|peer| peer.effective_machine_id() == node || peer.id == node)
+    {
         return None;
     }
     let canonical = config.canonical_host();
@@ -1357,11 +1369,7 @@ fn node_from_params(params: &Value) -> String {
 
 async fn peer_by_id(state: &AppState, id: &str) -> Result<crate::config::PeerConfig> {
     let peer = state
-        .config()
-        .peers
-        .iter()
-        .find(|peer| peer.id == id)
-        .cloned()
+        .resolve_peer(id)
         .with_context(|| format!("unknown node {id}"))?;
     // A user-visible request for an offline machine is a good moment to wake
     // it. This is best-effort: the request does not wait for the machine to come

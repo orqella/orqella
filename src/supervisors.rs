@@ -1,30 +1,21 @@
 use crate::modules::manifest::BackendKind;
 use crate::peers;
-use crate::state::{AppState, link_error_message, link_error_should_retry, restart_link};
+use crate::state::AppState;
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
 
-/// Peer health is cheap to read but expensive to probe: each probe opens a
-/// direct Link connection and fetches a ticket. Online peers are refreshed once
-/// a minute; offline peers back off to once every five minutes.
+/// Peer health is cheap to read but expensive to probe: each probe reaches a
+/// peer over Tailscale. Online peers are refreshed once a minute; offline peers
+/// back off to once every five minutes.
 const PEER_LOOP_TICK: Duration = Duration::from_secs(20);
 const PEER_ONLINE_INTERVAL: Duration = Duration::from_secs(60);
 const PEER_OFFLINE_BACKOFF: Duration = Duration::from_secs(300);
-/// Pick up machines that were asleep when Link started, without polling the
-/// account on every peer tick.
-const LINK_PEER_REFRESH_INTERVAL: Duration = Duration::from_secs(300);
 
-const LINK_RESUME_POLL: Duration = Duration::from_secs(5);
+const RESUME_POLL: Duration = Duration::from_secs(5);
 /// `Instant` stops while the machine is suspended; `SystemTime` does not. A
 /// gap this large between the two clocks means the process just resumed.
-const LINK_RESUME_GAP: Duration = Duration::from_secs(20);
-/// Sleep/wake is rare, but a flapping clock or a burst of lid toggles must not
-/// turn into a burst of account requests. One automatic rebuild per minute.
-const LINK_RESUME_COOLDOWN: Duration = Duration::from_secs(60);
-/// Only retry when the network is not back yet. Each retry rebuilds Link, so
-/// keep the list short.
-const LINK_RESUME_RETRY_DELAYS: [Duration; 2] = [Duration::from_secs(30), Duration::from_secs(120)];
+const RESUME_GAP: Duration = Duration::from_secs(20);
 
 pub async fn sidecar_supervisor(state: Arc<AppState>) {
     loop {
@@ -71,14 +62,7 @@ pub async fn sidecar_supervisor(state: Arc<AppState>) {
     }
 }
 
-fn annotate_probe_error(health: &mut peers::PeerHealth) {
-    if !health.online
-        && let Some(error) = health.error.as_mut()
-        && !error.contains("direct-only")
-    {
-        error.push_str(" (direct-only Link; check the Link UDP port and firewall on that machine)");
-    }
-}
+fn annotate_probe_error(_health: &mut peers::PeerHealth) {}
 
 /// Probe every configured peer immediately, ignoring the background schedule.
 pub async fn refresh_all_peers(state: Arc<AppState>) {
@@ -98,43 +82,49 @@ pub async fn refresh_all_peers(state: Arc<AppState>) {
     *state.peer_health.write().expect("peer health lock") = health;
 }
 
-/// Probe one configured peer immediately and publish the result. Returns
-/// `None` when the machine is not configured.
+/// Probe every route for one machine immediately and publish the results.
+/// Returns `None` when the machine is not configured.
 pub async fn probe_peer(state: Arc<AppState>, id: &str) -> Option<peers::PeerHealth> {
-    let peer = state
-        .config()
-        .peers
-        .iter()
-        .find(|peer| peer.id == id)
-        .cloned()?;
-    let mut health = peers::probe(&state.client, &peer, peer.url.as_deref()).await;
-    annotate_probe_error(&mut health);
-    state
-        .peer_health
-        .write()
-        .expect("peer health lock")
-        .insert(health.id.clone(), health.clone());
-    Some(health)
+    let routes = state.routes_for_machine(id);
+    if routes.is_empty() {
+        return None;
+    }
+    let mut fallback = None;
+    let mut online = None;
+    for peer in routes {
+        let mut health = peers::probe(&state.client, &peer, peer.url.as_deref()).await;
+        annotate_probe_error(&mut health);
+        state
+            .peer_health
+            .write()
+            .expect("peer health lock")
+            .insert(health.id.clone(), health.clone());
+        if fallback.is_none() {
+            fallback = Some(health.clone());
+        }
+        if health.online && online.is_none() {
+            online = Some(health);
+        }
+    }
+    let mut result = online.or(fallback)?;
+    result.id = id.to_string();
+    result.machine_id = id.to_string();
+    Some(result)
 }
 
 /// Cache the LAN interfaces reported by online peers. The cache lets the hub
 /// send a wake-on-LAN packet after the peer has gone to sleep.
 pub async fn refresh_wake_cache(state: Arc<AppState>) {
-    let peers = state.config().peers.clone();
-    for peer in peers {
-        if state.wake_cache_fresh(&peer.id) {
+    for machine in state.machine_views() {
+        if state.wake_cache_fresh(&machine.id) {
             continue;
         }
-        let online = state
-            .peer_health
-            .read()
-            .expect("peer health lock")
-            .get(&peer.id)
-            .map(|health| health.online)
-            .unwrap_or(false);
-        if !online {
+        if !machine.online {
             continue;
         }
+        let Some(peer) = state.resolve_peer(&machine.id) else {
+            continue;
+        };
         let Some(url) = state.peer_url(&peer) else {
             continue;
         };
@@ -190,80 +180,27 @@ impl ResumeClock {
         let mono = now.mono.saturating_duration_since(self.last.mono);
         self.last = now;
         let gap = wall.saturating_sub(mono);
-        (gap >= LINK_RESUME_GAP).then_some(gap)
+        (gap >= RESUME_GAP).then_some(gap)
     }
 }
 
-/// A stale iroh endpoint survives a system suspend even though the Link
-/// heartbeat keeps working: loopback peer forwards then accept connections but
-/// hang. Rebinding the whole Link manager is the repair. Detect resume with the
-/// wall/monotonic clock gap and retry while the network comes back.
-pub async fn link_resume_watchdog(state: Arc<AppState>) {
+/// Refresh Tailscale after a system resume. The daemon's periodic tailnet
+/// refresh covers normal operation; a resume can leave a stale path until the
+/// next interval, so probe the manager immediately.
+pub async fn tailnet_resume_watchdog(state: Arc<AppState>) {
     let mut clock = ResumeClock::new();
-    let mut retry: Option<(usize, Instant)> = None;
-    let mut last_attempt: Option<Instant> = None;
     loop {
-        tokio::time::sleep(LINK_RESUME_POLL).await;
-
-        if let Some(paused) = clock.observe(ClockSample::now()) {
-            let config = state.config().link.clone();
-            let has_token = config
-                .token
-                .as_deref()
-                .is_some_and(|token| !token.is_empty());
-            let link_running = state.link.read().expect("link lock").is_some();
-            let cooled_down = last_attempt.is_none_or(|at| at.elapsed() >= LINK_RESUME_COOLDOWN);
-            if config.enabled && has_token && link_running && cooled_down {
-                tracing::info!(
-                    paused_secs = paused.as_secs(),
-                    "system resume detected; re-establishing Link"
-                );
-                last_attempt = Some(Instant::now());
-                retry = Some((0, Instant::now()));
-            }
-        }
-
-        let Some((attempt, due)) = retry else {
+        tokio::time::sleep(RESUME_POLL).await;
+        let Some(paused) = clock.observe(ClockSample::now()) else {
             continue;
         };
-        if Instant::now() < due {
-            continue;
-        }
-
-        let config = state.config().link.clone();
-        let has_token = config
-            .token
-            .as_deref()
-            .is_some_and(|token| !token.is_empty());
-        if !config.enabled || !has_token {
-            retry = None;
-            continue;
-        }
-
-        match restart_link(Arc::clone(&state)).await {
-            Ok(()) => {
-                tracing::info!("Link re-established after resume");
-                retry = None;
-            }
-            Err(error) => {
-                *state.link_error.write().expect("link error lock") =
-                    Some(link_error_message(&error));
-                if !link_error_should_retry(&error) {
-                    retry = None;
-                    continue;
-                }
-                if let Some(delay) = LINK_RESUME_RETRY_DELAYS.get(attempt) {
-                    tracing::warn!(
-                        %error,
-                        retry_in_secs = delay.as_secs(),
-                        "could not re-establish Link after resume"
-                    );
-                    retry = Some((attempt + 1, Instant::now() + *delay));
-                } else {
-                    tracing::warn!(%error, "could not re-establish Link after resume; giving up");
-                    retry = None;
-                }
-            }
+        let tailnet = state.tailnet.read().expect("tailnet lock").clone();
+        if let Some(tailnet) = tailnet {
+            tracing::info!(
+                paused_secs = paused.as_secs(),
+                "system resume detected; refreshing Tailscale Direct"
+            );
+            tailnet.refresh_and_ensure_serve(&state).await;
         }
     }
 }
@@ -317,22 +254,11 @@ async fn refresh_due_peers(
 }
 
 pub async fn peer_refresh_loop(state: Arc<AppState>) {
-    tokio::spawn(link_resume_watchdog(Arc::clone(&state)));
+    tokio::spawn(tailnet_resume_watchdog(Arc::clone(&state)));
     let mut next_probe = HashMap::new();
-    let mut next_link_refresh = Instant::now() + LINK_PEER_REFRESH_INTERVAL;
     loop {
         refresh_due_peers(Arc::clone(&state), &mut next_probe).await;
         refresh_wake_cache(Arc::clone(&state)).await;
-        if Instant::now() >= next_link_refresh {
-            let link = state.link.read().expect("link lock").clone();
-            if let Some(link) = link {
-                link.refresh_peers().await;
-                if let Err(error) = crate::state::persist_link_peers(&state, &link) {
-                    tracing::warn!(%error, "could not persist Link peers");
-                }
-            }
-            next_link_refresh = Instant::now() + LINK_PEER_REFRESH_INTERVAL;
-        }
         tokio::time::sleep(PEER_LOOP_TICK).await;
     }
 }
@@ -452,10 +378,14 @@ mod coverage_tests {
         let config = Config {
             peer_token: Some("local-token".into()),
             peers: vec![PeerConfig {
-                id: "link-test".into(),
+                id: "peer-test".into(),
+                machine_id: "peer-test".into(),
                 name: "Test peer".into(),
+                transport: crate::config::PeerTransport::Direct,
                 url: Some(url),
                 token: "peer-token".into(),
+                priority: 100,
+                tailnet_node_id: String::new(),
             }],
             ..Config::default()
         };
@@ -466,7 +396,7 @@ mod coverage_tests {
             .peer_health
             .read()
             .expect("peer health lock")
-            .get("link-test")
+            .get("peer-test")
             .cloned()
             .expect("peer health");
         assert!(health.online, "{health:?}");
@@ -478,7 +408,7 @@ mod coverage_tests {
         );
 
         refresh_wake_cache(Arc::clone(&state)).await;
-        assert!(state.wake_cache_fresh("link-test"));
+        assert!(state.wake_cache_fresh("peer-test"));
         let cache = std::fs::read_to_string(paths.data_dir.join("wake.json")).unwrap();
         assert!(cache.contains("enp6s0"));
         assert!(cache.contains("aa:bb:cc:dd:ee:ff"));
@@ -492,16 +422,20 @@ mod coverage_tests {
         let url = peer_server().await;
         let config = Config {
             peers: vec![PeerConfig {
-                id: "link-test".into(),
+                id: "peer-test".into(),
+                machine_id: "peer-test".into(),
                 name: "Test peer".into(),
+                transport: crate::config::PeerTransport::Direct,
                 url: Some(url),
                 token: "peer-token".into(),
+                priority: 100,
+                tailnet_node_id: String::new(),
             }],
             ..Config::default()
         };
         let state = AppState::new(paths, config).await.unwrap();
 
-        let health = probe_peer(Arc::clone(&state), "link-test")
+        let health = probe_peer(Arc::clone(&state), "peer-test")
             .await
             .expect("peer health");
         assert!(health.online, "{health:?}");
@@ -514,7 +448,7 @@ mod coverage_tests {
             .peer_health
             .read()
             .expect("peer health lock")
-            .get("link-test")
+            .get("peer-test")
             .cloned()
             .expect("cached peer health");
         assert_eq!(cached.checked_at, health.checked_at);
