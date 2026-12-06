@@ -81,10 +81,34 @@ export function summarizeNetMap(value) {
   const peers = Array.isArray(netMap.peers) ? netMap.peers : [];
   return {
     self: netMap.self?.name || selfAddresses[0] || "",
-    selfAddress: selfAddresses[0] || "",
+    selfAddress: selfAddresses[0] || netMap.selfAddress || "",
     peerCount: peers.length,
     onlineCount: peers.filter((peer) => peer.online !== false).length,
+    peers: peers.map((peer) => ({
+      name: String(peer.name || "").replace(/\.$/, ""),
+      online: peer.online !== false,
+      addresses: Array.isArray(peer.addresses) ? peer.addresses : [],
+    })),
   };
+}
+
+/**
+ * Derive candidate Orqella hub URLs from an IPN netmap. The browser gateway
+ * probes each candidate's /healthz before showing a Connect button.
+ */
+export function hubCandidates(value, port = 9443) {
+  const summary = summarizeNetMap(value);
+  const seen = new Set();
+  const candidates = [];
+  for (const peer of summary.peers || []) {
+    const name = String(peer.name || "").replace(/\.$/, "");
+    if (!name || peer.online === false) continue;
+    const url = `https://${name}:${port}`;
+    if (seen.has(url)) continue;
+    seen.add(url);
+    candidates.push({ name, url });
+  }
+  return candidates;
 }
 
 export function hubCheckLabel(result) {
