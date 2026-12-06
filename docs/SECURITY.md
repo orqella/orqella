@@ -85,6 +85,11 @@ frame gets `allow-same-origin` only because its origin is unique to that module;
 the shell remains cross-origin and the module receives no shell cookie,
 bootstrap token, or admin token.
 
+The static public gateway is the exception: a root service worker cannot
+control an opaque module frame, so module frames share the gateway origin. The
+gateway page keeps the Tailscale node state in memory and exposes no IPN or
+auth key; module code is still treated as trusted hub code.
+
 Module HTML, CSS, JavaScript, images, HTTP, and WebSockets are relayed through
 the shell-owned broker over the tailnet transport. The broker forwards only the
 module's own `/m/<id>/...` (or `/n/<node>/m/<id>/...`) paths and a small shared

@@ -42,6 +42,9 @@ browser gateway in `web-tailscale-spike/` joins the tailnet as an ephemeral WASM
 node, implements the HTTP/WebSocket transport over the patched
 `@tailscale/connect` stream, and runs the shell through controller and
 per-origin service workers. No Orqella cloud, relay, or account is involved.
+On the static public gateway, module frames share the gateway origin so the
+root service worker can proxy their assets, APIs, SSE, and WebSockets. The
+public page keeps no Tailscale node state, IPN, or auth key.
 
 The hub verifies Serve identity with `tailscale whois` and can exchange it for a
 privileged session when `[tailnet] browser_control` is on and the login is the
