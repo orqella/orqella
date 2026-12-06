@@ -3,7 +3,7 @@
 All notable changes to the open-source Orqella core, dashboard, browser client,
 and desktop client are recorded here.
 
-## Unreleased
+## 0.13.0 — 2026-12-06
 
 - Browser gateway: interactive Tailscale login discovers Orqella hubs from the
   netmap, auto-connects when one hub responds, and only shows the machine list
