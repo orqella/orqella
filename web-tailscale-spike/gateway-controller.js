@@ -320,6 +320,7 @@ function renderMachines(hubs, checking = false) {
     copy.append(name, detail);
     const button = document.createElement("button");
     button.type = "button";
+    button.className = "button ghost";
     button.textContent = "Connect";
     button.addEventListener("click", () => {
       void connectToHub(entry.url);
