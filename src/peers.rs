@@ -32,6 +32,16 @@ pub struct MachineView {
     pub checked_at: String,
 }
 
+/// Attach the pair token only when this route has one. Fleet routes leave the
+/// header off and are authorized by the receiver's Tailscale Serve identity.
+pub fn with_auth(request: reqwest::RequestBuilder, peer: &PeerConfig) -> reqwest::RequestBuilder {
+    if peer.token.trim().is_empty() {
+        request.header("X-Orqella", "1")
+    } else {
+        request.header("X-Orqella-Peer-Token", &peer.token)
+    }
+}
+
 pub async fn probe(
     client: &reqwest::Client,
     peer: &PeerConfig,
@@ -52,12 +62,13 @@ pub async fn probe(
             priority: peer.priority,
         };
     };
-    let result = client
-        .get(format!("{}/api/v1/peer/ping", url.trim_end_matches('/')))
-        .header("X-Orqella-Peer-Token", &peer.token)
-        .timeout(std::time::Duration::from_secs(5))
-        .send()
-        .await;
+    let result = with_auth(
+        client.get(format!("{}/api/v1/peer/ping", url.trim_end_matches('/'))),
+        peer,
+    )
+    .timeout(std::time::Duration::from_secs(5))
+    .send()
+    .await;
     match result {
         Ok(response) => {
             let status = response.status();
@@ -107,9 +118,7 @@ pub async fn fetch_json(
     let url = resolved_url
         .context("peer has no reachable URL yet")?
         .trim_end_matches('/');
-    let response = client
-        .get(format!("{url}{path}"))
-        .header("X-Orqella-Peer-Token", &peer.token)
+    let response = with_auth(client.get(format!("{url}{path}")), peer)
         .timeout(std::time::Duration::from_secs(4))
         .send()
         .await?;

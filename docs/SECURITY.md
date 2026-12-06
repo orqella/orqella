@@ -59,8 +59,29 @@
   git commands disable repository hooks, fsmonitor, credential helpers, and
   `ext::` transports. A sandbox-policy change on update revokes the `backend`
   grant until the user reviews it again.
-- Paired peer routes require the peer token, so an unrelated local process
-  cannot use the loopback API as a bridge to another machine.
+- Paired peer routes require the peer token. Fleet routes instead require a
+  request that arrived through this hub's Serve host and a `tailscale whois`
+  match, so an unrelated local process cannot use the loopback API as a bridge
+  to another machine without either credential.
+
+## Tailnet fleet
+
+When Direct over Tailscale is enabled and `[tailnet] fleet = true` (the
+default), the daemon probes online tailnet peers on its Serve port and lists
+the Orqella hubs it can reach. No Orqella pairing is required for these
+machines.
+
+Tailscale ACLs are the authorization boundary. Any tailnet node that the ACLs
+allow to reach the Serve port can use the fleet peer API, so scope port 9443
+with tags or user rules when the tailnet is shared. `browser_users` continues to
+gate privileged browser sessions; it does not gate the fleet peer API.
+
+Peer API requests carry either a pair token or no Orqella credential. For the
+latter, the daemon requires the request to arrive on its own Serve host, uses
+the last `X-Forwarded-For` entry, resolves it with `tailscale whois`, requires
+`MachineAuthorized`, and matches the Serve login for user-owned nodes. Tagged
+nodes are allowed without a login. Set `[tailnet] fleet = false` to disable
+discovery and fleet authorization; pair tokens keep working.
 
 ## Tailscale browser access
 
@@ -118,7 +139,8 @@ permission-checked RPC. `moduleOrigins=0` is the fail-closed kill switch.
   iframe. The proxy preserves framing protection by allowing only the shell
   origin. Keep this off unless the upstream is explicitly intended to be
   embedded (Home Assistant needs it).
-- Tailscale peers are reached through a paired peer secret over Serve or the peer API.
+- Tailscale peers are reached through a pair token or a verified fleet Serve
+  identity over the peer API.
 - WebSocket and HTTP header handling should be covered by upstream-specific tests.
 
 ## Sidecars
@@ -146,13 +168,15 @@ there once on first start.
 
 ## Machines and Tailscale
 
-- Remote machines are paired with a peer token and reached through the user's
-  Tailscale tailnet. The daemon does not accept a public bind by default.
-- The peer API is reachable through Tailscale Serve or a paired route; every
-  request carries the peer token. Peer tokens are never sent to module pages or
-  embedded applications.
+- Tailscale-enabled hubs discover each other over Serve automatically. Pairing
+  is only required for routes that do not use Tailscale. The daemon does not
+  accept a public bind by default.
+- The peer API is reachable through Tailscale Serve or a paired route. A
+  request carries either a pair token or a verified fleet Serve identity. Peer
+  tokens are never sent to module pages or embedded applications.
 - `orqella rotate-peer` regenerates this machine's peer secret; paired machines
-  must be paired again or updated with the new token.
+  must be paired again or updated with the new token. Fleet machines do not use
+  the peer secret.
 - The hub's Serve endpoint is published on a dedicated HTTPS port (default
   9443). Tailscale supplies certificates, identity, ACLs, NAT traversal, and
   DERP; Orqella does not run a second control plane or relay.

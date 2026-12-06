@@ -1,6 +1,7 @@
 use crate::agent::BuildManager;
 use crate::config::{Config, Paths, PeerConfig};
 use crate::downloads::DownloadStore;
+use crate::fleet::{FleetAuth, FleetPeer};
 use crate::modules::SidecarManager;
 use crate::modules::signing;
 use crate::modules::store::ModuleStore;
@@ -28,6 +29,8 @@ pub struct AppState {
     pub downloads: DownloadStore,
     pub builder: Arc<BuildManager>,
     pub pairing: Arc<PairingStore>,
+    pub fleet_auth: FleetAuth,
+    pub fleet_cache: RwLock<Vec<FleetPeer>>,
     pub tailnet: RwLock<Option<Arc<TailnetManager>>>,
     pub tailnet_hosts: RwLock<HashSet<String>>,
     pub tailnet_origins: RwLock<HashSet<String>>,
@@ -127,6 +130,8 @@ impl AppState {
             downloads: DownloadStore::new(),
             builder,
             pairing,
+            fleet_auth: FleetAuth::new(),
+            fleet_cache: RwLock::new(Vec::new()),
             tailnet: RwLock::new(None),
             tailnet_hosts: RwLock::new(HashSet::new()),
             tailnet_origins: RwLock::new(HashSet::new()),
@@ -216,6 +221,29 @@ impl AppState {
     pub fn stop_tailnet(&self) {
         self.tailnet.write().expect("tailnet lock").take();
         self.set_tailnet_endpoints(None, None);
+        self.set_fleet_peers(Vec::new());
+    }
+
+    pub fn fleet_peers(&self) -> Vec<FleetPeer> {
+        self.fleet_cache.read().expect("fleet cache lock").clone()
+    }
+
+    pub fn set_fleet_peers(&self, peers: Vec<FleetPeer>) {
+        *self.fleet_cache.write().expect("fleet cache lock") = peers;
+    }
+
+    /// Refresh the discovered tailnet fleet without rebuilding the full
+    /// Tailscale status. Used by the dashboard's explicit Refresh action.
+    pub async fn refresh_fleet(&self) {
+        let status = self.tailnet_status();
+        if !status.running {
+            return;
+        }
+        let fleet = crate::fleet::discover(self, &status).await;
+        if let Some(manager) = self.tailnet.read().expect("tailnet lock").clone() {
+            manager.set_fleet_status(&fleet);
+        }
+        self.set_fleet_peers(fleet);
     }
 
     pub fn config(&self) -> Arc<Config> {
@@ -234,7 +262,8 @@ impl AppState {
         peer.url.clone()
     }
 
-    /// All routes for one machine, sorted by preference.
+    /// All routes for one machine, sorted by preference. A discovered tailnet
+    /// hub is represented as a synthetic tailnet route with no pair token.
     pub fn routes_for_machine(&self, id: &str) -> Vec<PeerConfig> {
         let config = self.config();
         let mut routes = config
@@ -243,6 +272,23 @@ impl AppState {
             .filter(|peer| peer.effective_machine_id() == id || peer.id == id)
             .cloned()
             .collect::<Vec<_>>();
+        if routes.is_empty()
+            && let Some(fleet) = self
+                .fleet_peers()
+                .into_iter()
+                .find(|peer| peer.id() == id || peer.node_id == id || peer.machine_id == id)
+        {
+            routes.push(PeerConfig {
+                id: fleet.id().to_string(),
+                machine_id: fleet.id().to_string(),
+                name: fleet.name,
+                transport: crate::config::PeerTransport::Tailnet,
+                url: Some(fleet.url),
+                token: String::new(),
+                priority: 100,
+                tailnet_node_id: fleet.node_id,
+            });
+        }
         routes.sort_by_key(|peer| (peer.priority, peer.name.clone()));
         routes
     }
@@ -284,6 +330,7 @@ impl AppState {
     /// One UI-facing machine entry aggregating all of its routes.
     pub fn machine_views(&self) -> Vec<MachineView> {
         let config = self.config();
+        let fleet = self.fleet_peers();
         let health = self.peer_health.read().expect("peer health lock");
         let mut groups: BTreeMap<String, Vec<&PeerConfig>> = BTreeMap::new();
         for route in &config.peers {
@@ -352,6 +399,44 @@ impl AppState {
                 }
             })
             .collect::<Vec<_>>();
+        let mut represented = views
+            .iter()
+            .map(|view| view.id.clone())
+            .collect::<HashSet<_>>();
+        let paired_urls = config
+            .peers
+            .iter()
+            .filter_map(|peer| peer.url.as_deref())
+            .map(|url| url.trim_end_matches('/'))
+            .collect::<HashSet<_>>();
+        for peer in fleet {
+            let id = peer.id().to_string();
+            if represented.contains(&id) || paired_urls.contains(peer.url.trim_end_matches('/')) {
+                continue;
+            }
+            represented.insert(id.clone());
+            let probe = health.get(&id);
+            let online = probe.map(|health| health.online).unwrap_or(peer.online);
+            views.push(MachineView {
+                id,
+                name: peer.name,
+                online,
+                local: false,
+                transports: vec!["tailnet".into()],
+                active_transport: Some("tailnet".into()),
+                latency_ms: probe
+                    .map(|health| health.latency_ms)
+                    .unwrap_or(peer.latency_ms as u128),
+                error: if online {
+                    None
+                } else {
+                    probe.and_then(|health| health.error.clone()).or(peer.error)
+                },
+                checked_at: probe
+                    .map(|health| health.checked_at.clone())
+                    .unwrap_or(peer.checked_at),
+            });
+        }
         views.sort_by(|left, right| {
             left.name
                 .to_lowercase()
@@ -373,10 +458,16 @@ impl AppState {
     pub fn machine_online(&self, id: &str) -> bool {
         let config = self.config();
         let health = self.peer_health.read().expect("peer health lock");
-        config.peers.iter().any(|peer| {
+        if config.peers.iter().any(|peer| {
             peer.effective_machine_id() == id
                 && health.get(&peer.id).is_some_and(|health| health.online)
-        })
+        }) {
+            return true;
+        }
+        drop(health);
+        self.fleet_peers()
+            .iter()
+            .any(|peer| peer.id() == id && peer.online)
     }
 
     pub fn wake_cache_fresh(&self, node: &str) -> bool {

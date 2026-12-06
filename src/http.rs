@@ -78,8 +78,7 @@ pub async fn serve(
         let app = app.clone();
         let host_state = Arc::clone(&host_state);
         async move {
-            let config = host_state.config();
-            if let Some((mount, node)) = app_route_for_host(request.headers(), &config) {
+            if let Some((mount, node)) = app_route_for_state(&host_state, request.headers()) {
                 let path = request.uri().path().to_string();
                 let query = request
                     .uri()
@@ -597,6 +596,10 @@ pub fn router(state: Arc<AppState>) -> Router {
             Arc::clone(&state),
             host_and_csrf,
         ))
+        .layer(middleware::from_fn_with_state(
+            Arc::clone(&state),
+            fleet_peer_auth,
+        ))
         .with_state(state)
 }
 
@@ -684,8 +687,7 @@ async fn host_and_csrf(
     // routes) are exempt. Local /p app surfaces are allowed only on their
     // configured app host; the shell's app frame and the browser bridge use
     // that path.
-    let config = state.config();
-    let app_host = app_route_for_host(request.headers(), &config).is_some();
+    let app_host = app_route_for_state(&state, request.headers()).is_some();
     let local_app_path =
         path.starts_with("/p/") || (path.starts_with("/n/") && path.split('/').nth(3) == Some("p"));
     if auth != AuthLevel::Privileged
@@ -698,6 +700,89 @@ async fn host_and_csrf(
             .into_response();
     }
     next.run(request).await
+}
+
+/// Authorize a peer API request from the tailnet fleet. Pair-token requests
+/// keep the existing path; tokenless requests must arrive through this hub's
+/// Serve host and resolve to an authorized tailnet node.
+async fn fleet_peer_auth(
+    State(state): State<Arc<AppState>>,
+    mut request: Request<Body>,
+    next: Next,
+) -> Response {
+    if !request.uri().path().starts_with("/api/v1/peer/") {
+        return next.run(request).await;
+    }
+    // Never trust client-supplied verification headers. The middleware sets
+    // these only after `tailscale whois` succeeds.
+    request.headers_mut().remove("x-orqella-fleet-node");
+    request.headers_mut().remove("x-orqella-fleet-login");
+    let (has_token, peer_marked) =
+        request
+            .headers()
+            .get("x-orqella-peer-token")
+            .map_or((false, false), |value| {
+                let nonempty = value
+                    .to_str()
+                    .ok()
+                    .is_some_and(|value| !value.trim().is_empty());
+                (nonempty, true)
+            });
+    if has_token {
+        return next.run(request).await;
+    }
+    // Fleet routes synthesize an empty token header in some call sites. Its
+    // presence is a daemon-only CSRF marker: browsers cannot set a custom
+    // header on a simple cross-origin request. Remove it before handlers so
+    // they fall through to the verified fleet identity.
+    request.headers_mut().remove("x-orqella-peer-token");
+    let config = state.config();
+    if !config.tailnet.enabled || !config.tailnet.fleet {
+        return (
+            StatusCode::UNAUTHORIZED,
+            "a peer token or tailnet fleet access is required",
+        )
+            .into_response();
+    }
+    if !peer_marked
+        && request
+            .headers()
+            .get("x-orqella")
+            .and_then(|value| value.to_str().ok())
+            != Some("1")
+    {
+        return (StatusCode::FORBIDDEN, "missing X-Orqella header").into_response();
+    }
+    let host = host_name(request.headers()).unwrap_or("");
+    if host.is_empty() || !state.tailnet_host_allowed(host) {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(json!({
+                "code": "not_serve_host",
+                "error": "this request did not come through the hub's tailnet Serve host",
+            })),
+        )
+            .into_response();
+    }
+    match state.fleet_auth.verify(request.headers()).await {
+        Ok(identity) => {
+            if let Ok(value) = HeaderValue::from_str(&identity.node_id) {
+                request.headers_mut().insert("x-orqella-fleet-node", value);
+            }
+            if let Ok(value) = HeaderValue::from_str(&identity.login_name) {
+                request.headers_mut().insert("x-orqella-fleet-login", value);
+            }
+            next.run(request).await
+        }
+        Err(error) => (
+            error.status(),
+            Json(json!({
+                "code": error.code(),
+                "error": error.message(),
+            })),
+        )
+            .into_response(),
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -876,7 +961,10 @@ fn host_allowed_state(state: &AppState, headers: &HeaderMap, path: &str) -> bool
     if host_allowed(headers, &state.config(), path) {
         return true;
     }
-    host_name(headers).is_some_and(|host| state.tailnet_host_allowed(host))
+    if host_name(headers).is_some_and(|host| state.tailnet_host_allowed(host)) {
+        return true;
+    }
+    app_route_for_state(state, headers).is_some()
 }
 
 fn host_allowed(headers: &HeaderMap, config: &Config, path: &str) -> bool {
@@ -959,6 +1047,32 @@ fn app_route_for_host(headers: &HeaderMap, config: &Config) -> Option<(String, O
     Some((mount.to_string(), Some(node.to_string())))
 }
 
+/// Resolve an app host for both configured peers and discovered fleet peers.
+/// Fleet machines use the same `<mount>.<node>.<canonical>` shape as paired
+/// machines, so app surfaces and their origin-specific service workers keep
+/// working without a separate code path.
+fn app_route_for_state(state: &AppState, headers: &HeaderMap) -> Option<(String, Option<String>)> {
+    let config = state.config();
+    if let Some(route) = app_route_for_host(headers, &config) {
+        return Some(route);
+    }
+    let host = host_name(headers)?;
+    let suffix = format!(".{}", config.canonical_host());
+    let prefix = host.len().checked_sub(suffix.len()).and_then(|idx| {
+        host[idx..]
+            .eq_ignore_ascii_case(&suffix)
+            .then_some(&host[..idx])
+    })?;
+    let (mount, node) = prefix.split_once('.')?;
+    if !valid_host_label(mount) || !valid_host_label(node) {
+        return None;
+    }
+    state
+        .resolve_peer(node)
+        .is_some()
+        .then(|| (mount.to_string(), Some(node.to_string())))
+}
+
 /// Sandboxed module frames have an opaque origin and send `Origin: null`.
 /// Their module scripts, imports, assets, and WebSockets all use the module
 /// paths, and the shared theme/module stylesheets live under `/assets/`, so
@@ -1037,6 +1151,7 @@ fn origin_allowed(origin: &str, config: &Config) -> bool {
 
 async fn refresh_nodes(State(state): State<Arc<AppState>>) -> Response {
     supervisors::refresh_all_peers(Arc::clone(&state)).await;
+    state.refresh_fleet().await;
     nodes(State(state)).await
 }
 
@@ -1220,13 +1335,7 @@ fn app_url_for_node(state: &AppState, mount: &str, node: &str) -> Option<String>
             .as_ref()
             .map(|host| format!("http://{host}:{}/", config.server.port));
     }
-    if !config
-        .peers
-        .iter()
-        .any(|peer| peer.effective_machine_id() == node || peer.id == node)
-    {
-        return None;
-    }
+    state.resolve_peer(node)?;
     let canonical = config.canonical_host();
     let hostname = config
         .proxy(mount)

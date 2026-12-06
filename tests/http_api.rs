@@ -2541,3 +2541,129 @@ async fn targeted_update_routes_reject_unknown_machines() {
         .await;
     assert_eq!(response.status(), StatusCode::NOT_FOUND);
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn fleet_peer_api_accepts_a_verified_serve_identity() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let harness = Harness::new().await;
+    enable_tailnet_session(&harness);
+    let root = tempfile::tempdir().unwrap();
+    let binary = root.path().join("tailscale");
+    std::fs::write(
+        &binary,
+        r#"#!/bin/sh
+case "$1" in
+  whois)
+    cat <<'JSON'
+{"Node":{"StableID":"n-fleet","Name":"studio.tail2be64f.ts.net.","Hostinfo":{"Hostname":"studio"},"Addresses":["100.64.0.9/32"],"MachineAuthorized":true},"UserProfile":{"ID":42,"LoginName":"user@example.com","DisplayName":"Fleet User"}}
+JSON
+    ;;
+  *) exit 1 ;;
+esac
+"#,
+    )
+    .unwrap();
+    std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let _env_guard = TAILSCALE_BIN_LOCK.lock().await;
+    let previous = std::env::var_os("ORQELLA_TAILSCALE_BIN");
+    unsafe {
+        std::env::set_var("ORQELLA_TAILSCALE_BIN", &binary);
+    }
+
+    let mut headers = tailnet_headers(&harness);
+    headers.remove("x-orqella");
+    headers.insert("x-orqella-peer-token", HeaderValue::from_static(""));
+    headers.insert(
+        "tailscale-user-login",
+        HeaderValue::from_static("user@example.com"),
+    );
+    headers.insert(
+        "x-forwarded-for",
+        HeaderValue::from_static("203.0.113.9, 100.64.0.9"),
+    );
+    let response = harness
+        .request(Method::GET, "/api/v1/peer/info", headers, None)
+        .await;
+    let status = response.status();
+    let body = body_text(response).await;
+
+    let mut mismatch = tailnet_headers(&harness);
+    mismatch.insert(
+        "tailscale-user-login",
+        HeaderValue::from_static("other@example.com"),
+    );
+    mismatch.insert(
+        "x-forwarded-for",
+        HeaderValue::from_static("203.0.113.9, 100.64.0.9"),
+    );
+    let mismatch_response = harness
+        .request(Method::GET, "/api/v1/peer/info", mismatch, None)
+        .await;
+
+    let mut no_csrf = tailnet_headers(&harness);
+    no_csrf.remove("x-orqella");
+    no_csrf.insert(
+        "tailscale-user-login",
+        HeaderValue::from_static("user@example.com"),
+    );
+    no_csrf.insert(
+        "x-forwarded-for",
+        HeaderValue::from_static("203.0.113.9, 100.64.0.9"),
+    );
+    let no_csrf_response = harness
+        .request(Method::GET, "/api/v1/peer/info", no_csrf, None)
+        .await;
+
+    unsafe {
+        match previous {
+            Some(value) => std::env::set_var("ORQELLA_TAILSCALE_BIN", value),
+            None => std::env::remove_var("ORQELLA_TAILSCALE_BIN"),
+        }
+    }
+
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let value: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(value["machine_id"], harness.state.config().machine_id);
+    assert_eq!(mismatch_response.status(), StatusCode::FORBIDDEN);
+    assert_eq!(no_csrf_response.status(), StatusCode::FORBIDDEN);
+}
+
+#[tokio::test]
+async fn fleet_peers_merge_into_machine_views_without_a_pairing() {
+    use orqella::fleet::FleetPeer;
+
+    let harness = Harness::new().await;
+    harness.state.set_fleet_peers(vec![FleetPeer {
+        node_id: "n-fleet".into(),
+        machine_id: "machine-fleet".into(),
+        name: "Studio".into(),
+        dns_name: "studio.tail2be64f.ts.net".into(),
+        url: "https://studio.tail2be64f.ts.net:9443".into(),
+        online: true,
+        version: "0.13.0".into(),
+        latency_ms: 7,
+        checked_at: "2026-12-06T00:00:00Z".into(),
+        error: None,
+    }]);
+
+    let machines = harness.state.machine_views();
+    let studio = machines
+        .iter()
+        .find(|machine| machine.id == "machine-fleet")
+        .expect("fleet machine");
+    assert!(studio.online);
+    assert_eq!(studio.transports, vec!["tailnet"]);
+
+    let peer = harness
+        .state
+        .resolve_peer("machine-fleet")
+        .expect("fleet route");
+    assert!(peer.token.is_empty());
+    assert_eq!(
+        peer.url.as_deref(),
+        Some("https://studio.tail2be64f.ts.net:9443")
+    );
+    assert_eq!(peer.tailnet_node_id, "n-fleet");
+}

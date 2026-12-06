@@ -183,8 +183,10 @@ updater keys stay outside the repository.
    and remove it.
 6. Update a test module with a new permission; verify RPC is blocked until the
    permission sheet is saved.
-7. Pair a second daemon over Tailscale; select it and read metrics.
-8. Export/import a module and push one to the paired machine.
+7. Run two daemons on the same tailnet; confirm each appears in the other's
+   machine selector without pairing, then select one and read metrics.
+8. Export/import a module and push one to the fleet machine. Repeat with an
+   explicit pairing route to verify the non-Tailscale fallback.
 9. Run `orqella backup create`, `orqella support`, and
    `orqella backup restore` against a scratch `ORQELLA_HOME`; inspect the zip
    contents and confirm the restore round-trips.

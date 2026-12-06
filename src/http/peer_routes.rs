@@ -13,6 +13,7 @@ pub(super) async fn peer_info(State(state): State<Arc<AppState>>, headers: Heade
     }
     Json(json!({
         "id": "local",
+        "machine_id": state.config().machine_id,
         "name": local_name(),
         "version": env!("CARGO_PKG_VERSION"),
         "dashboard": state.config().server.dashboard,
@@ -60,6 +61,15 @@ fn peer_identity(token: &str, source: &str, expected: &str) -> Option<String> {
 /// Verify a Direct-pair token. The token itself identifies the paired machine,
 /// so a token-only `/peer/ping` request works.
 pub(super) fn peer_source_machine(state: &AppState, headers: &HeaderMap) -> Option<String> {
+    if let Some(node_id) = headers
+        .get("x-orqella-fleet-node")
+        .and_then(|value| value.to_str().ok())
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    {
+        // Set only by the fleet middleware after Serve identity verification.
+        return Some(node_id.to_string());
+    }
     let token = headers
         .get("x-orqella-peer-token")
         .and_then(|value| value.to_str().ok())
