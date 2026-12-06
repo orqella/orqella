@@ -10,17 +10,30 @@ let hub = "";
 let loginUrl = "";
 let lastState = "";
 let netMapSummary = null;
+let loginRequested = false;
 const sockets = new Map();
 const appSockets = new Map();
 const appTransports = new Map();
 let serviceWorkerWired = false;
 const allowHttp = Boolean(globalThis.__ORQELLA_ALLOW_HTTP__);
+// Debug surface for the browser spike and E2E tests. It exposes no secrets.
+globalThis.__orqellaGateway = {
+  get state() { return lastState; },
+  get loginUrl() { return loginUrl; },
+  get ipn() { return ipn; },
+};
 
 function showError(error) {
   const node = $("error");
   const message = String(error?.message || error || "");
   node.hidden = !message;
   node.textContent = message;
+}
+
+function requestLogin() {
+  if (loginRequested || !ipn) return;
+  loginRequested = true;
+  try { ipn.login(); } catch (error) { showError(String(error?.message || error)); }
 }
 
 function safeLoginUrl(value) {
@@ -146,6 +159,43 @@ async function start() {
   const controlURL = $("controlUrl").value.trim();
   try {
     await wireServiceWorkerAfterReady();
+    // Test hook: exercise the interactive-login state machine without a real
+    // Tailscale node. Production never sets this global.
+    const testLogin = globalThis.__ORQELLA_TEST_LOGIN__;
+    if (testLogin) {
+      ipn = {
+        dialTLS: () => Promise.reject(new Error("test login has no transport")),
+        run(callbacks) {
+          callbacks.notifyState("NeedsLogin");
+          if (testLogin.url) callbacks.notifyBrowseToURL(testLogin.url);
+        },
+        login() {
+          globalThis.__ORQELLA_TEST_LOGIN_CALLS =
+            (globalThis.__ORQELLA_TEST_LOGIN_CALLS || 0) + 1;
+        },
+      };
+      loginUrl = "";
+      loginRequested = false;
+      setState("NeedsLogin");
+      ipn.run({
+        notifyState(state) {
+          setState(state);
+          if (state === "NeedsLogin" || state === "NeedsMachineAuth") requestLogin();
+        },
+        notifyBrowseToURL(url) {
+          const safe = safeLoginUrl(url);
+          if (!safe) {
+            showError("Tailscale returned an unsafe login URL");
+            return;
+          }
+          loginUrl = safe;
+          setState(lastState || "NeedsLogin");
+        },
+        notifyNetMap() {},
+        notifyPanicRecover(error) { showError(String(error)); },
+      });
+      return;
+    }
     // Automated browser tests inject a raw dialer and netmap so the gateway,
     // service workers, app origins, SSE, and WebSockets can be exercised
     // without a Tailscale login. Production runs never set these globals.
@@ -176,9 +226,18 @@ async function start() {
     if (authKey) config.authKey = authKey;
     if (controlURL) config.controlURL = controlURL;
     ipn = await createIPN(config);
+    loginUrl = "";
+    loginRequested = false;
     ipn.run({
       notifyState(state) {
         setState(state);
+        if (state === "NeedsLogin" || state === "NeedsMachineAuth") {
+          // The browser gateway needs an explicit login() to move from
+          // NeedsLogin to the interactive Tailscale flow. Calling it from the
+          // state callback works whether the state arrives before or after the
+          // 250ms fallback below.
+          requestLogin();
+        }
         if (state === "Running") void onRunning();
       },
       notifyNetMap(value) {
@@ -186,8 +245,12 @@ async function start() {
         if (lastState === "Running") void probeIdentity();
       },
       notifyBrowseToURL(url) {
-        loginUrl = safeLoginUrl(url);
-        $("login").hidden = false;
+        const safe = safeLoginUrl(url);
+        if (!safe) {
+          showError("Tailscale returned an unsafe login URL");
+          return;
+        }
+        loginUrl = safe;
         setState(lastState || "NeedsLogin");
       },
       notifyPanicRecover(error) {
@@ -195,7 +258,7 @@ async function start() {
       },
     });
     setTimeout(() => {
-      if (lastState === "NeedsLogin") ipn.login();
+      if (lastState === "NeedsLogin") requestLogin();
     }, 250);
   } catch (error) {
     showError(String(error?.message || error));

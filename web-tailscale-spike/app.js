@@ -16,6 +16,7 @@ let lastState = "";
 let wasmModule = null;
 let transport = null;
 let netMapSummary = null;
+let loginRequested = false;
 
 function showError(error) {
   const node = $("error");
@@ -29,12 +30,19 @@ function setBusy(busy) {
   $("start").textContent = busy ? "Starting…" : "Start Tailscale";
 }
 
+function requestLogin() {
+  if (loginRequested || !ipn) return;
+  loginRequested = true;
+  try { ipn.login(); } catch (error) { showError(String(error?.message || error)); }
+}
+
 function renderState(state) {
   lastState = state;
   $("state").textContent = stateLabel(state);
   const needsLogin = state === "NeedsLogin" || state === "NeedsMachineAuth";
   $("login").hidden = !needsLogin;
   $("loginHint").hidden = !needsLogin;
+  if (needsLogin) requestLogin();
 }
 
 function renderNetMap(value) {
@@ -146,6 +154,7 @@ async function start() {
     if (controlURL) config.controlURL = controlURL;
 
     ipn = await createIPN(config);
+    loginRequested = false;
     window.__orqellaTailscaleSpike = {
       config: { ...config, authKey: authKey ? "[redacted]" : "" },
       get state() {
@@ -175,6 +184,12 @@ async function start() {
       },
       notifyBrowseToURL(url) {
         loginUrl = String(url || "");
+        try {
+          if (new URL(loginUrl).protocol !== "https:") throw new Error("not https");
+        } catch (_) {
+          showError("Tailscale returned an unsafe login URL");
+          return;
+        }
         $("login").hidden = false;
         $("loginHint").hidden = false;
       },
@@ -186,7 +201,7 @@ async function start() {
     // NeedsLogin. If an auth key was supplied, the node should go straight to
     // Starting/Running.
     setTimeout(() => {
-      if (lastState === "NeedsLogin") ipn.login();
+      if (lastState === "NeedsLogin") requestLogin();
     }, 250);
   } catch (error) {
     showError(

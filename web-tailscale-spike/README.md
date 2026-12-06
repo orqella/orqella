@@ -83,11 +83,18 @@ second networking stack.
 - A live Firefox run with a short-lived auth key joined a real tailnet as an
   ephemeral WASM node, loaded the real Orqella shell through Serve/DERP, and
   obtained a privileged session. See the validation record.
+- The gateway's interactive-login state machine is exercised by the Firefox
+  E2E suite: it reaches `NeedsLogin`, calls `ipn.login()`, surfaces the
+  Tailscale login URL, and opens it from the login button. A live run against
+  Tailscale's control plane also produced a real
+  `https://login.tailscale.com/...` URL without an auth key.
 - No Orqella cloud service is involved.
 
 ## What it does not prove yet
 
-- Interactive Tailscale login; the live run used an auth key.
+- Completing the interactive Tailscale IdP login end to end. The URL is
+  generated and surfaced live, but finishing the identity-provider flow needs a
+  human in the browser.
 - Live module WebSockets and module SSE through Serve. The live run did load a
   real app-origin surface; the E2E test covers the remaining plumbing against a
   mock hub.
