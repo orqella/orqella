@@ -767,6 +767,8 @@ fn new_window_action(state: &AppState, url: &url::Url) -> NewWindowAction {
 
 #[cfg(target_os = "linux")]
 fn configure_linux_webkit_media() {
+    configure_linux_gstreamer_plugins();
+
     // WebKitGTK 2.54's GStreamer GL video sink produces black frames on NVIDIA
     // while the DMA-BUF renderer is active. Disable only the video sink so the
     // web view keeps using DMA-BUF for page compositing. Respect an explicit
@@ -778,6 +780,95 @@ fn configure_linux_webkit_media() {
             std::env::set_var("WEBKIT_GST_DISABLE_GL_SINK", "1");
         }
     }
+}
+
+/// AppImage AppRun points GStreamer at the bundle's plugin directory. The
+/// Tauri AppImage bundler only includes the plugins when `bundleMediaFramework`
+/// is enabled; older or locally built bundles can have an empty directory, and
+/// then WebKit's media pipeline cannot find `appsink`/`autoaudiosink` and
+/// aborts on the first video. Append the host's plugin directories when the
+/// bundle does not provide the core media plugins.
+#[cfg(target_os = "linux")]
+fn configure_linux_gstreamer_plugins() {
+    const REQUIRED_PLUGINS: [&str; 4] = [
+        "libgstapp.so",
+        "libgstcoreelements.so",
+        "libgstplayback.so",
+        "libgstautodetect.so",
+    ];
+
+    let Some(appdir) = std::env::var_os("APPDIR") else {
+        return;
+    };
+    let bundled = Path::new(&appdir).join("usr/lib/gstreamer-1.0");
+    if REQUIRED_PLUGINS
+        .iter()
+        .all(|plugin| bundled.join(plugin).exists())
+    {
+        return;
+    }
+
+    let hosts = [
+        PathBuf::from("/usr/lib/gstreamer-1.0"),
+        PathBuf::from("/usr/lib/x86_64-linux-gnu/gstreamer-1.0"),
+        PathBuf::from("/usr/lib/aarch64-linux-gnu/gstreamer-1.0"),
+    ]
+    .into_iter()
+    .filter(|path| {
+        path.is_dir()
+            && REQUIRED_PLUGINS
+                .iter()
+                .all(|plugin| path.join(plugin).exists())
+    })
+    .collect::<Vec<_>>();
+    if hosts.is_empty() {
+        return;
+    }
+
+    for key in ["GST_PLUGIN_SYSTEM_PATH_1_0", "GST_PLUGIN_SYSTEM_PATH"] {
+        let mut value = std::env::var_os(key)
+            .and_then(|value| value.into_string().ok())
+            .unwrap_or_default();
+        for host in &hosts {
+            let host = host.to_string_lossy();
+            if value.split(':').any(|entry| entry == host) {
+                continue;
+            }
+            if !value.is_empty() && !value.ends_with(':') {
+                value.push(':');
+            }
+            value.push_str(&host);
+        }
+        if !value.is_empty() {
+            unsafe {
+                std::env::set_var(key, value);
+            }
+        }
+    }
+
+    // The plugin directory alone is not enough: GStreamer also needs the
+    // external plugin scanner helper. The AppImage may not have one, so point
+    // at the host's scanner when the configured value does not exist.
+    let configured_scanner = std::env::var_os("GST_PLUGIN_SCANNER");
+    let configured_scanner_exists = configured_scanner
+        .as_deref()
+        .is_some_and(|path| Path::new(path).is_file());
+    if !configured_scanner_exists {
+        for candidate in [
+            Path::new("/usr/lib/gstreamer-1.0/gst-plugin-scanner"),
+            Path::new("/usr/lib/x86_64-linux-gnu/gstreamer-1.0/gst-plugin-scanner"),
+            Path::new("/usr/lib/aarch64-linux-gnu/gstreamer-1.0/gst-plugin-scanner"),
+            Path::new("/usr/libexec/gstreamer-1.0/gst-plugin-scanner"),
+        ] {
+            if candidate.is_file() {
+                unsafe {
+                    std::env::set_var("GST_PLUGIN_SCANNER", candidate);
+                }
+                break;
+            }
+        }
+    }
+    tracing::info!("AppImage is missing GStreamer plugins; using host plugin paths");
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]

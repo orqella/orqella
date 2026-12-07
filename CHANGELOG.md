@@ -3,6 +3,13 @@
 All notable changes to the open-source Orqella core, dashboard, browser client,
 and desktop client are recorded here.
 
+## Desktop 0.4.2 — 2026-12-07
+
+- Linux AppImage: bundle the GStreamer media framework, and fall back to the
+  host's GStreamer plugins and plugin scanner when the bundle has none. This
+  fixes the `appsink`/`autoaudiosink` missing errors that aborted the web
+  process when the Files preview opened a video.
+
 ## Desktop 0.4.1 — 2026-12-07
 
 - Linux desktop: on NVIDIA + Hyprland, keep WebKitGTK's DMA-BUF renderer and

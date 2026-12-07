@@ -170,8 +170,10 @@ port is occupied it falls back to the next free loopback port.
   On NVIDIA systems the client also sets `WEBKIT_GST_DISABLE_GL_SINK=1` so
   video plays instead of rendering black; the DMA-BUF page renderer remains
   enabled. The AppImage bundles its build distribution's GTK/WebKitGTK
-  libraries; build it on a current distribution, or use the source build when
-  the host's WebKitGTK is newer.
+  libraries and enables `bundleMediaFramework` for GStreamer video/audio. If an
+  older AppImage has no bundled GStreamer plugins, the client adds the host's
+  plugin paths before WebKit starts; media playback then needs the host's
+  standard GStreamer plugins.
   On tiling compositors (Hyprland, Sway, Niri, River, Wayfire) the in-window
   menu bar is omitted; use `Ctrl+,`, the tray, or bind
   `orqella-desktop --settings` in your compositor. GNOME/KDE keep the in-window

@@ -42,6 +42,12 @@ build it on a current distribution. The release workflow uses Ubuntu 24.04; a
 source build uses the host's WebKitGTK, which is the better choice on NVIDIA
 systems that already have a recent WebKitGTK.
 
+The AppImage also enables `bundleMediaFramework` so the GStreamer plugins
+needed for WebKit video and audio are included. If an older or locally built
+AppImage has an empty plugin directory, the client appends the host's
+GStreamer plugin paths before WebKit starts; media playback then depends on the
+host having the standard GStreamer plugins installed.
+
 ## macOS
 
 Verified on an Intel Mac running macOS 12.7.6. See
