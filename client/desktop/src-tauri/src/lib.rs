@@ -801,10 +801,34 @@ fn configure_linux_gstreamer_plugins() {
         return;
     };
     let bundled = Path::new(&appdir).join("usr/lib/gstreamer-1.0");
-    if REQUIRED_PLUGINS
+    let bundled_has_plugins = REQUIRED_PLUGINS
         .iter()
-        .all(|plugin| bundled.join(plugin).exists())
-    {
+        .all(|plugin| bundled.join(plugin).exists());
+
+    let set_scanner = |candidate: &Path| {
+        for key in ["GST_PLUGIN_SCANNER", "GST_PLUGIN_SCANNER_1_0"] {
+            let current = std::env::var_os(key);
+            if current
+                .as_deref()
+                .is_some_and(|value| Path::new(value).is_file())
+            {
+                continue;
+            }
+            unsafe {
+                std::env::set_var(key, candidate);
+            }
+        }
+    };
+
+    let bundled_scanner = bundled.join("gst-plugin-scanner");
+    if bundled_scanner.is_file() {
+        // The linuxdeploy GStreamer hook points GST_PLUGIN_SCANNER_1_0 at a
+        // path that does not exist. Point both scanner variables at the real
+        // bundled helper.
+        set_scanner(&bundled_scanner);
+    }
+
+    if bundled_has_plugins {
         return;
     }
 
@@ -849,23 +873,15 @@ fn configure_linux_gstreamer_plugins() {
     // The plugin directory alone is not enough: GStreamer also needs the
     // external plugin scanner helper. The AppImage may not have one, so point
     // at the host's scanner when the configured value does not exist.
-    let configured_scanner = std::env::var_os("GST_PLUGIN_SCANNER");
-    let configured_scanner_exists = configured_scanner
-        .as_deref()
-        .is_some_and(|path| Path::new(path).is_file());
-    if !configured_scanner_exists {
-        for candidate in [
-            Path::new("/usr/lib/gstreamer-1.0/gst-plugin-scanner"),
-            Path::new("/usr/lib/x86_64-linux-gnu/gstreamer-1.0/gst-plugin-scanner"),
-            Path::new("/usr/lib/aarch64-linux-gnu/gstreamer-1.0/gst-plugin-scanner"),
-            Path::new("/usr/libexec/gstreamer-1.0/gst-plugin-scanner"),
-        ] {
-            if candidate.is_file() {
-                unsafe {
-                    std::env::set_var("GST_PLUGIN_SCANNER", candidate);
-                }
-                break;
-            }
+    for candidate in [
+        Path::new("/usr/lib/gstreamer-1.0/gst-plugin-scanner"),
+        Path::new("/usr/lib/x86_64-linux-gnu/gstreamer-1.0/gst-plugin-scanner"),
+        Path::new("/usr/lib/aarch64-linux-gnu/gstreamer-1.0/gst-plugin-scanner"),
+        Path::new("/usr/libexec/gstreamer-1.0/gst-plugin-scanner"),
+    ] {
+        if candidate.is_file() {
+            set_scanner(candidate);
+            break;
         }
     }
     tracing::info!("AppImage is missing GStreamer plugins; using host plugin paths");

@@ -3,6 +3,13 @@
 All notable changes to the open-source Orqella core, dashboard, browser client,
 and desktop client are recorded here.
 
+## Desktop 0.4.3 — 2026-12-07
+
+- Linux AppImage: point GStreamer's scanner variables at the bundled plugin
+  scanner. The linuxdeploy GStreamer hook writes a scanner path that does not
+  exist, which can still abort video playback even when the plugin set is
+  bundled.
+
 ## Desktop 0.4.2 — 2026-12-07
 
 - Linux AppImage: bundle the GStreamer media framework, and fall back to the
