@@ -102,6 +102,22 @@
     if (height > 0) root.setProperty("--app-height", `${height}px`);
     root.setProperty("--app-offset", `${offsetTop}px`);
     root.setProperty("--app-offset-x", `${offsetLeft}px`);
+    applySessionBannerMetrics();
+  }
+
+  // The mobile shell is fixed so it can track the visual viewport. The
+  // read-only session banner is in normal flow above it, so publish its
+  // measured height for the shell's top/height calculations.
+  function applySessionBannerMetrics() {
+    const banner = $("sessionBanner");
+    const height = banner && !banner.hidden
+      ? Math.ceil(banner.getBoundingClientRect().height)
+      : 0;
+    document.documentElement.style.setProperty("--session-banner-height", `${height}px`);
+  }
+  if (window.ResizeObserver) {
+    const banner = $("sessionBanner");
+    if (banner) new ResizeObserver(applySessionBannerMetrics).observe(banner);
   }
   applyViewportMetrics();
   // Rotation reports stale values in the resize/orientationchange handlers.
@@ -1963,6 +1979,7 @@
     } catch (_) {
       $("sessionBanner").hidden = true;
     }
+    applySessionBannerMetrics();
   }
 
   window.addEventListener("focus", () => {
