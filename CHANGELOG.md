@@ -12,6 +12,12 @@ and desktop client are recorded here.
 - Linux desktop: build the AppImage on Ubuntu 24.04 so it bundles a current
   GTK/WebKitGTK stack instead of the Ubuntu 22.04 libraries.
 
+## 0.14.1 — 2026-12-07
+
+- Dashboard: keep the read-only session banner above the fixed mobile shell so
+  narrow Android WebViews show the full notice instead of a clipped yellow
+  strip.
+
 ## 0.14.0 — 2026-12-06
 
 - Tailnet fleet: every Orqella hub on the tailnet is discovered automatically
