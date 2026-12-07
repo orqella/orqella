@@ -1,3 +1,6 @@
+#[cfg(target_os = "linux")]
+use gtk::prelude::*;
+
 use anyhow::{Context, Result};
 use orqella_desktop_gateway::{
     AppOriginConfig, FullscreenSetter, Gateway, GatewayConfig, SettingsOpener, Upstream,
@@ -40,12 +43,13 @@ const RELOAD_SHORTCUT_SCRIPT: &str = r#"
 
 /// Mark pages as running inside the native desktop shell.
 ///
-/// The Linux client forces WebKitGTK's shared-memory transport on Wayland.
-/// That path repaints the whole window for every animation frame, so a single
-/// ambient CSS animation can consume a full CPU core on a large window. Themes
-/// use the `data-orqella-motion="reduce"` marker to keep their static styling
-/// without the continuous motion. It runs in every frame so module pages get
-/// the same treatment as the shell.
+/// The Linux client falls back to WebKitGTK's shared-memory transport on some
+/// Wayland setups (and whenever the user forces it). That path repaints the
+/// whole window for every animation frame, so a single ambient CSS animation
+/// can consume a full CPU core on a large window. Themes use the
+/// `data-orqella-motion="reduce"` marker to keep their static styling without
+/// the continuous motion. It runs in every frame so module pages get the same
+/// treatment as the shell.
 const SHELL_MARKER_SCRIPT: &str = r#"
 (() => {
   const reduceMotion = __ORQELLA_REDUCE_MOTION__;
@@ -511,11 +515,15 @@ impl AppState {
 }
 
 #[cfg(target_os = "linux")]
+static LINUX_GL_QUIRK_REQUIRED: AtomicBool = AtomicBool::new(false);
+
+#[cfg(target_os = "linux")]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum LinuxWebKitTransport {
-    /// Keep DMA-BUF and turn off NVIDIA explicit sync. This avoids Hyprland's
-    /// strict acquire-point check without the shared-memory performance cost.
-    DmaBufWithoutExplicitSync,
+    /// Keep DMA-BUF and NVIDIA explicit sync. A GL paint context is created
+    /// before the window's first frame, so GTK never commits the shared-memory
+    /// buffer that strict compositors reject.
+    DmaBufWithGlQuirk,
     /// Fall back to WebKitGTK's shared-memory renderer.
     ForceSharedMemory,
     /// Respect an explicit user choice; change nothing.
@@ -539,7 +547,7 @@ fn linux_webkit_transport(
         return LinuxWebKitTransport::ForceSharedMemory;
     }
     if nvidia && hyprland {
-        LinuxWebKitTransport::DmaBufWithoutExplicitSync
+        LinuxWebKitTransport::DmaBufWithGlQuirk
     } else {
         LinuxWebKitTransport::ForceSharedMemory
     }
@@ -573,14 +581,19 @@ fn configure_linux_wayland() {
                 })
             });
 
-    // WebKitGTK's DMA-BUF renderer enables Wayland explicit sync but commits
-    // without an acquire point. Hyprland rejects that with a protocol error
-    // (Error 71) and closes the connection. Disabling NVIDIA explicit sync
-    // keeps the fast DMA-BUF path; other Wayland setups keep the shared-memory
-    // renderer. Do not use WEBKIT_DISABLE_DMABUF_RENDERER=1 for this: on
-    // WebKitGTK 2.54 it leaves the renderer transport mode empty, so the web
-    // process never initializes its shared PlatformDisplay. The first WebCodecs
-    // H.264 decoder (for example noVNC's VM console capability probe) then hits
+    // WebKitGTK's DMA-BUF renderer enables Wayland explicit sync, but GTK's
+    // first frame can be committed from a shared-memory buffer that carries no
+    // acquire point. Hyprland rejects that with a protocol error (Error 71) and
+    // closes the connection. Disabling explicit sync or the DMA-BUF renderer
+    // both avoid the crash but hurt presentation. Keep both instead: a GL paint
+    // context is created before the first frame in install_linux_gl_quirk(),
+    // so GTK never attaches the shared-memory buffer. Other Wayland setups keep
+    // the shared-memory fallback.
+    //
+    // Do not use WEBKIT_DISABLE_DMABUF_RENDERER=1 for this: on WebKitGTK 2.54
+    // it leaves the renderer transport mode empty, so the web process never
+    // initializes its shared PlatformDisplay. The first WebCodecs H.264 decoder
+    // (for example noVNC's VM console capability probe) then hits
     // RELEASE_ASSERT(s_sharedDisplay) and aborts the web process.
     let transport = linux_webkit_transport(
         wayland,
@@ -592,14 +605,115 @@ fn configure_linux_wayland() {
         std::env::var_os("__NV_DISABLE_EXPLICIT_SYNC").is_some(),
     );
     match transport {
-        LinuxWebKitTransport::DmaBufWithoutExplicitSync => unsafe {
-            std::env::set_var("__NV_DISABLE_EXPLICIT_SYNC", "1");
-        },
+        LinuxWebKitTransport::DmaBufWithGlQuirk => {
+            LINUX_GL_QUIRK_REQUIRED.store(true, Ordering::SeqCst);
+        }
         LinuxWebKitTransport::ForceSharedMemory => unsafe {
             std::env::set_var("WEBKIT_DMABUF_RENDERER_FORCE_SHM", "1");
         },
         LinuxWebKitTransport::Unchanged => {}
     }
+}
+
+/// Create a GL paint context before the first frame on NVIDIA + Hyprland.
+///
+/// GTK decides at the start of every frame whether to draw with GL or into a
+/// shared-memory buffer, based on whether the window already has a paint GL
+/// context. WebKitGTK creates one from inside the draw, so the first frame
+/// starts as a shared-memory frame and the EGL surface appears halfway through
+/// it. NVIDIA's driver then arms explicit sync; GTK attaches the shared-memory
+/// buffer, which has no acquire point, and Hyprland closes the connection.
+/// Creating the GL context up front makes every frame a GL frame.
+///
+/// The technique is from `tauri-plugin-wayland-nvidia-quirk` (Apache-2.0):
+/// <https://github.com/arsalan-anwari/tauri-plugin-wayland-nvidia-quirk>.
+#[cfg(target_os = "linux")]
+fn install_linux_gl_quirk() {
+    if !LINUX_GL_QUIRK_REQUIRED.load(Ordering::SeqCst) {
+        return;
+    }
+
+    let Some(application) = gtk::gio::Application::default() else {
+        tracing::warn!(
+            "no GtkApplication is available for the NVIDIA/Wayland GL quirk; falling back to the explicit-sync workaround"
+        );
+        set_explicit_sync_fallback();
+        return;
+    };
+    let application = match application.downcast::<gtk::Application>() {
+        Ok(application) => application,
+        Err(_) => {
+            tracing::warn!(
+                "the default GApplication is not a GtkApplication; falling back to the explicit-sync workaround"
+            );
+            set_explicit_sync_fallback();
+            return;
+        }
+    };
+
+    // The signal runs synchronously while GTK builds a window, before it is
+    // realized, so the GL context exists before the first frame reaches the
+    // compositor. Windows created later (for example Settings) are covered too.
+    application.connect_window_added(|_, window| {
+        arm_gl_paint_context(window);
+    });
+    for window in application.windows() {
+        arm_gl_paint_context(&window);
+    }
+    tracing::info!("installed WebKitGTK NVIDIA/Wayland GL paint-context quirk");
+}
+
+#[cfg(target_os = "linux")]
+fn set_explicit_sync_fallback() {
+    // Keeps the process usable if the GL context cannot be created. This is the
+    // old workaround, kept only as a last resort because it disables the
+    // low-latency explicit-sync path.
+    unsafe {
+        std::env::set_var("__NV_DISABLE_EXPLICIT_SYNC", "1");
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn arm_gl_paint_context<W>(window: &W)
+where
+    W: gtk::glib::object::IsA<gtk::Widget>,
+{
+    if window.is_realized() {
+        match create_paint_gl_context(window) {
+            Ok(()) => tracing::debug!("armed WebKitGTK GL paint context on a realized window"),
+            Err(error) => {
+                tracing::warn!(%error, "could not create the WebKitGTK GL paint context");
+                set_explicit_sync_fallback();
+            }
+        }
+        return;
+    }
+
+    // "realize" is G_SIGNAL_RUN_FIRST, so the GdkWindow exists by the time this
+    // runs, and it still lands before the first frame.
+    window.connect_realize(|window| match create_paint_gl_context(window) {
+        Ok(()) => tracing::debug!("armed WebKitGTK GL paint context before the first frame"),
+        Err(error) => {
+            tracing::warn!(%error, "could not create the WebKitGTK GL paint context");
+            set_explicit_sync_fallback();
+        }
+    });
+}
+
+#[cfg(target_os = "linux")]
+fn create_paint_gl_context<W>(window: &W) -> Result<(), String>
+where
+    W: gtk::glib::object::IsA<gtk::Widget>,
+{
+    let gdk_window = window
+        .window()
+        .ok_or_else(|| "the window has no GdkWindow".to_string())?;
+    // The context is dropped immediately; only the paint context that GDK
+    // creates as a side effect matters.
+    gdk_window
+        .create_gl_context()
+        .map(|_| ())
+        .map_err(|error| error.to_string())
 }
 
 fn same_http_origin(url: &url::Url, origin: &str) -> bool {
@@ -728,6 +842,8 @@ pub fn run() {
             close_settings,
         ])
         .setup(|app| {
+            #[cfg(target_os = "linux")]
+            install_linux_gl_quirk();
             create_main_window(app.handle())?;
             install_menu(app.handle())?;
             install_tray(app.handle())?;
@@ -2654,7 +2770,7 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn linux_webkit_transport_respects_overrides_and_fallbacks() {
-        use LinuxWebKitTransport::{DmaBufWithoutExplicitSync, ForceSharedMemory, Unchanged};
+        use LinuxWebKitTransport::{DmaBufWithGlQuirk, ForceSharedMemory, Unchanged};
         assert_eq!(
             linux_webkit_transport(false, false, true, true, false, false, false),
             Unchanged
@@ -2685,7 +2801,7 @@ mod tests {
         );
         assert_eq!(
             linux_webkit_transport(true, false, true, true, false, false, false),
-            DmaBufWithoutExplicitSync
+            DmaBufWithGlQuirk
         );
     }
 

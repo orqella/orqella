@@ -3066,9 +3066,10 @@ dependencies = [
 
 [[package]]
 name = "orqella-desktop"
-version = "0.4.0"
+version = "0.4.1"
 dependencies = [
  "anyhow",
+ "gtk",
  "hostname",
  "if-addrs",
  "keyring",
@@ -3096,7 +3097,7 @@ dependencies = [
 
 [[package]]
 name = "orqella-desktop-gateway"
-version = "0.4.0"
+version = "0.4.1"
 dependencies = [
  "anyhow",
  "axum",
@@ -3120,7 +3121,7 @@ dependencies = [
 
 [[package]]
 name = "orqella-desktop-transport"
-version = "0.4.0"
+version = "0.4.1"
 dependencies = [
  "anyhow",
  "axum",

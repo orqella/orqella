@@ -3,6 +3,15 @@
 All notable changes to the open-source Orqella core, dashboard, browser client,
 and desktop client are recorded here.
 
+## Desktop 0.4.1 — 2026-12-07
+
+- Linux desktop: on NVIDIA + Hyprland, keep WebKitGTK's DMA-BUF renderer and
+  NVIDIA explicit sync by creating the GL paint context before the first frame.
+  This removes the previous explicit-sync-off workaround, which avoided the
+  `Error 71` startup failure but made scrolling on static pages sluggish.
+- Linux desktop: build the AppImage on Ubuntu 24.04 so it bundles a current
+  GTK/WebKitGTK stack instead of the Ubuntu 22.04 libraries.
+
 ## 0.14.0 — 2026-12-06
 
 - Tailnet fleet: every Orqella hub on the tailnet is discovered automatically

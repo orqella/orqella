@@ -89,17 +89,22 @@ Run the local development build:
 ./target/debug/orqella-desktop
 ```
 
-On Wayland the client automatically sets
-`WEBKIT_DMABUF_RENDERER_FORCE_SHM=1` before GTK/WebKit starts, which selects
-the shared-memory transport and avoids the Gdk protocol error seen on some
-compositor/driver combinations. It deliberately does not use
-`WEBKIT_DISABLE_DMABUF_RENDERER=1`: on WebKitGTK 2.54 that can leave the web
-process without a shared display and abort on the first WebCodecs H.264
-decoder (for example the VM Lab console). On machines with the NVIDIA driver
-the client additionally sets `WEBKIT_GST_DISABLE_GL_SINK=1`: WebKitGTK 2.54's
-GL video sink renders black frames there, while disabling only the video sink
-keeps the DMA-BUF page renderer active. You can still override either variable
-explicitly if needed.
+On Wayland the client avoids WebKitGTK's GTK/EGL explicit-sync startup
+failure without giving up hardware acceleration. On NVIDIA + Hyprland it
+creates the GL paint context before the window's first frame (the same
+technique used by `tauri-plugin-wayland-nvidia-quirk`), so GTK never commits
+the shared-memory buffer that Hyprland rejects with `Error 71`; the DMA-BUF
+renderer and NVIDIA explicit sync both stay enabled. Other Wayland setups keep
+the shared-memory fallback (`WEBKIT_DMABUF_RENDERER_FORCE_SHM=1`). The
+shared-memory path repaints the whole window for every animated frame, so the
+client marks pages with `data-orqella-motion="reduce"` whenever it selects that
+transport; themes such as `cyber` keep their static look without the continuous
+backdrop animation. You can override either variable explicitly if needed.
+
+On machines with the NVIDIA driver the client additionally sets
+`WEBKIT_GST_DISABLE_GL_SINK=1`: WebKitGTK 2.54's GL video sink renders black
+frames there, while disabling only the video sink keeps the DMA-BUF page
+renderer active. You can still override that variable explicitly if needed.
 
 Build installers (requires `cargo-tauri` 2.13+):
 
@@ -153,17 +158,20 @@ port is occupied it falls back to the next free loopback port.
 ## Platform notes
 
 - **Linux:** `.deb` and AppImage are built and tested on Arch/WebKitGTK and
-  native Wayland. The client selects `WEBKIT_DMABUF_RENDERER_FORCE_SHM=1`
-  automatically on Wayland for the shared-memory transport. This avoids
-  WebKitGTK DMA-BUF protocol failures without the WebKitGTK 2.54
-  `WEBKIT_DISABLE_DMABUF_RENDERER=1` display-initialization crash. Because that
+  native Wayland. The client avoids WebKitGTK's Wayland explicit-sync startup
+  failure without giving up hardware acceleration: on NVIDIA + Hyprland it
+  creates the GL paint context before the first frame and keeps the DMA-BUF
+  renderer and explicit sync. Other Wayland setups fall back to the
+  shared-memory transport (`WEBKIT_DMABUF_RENDERER_FORCE_SHM=1`). Because that
   transport repaints the whole window for every animated frame, the client
-  marks pages with `data-orqella-motion="reduce"` whenever it selects the
-  transport, so themes such as `cyber` keep their static look without the
-  continuous backdrop animation.
+  marks pages with `data-orqella-motion="reduce"` whenever it selects it, so
+  themes such as `cyber` keep their static look without the continuous
+  backdrop animation.
   On NVIDIA systems the client also sets `WEBKIT_GST_DISABLE_GL_SINK=1` so
   video plays instead of rendering black; the DMA-BUF page renderer remains
-  enabled.
+  enabled. The AppImage bundles its build distribution's GTK/WebKitGTK
+  libraries; build it on a current distribution, or use the source build when
+  the host's WebKitGTK is newer.
   On tiling compositors (Hyprland, Sway, Niri, River, Wayfire) the in-window
   menu bar is omitted; use `Ctrl+,`, the tray, or bind
   `orqella-desktop --settings` in your compositor. GNOME/KDE keep the in-window

@@ -22,18 +22,25 @@ libraries. On tiling compositors the in-window menu bar is hidden to preserve
 screen space; Settings remains available via `Ctrl+,`, the tray, and
 `orqella-desktop --settings`.
 
-On Wayland the client sets `WEBKIT_DMABUF_RENDERER_FORCE_SHM=1` before
-GTK/WebKit initializes. This selects the shared-memory transport without
-emptying the renderer transport mode, avoiding both the WebKitGTK DMA-BUF
-Wayland failures (`Gdk-Message: Error 71 (Protocol error)`, blank secondary
-WebViews) and the WebKitGTK 2.54 web-process abort in
+On Wayland the client avoids WebKitGTK's DMA-BUF explicit-sync startup failure
+without giving up acceleration. On NVIDIA + Hyprland it creates the GL paint
+context before the first frame, so GTK never attaches the shared-memory buffer
+that Hyprland rejects with `Gdk-Message: Error 71 (Protocol error)`; the DMA-BUF
+renderer and NVIDIA explicit sync stay enabled. Other Wayland setups fall back
+to the shared-memory transport with `WEBKIT_DMABUF_RENDERER_FORCE_SHM=1`, which
+avoids the same protocol error and the WebKitGTK 2.54 web-process abort in
 `PlatformDisplay::sharedDisplay()` when a page creates a WebCodecs H.264
 decoder. Explicit values for either WebKit variable are respected; avoid
 `WEBKIT_DISABLE_DMABUF_RENDERER=1` on 2.54 as it reintroduces the abort. The
-client also marks pages with `data-orqella-motion="reduce"` when it selects
-that transport, because the shared-memory path repaints the full window for
-every animation frame; themes use that marker to freeze ambient animation while
+client marks pages with `data-orqella-motion="reduce"` when it selects the
+shared-memory transport, because that path repaints the full window for every
+animation frame; themes use that marker to freeze ambient animation while
 keeping their static styling.
+
+The AppImage bundles the build distribution's GTK and WebKitGTK libraries, so
+build it on a current distribution. The release workflow uses Ubuntu 24.04; a
+source build uses the host's WebKitGTK, which is the better choice on NVIDIA
+systems that already have a recent WebKitGTK.
 
 ## macOS
 
