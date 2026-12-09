@@ -117,7 +117,11 @@ Module documents are framed with `frame-src 'self'` unless the manifest
 declares exact HTTPS origins under `ui.frame_origins`. Those origins are added
 to the module document CSP only; they do not change the shell CSP, the iframe
 sandbox, or the broker path rules. A module still decides when to create the
-frame, and the provider page runs in its own cross-origin context.
+frame, and the provider page runs in its own cross-origin context. A module
+that declares these origins may receive a unique per-module browser origin so
+the provider gets a real storage origin; the frame remains cross-origin from
+the shell, and modules without the declaration stay on the opaque-origin
+fallback. `moduleOrigins=0` is the kill switch.
 
 Module HTML, CSS, JavaScript, images, HTTP, and WebSockets are relayed through
 the shell-owned broker over the tailnet transport. The broker forwards only the

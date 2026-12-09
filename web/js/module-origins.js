@@ -40,6 +40,33 @@
     return value.startsWith(".") ? value : `.${value}`;
   }
 
+  function originSuffixFor(module) {
+    const globalSuffix = suffix();
+    if (globalSuffix) return globalSuffix;
+    try {
+      const params = new URLSearchParams(global.location.search);
+      if (params.get("moduleOrigins") === "0") return "";
+    } catch (_) {}
+    // A module that frames declared providers needs a real origin for the
+    // provider's scripts and storage. Isolate only that module; leave other
+    // modules on the opaque fallback.
+    if (!Array.isArray(module?.frame_origins) || !module.frame_origins.length) {
+      return "";
+    }
+    const ua = (global.navigator && global.navigator.userAgent) || "";
+    const safariOnly = /Safari\//.test(ua)
+      && !/Chrome|Chromium|CriOS|Edg|OPR|Firefox|FxiOS/i.test(ua);
+    if (safariOnly) return "";
+    const host = global.location.hostname;
+    // The default daemon canonical host is `orqella.localhost`; its module
+    // origins resolve under `*.modules.orqella.localhost`, which Chromium and
+    // Firefox also resolve from a loopback shell URL.
+    if (host === "orqella.localhost" || host === "localhost" || host === "127.0.0.1") {
+      return ".modules.orqella.localhost";
+    }
+    return "";
+  }
+
   function enabled() {
     return Boolean(suffix());
   }
@@ -107,7 +134,7 @@
   }
 
   function originFor(module) {
-    if (!module || !enabled()) return "";
+    if (!module) return "";
     let configured = null;
     try {
       configured = global.__ORQELLA_MODULE_ORIGINS?.[module.id]
@@ -122,13 +149,15 @@
         return "";
       }
     }
+    const originSuffix = originSuffixFor(module);
+    if (!originSuffix) return "";
     const label = module.browser_origin_id;
     if (!label || !/^m-[a-f0-9]{16}$/.test(label)) return "";
     const instance = instanceToken();
     if (!instance) return "";
     const node = hashInstance(String(module.remote_node || "local")).slice(0, 8);
     const port = global.location.port ? `:${global.location.port}` : "";
-    return `${global.location.protocol}//${label}-${instance}-${node}${suffix()}${port}`;
+    return `${global.location.protocol}//${label}-${instance}-${node}${originSuffix}${port}`;
   }
 
   function frameSrc(module, surface, path, nonce) {

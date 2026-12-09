@@ -33,7 +33,7 @@ function load({ suffix = "", port = "", protocol = "https:", explicit = null, re
   return window.OrqellaModuleOrigins;
 }
 
-const local = { id: "voice-assistant", browser_origin_id: "m-0123456789abcdef" };
+const local = { id: "voice-assistant", browser_origin_id: "m-0123456789abcdef", frame_origins: [] };
 const remote = { ...local, remote_node: "laptop" };
 
 test("module origins stay disabled without a configured suffix", () => {
@@ -49,6 +49,18 @@ test("required origins reject legacy opaque modules", () => {
   assert.equal(disabled.usable(local), false);
   const enabled = load({ required: true, suffix: ".modules.example.com" });
   assert.equal(enabled.usable(local), true);
+});
+
+test("declared frame origins isolate only that module on the canonical host", () => {
+  const framed = { ...local, id: "feed", frame_origins: ["https://www.youtube-nocookie.com"] };
+  const disabled = load();
+  assert.equal(disabled.originFor(local), "");
+  assert.match(
+    disabled.originFor(framed),
+    /^https:\/\/m-0123456789abcdef-tab0-[a-f0-9]{8}\.modules\.orqella\.localhost$/,
+  );
+  const killed = load({ search: "?moduleOrigins=0" });
+  assert.equal(killed.originFor(framed), "");
 });
 
 test("module origins use the stable browser id and configured suffix", () => {

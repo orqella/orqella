@@ -10,6 +10,10 @@ and desktop client are recorded here.
   per-module browser origins and relayed module documents, without changing
   the shell CSP or the module iframe sandbox. Entries are validated as origins
   (no paths, credentials, or wildcards) and capped at eight per module.
+- A module that declares `frame_origins` uses a unique per-module browser
+  origin on the default local host, so provider scripts and storage have a real
+  origin. Modules without the declaration keep the opaque-origin fallback;
+  Safari-style clients and `moduleOrigins=0` keep it too.
 
 ## Desktop 0.4.3 — 2026-12-07
 

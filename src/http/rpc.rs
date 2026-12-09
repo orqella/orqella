@@ -586,6 +586,7 @@ struct ModuleInventoryEntry {
     has_settings: bool,
     overview_width: u16,
     overview_height: u16,
+    frame_origins: Vec<String>,
     enabled: bool,
 }
 
@@ -612,6 +613,7 @@ impl ModuleInventoryEntry {
             has_settings: summary.has_settings,
             overview_width: summary.overview_width,
             overview_height: summary.overview_height,
+            frame_origins: summary.frame_origins.clone(),
             enabled,
         }
     }
@@ -672,6 +674,17 @@ impl ModuleInventoryEntry {
                 .and_then(Value::as_u64)
                 .unwrap_or(3)
                 .clamp(1, 24) as u16,
+            frame_origins: value
+                .get("frame_origins")
+                .and_then(Value::as_array)
+                .map(|origins| {
+                    origins
+                        .iter()
+                        .filter_map(Value::as_str)
+                        .map(str::to_string)
+                        .collect()
+                })
+                .unwrap_or_default(),
             enabled: value
                 .get("enabled")
                 .and_then(Value::as_bool)
