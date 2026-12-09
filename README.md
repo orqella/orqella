@@ -322,3 +322,25 @@ The Orqella core is licensed under the MIT License. See [LICENSE](LICENSE) and
 First-party modules are separate repositories under the
 [orqella organization](https://github.com/orqella) and are licensed
 independently.
+
+## Release signing
+
+Daemon release archives are covered by `SHA256SUMS.txt`. When a release includes
+an update manifest, `ORQELLA_UPDATE.json` is signed with minisign using key ID
+`9A2E5EEDF8E6E74F`:
+
+```text
+untrusted comment: minisign public key 9A2E5EEDF8E6E74F
+RWRP5+b47V4umgilAlQCjW3X+lteYnVqTvwlZK+XVOSlKbpeCamU8AdG
+```
+
+The key is also committed at
+[`release/orqella-update.pub`](release/orqella-update.pub). To verify a release
+manifest:
+
+```bash
+minisign -Vm ORQELLA_UPDATE.json -p release/orqella-update.pub
+```
+
+The trusted comment on the signature names the release version and commit. See
+[docs/RELEASE.md](docs/RELEASE.md) for the signing and verification flow.
