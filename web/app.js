@@ -1919,7 +1919,18 @@
   function closePermissions() { $("permissionModal").hidden = true; }
   $("closePermissions").onclick = closePermissions;
   $("cancelPermissions").onclick = closePermissions;
-  $("permissionModal").addEventListener("click", (event) => { if (event.target === $("permissionModal")) closePermissions(); });
+  let permissionBackdropPress = false;
+  $("permissionModal").addEventListener("pointerdown", (event) => {
+    permissionBackdropPress = event.target === $("permissionModal");
+  });
+  $("permissionModal").addEventListener("pointercancel", () => {
+    permissionBackdropPress = false;
+  });
+  $("permissionModal").addEventListener("click", (event) => {
+    const shouldClose = permissionBackdropPress && event.target === $("permissionModal");
+    permissionBackdropPress = false;
+    if (shouldClose) closePermissions();
+  });
   $("grantPermissions").onclick = async () => {
     const id = $("permissionModal").dataset.module;
     const node = $("permissionModal").dataset.node || "local";

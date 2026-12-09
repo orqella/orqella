@@ -115,7 +115,18 @@
       };
       $("closeModuleEdit").onclick = close;
       $("cancelModuleEdit").onclick = close;
-      $("moduleEditModal").addEventListener("click", (event) => { if (event.target === $("moduleEditModal")) close(); });
+      let editBackdropPress = false;
+      $("moduleEditModal").addEventListener("pointerdown", (event) => {
+        editBackdropPress = event.target === $("moduleEditModal");
+      });
+      $("moduleEditModal").addEventListener("pointercancel", () => {
+        editBackdropPress = false;
+      });
+      $("moduleEditModal").addEventListener("click", (event) => {
+        const shouldClose = editBackdropPress && event.target === $("moduleEditModal");
+        editBackdropPress = false;
+        if (shouldClose) close();
+      });
       $("startModuleEdit").onclick = async () => {
         const prompt = $("moduleEditPrompt").value.trim();
         if (!prompt) return;

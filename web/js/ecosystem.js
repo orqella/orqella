@@ -934,7 +934,7 @@
       render();
       return;
     }
-    if (target === mounted.els.overlay || target.closest("[data-overlay-close]")) {
+    if (target.closest("[data-overlay-close]")) {
       closeOverlay();
     }
   }
@@ -1046,6 +1046,18 @@
       render();
     });
     els.overlayClose.addEventListener("click", closeOverlay);
+    let overlayBackdropPress = false;
+    els.overlay.addEventListener("pointerdown", (event) => {
+      overlayBackdropPress = event.target === els.overlay;
+    });
+    els.overlay.addEventListener("pointercancel", () => {
+      overlayBackdropPress = false;
+    });
+    els.overlay.addEventListener("click", (event) => {
+      const shouldClose = overlayBackdropPress && event.target === els.overlay;
+      overlayBackdropPress = false;
+      if (shouldClose) closeOverlay();
+    });
     els.root.addEventListener("click", handleClick);
 
     if (typeof ResizeObserver === "function") {

@@ -14,6 +14,8 @@ and desktop client are recorded here.
   origin on the default local host, so provider scripts and storage have a real
   origin. Modules without the declaration keep the opaque-origin fallback;
   Safari-style clients and `moduleOrigins=0` keep it too.
+- Close floating dialogs only when the press started on the backdrop.
+  Dragging from inside a dialog and releasing outside no longer closes it.
 
 ## Desktop 0.4.3 — 2026-12-07
 
