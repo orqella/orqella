@@ -151,6 +151,11 @@ pub struct UiConfig {
     /// Preferred overview card height in dashboard grid rows.
     #[serde(default = "default_overview_height")]
     pub overview_height: u16,
+    /// HTTPS origins this module may embed in a frame, for example a video
+    /// player. The daemon adds them to the module document's `frame-src`
+    /// directive. Origins are exact; wildcards and paths are rejected.
+    #[serde(default)]
+    pub frame_origins: Vec<String>,
 }
 
 impl Default for UiConfig {
@@ -160,8 +165,66 @@ impl Default for UiConfig {
             min_width: None,
             overview_width: default_overview_width(),
             overview_height: default_overview_height(),
+            frame_origins: Vec::new(),
         }
     }
+}
+
+impl UiConfig {
+    /// A space-prefixed CSP `frame-src` addition for the declared origins.
+    /// Values are re-parsed here so the CSP builder never trusts raw manifest
+    /// text, even though `Manifest::validate` already checked it.
+    pub fn frame_sources(&self) -> String {
+        let mut sources = String::new();
+        for origin in &self.frame_origins {
+            let Ok(url) = url::Url::parse(origin) else {
+                continue;
+            };
+            if url.scheme() != "https"
+                || url.host().is_none()
+                || !url.username().is_empty()
+                || url.password().is_some()
+            {
+                continue;
+            }
+            sources.push(' ');
+            sources.push_str(url.origin().ascii_serialization().as_str());
+        }
+        sources
+    }
+}
+
+const MAX_FRAME_ORIGINS: usize = 8;
+
+fn validate_frame_origin(raw: &str) -> Result<String> {
+    let origin = raw.trim();
+    if origin.is_empty() {
+        bail!("ui.frame_origins entries may not be empty");
+    }
+    if origin.len() > 200 {
+        bail!("ui.frame_origins entry is too long");
+    }
+    if origin.chars().any(char::is_whitespace) {
+        bail!("ui.frame_origins entries may not contain whitespace");
+    }
+    let url = url::Url::parse(origin)
+        .with_context(|| format!("ui.frame_origins entry `{origin}` is not a valid URL"))?;
+    if url.scheme() != "https" {
+        bail!("ui.frame_origins entries must use https");
+    }
+    let Some(host) = url.host_str() else {
+        bail!("ui.frame_origins entry `{origin}` needs a host");
+    };
+    if host.contains('*') || host.contains('?') {
+        bail!("ui.frame_origins entries may not use wildcards");
+    }
+    if !url.username().is_empty() || url.password().is_some() {
+        bail!("ui.frame_origins entries may not include credentials");
+    }
+    if url.path() != "/" || url.query().is_some() || url.fragment().is_some() {
+        bail!("ui.frame_origins entries must be origins, not paths or URLs");
+    }
+    Ok(url.origin().ascii_serialization())
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -334,6 +397,16 @@ impl Manifest {
             bail!(
                 "ui.overview_width/height must be within 1..={MAX_OVERVIEW_COLUMNS} and 1..={MAX_OVERVIEW_ROWS}"
             );
+        }
+        if self.ui.frame_origins.len() > MAX_FRAME_ORIGINS {
+            bail!("ui.frame_origins may contain at most {MAX_FRAME_ORIGINS} entries");
+        }
+        let mut frame_origins = std::collections::HashSet::new();
+        for origin in &self.ui.frame_origins {
+            let normalized = validate_frame_origin(origin)?;
+            if !frame_origins.insert(normalized) {
+                bail!("duplicate ui.frame_origins entry {origin}");
+            }
         }
         self.config.validate()?;
         match self.backend.kind {
@@ -596,6 +669,7 @@ impl Manifest {
             overview_default: self.overview_default,
             overview_width: self.ui.overview_width,
             overview_height: self.ui.overview_height,
+            frame_origins: self.ui.frame_origins.clone(),
             page_default: self.page_default,
             permissions: self.permissions.clone(),
             dependencies: self.dependencies.clone(),
@@ -679,6 +753,7 @@ pub struct ManifestSummary {
     pub overview_default: bool,
     pub overview_width: u16,
     pub overview_height: u16,
+    pub frame_origins: Vec<String>,
     pub page_default: bool,
     pub permissions: Vec<String>,
     pub dependencies: Vec<ModuleDependency>,
@@ -1174,6 +1249,43 @@ overview_width = 0
         )
         .unwrap();
         assert!(Manifest::load(root.path()).is_err());
+    }
+
+    #[test]
+    fn validates_frame_origins() {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::create_dir(root.path().join("ui")).unwrap();
+        std::fs::write(root.path().join("ui/index.html"), "hello").unwrap();
+        let manifest = |origins: &str| {
+            format!(
+                "schema = 1\nid = \"com.example.frames\"\nname = \"Frames\"\nversion = \"0.1.0\"\nentry = \"ui/index.html\"\n\n[ui]\nframe_origins = [{origins}]\n"
+            )
+        };
+
+        std::fs::write(
+            root.path().join("module.toml"),
+            manifest(r#""https://www.youtube-nocookie.com", "https://player.twitch.tv""#),
+        )
+        .unwrap();
+        let loaded = Manifest::load(root.path()).unwrap();
+        assert_eq!(
+            loaded.ui.frame_sources(),
+            " https://www.youtube-nocookie.com https://player.twitch.tv"
+        );
+
+        for invalid in [
+            r#""http://www.youtube.com""#,
+            r#""https://www.youtube.com/watch?v=1""#,
+            r#""https://user:pass@example.com""#,
+            r#""https://*.example.com""#,
+            r#""https://www.youtube.com", "https://www.youtube.com/""#,
+        ] {
+            std::fs::write(root.path().join("module.toml"), manifest(invalid)).unwrap();
+            assert!(
+                Manifest::load(root.path()).is_err(),
+                "expected frame origins to be rejected: {invalid}"
+            );
+        }
     }
 
     #[test]

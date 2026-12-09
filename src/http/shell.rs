@@ -104,6 +104,15 @@ mod tests {
     }
 
     #[test]
+    fn module_origin_csp_adds_declared_frame_origins() {
+        let csp = module_origin_csp(" https://www.youtube-nocookie.com https://player.twitch.tv");
+        assert!(csp.contains(
+            "frame-src 'self' https://www.youtube-nocookie.com https://player.twitch.tv;"
+        ));
+        assert_eq!(module_origin_csp(""), MODULE_ORIGIN_CSP);
+    }
+
+    #[test]
     fn request_port_handles_ipv4_and_ipv6_hosts() {
         let mut headers = HeaderMap::new();
         headers.insert(header::HOST, HeaderValue::from_static("127.0.0.1:19477"));
@@ -465,35 +474,52 @@ pub(super) async fn sdk() -> Response {
 }
 
 /// The module bootstrap is served on every per-module origin. It is deliberately
-/// generic and carries no module content or credentials.
-const MODULE_ORIGIN_CSP_PRODUCTION: &str = "default-src 'self'; script-src 'self' 'unsafe-inline' 'unsafe-eval' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self' data:; media-src 'self' blob: data:; connect-src 'self'; worker-src 'self' blob:; frame-src 'self'; base-uri 'self'; form-action 'self'; frame-ancestors 'self' http://orqella.localhost:* http://*.orqella.localhost:* http://127.0.0.1:* http://localhost:*";
-const MODULE_ORIGIN_CSP_DEVELOPMENT: &str = "default-src 'self'; script-src 'self' 'unsafe-inline' 'unsafe-eval' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self' data:; media-src 'self' blob: data:; connect-src 'self'; worker-src 'self' blob:; frame-src 'self'; base-uri 'self'; form-action 'self'; frame-ancestors 'self' http://orqella.localhost:* http://*.orqella.localhost:* http://127.0.0.1:* http://localhost:*";
+/// generic and carries no module content or credentials, but its CSP can carry
+/// the module's declared embed origins so the document it installs may frame
+/// allowed providers.
+const MODULE_ORIGIN_CSP: &str = "default-src 'self'; script-src 'self' 'unsafe-inline' 'unsafe-eval' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self' data:; media-src 'self' blob: data:; connect-src 'self'; worker-src 'self' blob:; frame-src 'self'; base-uri 'self'; form-action 'self'; frame-ancestors 'self' http://orqella.localhost:* http://*.orqella.localhost:* http://127.0.0.1:* http://localhost:*";
 
-fn module_origin_csp() -> &'static str {
-    if cfg!(debug_assertions) {
-        MODULE_ORIGIN_CSP_DEVELOPMENT
-    } else {
-        MODULE_ORIGIN_CSP_PRODUCTION
-    }
-}
-
-fn module_origin_asset(body: &'static str, content_type: &'static str) -> Response {
-    (
-        [
-            (header::CONTENT_TYPE, content_type),
-            (header::CACHE_CONTROL, "no-store"),
-            (header::CONTENT_SECURITY_POLICY, module_origin_csp()),
-            (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
-        ],
-        body,
+fn module_origin_csp(frame_sources: &str) -> String {
+    MODULE_ORIGIN_CSP.replacen(
+        "frame-src 'self'",
+        &format!("frame-src 'self'{frame_sources}"),
+        1,
     )
-        .into_response()
 }
 
-pub(super) async fn module_bootstrap() -> Response {
+fn module_origin_asset(
+    body: &'static str,
+    content_type: &'static str,
+    frame_sources: &str,
+) -> Response {
+    let mut headers = HeaderMap::new();
+    headers.insert(header::CONTENT_TYPE, HeaderValue::from_static(content_type));
+    headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    headers.insert(
+        header::CONTENT_SECURITY_POLICY,
+        HeaderValue::from_str(&module_origin_csp(frame_sources))
+            .unwrap_or_else(|_| HeaderValue::from_static(MODULE_ORIGIN_CSP)),
+    );
+    headers.insert(
+        header::X_CONTENT_TYPE_OPTIONS,
+        HeaderValue::from_static("nosniff"),
+    );
+    (headers, body).into_response()
+}
+
+pub(super) async fn module_bootstrap(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+) -> Response {
+    let frame_sources = host_name(&headers)
+        .and_then(|host| host.split('.').next())
+        .and_then(|label| state.modules.for_browser_origin_label(label))
+        .map(|module| module.manifest.ui.frame_sources())
+        .unwrap_or_default();
     module_origin_asset(
         include_str!("../../web-client/module-bootstrap.html"),
         "text/html; charset=utf-8",
+        &frame_sources,
     )
 }
 
@@ -501,6 +527,7 @@ pub(super) async fn module_bootstrap_js() -> Response {
     module_origin_asset(
         include_str!("../../web-client/module-bootstrap.js"),
         "application/javascript; charset=utf-8",
+        "",
     )
 }
 
@@ -508,6 +535,7 @@ pub(super) async fn module_sw() -> Response {
     module_origin_asset(
         include_str!("../../web-client/module-sw.js"),
         "application/javascript; charset=utf-8",
+        "",
     )
 }
 
@@ -515,6 +543,7 @@ pub(super) async fn module_bridge() -> Response {
     module_origin_asset(
         include_str!("../../web-client/module-bridge.js"),
         "application/javascript; charset=utf-8",
+        "",
     )
 }
 

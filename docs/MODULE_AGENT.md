@@ -69,6 +69,7 @@ permissions = ["node.metrics", "storage"]
 surface = "page"              # page | app
 overview_width = 2            # preferred card width in grid columns
 overview_height = 3           # preferred card height in grid rows
+# frame_origins = ["https://www.youtube-nocookie.com"]  # opt-in HTTPS embeds
 
 [backend]
 kind = "none"                 # none | sidecar
@@ -84,6 +85,8 @@ step = 500
 ```
 
 Module settings are declared with `[[config.fields]]` and render automatically on the Settings page. Read the saved values from `context.config`; do not hard-code user preferences. A module must define `entry`, `overview`, or both.
+
+To embed a third-party page such as a video player, declare the exact HTTPS origins in `ui.frame_origins`. The daemon adds them to the module document's CSP `frame-src`; paths, wildcards, and credentials are rejected. Load the provider only after a click, and keep an external link as a fallback.
 
 Overview cards should declare a preferred size with `ui.overview_width` and `ui.overview_height` in dashboard grid cells (default `2x3`). Size the card for its normal content so it does not need an internal scrollbar; a dashboard uses this as the starting size, and users can move and resize cards from **Edit** on any dashboard. Cards keep their positions; dropping one over occupied cells pushes the displaced cards to the next free slots, and empty cells stay empty. Page and dashboard tabs are reordered by dragging their grips in the sidebar (or the mobile menu) while editing. Dashboard definitions, visible cards, and layouts are shared by every client of the daemon. Each dashboard keeps a desktop layout and a separate mobile order, and the desktop grid folds down to fit narrow windows without horizontal scrolling. Additional dashboards are created in **Settings → Dashboards**; they use the same cards and are not modules. A fresh daemon seeds a deletable **Dashboard** that shows installed overview cards, and later module installs appear there automatically while `overview_default` is true. Deleting that dashboard stops the automatic population.
 

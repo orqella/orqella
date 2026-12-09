@@ -142,20 +142,39 @@ pub(super) async fn serve_module_file(
         } else {
             format!("{inject}{html}")
         };
-        return (
-            [
-                (header::CONTENT_TYPE, "text/html; charset=utf-8"),
-                (header::CACHE_CONTROL, "no-store"),
-                (
-                    header::CONTENT_SECURITY_POLICY,
+        let frame_sources = module.manifest.ui.frame_sources();
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            header::CONTENT_TYPE,
+            HeaderValue::from_static("text/html; charset=utf-8"),
+        );
+        headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+        headers.insert(
+            header::CONTENT_SECURITY_POLICY,
+            HeaderValue::from_str(&format!(
+                "sandbox allow-scripts allow-forms allow-popups; default-src 'self' data: blob:; script-src 'unsafe-inline' 'unsafe-eval' *; style-src 'unsafe-inline' *; img-src * data:; connect-src 'self' ws: wss:; frame-src 'self'{frame_sources}"
+            ))
+            .unwrap_or_else(|_| {
+                HeaderValue::from_static(
                     "sandbox allow-scripts allow-forms allow-popups; default-src 'self' data: blob:; script-src 'unsafe-inline' 'unsafe-eval' *; style-src 'unsafe-inline' *; img-src * data:; connect-src 'self' ws: wss:; frame-src 'self'",
-                ),
-                (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
-                (header::ACCESS_CONTROL_ALLOW_ORIGIN, "*"),
-            ],
-            html,
-        )
-            .into_response();
+                )
+            }),
+        );
+        headers.insert(
+            header::X_CONTENT_TYPE_OPTIONS,
+            HeaderValue::from_static("nosniff"),
+        );
+        headers.insert(
+            header::ACCESS_CONTROL_ALLOW_ORIGIN,
+            HeaderValue::from_static("*"),
+        );
+        if let Ok(value) = HeaderValue::from_str(&module.manifest.ui.frame_origins.join(" ")) {
+            headers.insert(
+                header::HeaderName::from_static("x-orqella-frame-origins"),
+                value,
+            );
+        }
+        return (headers, html).into_response();
     }
     (
         [
@@ -559,6 +578,7 @@ pub(super) async fn remote_module_file(
         .headers()
         .get(header::X_CONTENT_TYPE_OPTIONS)
         .cloned();
+    let frame_origins = response.headers().get("x-orqella-frame-origins").cloned();
     let bytes = match response.bytes().await {
         Ok(bytes) => bytes,
         Err(error) => {
@@ -606,6 +626,12 @@ pub(super) async fn remote_module_file(
         header::X_CONTENT_TYPE_OPTIONS,
         content_type_options.unwrap_or_else(|| HeaderValue::from_static("nosniff")),
     );
+    if let Some(value) = frame_origins {
+        headers.insert(
+            header::HeaderName::from_static("x-orqella-frame-origins"),
+            value,
+        );
+    }
     (
         StatusCode::from_u16(status.as_u16()).unwrap_or(StatusCode::BAD_GATEWAY),
         headers,

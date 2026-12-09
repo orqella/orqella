@@ -113,6 +113,12 @@ Tailscale node state in memory and exposes no IPN or auth key; module and app
 code is still treated as trusted hub code. Forwarded apps cannot register a
 root-scoped service worker or unregister the gateway worker.
 
+Module documents are framed with `frame-src 'self'` unless the manifest
+declares exact HTTPS origins under `ui.frame_origins`. Those origins are added
+to the module document CSP only; they do not change the shell CSP, the iframe
+sandbox, or the broker path rules. A module still decides when to create the
+frame, and the provider page runs in its own cross-origin context.
+
 Module HTML, CSS, JavaScript, images, HTTP, and WebSockets are relayed through
 the shell-owned broker over the tailnet transport. The broker forwards only the
 module's own `/m/<id>/...` (or `/n/<node>/m/<id>/...`) paths and a small shared

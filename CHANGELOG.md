@@ -3,6 +3,14 @@
 All notable changes to the open-source Orqella core, dashboard, browser client,
 and desktop client are recorded here.
 
+## 0.15.0 — unreleased
+
+- Modules may declare exact HTTPS embed origins with `[ui] frame_origins`.
+  The daemon adds them to the module document's CSP `frame-src`, including
+  per-module browser origins and relayed module documents, without changing
+  the shell CSP or the module iframe sandbox. Entries are validated as origins
+  (no paths, credentials, or wildcards) and capped at eight per module.
+
 ## Desktop 0.4.3 — 2026-12-07
 
 - Linux AppImage: point GStreamer's scanner variables at the bundled plugin

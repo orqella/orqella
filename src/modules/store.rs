@@ -426,6 +426,19 @@ impl ModuleStore {
         self.modules.read().expect("module lock").get(id).cloned()
     }
 
+    /// Resolve a per-module browser origin host label such as
+    /// `m-0123456789abcdef-<tab>-<node>`. Instance and node suffixes are
+    /// intentionally ignored; they isolate storage, not identity.
+    pub fn for_browser_origin_label(&self, label: &str) -> Option<InstalledModule> {
+        let label = label.get(..18)?.to_ascii_lowercase();
+        self.modules
+            .read()
+            .expect("module lock")
+            .values()
+            .find(|module| browser_origin_id(&module.manifest.id) == label)
+            .cloned()
+    }
+
     pub fn set_enabled(&self, id: &str, enabled: bool) -> Result<()> {
         let _operation = self.operation_lock.lock().expect("module operation lock");
         {

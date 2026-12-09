@@ -4,6 +4,26 @@
 
 const MODULE_PAGE_CSP = "default-src 'self'; script-src 'self' 'unsafe-inline' 'unsafe-eval' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self' data:; media-src 'self' blob: data:; connect-src 'self'; worker-src 'self' blob:; frame-src 'self'; base-uri 'self'; form-action 'self'; frame-ancestors 'self' http://orqella.localhost:* http://*.orqella.localhost:* http://127.0.0.1:* http://localhost:*";
 
+function safeFrameOrigin(value) {
+  const origin = String(value || "").trim();
+  if (!origin || origin.length > 200) return "";
+  return /^https:\/\/[a-z0-9.-]+(?::\d{1,5})?$/i.test(origin) ? origin : "";
+}
+
+function frameOriginsFromHeader(value) {
+  if (!value) return [];
+  return String(value).split(/\s+/).map(safeFrameOrigin).filter(Boolean);
+}
+
+function modulePageCsp(frameOrigins) {
+  const sources = (frameOrigins || []).map(safeFrameOrigin).filter(Boolean);
+  if (!sources.length) return MODULE_PAGE_CSP;
+  return MODULE_PAGE_CSP.replace(
+    "frame-src 'self'",
+    `frame-src 'self' ${sources.join(" ")}`,
+  );
+}
+
 const registrations = new Map();
 const bridgeClients = new Set();
 let bridgeReady = false;
@@ -237,6 +257,10 @@ async function relay(request, clientId = "") {
       const status = result.status || 200;
       let body = [204, 205, 304].includes(status) ? null : (result.body || null);
       const contentType = responseHeaders.get("content-type") || "";
+      const frameOrigins = frameOriginsFromHeader(
+        responseHeaders.get("x-orqella-frame-origins"),
+      );
+      try { responseHeaders.delete("x-orqella-frame-origins"); } catch (_) {}
       if (request.mode === "navigate" && body && contentType.includes("text/html")) {
         let html = new TextDecoder().decode(body);
         const inject = '<script>window.__ORQELLA_MODULE_NESTED=true;</script><script src="/module-bridge.js"></script>';
@@ -244,7 +268,7 @@ async function relay(request, clientId = "") {
           ? html.replace(/<head(\s[^>]*)?>/i, (match) => `${match}${inject}`)
           : `${inject}${html}`;
         body = new TextEncoder().encode(html).buffer;
-        try { responseHeaders.set("Content-Security-Policy", MODULE_PAGE_CSP); } catch (_) {}
+        try { responseHeaders.set("Content-Security-Policy", modulePageCsp(frameOrigins)); } catch (_) {}
       }
       return new Response(body, { status, headers: responseHeaders });
     } catch (error) {

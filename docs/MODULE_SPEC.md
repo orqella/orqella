@@ -39,6 +39,7 @@ permissions = ["node.metrics"]
 surface = "page"              # page | app
 overview_width = 2            # preferred card width in grid columns
 overview_height = 3           # preferred card height in grid rows
+# frame_origins = ["https://www.youtube-nocookie.com"]  # opt-in HTTPS embeds
 
 [backend]
 kind = "none"                 # none | sidecar
@@ -69,6 +70,8 @@ help = "How often the page refreshes."
 ```
 
 A module must define `entry`, `overview`, or both. Modules with only an overview card do not appear in the page navigation. `page_default = false` keeps a page out of the tab list until the user enables it in Settings → Modules; the page remains available from Settings when enabled. Page tabs and dashboard tabs are reordered together by dragging tab grips in the sidebar (or the mobile menu) while editing any dashboard. Dashboard order is shared with other clients of the daemon; the interleaved sidebar order and module page visibility remain per device.
+
+A module that needs to embed a third-party page, such as a video player, lists exact HTTPS origins in `ui.frame_origins`. The daemon adds them to the module document's CSP `frame-src`; without this declaration module pages may only frame themselves. Entries must be origins such as `https://www.youtube-nocookie.com`, with no path, query, fragment, credentials, or wildcard. Prefer click-to-load players so the provider is contacted only after the user asks for it. Iframes still inherit the module frame's sandbox restrictions; do not weaken the shell sandbox or add `allow-same-origin` for a third-party frame.
 
 Overview cards declare a preferred size in dashboard grid cells with `ui.overview_width` and `ui.overview_height` (defaults: `2` columns by `3` rows). A dashboard uses that size when no saved override exists. Choose a size that fits the card's normal content without requiring an internal scrollbar; users can move and resize cards from **Edit** on a dashboard. Card visibility and layout are stored by the daemon, so every client sees the same dashboard. Layouts have independent desktop and mobile profiles: the desktop grid is authored once and folds its column count down to fit narrow windows (never horizontally scrolling), while the phone uses its own single-column order and card heights. Cards keep explicit grid positions. Dropping a card over occupied cells pushes the displaced cards to the next free slots, which lets a large card move above a row of smaller cards; resizing is limited to open cells. Empty cells stay empty. A layout edit is marked locally before the daemon acknowledges it and resumes on the next load if that write was interrupted, so a quick reload does not restore an older arrangement.
 
