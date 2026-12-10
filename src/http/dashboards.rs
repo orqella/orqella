@@ -11,6 +11,8 @@ const MAX_LAYOUT_ENTRIES: usize = 4096;
 const MAX_LAYOUT_KEY_LEN: usize = 200;
 const MAX_LAYOUT_COLUMNS: u64 = 48;
 const MAX_DOCUMENT_BYTES: usize = 8 * 1024 * 1024;
+const MAX_PINS: usize = 512;
+const MAX_PIN_KEY_LEN: usize = 240;
 const LAYOUT_PROFILES: [&str; 2] = ["desktop", "mobile"];
 /// Fresh daemons seed one ordinary, deletable dashboard. The client treats
 /// this id as the auto-show dashboard for overview cards, so newly installed
@@ -43,6 +45,12 @@ struct DashboardDocument {
     layouts: BTreeMap<String, BTreeMap<String, Value>>,
     #[serde(default, rename = "layoutsInitialized")]
     layouts_initialized: bool,
+    /// Ecosystem launcher pins keyed by `node-id\0module-id`, with a
+    /// millisecond timestamp. This lives in the dashboard document because it
+    /// is the shell's shared UI preference store; the dedicated pins API keeps
+    /// it out of the dashboard payload.
+    #[serde(default)]
+    pins: BTreeMap<String, u64>,
 }
 
 impl Default for DashboardDocument {
@@ -53,6 +61,7 @@ impl Default for DashboardDocument {
             dashboards: Vec::new(),
             layouts: BTreeMap::new(),
             layouts_initialized: false,
+            pins: BTreeMap::new(),
         }
     }
 }
@@ -66,6 +75,12 @@ pub(super) struct DashboardUpdate {
 #[derive(Deserialize)]
 pub(super) struct LayoutUpdate {
     layout: Value,
+}
+
+#[derive(Deserialize)]
+pub(super) struct PinsUpdate {
+    #[serde(default)]
+    pins: BTreeMap<String, u64>,
 }
 
 fn document_version() -> u32 {
@@ -261,6 +276,68 @@ fn validate_layout(profile: &str, layout: &Value) -> std::result::Result<(), Str
     Ok(())
 }
 
+fn normalize_pins(
+    pins: BTreeMap<String, u64>,
+) -> std::result::Result<BTreeMap<String, u64>, String> {
+    if pins.len() > MAX_PINS {
+        return Err(format!("at most {MAX_PINS} pinned modules are supported"));
+    }
+    for (key, at) in &pins {
+        if key.is_empty() || key.chars().count() > MAX_PIN_KEY_LEN {
+            return Err("invalid pinned module key".into());
+        }
+        let Some((node, module)) = key.split_once('\u{0}') else {
+            return Err("invalid pinned module key".into());
+        };
+        if node.is_empty() || module.is_empty() || module.contains('\u{0}') {
+            return Err("invalid pinned module key".into());
+        }
+        if node.chars().any(char::is_control) || module.chars().any(char::is_control) {
+            return Err("invalid pinned module key".into());
+        }
+        if *at == 0 {
+            return Err("pinned module timestamps must be positive".into());
+        }
+    }
+    Ok(pins)
+}
+
+pub(super) async fn list_pins(State(state): State<Arc<AppState>>) -> Response {
+    let _guard = state.dashboards_lock.lock().await;
+    match read_document(&state) {
+        Ok(Some(document)) => Json(json!({ "pins": document.pins })).into_response(),
+        Ok(None) => Json(json!({ "pins": {} })).into_response(),
+        Err(error) => (StatusCode::INTERNAL_SERVER_ERROR, format!("{error:#}")).into_response(),
+    }
+}
+
+pub(super) async fn save_pins(
+    State(state): State<Arc<AppState>>,
+    Json(body): Json<PinsUpdate>,
+) -> Response {
+    let pins = match normalize_pins(body.pins) {
+        Ok(pins) => pins,
+        Err(error) => return (StatusCode::BAD_REQUEST, error).into_response(),
+    };
+    let _guard = state.dashboards_lock.lock().await;
+    let mut document = match read_document(&state) {
+        Ok(Some(document)) => document,
+        Ok(None) => default_document(&state),
+        Err(error) => {
+            return (StatusCode::INTERNAL_SERVER_ERROR, format!("{error:#}")).into_response();
+        }
+    };
+    document.pins = pins;
+    document.version = document_version();
+    // Pin updates are not dashboard changes; leave the shared revision alone
+    // so dashboard clients do not refetch on every favorite toggle.
+    if let Err(error) = write_document(&state, &document) {
+        return (StatusCode::INTERNAL_SERVER_ERROR, error).into_response();
+    }
+    state.audit("ecosystem.pins", json!({ "count": document.pins.len() }));
+    Json(json!({ "pins": document.pins })).into_response()
+}
+
 pub(super) async fn list_dashboards(State(state): State<Arc<AppState>>) -> Response {
     let _guard = state.dashboards_lock.lock().await;
     match read_document(&state) {
@@ -356,4 +433,42 @@ pub(super) async fn save_layout(
         json!({ "dashboard": id, "profile": profile }),
     );
     Json(document_json(&document, true)).into_response()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn pin(node: &str, module: &str, at: u64) -> (String, u64) {
+        (format!("{node}\u{0}{module}"), at)
+    }
+
+    #[test]
+    fn normalize_pins_accepts_node_module_keys() {
+        let pins = BTreeMap::from([pin("local", "system", 1), pin("remote", "feed", 2)]);
+        assert_eq!(normalize_pins(pins.clone()).unwrap(), pins);
+    }
+
+    #[test]
+    fn normalize_pins_rejects_invalid_keys_and_timestamps() {
+        for (key, at) in [
+            ("missing-separator".to_string(), 1),
+            ("\u{0}module".to_string(), 1),
+            ("node\u{0}".to_string(), 1),
+            ("node\u{0}module\u{0}extra".to_string(), 1),
+            ("no\u{0}de".to_string(), 0),
+            (format!("local\u{0}{}", "x".repeat(MAX_PIN_KEY_LEN)), 1),
+        ] {
+            let pins = BTreeMap::from([(key.clone(), at)]);
+            assert!(normalize_pins(pins).is_err(), "{key:?}");
+        }
+    }
+
+    #[test]
+    fn normalize_pins_rejects_too_many_entries() {
+        let pins: BTreeMap<String, u64> = (0..=MAX_PINS)
+            .map(|index| (format!("local\u{0}module-{index}"), 1))
+            .collect();
+        assert!(normalize_pins(pins).is_err());
+    }
 }

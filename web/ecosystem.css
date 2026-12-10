@@ -196,6 +196,7 @@
 }
 .app-tile {
   min-width: 0;
+  min-height: 60px;
   display: flex;
   align-items: stretch;
   border: 1px solid var(--line-soft);
@@ -263,12 +264,15 @@
 }
 .app-name {
   min-width: 0;
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
   overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
+  overflow-wrap: anywhere;
   font-size: 11.5px;
   font-weight: 590;
   letter-spacing: -.01em;
+  line-height: 1.35;
 }
 .app-machine {
   min-width: 0;
@@ -278,14 +282,6 @@
   color: var(--mint);
   font-size: 8.5px;
   line-height: 1.35;
-}
-.app-desc {
-  min-width: 0;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-  color: var(--muted-2);
-  font-size: 9px;
 }
 .app-pin {
   flex: 0 0 auto;
@@ -315,22 +311,6 @@
 }
 .app-pin[aria-pressed="true"] { color: var(--amber); }
 
-.app-more {
-  align-self: stretch;
-  min-height: 37px;
-  padding: 5px 8px;
-  border: 1px dashed var(--line);
-  border-radius: 8px;
-  background: transparent;
-  color: var(--muted-2);
-  font: 10px var(--font-mono);
-  cursor: pointer;
-}
-.app-more:hover {
-  color: var(--ink);
-  border-color: var(--line-strong);
-  background: var(--hover);
-}
 .app-empty {
   color: var(--muted-2);
   font-size: 10px;
@@ -494,8 +474,6 @@
 .eco[data-room="1"] .apps { grid-template-columns: repeat(auto-fill, minmax(128px, 1fr)); }
 .eco[data-room="1"] .machine-tag,
 .eco[data-room="2"] .machine-tag { display: none; }
-.eco[data-room="1"] .app-desc,
-.eco[data-room="2"] .app-desc { display: none; }
 .eco[data-room="1"] .app-mark { width: 20px; height: 20px; }
 
 .eco[data-room="3"] .pinned-grid { grid-template-columns: repeat(auto-fit, minmax(170px, 1fr)); }
@@ -519,8 +497,6 @@
 .eco[data-wall="true"] .machines .app-open { padding: 7px 8px; }
 .eco[data-wall="true"] .machines .app-mark { width: 27px; height: 27px; }
 .eco[data-wall="true"] .machines .app-icon { width: 17px; height: 17px; }
-.eco[data-wall="true"] .machines .app-desc { display: block; }
-.eco[data-wall="true"] .machines .app-more { min-height: 32px; }
 
 @media (max-width: 680px) {
   .eco { padding: 12px 12px 10px; gap: 8px; }

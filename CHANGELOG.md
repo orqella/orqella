@@ -16,6 +16,12 @@ and desktop client are recorded here.
   Safari-style clients and `moduleOrigins=0` keep it too.
 - Close floating dialogs only when the press started on the backdrop.
   Dragging from inside a dialog and releasing outside no longer closes it.
+- Ecosystem home: show every module link on each machine and every pinned
+  module; the `+N more` overflow buttons are gone. Tiles drop the description
+  line, allow the title to wrap to two lines, and use a consistent height.
+- Ecosystem pins are stored in the daemon's shared dashboard document instead
+  of only this browser's localStorage, so favorites survive a new origin or an
+  embedded proxy port and follow the user across clients.
 
 ## Desktop 0.4.3 — 2026-12-07
 

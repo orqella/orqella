@@ -186,6 +186,15 @@ const demoLauncher = {
   overview_default: false,
 };
 
+const pageModules = Array.from({ length: 10 }, (_, index) => ({
+  ...demoPage,
+  id: `demo-page-${index}`,
+  name: index === 0
+    ? "A very long module title that wraps onto two lines"
+    : `Demo page ${index + 1}`,
+  description: "A description that should no longer be displayed.",
+}));
+
 async function withPage(fn, {
   dashboards = null,
   dashboardHome = true,
@@ -270,6 +279,7 @@ async function withPage(fn, {
     }, initialDashboardId);
   }
   let linkConnected = false;
+  let pinsStore = {};
   let themeCatalog = info(origin).themes;
   const generatedTheme = {
     id: "custom-moonlit-12345678",
@@ -283,6 +293,13 @@ async function withPage(fn, {
     const path = url.pathname;
     if (path === "/api/v1/info") {
       return route.fulfill({ json: { ...info(origin), themes: themeCatalog } });
+    }
+    if (path === "/api/v1/ecosystem/pins") {
+      if (route.request().method() === "PUT") {
+        const body = route.request().postDataJSON();
+        pinsStore = body?.pins && typeof body.pins === "object" ? body.pins : {};
+      }
+      return route.fulfill({ json: { pins: pinsStore } });
     }
     if (path === "/api/v1/modules") return route.fulfill({ json: modules });
     if (path === "/api/v1/nodes") {
@@ -453,6 +470,124 @@ test("shell boots and renders the ecosystem home", { skip: domSkip }, async () =
     assert.equal(await page.locator("[data-dashboard]").count(), 0);
     assert.deepEqual(errors, []);
   }, { dashboardHome: false, dashboards: false });
+});
+
+test("ecosystem shows every module without descriptions or a more button", { skip: domSkip }, async () => {
+  await withPage(async (page, errors) => {
+    await page.waitForSelector("#ecosystem");
+    await page.waitForSelector(".machine .app-tile");
+    const state = await page.evaluate(() => {
+      const eco = document.querySelector("#ecosystem");
+      const tiles = [...document.querySelectorAll(".machine .app-tile")];
+      const name = tiles[0]?.querySelector(".app-name");
+      const style = name ? getComputedStyle(name) : null;
+      return {
+        room: eco?.dataset.room || "",
+        tiles: tiles.length,
+        more: document.querySelectorAll(".app-more").length,
+        descriptions: document.querySelectorAll(".app-desc").length,
+        clamp: style?.getPropertyValue("-webkit-line-clamp") || "",
+        whiteSpace: style?.whiteSpace || "",
+        nameHeight: name?.getBoundingClientRect().height || 0,
+        lineHeight: style ? Number.parseFloat(style.lineHeight) : 0,
+        heights: tiles.map((tile) => Math.round(tile.getBoundingClientRect().height)),
+      };
+    });
+    assert.ok(
+      state.room === "1" || state.room === "2",
+      `expected a narrow layout, got room ${state.room}`,
+    );
+    assert.equal(state.tiles, pageModules.length);
+    assert.equal(state.more, 0);
+    assert.equal(state.descriptions, 0);
+    assert.equal(state.clamp, "2");
+    assert.notEqual(state.whiteSpace, "nowrap");
+    assert.ok(
+      state.nameHeight > state.lineHeight * 1.5,
+      "the long title should occupy two lines",
+    );
+    assert.equal(new Set(state.heights).size, 1);
+    assert.deepEqual(errors, []);
+  }, {
+    dashboardHome: false,
+    dashboards: false,
+    modules: pageModules,
+    localStorage: { "orqella.rail.collapsed": "1" },
+    viewport: { width: 700, height: 440 },
+  });
+});
+
+test("ecosystem pins survive a new origin through the daemon", { skip: domSkip }, async () => {
+  await withPage(async (page, errors) => {
+    await page.waitForSelector("#ecosystem");
+    await page.waitForSelector(".machine .app-tile");
+    const saved = page.waitForResponse((response) =>
+      response.url().endsWith("/api/v1/ecosystem/pins")
+      && response.request().method() === "PUT"
+    );
+    await page.evaluate(() => document.querySelector(".machine .app-pin").click());
+    await saved;
+    await page.waitForSelector("#ecoPinned .app-tile");
+    const pinned = await page.locator("#ecoPinned .app-name").first().textContent();
+
+    // A new origin has no local cache; the daemon list must restore the pin.
+    await page.evaluate(() => {
+      localStorage.removeItem("orqella.ecosystem.pins.v1");
+      localStorage.removeItem("orqella.ecosystem.pins.synced.v1");
+    });
+    await page.reload();
+    await page.waitForSelector("#ecoPinned .app-tile");
+    assert.equal(await page.locator("#ecoPinned .app-name").first().textContent(), pinned);
+    assert.deepEqual(errors, []);
+  }, {
+    dashboardHome: false,
+    dashboards: false,
+    modules: pageModules,
+    localStorage: { "orqella.rail.collapsed": "1" },
+    viewport: { width: 1200, height: 800 },
+  });
+});
+
+test("a failed pin save is retried from the local pending state", { skip: domSkip }, async () => {
+  await withPage(async (page, errors) => {
+    await page.waitForSelector("#ecosystem");
+    await page.waitForSelector(".machine .app-tile");
+    let failed = false;
+    await page.route("**/api/v1/ecosystem/pins", async (route) => {
+      if (!failed && route.request().method() === "PUT") {
+        failed = true;
+        return route.fulfill({
+          status: 500,
+          json: { error: "temporary failure" },
+        });
+      }
+      return route.fallback();
+    });
+    const attempted = page.waitForResponse((response) =>
+      response.url().endsWith("/api/v1/ecosystem/pins")
+      && response.request().method() === "PUT"
+    );
+    await page.evaluate(() => document.querySelector(".machine .app-pin").click());
+    await attempted;
+    await page.waitForSelector("#ecoPinned .app-tile");
+    assert.equal(
+      await page.evaluate(() => localStorage.getItem("orqella.ecosystem.pins.pending.v1")),
+      "1",
+    );
+
+    await page.reload();
+    await page.waitForSelector("#ecoPinned .app-tile");
+    await page.waitForFunction(() =>
+      localStorage.getItem("orqella.ecosystem.pins.pending.v1") === null
+    );
+    assert.deepEqual(errors, []);
+  }, {
+    dashboardHome: false,
+    dashboards: false,
+    modules: pageModules,
+    localStorage: { "orqella.rail.collapsed": "1" },
+    viewport: { width: 1200, height: 800 },
+  });
 });
 
 test("settings tabs render and switch", { skip: domSkip }, async () => {

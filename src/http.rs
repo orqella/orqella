@@ -219,6 +219,10 @@ pub fn router(state: Arc<AppState>) -> Router {
             "/api/v1/dashboards/{id}/layout/{profile}",
             put(dashboards::save_layout),
         )
+        .route(
+            "/api/v1/ecosystem/pins",
+            get(dashboards::list_pins).put(dashboards::save_pins),
+        )
         .route("/api/v1/system", get(shell::system))
         .route("/api/v1/nodes", get(nodes))
         .route("/api/v1/nodes/refresh", post(refresh_nodes))

@@ -11,6 +11,8 @@
 
   const CACHE_KEY = "orqella.ecosystem.cache.v1";
   const PINS_KEY = "orqella.ecosystem.pins.v1";
+  const PINS_SYNCED_KEY = "orqella.ecosystem.pins.synced.v1";
+  const PINS_PENDING_KEY = "orqella.ecosystem.pins.pending.v1";
   const REFRESH_SECONDS = 30;
   const MODULE_ICON_EXTENSIONS = /\.(svg|png|jpe?g|gif|webp|ico)$/i;
 
@@ -24,6 +26,9 @@
     errors: [],
     cache: { nodes: {} },
     pins: {},
+    pinsRevision: 0,
+    pinsSaving: false,
+    pinsDirty: false,
     loading: false,
     loadedAt: null,
     lastLoadAt: 0,
@@ -146,9 +151,6 @@
       height,
       room,
       pinned: room >= 1,
-      pinnedLimit: [0, 3, 6, Infinity][room],
-      moduleLimit: [0, 4, 8, Infinity][room],
-      descriptions: room >= 3 && width >= 600,
       // A full-page launcher keeps its machine cards at content height. The
       // former card-sized wall mode stretched rows to fill the card, which
       // leaves large empty slabs on a page with only a few machines.
@@ -205,11 +207,21 @@
 
   function normalizePins(value) {
     if (!value || typeof value !== "object" || Array.isArray(value)) return {};
-    const pins = {};
+    const entries = [];
     for (const [key, at] of Object.entries(value)) {
-      if (typeof key !== "string" || !key.includes("\u0000")) continue;
-      pins[key] = Number(at) || Date.now();
+      if (typeof key !== "string" || key.length > 240) continue;
+      const parts = key.split("\u0000");
+      if (parts.length !== 2 || !parts[0] || !parts[1]) continue;
+      if (parts.some((part) => /[\u0000-\u001f\u007f]/.test(part))) continue;
+      const timestamp = Number(at);
+      entries.push([
+        key,
+        Number.isFinite(timestamp) && timestamp > 0 ? timestamp : Date.now(),
+      ]);
     }
+    entries.sort((a, b) => b[1] - a[1]);
+    const pins = {};
+    for (const [key, at] of entries.slice(0, 512)) pins[key] = at;
     return pins;
   }
 
@@ -384,9 +396,127 @@
     writeJson(CACHE_KEY, sheet.cache);
   }
 
-  function savePins() {
+  function savePinsLocal() {
     if (!writeJson(PINS_KEY, sheet.pins)) {
       setStatus("Could not save pinned modules in this browser", true);
+    }
+  }
+
+  function pinsMigrationDone() {
+    try {
+      return global.localStorage.getItem(PINS_SYNCED_KEY) === "1";
+    } catch {
+      return false;
+    }
+  }
+
+  function markPinsMigrationDone() {
+    try {
+      global.localStorage.setItem(PINS_SYNCED_KEY, "1");
+    } catch {}
+  }
+
+  function pinsPending() {
+    try {
+      return global.localStorage.getItem(PINS_PENDING_KEY) === "1";
+    } catch {
+      return false;
+    }
+  }
+
+  function markPinsPending() {
+    try {
+      global.localStorage.setItem(PINS_PENDING_KEY, "1");
+    } catch {}
+  }
+
+  function clearPinsPending() {
+    try {
+      global.localStorage.removeItem(PINS_PENDING_KEY);
+    } catch {}
+  }
+
+  /// Load the daemon's shared pin list. The local cache is a fast path and a
+  /// fallback; on the first run after this feature, its pins are merged into
+  /// the daemon list so pins made with older clients are not lost.
+  async function loadPins() {
+    const local = normalizePins(readJson(PINS_KEY, {}));
+    sheet.pins = local;
+    const revision = sheet.pinsRevision;
+    render();
+    try {
+      const result = await api("/api/v1/ecosystem/pins", { cache: "no-store" });
+      const remote = normalizePins(result?.pins || {});
+      let next = remote;
+      if (pinsPending()) {
+        // A previous save failed; the local map is the full desired state,
+        // including removals, so push it instead of merging.
+        next = local;
+      } else if (!pinsMigrationDone()) {
+        next = { ...remote };
+        for (const [key, at] of Object.entries(local)) {
+          if (!Object.prototype.hasOwnProperty.call(next, key) || at > next[key]) {
+            next[key] = at;
+          }
+        }
+      }
+      if (JSON.stringify(next) !== JSON.stringify(remote)) {
+        try {
+          await api("/api/v1/ecosystem/pins", {
+            method: "PUT",
+            body: JSON.stringify({ pins: next }),
+          });
+          clearPinsPending();
+        } catch (error) {
+          markPinsPending();
+          throw error;
+        }
+      } else {
+        clearPinsPending();
+      }
+      markPinsMigrationDone();
+      if (sheet.pinsRevision === revision) {
+        sheet.pins = normalizePins(next);
+        writeJson(PINS_KEY, sheet.pins);
+        render();
+      }
+    } catch {
+      // The local cache remains usable when the daemon is unreachable.
+    }
+  }
+
+  /// Serialize pin saves so a rapid toggle cannot let an older request land
+  /// after a newer one. The daemon list is the cross-client source of truth.
+  async function syncPins() {
+    if (sheet.pinsSaving) {
+      sheet.pinsDirty = true;
+      return;
+    }
+    sheet.pinsSaving = true;
+    try {
+      do {
+        sheet.pinsDirty = false;
+        const pins = sheet.pins;
+        try {
+          const result = await api("/api/v1/ecosystem/pins", {
+            method: "PUT",
+            body: JSON.stringify({ pins }),
+          });
+          clearPinsPending();
+          if (!sheet.pinsDirty && result?.pins && typeof result.pins === "object") {
+            const normalized = normalizePins(result.pins);
+            sheet.pins = normalized;
+            writeJson(PINS_KEY, normalized);
+            render();
+          }
+        } catch (error) {
+          markPinsPending();
+          setStatus(`Could not sync pinned modules: ${errorText(error)}`, true, 5000);
+        }
+      } while (sheet.pinsDirty);
+    } finally {
+      sheet.pinsSaving = false;
+      if (sheet.pinsDirty) void syncPins();
     }
   }
 
@@ -438,16 +568,13 @@
 
   function renderAppTile(node, module, { showMachine = false, overlay = false } = {}) {
     const pinned = isPinned(node.id, module.id);
-    const description = sheet.layout.descriptions && module.description
-      ? `<span class="app-desc">${esc(module.description)}</span>`
-      : "";
     const machine = showMachine
       ? `<span class="app-machine">${esc(node.name)}</span>`
       : "";
     const title = [
       module.name,
       node.name,
-      description ? module.description : "",
+      module.description,
       node.online ? "" : "Wake machine to open",
     ].filter(Boolean).join(" · ");
     return `<div class="app-tile${pinned ? " is-pinned" : ""}${node.online ? "" : " is-offline"}">
@@ -456,18 +583,13 @@
         <span class="app-copy">
           <span class="app-name">${esc(module.name)}</span>
           ${machine}
-          ${description}
         </span>
       </button>
       ${sheet.layout.room >= 1 || overlay ? `<button class="app-pin" type="button" data-pin-module="${esc(module.id)}" data-node="${esc(node.id)}" aria-pressed="${pinned ? "true" : "false"}" title="${esc(pinned ? "Unpin from quick access" : "Pin to quick access")}" aria-label="${esc(pinned ? `Unpin ${module.name}` : `Pin ${module.name}`)}">${pinned ? "★" : "☆"}</button>` : ""}
     </div>`;
   }
 
-  function renderApps(node, limit, { overlay = false } = {}) {
-    const visible = Number.isFinite(limit)
-      ? node.modules.slice(0, limit)
-      : node.modules;
-    const hidden = node.modules.length - visible.length;
+  function renderApps(node, { overlay = false } = {}) {
     if (!node.modules.length) {
       const message = node.error
         ? "No cached apps"
@@ -476,7 +598,7 @@
           : "No apps";
       return `<span class="app-empty"${node.error ? ` title="${esc(node.error)}"` : ""}>${esc(message)}</span>`;
     }
-    return `<div class="apps">${visible.map((module) => renderAppTile(node, module, { overlay })).join("")}${hidden > 0 ? `<button class="app-more" type="button" data-machine-overlay="${esc(node.id)}" title="${esc(`Show all ${node.modules.length} apps on ${node.name}`)}">+${hidden} more</button>` : ""}</div>`;
+    return `<div class="apps">${node.modules.map((module) => renderAppTile(node, module, { overlay })).join("")}</div>`;
   }
 
   function renderPinned(summary) {
@@ -487,12 +609,7 @@
       return;
     }
     els.pinned.hidden = false;
-    const limit = sheet.layout.pinnedLimit;
-    const visible = Number.isFinite(limit)
-      ? summary.pinned.slice(0, limit)
-      : summary.pinned;
-    const hidden = summary.pinned.length - visible.length;
-    els.pinned.innerHTML = `<div class="pinned-label">Pinned</div><div class="pinned-grid">${visible.map(({ node, module }) => renderAppTile(node, module, { showMachine: true })).join("")}${hidden > 0 ? `<button class="app-more" type="button" data-overlay-pins title="${esc(`Show all ${summary.pinned.length} pinned modules`)}">+${hidden} more</button>` : ""}</div>`;
+    els.pinned.innerHTML = `<div class="pinned-label">Pinned</div><div class="pinned-grid">${summary.pinned.map(({ node, module }) => renderAppTile(node, module, { showMachine: true })).join("")}</div>`;
     bindAppIcons(els.pinned);
   }
 
@@ -523,7 +640,7 @@
       </header>
       ${node.error && !node.modules.length
         ? `<span class="app-empty" title="${esc(node.error)}">modules unavailable</span>`
-        : renderApps(node, sheet.layout.moduleLimit)}
+        : renderApps(node)}
     </article>`;
   }
 
@@ -594,7 +711,7 @@
           <span class="offline-meta" title="${esc(node.error || "")}">${esc(checked)} · ${esc(cached)}</span>
         </header>
         ${node.modules.length
-          ? renderApps(node, Infinity, { overlay: true })
+          ? renderApps(node, { overlay: true })
           : `<span class="app-empty" title="${esc(node.error || "")}">${node.cachedAt ? "No cached app pages" : "No cached apps yet"}</span>`}
         ${node.modules.length ? '<span class="offline-hint">Opening starts the standard wake-up flow.</span>' : ""}
       </article>`;
@@ -636,30 +753,23 @@
     els.cadence.textContent = `every ${REFRESH_SECONDS}s`;
   }
 
-  function renderOverlay(nodes, summary) {
+  function renderOverlay(nodes) {
     const els = mounted.els;
     if (!sheet.overlay) {
       els.overlay.hidden = true;
       els.overlayBody.innerHTML = "";
       return;
     }
-    if (sheet.overlay.kind === "pins") {
-      els.overlayTitle.textContent = "Pinned modules";
-      els.overlayBody.innerHTML = summary.pinned.length
-        ? `<div class="overlay-apps">${summary.pinned.map(({ node, module }) => renderAppTile(node, module, { showMachine: true, overlay: true })).join("")}</div>`
-        : '<div class="empty eco-empty">No pinned modules yet.</div>';
-    } else {
-      const node = nodes.find((entry) => entry.id === sheet.overlay.nodeId);
-      if (!node) {
-        sheet.overlay = null;
-        els.overlay.hidden = true;
-        return;
-      }
-      els.overlayTitle.textContent = node.name;
-      els.overlayBody.innerHTML = node.modules.length
-        ? `<div class="overlay-apps">${node.modules.map((module) => renderAppTile(node, module, { overlay: true })).join("")}</div>`
-        : '<div class="empty eco-empty">No app pages available on this machine.</div>';
+    const node = nodes.find((entry) => entry.id === sheet.overlay.nodeId);
+    if (!node) {
+      sheet.overlay = null;
+      els.overlay.hidden = true;
+      return;
     }
+    els.overlayTitle.textContent = node.name;
+    els.overlayBody.innerHTML = node.modules.length
+      ? `<div class="overlay-apps">${node.modules.map((module) => renderAppTile(node, module, { overlay: true })).join("")}</div>`
+      : '<div class="empty eco-empty">No app pages available on this machine.</div>';
     els.overlay.hidden = false;
     bindAppIcons(els.overlayBody);
   }
@@ -736,7 +846,7 @@
     renderMachines(nodes);
     renderOffline(nodes);
     renderFoot(summary);
-    renderOverlay(nodes, summary);
+    renderOverlay(nodes);
     mounted.els.refresh.disabled = sheet.loading;
     mounted.els.refresh.classList.toggle("is-loading", sheet.loading);
     mounted.els.machines.setAttribute(
@@ -890,8 +1000,10 @@
     if (Object.prototype.hasOwnProperty.call(next, key)) delete next[key];
     else next[key] = Date.now();
     sheet.pins = next;
+    sheet.pinsRevision += 1;
     render();
-    savePins();
+    savePinsLocal();
+    void syncPins();
   }
 
   function closeOverlay() {
@@ -919,16 +1031,9 @@
       if (node && module) void openModule(node, module);
       return;
     }
-    const pinsOverflow = target.closest("[data-overlay-pins]");
-    if (pinsOverflow) {
-      sheet.overlay = { kind: "pins" };
-      render();
-      return;
-    }
     const machineOverflow = target.closest("[data-machine-overlay]");
     if (machineOverflow) {
       sheet.overlay = {
-        kind: "machine",
         nodeId: machineOverflow.dataset.machineOverlay,
       };
       render();
@@ -949,9 +1054,6 @@
     const changed = !previous
       || next.room !== previous.room
       || next.pinned !== previous.pinned
-      || next.pinnedLimit !== previous.pinnedLimit
-      || next.moduleLimit !== previous.moduleLimit
-      || next.descriptions !== previous.descriptions
       || next.wall !== previous.wall
       || next.foot !== previous.foot
       || sizeChanged;
@@ -1070,6 +1172,7 @@
     sheet.layout = layoutFor(els.root.clientWidth, els.root.clientHeight);
     applyLayout();
     render();
+    void loadPins();
     schedule();
     if (!sheet.loadedAt || Date.now() - sheet.lastLoadAt > REFRESH_SECONDS * 1000) {
       load();
