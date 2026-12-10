@@ -69,8 +69,24 @@
   created with owner-only permissions (`0600`/`0700` on Unix); console and file
   writers both redact credentials, including multiline private keys.
 
+## Local daemon
+
+- The client auto-connects to `127.0.0.1:9477` only when this user's bootstrap
+  token is accepted by the daemon. A daemon run by another account on the same
+  machine is rejected instead of being opened read-only.
+- The bootstrap token is read from the current user's Orqella data directory
+  and sent only to the loopback daemon.
+
 ## Tailscale Direct
 
+- Discovery reads the local netmap with `tailscale status --json`; it does not
+  read or log node keys, auth keys, or other credentials.
+- With a local daemon, discovery uses that daemon's `/api/v1/tailnet` peer list
+  and the same bootstrap token; it never joins Tailscale separately.
+- Candidate hubs must answer `/healthz` as Orqella. The client then uses the
+  hub's Tailscale Serve URL, where Serve verifies the desktop's tailnet
+  identity. A discovered session is read-only until the hub's
+  `tailnet-session` exchange accepts the login under its browser-control policy.
 - Pairing claims a short-lived code from the hub's `/api/v1/pairing/claim`
   endpoint and stores the returned device token.
 - Native unlock exchanges that token locally for a one-time code handed to the

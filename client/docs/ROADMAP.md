@@ -4,10 +4,10 @@ These items are intentionally outside the first desktop release.
 
 ## Native transport
 
-The current remote transport is HTTPS to a paired hub's Tailscale Serve URL,
-proxied through the local gateway. A future direct tailnet HTTP path can slot in
-behind the gateway's upstream abstraction without changing the WebView-facing
-contract.
+The current remote transport is HTTPS to a hub's Tailscale Serve URL (paired or
+discovered from the tailnet netmap), proxied through the local gateway. A future
+direct tailnet HTTP path can slot in behind the gateway's upstream abstraction
+without changing the WebView-facing contract.
 
 ## Bundled daemon
 

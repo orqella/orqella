@@ -7,7 +7,8 @@ Failure handling:
 
 - Three consecutive probe failures mark the session `reconnecting`.
 - Local sessions reconnect to `127.0.0.1:9477`.
-- Tailscale sessions re-probe the paired hub and restart the loopback gateway.
+- Tailscale sessions re-probe the saved (paired or discovered) hub and restart
+  the loopback gateway.
 - Reconnect attempts use bounded exponential backoff and never duplicate a
   gateway; the previous gateway is stopped first.
 - After three failed attempts the session is marked `disconnected`.

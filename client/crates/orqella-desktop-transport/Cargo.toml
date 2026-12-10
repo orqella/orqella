@@ -8,11 +8,12 @@ description = "Tailscale Direct transport helpers for the Orqella desktop client
 
 [dependencies]
 anyhow.workspace = true
+futures-util.workspace = true
 reqwest.workspace = true
 url.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+tokio.workspace = true
 
 [dev-dependencies]
 axum.workspace = true
-tokio.workspace = true

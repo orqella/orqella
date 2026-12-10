@@ -13,8 +13,11 @@ signing or hardware.
 
 ## What you need
 
-- An Orqella daemon running locally (`orqella serve`) **or** a hub reachable on
-  your Tailscale tailnet with a pairing code.
+- An Orqella daemon running locally for the same user (`orqella serve`) **or**
+  a hub on your Tailscale tailnet. A local daemon is used automatically; when
+  none is running, the client discovers hubs through the system Tailscale
+  client and connects to the only one or shows a picker. A pairing code is only
+  needed for an explicit advanced pairing.
 - Linux: WebKitGTK 4.1, GTK 3, and libayatana-appindicator runtime libraries.
 - macOS: 11 or newer.
 - Windows: 10/11 with WebView2 (the installer embeds the bootstrapper).
@@ -123,21 +126,31 @@ cargo tauri build --bundles app,dmg        # macOS
    orqella serve
    ```
 
-2. Launch Orqella Desktop. It connects to `http://127.0.0.1:9477` by default.
+2. Launch Orqella Desktop. If a daemon is running for the same user, it
+   connects to `http://127.0.0.1:9477` automatically. The daemon's bootstrap
+   token proves the daemon belongs to this user, so another account's daemon is
+   never auto-connected.
 3. If no local daemon is found, the window shows the in-window connection
-   screen with **Use Local Service** and **Pair machine** for Tailscale Direct.
-   There is no close button until a connection exists.
+   screen with **Use Local Service** and **Log in with Tailscale**. A local
+   daemon is already the user's Tailscale node; without one, the client uses
+   the system Tailscale client to find hubs. There is no close button until a
+   connection exists.
 4. After connecting, open **Settings** from the app menu, with `Ctrl+,`
    (`Cmd+,` on macOS), or from the tray. Settings opens in the main window and
    closes with the X or Escape.
-5. To use another machine, pair it under **Direct over Tailscale**. On the hub,
-   open **Settings → General → Direct over Tailscale → Pair this machine**, then
-   enter the hub's `https://<name>.<tailnet>.ts.net:9443` URL and the pairing
-   code on this desktop. Pairing stores a device token in the OS keychain.
-6. Paired machines appear in Settings and reconnect automatically on launch
-   when the last session used them.
+5. To use another machine, choose **Find hubs on your tailnet** (or complete
+   **Log in with Tailscale** / **Install Tailscale** when the system client
+   needs setup). Orqella reads the tailnet netmap, probes the hubs that answer
+   `/healthz`, and opens the only one or shows a picker. The hub authorizes the
+   desktop's Tailscale Serve identity; no pairing code is needed.
+6. Manual pairing is under **Advanced**. On the hub, open **Settings → General
+   → Direct over Tailscale → Pair this machine**, then enter the hub's
+   `https://<name>.<tailnet>.ts.net:9443` URL and the pairing code. Pairing
+   stores a device token in the OS keychain and grants a privileged native
+   session even when browser control is disabled.
 
-The client remembers the last mode, hub, and shell port. If the preferred shell
+The client remembers the last mode, hub, and shell port. A local daemon always
+wins on launch when one is running for the same user. If the preferred shell
 port is occupied it falls back to the next free loopback port.
 
 ## Using the client

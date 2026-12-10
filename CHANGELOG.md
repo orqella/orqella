@@ -3,6 +3,19 @@
 All notable changes to the open-source Orqella core, dashboard, browser client,
 and desktop client are recorded here.
 
+## Desktop 0.4.4 — 2026-12-10
+
+- Auto-connect to the local Orqella daemon on launch when it is running for the
+  same user. The daemon's bootstrap token verifies ownership, so another
+  account's daemon is never opened automatically.
+- Direct over Tailscale now finds hubs instead of asking for a Serve URL. A
+  local daemon's tailnet peer list is the preferred source; without one, the
+  desktop uses the system Tailscale netmap, probes candidates at `/healthz`, and
+  opens the only hub or shows a picker.
+- Discovered hubs connect through their Tailscale Serve identity without a
+  pairing code. Manual Serve URL and pairing-code pairing moved under
+  **Advanced** and still grants a privileged native session.
+
 ## 0.15.0 — 2026-12-09
 
 - Update serde_json to 1.0.157 for RUSTSEC-2026-0649, RUSTSEC-2026-0650, and

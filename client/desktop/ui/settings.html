@@ -59,6 +59,12 @@
     .machine:first-of-type { border-top: 0; }
     .machine b { display: block; font-size: 14px; }
     .machine small { display: block; color: var(--muted); margin-top: 3px; }
+    details { margin-top: 16px; }
+    details summary { cursor: pointer; color: var(--muted); font-size: 13px; }
+    details summary:hover { color: var(--ink); }
+    #tailnetHubs, #tailnetMachines { margin-top: 10px; }
+    #tailnetHubs:empty, #tailnetMachines:empty { display: none; }
+    .hub-label { margin: 0 0 2px; font-size: 12px; color: var(--muted); }
     .error { color: var(--red); white-space: pre-wrap; }
     .hidden, [hidden] { display: none !important; }
     :focus-visible { outline: 2px solid var(--mint); outline-offset: 2px; }
@@ -69,29 +75,40 @@
   <div class="page-head">
     <div>
       <h1 id="pageTitle">Welcome to Orqella</h1>
-      <p id="subtitle">Use the local Orqella service on this computer, or pair a hub over Tailscale.</p>
+      <p id="subtitle">Use the Orqella service on this computer, or find a hub on your Tailscale tailnet.</p>
     </div>
     <button id="close" class="icon-button" type="button" aria-label="Close settings" title="Close settings" hidden>×</button>
   </div>
 
   <section id="localSection">
     <div class="row spread">
-      <div><h2>This computer</h2><p id="localDetail">Use the Orqella daemon running at 127.0.0.1:9477.</p></div>
+      <div><h2>This computer</h2><p id="localDetail">Connects automatically when this user's Orqella daemon is running at 127.0.0.1:9477.</p></div>
       <button id="local">Use Local Service</button>
     </div>
   </section>
 
   <section id="tailnetSection">
     <div class="row spread">
-      <div><h2>Direct over Tailscale</h2><p id="tailnetDetail">Pair with a hub on your own tailnet. Free, with no Orqella relay.</p></div>
+      <div>
+        <h2>Direct over Tailscale</h2>
+        <p id="tailnetDetail">Connect to a hub on your own tailnet. If a local Orqella daemon is running, its Tailscale connection is used automatically.</p>
+      </div>
     </div>
-    <div class="row" style="align-items:stretch">
-      <input id="tailnetUrl" placeholder="https://hub.tailnet.ts.net:9443" autocomplete="off" spellcheck="false" style="flex:1 1 220px">
-      <input id="tailnetCode" placeholder="Pairing code" autocomplete="off" spellcheck="false" style="flex:0 1 170px">
-      <button id="tailnetPair">Pair machine</button>
+    <div class="row">
+      <button id="tailnetLogin" class="primary">Log in with Tailscale</button>
     </div>
-    <p class="status">On the hub, open Settings → General → Direct over Tailscale → Pair this machine.</p>
+    <p id="tailnetStatus" class="status" role="status" aria-live="polite"></p>
+    <div id="tailnetHubs"></div>
     <div id="tailnetMachines"></div>
+    <details id="tailnetAdvanced">
+      <summary>Advanced: pair with a Serve URL and code</summary>
+      <div class="row" style="align-items:stretch;margin-top:10px">
+        <input id="tailnetUrl" placeholder="https://hub.tailnet.ts.net:9443" autocomplete="off" spellcheck="false" style="flex:1 1 220px">
+        <input id="tailnetCode" placeholder="Pairing code" autocomplete="off" spellcheck="false" style="flex:0 1 170px">
+        <button id="tailnetPair">Pair machine</button>
+      </div>
+      <p class="status">On the hub, open Settings → General → Direct over Tailscale → Pair this machine. Pairing gives the desktop a privileged native session.</p>
+    </details>
   </section>
 
   <section id="connectionSection" hidden>
@@ -141,10 +158,229 @@
     document.title = connected ? "Orqella Settings" : "Orqella";
     $("pageTitle").textContent = connected ? "Orqella Settings" : "Welcome to Orqella";
     $("subtitle").textContent = connected
-      ? "Manage your connection, Tailscale Direct pairing, and updates."
-      : "Use the local Orqella service on this computer, or pair a hub over Tailscale.";
+      ? "Manage your connection, Tailscale hubs, and updates."
+      : "Use the Orqella service on this computer, or find a hub on your Tailscale tailnet.";
     $("close").hidden = !connected;
     $("connectionSection").hidden = !connected;
+  }
+
+  let tailnetProbe = null;
+  let tailnetPoll = null;
+  let tailnetBusy = false;
+
+  function tailnetStatusText(probe) {
+    if (!probe) return "";
+    if (probe.source === "local_daemon") {
+      if (!probe.running) return "This computer's Orqella daemon is not serving Tailscale status.";
+      return probe.login_name
+        ? `Using this computer's Orqella daemon. Tailscale: ${probe.login_name}.`
+        : "Using this computer's Orqella daemon, which is already on Tailscale.";
+    }
+    if (!probe.installed) return "Tailscale is not installed on this computer.";
+    if (probe.needs_login) return "Continue in Tailscale to finish signing in.";
+    if (!probe.running) {
+      return probe.error ? `Tailscale: ${probe.error}` : "Tailscale is not connected.";
+    }
+    return probe.login_name ? `Tailscale: ${probe.login_name}.` : "Tailscale is connected.";
+  }
+
+  function tailnetButtonLabel(probe) {
+    if (!probe) return "Log in with Tailscale";
+    if (probe.source === "local_daemon") return "Find hubs on your tailnet";
+    if (!probe.installed) return "Install Tailscale";
+    if (probe.needs_login) return "Continue to Tailscale";
+    if (!probe.running) return "Open Tailscale";
+    return "Find hubs on your tailnet";
+  }
+
+  function updateTailnetButton(probe) {
+    const button = $("tailnetLogin");
+    button.textContent = tailnetBusy ? "Searching…" : tailnetButtonLabel(probe);
+    button.disabled = tailnetBusy;
+  }
+
+  function renderTailnetProbe(probe) {
+    tailnetProbe = probe;
+    $("tailnetStatus").textContent = tailnetStatusText(probe);
+    updateTailnetButton(probe);
+  }
+
+  function setTailnetBusy(busy) {
+    tailnetBusy = busy;
+    updateTailnetButton(tailnetProbe);
+  }
+
+  async function refreshTailnet() {
+    try {
+      renderTailnetProbe(await call("tailnet_probe"));
+    } catch (error) { showError(error); }
+  }
+
+  function stopTailnetPoll() {
+    if (tailnetPoll) clearInterval(tailnetPoll);
+    tailnetPoll = null;
+  }
+
+  function startTailnetPoll() {
+    stopTailnetPoll();
+    let attempts = 0;
+    tailnetPoll = setInterval(async () => {
+      if (++attempts > 90) { stopTailnetPoll(); return; }
+      try {
+        const probe = await call("tailnet_probe");
+        tailnetProbe = probe;
+        updateTailnetButton(probe);
+        if (probe.running) {
+          stopTailnetPoll();
+          $("tailnetStatus").textContent = tailnetStatusText(probe);
+          await discoverTailnet();
+        }
+      } catch (_) {}
+    }, 2000);
+  }
+
+  function hubRow(name, detail, actionLabel, disabled, onAction) {
+    const row = document.createElement("div");
+    row.className = "machine";
+    const info = document.createElement("div");
+    const title = document.createElement("b");
+    title.textContent = name;
+    const subtitle = document.createElement("small");
+    subtitle.textContent = detail;
+    info.append(title, subtitle);
+    const button = document.createElement("button");
+    button.textContent = actionLabel;
+    button.disabled = disabled;
+    button.onclick = onAction;
+    row.append(info, button);
+    return row;
+  }
+
+  function renderDiscoveredHubs(hubs) {
+    const root = $("tailnetHubs");
+    root.replaceChildren();
+    if (!hubs.length) return;
+    const label = document.createElement("p");
+    label.className = "hub-label";
+    label.textContent = "Orqella hubs on your tailnet";
+    root.append(label);
+    for (const hub of hubs) {
+      root.append(hubRow(hub.name, hub.url, "Open", false, () => connectTailnetHub(hub)));
+    }
+  }
+
+  async function discoverTailnet() {
+    clearError();
+    stopTailnetPoll();
+    $("tailnetHubs").replaceChildren();
+    setTailnetBusy(true);
+    $("tailnetStatus").textContent = "Looking for Orqella hubs…";
+    try {
+      const result = await call("tailnet_discover");
+      tailnetProbe = result;
+      const hubs = result.hubs || [];
+      if (!result.running) {
+        $("tailnetStatus").textContent = tailnetStatusText(result);
+        return;
+      }
+      renderDiscoveredHubs(hubs);
+      if (!hubs.length) {
+        $("tailnetStatus").textContent =
+          "No Orqella hubs found. Make sure a hub is online with Direct over Tailscale enabled.";
+        return;
+      }
+      if (hubs.length === 1) {
+        $("tailnetStatus").textContent = `Connecting to ${hubs[0].name}…`;
+        await connectTailnetHub(hubs[0]);
+        return;
+      }
+      $("tailnetStatus").textContent = "Choose a hub to open.";
+    } catch (error) {
+      showError(error);
+      $("tailnetStatus").textContent = tailnetStatusText(tailnetProbe);
+    } finally {
+      setTailnetBusy(false);
+    }
+  }
+
+  async function tailnetPrimary() {
+    clearError();
+    const probe = tailnetProbe;
+    if (probe && probe.source !== "local_daemon"
+      && (!probe.installed || probe.needs_login || !probe.running)) {
+      try {
+        await call("tailnet_open_login");
+        if (!probe.installed) {
+          $("tailnetStatus").textContent =
+            "Install Tailscale, sign in, then choose Log in with Tailscale.";
+        } else {
+          $("tailnetStatus").textContent = probe.needs_login
+            ? "Waiting for Tailscale sign-in…"
+            : "Open Tailscale, sign in, then choose Log in with Tailscale.";
+          startTailnetPoll();
+        }
+      } catch (error) {
+        showError(error);
+      }
+      return;
+    }
+    await discoverTailnet();
+  }
+
+  async function listTailnetMachines() {
+    const root = $("tailnetMachines");
+    root.replaceChildren();
+    try {
+      const hubs = await call("saved_hubs");
+      if (!hubs.length) return;
+      const label = document.createElement("p");
+      label.className = "hub-label";
+      label.textContent = "Saved hubs";
+      root.append(label);
+      for (const hub of hubs) {
+        const tailscaleAuth = hub.auth === "tailscale";
+        const detail = `${hub.tailnet_url}${
+          tailscaleAuth ? " · Tailscale session"
+          : hub.has_tailnet_token ? " · paired" : " · token missing, pair again"}`;
+        root.append(hubRow(
+          hub.name,
+          detail,
+          "Connect",
+          !tailscaleAuth && !hub.has_tailnet_token,
+          () => connectTailnetMachine(hub),
+        ));
+      }
+    } catch (error) { showError(error); }
+  }
+
+  function hubButtons() {
+    return [...document.querySelectorAll("#tailnetHubs button, #tailnetMachines button")];
+  }
+
+  async function connectTailnetMachine(hub) {
+    clearError();
+    const buttons = hubButtons();
+    buttons.forEach((button) => { button.disabled = true; });
+    try {
+      await call("connect_tailnet_machine", { targetId: hub.id });
+      // Successful connections navigate the main window to the dashboard.
+    } catch (error) {
+      showError(error);
+      buttons.forEach((button) => { button.disabled = false; });
+    }
+  }
+
+  async function connectTailnetHub(hub) {
+    clearError();
+    const buttons = hubButtons();
+    buttons.forEach((button) => { button.disabled = true; });
+    try {
+      await call("connect_tailnet_hub", { url: hub.url, name: hub.name });
+      // Successful connections navigate the main window to the dashboard.
+    } catch (error) {
+      showError(error);
+      buttons.forEach((button) => { button.disabled = false; });
+    }
   }
 
   async function refreshStatus() {
@@ -164,44 +400,6 @@
     } catch (error) { showError(error); }
   }
 
-  async function listTailnetMachines() {
-    const root = $("tailnetMachines");
-    root.replaceChildren();
-    try {
-      const hubs = await call("saved_hubs");
-      if (!hubs.length) return;
-      for (const hub of hubs) {
-        const row = document.createElement("div");
-        row.className = "machine";
-        const info = document.createElement("div");
-        const name = document.createElement("b");
-        name.textContent = hub.name;
-        const detail = document.createElement("small");
-        detail.textContent = `${hub.tailnet_url}${hub.has_tailnet_token ? "" : " · token missing, pair again"}`;
-        info.append(name, detail);
-        const button = document.createElement("button");
-        button.textContent = "Connect";
-        button.disabled = !hub.has_tailnet_token;
-        button.onclick = () => connectTailnetMachine(hub);
-        row.append(info, button);
-        root.append(row);
-      }
-    } catch (error) { showError(error); }
-  }
-
-  async function connectTailnetMachine(hub) {
-    clearError();
-    const buttons = [...document.querySelectorAll("#tailnetMachines button")];
-    buttons.forEach((button) => { button.disabled = true; });
-    try {
-      await call("connect_tailnet_machine", { targetId: hub.id });
-      // Successful connections navigate the main window to the dashboard.
-    } catch (error) {
-      showError(error);
-      buttons.forEach((button) => { button.disabled = false; });
-    }
-  }
-
   async function pairTailnetMachine() {
     clearError();
     const url = $("tailnetUrl").value.trim();
@@ -215,7 +413,7 @@
       await call("pair_tailnet_machine", { url, code });
       $("tailnetCode").value = "";
       await listTailnetMachines();
-      $("tailnetDetail").textContent = "Paired. Select Connect to open the hub.";
+      $("tailnetStatus").textContent = "Paired. Select Connect to open the hub.";
     } catch (error) {
       showError(error);
     } finally {
@@ -235,6 +433,7 @@
     }
   };
   $("tailnetPair").onclick = pairTailnetMachine;
+  $("tailnetLogin").onclick = tailnetPrimary;
   $("close").onclick = async () => {
     clearError();
     try { await call("close_settings"); }
@@ -297,6 +496,7 @@
     $("close").click();
   });
   refreshStatus();
+  refreshTailnet();
   document.body.dataset.loaded = "1";
   (async () => {
     try {
@@ -308,6 +508,7 @@
   })();
   window.addEventListener("focus", () => {
     refreshStatus().catch(() => {});
+    refreshTailnet().catch(() => {});
   });
   if (window.__TAURI__?.event?.listen) {
     window.__TAURI__.event.listen("orqella-update-progress", (event) => {
