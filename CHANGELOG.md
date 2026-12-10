@@ -22,6 +22,10 @@ and desktop client are recorded here.
 - Ecosystem pins are stored in the daemon's shared dashboard document instead
   of only this browser's localStorage, so favorites survive a new origin or an
   embedded proxy port and follow the user across clients.
+- Ecosystem home on desktop: hosts are compact vertical columns sized to the
+  longest module name, balanced across rows when they do not fit. Row splitting
+  stops before a host drops below its header and three module rows; further
+  hosts scroll below. Mobile keeps the existing card layout.
 
 ## Desktop 0.4.3 — 2026-12-07
 

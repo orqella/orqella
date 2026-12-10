@@ -15,6 +15,14 @@
   const PINS_PENDING_KEY = "orqella.ecosystem.pins.pending.v1";
   const REFRESH_SECONDS = 30;
   const MODULE_ICON_EXTENSIONS = /\.(svg|png|jpe?g|gif|webp|ico)$/i;
+  const HOST_GAP = 10;
+  const HOST_MIN_WIDTH = 200;
+  const HOST_MAX_WIDTH = 320;
+  // Icon, pin, gaps, padding, borders, and a small inner-scrollbar allowance.
+  const HOST_CHROME = 104;
+  // A host must keep its header and three module rows visible before another
+  // horizontal split is allowed.
+  const HOST_MIN_HEIGHT = 240;
 
   const sheet = {
     context: null,
@@ -132,6 +140,13 @@
   // Layout
   // ---------------------------------------------------------------------------
 
+  function mobileLayout(width) {
+    if (typeof global.matchMedia === "function") {
+      return global.matchMedia("(max-width: 680px)").matches;
+    }
+    return width <= 680;
+  }
+
   function layoutFor(width, height) {
     let room = 0;
     if (width >= 300 && height >= 190) room = 1;
@@ -150,6 +165,7 @@
       width,
       height,
       room,
+      mobile: mobileLayout(width),
       pinned: room >= 1,
       // A full-page launcher keeps its machine cards at content height. The
       // former card-sized wall mode stretched rows to fill the card, which
@@ -164,6 +180,7 @@
     if (!mounted || !sheet.layout) return;
     const root = mounted.root;
     root.dataset.room = String(sheet.layout.room);
+    root.dataset.mobile = sheet.layout.mobile ? "true" : "false";
     root.dataset.wall = sheet.layout.wall ? "true" : "false";
     mounted.els.machines.style.setProperty(
       "--tile-min",
@@ -601,6 +618,69 @@
     return `<div class="apps">${node.modules.map((module) => renderAppTile(node, module, { overlay })).join("")}</div>`;
   }
 
+  function hostWidthFor(nodes, availableWidth) {
+    const measure = mounted?.els.measure;
+    let longest = 0;
+    if (measure) {
+      for (const node of nodes) {
+        for (const module of node.modules) {
+          measure.textContent = module.name || "";
+          const width = measure.getBoundingClientRect().width;
+          if (width > longest) longest = width;
+        }
+      }
+      measure.textContent = "";
+    }
+    const minWidth = Math.min(HOST_MIN_WIDTH, availableWidth);
+    const desired = Math.ceil(longest + HOST_CHROME);
+    return Math.floor(
+      Math.max(
+        minWidth,
+        Math.min(HOST_MAX_WIDTH, desired, availableWidth),
+      ),
+    );
+  }
+
+  function balancedRowSizes(total, rows) {
+    const base = Math.floor(total / rows);
+    const extra = total % rows;
+    return Array.from({ length: rows }, (_, index) =>
+      base + (index < extra ? 1 : 0)
+    );
+  }
+
+  function renderHostBoard(online, els) {
+    els.machines.className = "machines host-board";
+    const availableWidth = Math.max(1, els.machines.clientWidth - 2);
+    const availableHeight = Math.max(1, els.machines.clientHeight || 1);
+    const hostWidth = hostWidthFor(online, availableWidth);
+    const columns = Math.max(
+      1,
+      Math.floor((availableWidth + HOST_GAP) / (hostWidth + HOST_GAP)),
+    );
+    const totalRows = Math.max(1, Math.ceil(online.length / columns));
+    const maxRows = Math.max(
+      1,
+      Math.floor((availableHeight + HOST_GAP) / (HOST_MIN_HEIGHT + HOST_GAP)),
+    );
+    const visibleRows = Math.min(totalRows, maxRows);
+    const rowHeight = Math.max(
+      HOST_MIN_HEIGHT,
+      (availableHeight - HOST_GAP * (visibleRows - 1)) / visibleRows,
+    );
+    const sizes = balancedRowSizes(online.length, totalRows);
+    let offset = 0;
+    const rows = sizes.map((size, index) => {
+      const group = online.slice(offset, offset + size);
+      offset += size;
+      const height = index < visibleRows ? rowHeight : HOST_MIN_HEIGHT;
+      return `<div class="host-row" style="--row-height:${Math.floor(height)}px">${group.map(renderMachine).join("")}</div>`;
+    }).join("");
+    els.machines.style.setProperty("--host-width", `${hostWidth}px`);
+    els.machines.innerHTML = rows;
+    bindAppIcons(els.machines);
+  }
+
   function renderPinned(summary) {
     const els = mounted.els;
     if (!sheet.layout.pinned || !summary.pinned.length) {
@@ -664,14 +744,18 @@
       els.machines.innerHTML = `<div class="empty eco-empty">${esc(emptyMessage())}</div>`;
       return;
     }
-    if (sheet.layout.room === 0) {
-      els.machines.className = "machines is-list";
-      els.machines.innerHTML = online.map(renderMachineRow).join("");
+    if (sheet.layout.mobile || sheet.layout.room === 0) {
+      if (sheet.layout.room === 0) {
+        els.machines.className = "machines is-list";
+        els.machines.innerHTML = online.map(renderMachineRow).join("");
+        return;
+      }
+      els.machines.className = "machines";
+      els.machines.innerHTML = online.map(renderMachine).join("");
+      bindAppIcons(els.machines);
       return;
     }
-    els.machines.className = "machines";
-    els.machines.innerHTML = online.map(renderMachine).join("");
-    bindAppIcons(els.machines);
+    renderHostBoard(online, els);
   }
 
   function renderOffline(nodes) {
@@ -843,9 +927,9 @@
     renderSummary(nodes, summary);
     renderUpdated();
     renderPinned(summary);
-    renderMachines(nodes);
     renderOffline(nodes);
     renderFoot(summary);
+    renderMachines(nodes);
     renderOverlay(nodes);
     mounted.els.refresh.disabled = sheet.loading;
     mounted.els.refresh.classList.toggle("is-loading", sheet.loading);
@@ -1049,10 +1133,11 @@
     const next = layoutFor(mounted.root.clientWidth, mounted.root.clientHeight);
     const previous = sheet.layout;
     const sizeChanged = Boolean(previous)
-      && (Math.abs(next.width - previous.width) >= 24
-        || Math.abs(next.height - previous.height) >= 24);
+      && (Math.abs(next.width - previous.width) >= 8
+        || Math.abs(next.height - previous.height) >= 8);
     const changed = !previous
       || next.room !== previous.room
+      || next.mobile !== previous.mobile
       || next.pinned !== previous.pinned
       || next.wall !== previous.wall
       || next.foot !== previous.foot
@@ -1138,6 +1223,11 @@
       overlayBody: document.getElementById("ecoOverlayBody"),
       overlayClose: document.getElementById("ecoOverlayClose"),
     };
+    const measure = document.createElement("span");
+    measure.className = "app-name host-measure";
+    measure.setAttribute("aria-hidden", "true");
+    els.root.appendChild(measure);
+    els.measure = measure;
     mounted = { root: els.root, els, observer: null };
 
     els.refresh.addEventListener("click", () => {

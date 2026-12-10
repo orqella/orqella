@@ -190,7 +190,7 @@ const pageModules = Array.from({ length: 10 }, (_, index) => ({
   ...demoPage,
   id: `demo-page-${index}`,
   name: index === 0
-    ? "A very long module title that wraps onto two lines"
+    ? "A very long module title that definitely wraps onto two lines in a compact host column"
     : `Demo page ${index + 1}`,
   description: "A description that should no longer be displayed.",
 }));
@@ -200,7 +200,9 @@ async function withPage(fn, {
   dashboardHome = true,
   localStorage: localStorageSeed = null,
   modules = [demoModule],
+  modulesByNode = null,
   nativeBridge = false,
+  nodes = null,
   visualViewport = false,
   viewport = null,
 } = {}) {
@@ -280,6 +282,9 @@ async function withPage(fn, {
   }
   let linkConnected = false;
   let pinsStore = {};
+  const nodeList = nodes ?? [
+    { id: "local", name: "test", online: true, local: true, latency_ms: 0 },
+  ];
   let themeCatalog = info(origin).themes;
   const generatedTheme = {
     id: "custom-moonlit-12345678",
@@ -302,13 +307,12 @@ async function withPage(fn, {
       return route.fulfill({ json: { pins: pinsStore } });
     }
     if (path === "/api/v1/modules") return route.fulfill({ json: modules });
-    if (path === "/api/v1/nodes") {
+    if (path === "/api/v1/nodes") return route.fulfill({ json: nodeList });
+    if (path.startsWith("/api/v1/nodes/") && path.endsWith("/modules")) {
+      const nodeId = decodeURIComponent(path.split("/")[4] || "");
       return route.fulfill({
-        json: [{ id: "local", name: "test", online: true, local: true, latency_ms: 0 }],
+        json: (modulesByNode && modulesByNode[nodeId]) || modules,
       });
-    }
-    if (path === "/api/v1/nodes/local/modules") {
-      return route.fulfill({ json: modules });
     }
     if (path === "/api/v1/peers") return route.fulfill({ json: [] });
     if (path === "/api/v1/module-index" || path === "/api/v1/nodes/local/module-index") {
@@ -514,6 +518,149 @@ test("ecosystem shows every module without descriptions or a more button", { ski
     modules: pageModules,
     localStorage: { "orqella.rail.collapsed": "1" },
     viewport: { width: 700, height: 440 },
+  });
+});
+
+test("ecosystem host columns share a width from the longest module name", { skip: domSkip }, async () => {
+  const longName = "A much longer module name that sets the shared host column width";
+  const nodes = [
+    { id: "host-a", name: "Host A", online: true, local: true, latency_ms: 0 },
+    { id: "host-b", name: "Host B", online: true, latency_ms: 0 },
+  ];
+  const modulesByNode = {
+    "host-a": [{ ...demoPage, id: "alpha", name: "Alpha" }],
+    "host-b": [{ ...demoPage, id: "beta", name: longName }],
+  };
+  await withPage(async (page, errors) => {
+    await page.waitForSelector("#ecosystem");
+    await page.waitForSelector(".host-row .machine");
+    const state = await page.evaluate(() => {
+      const hosts = [...document.querySelectorAll(".host-row .machine")];
+      return {
+        board: document.querySelector("#ecoMachines")?.classList.contains("host-board"),
+        widths: hosts.map((host) => Math.round(host.getBoundingClientRect().width)),
+        modules: hosts.map((host) => host.querySelectorAll(".app-tile").length),
+      };
+    });
+    assert.equal(state.board, true);
+    assert.equal(state.widths.length, 2);
+    assert.equal(new Set(state.widths).size, 1);
+    assert.ok(state.widths[0] > 200, "the shared width should grow for the long name");
+    assert.deepEqual(state.modules, [1, 1]);
+    assert.deepEqual(errors, []);
+  }, {
+    dashboardHome: false,
+    dashboards: false,
+    nodes,
+    modulesByNode,
+    localStorage: { "orqella.rail.collapsed": "1" },
+    viewport: { width: 1200, height: 800 },
+  });
+});
+
+test("ecosystem balances host columns across rows", { skip: domSkip }, async () => {
+  const nodes = Array.from({ length: 10 }, (_, index) => ({
+    id: `host-${index}`,
+    name: `Host ${index + 1}`,
+    online: true,
+    local: index === 0,
+    latency_ms: 0,
+  }));
+  const modulesByNode = Object.fromEntries(nodes.map((node, index) => [
+    node.id,
+    [{ ...demoPage, id: `${node.id}-module`, name: `Module ${index + 1}` }],
+  ]));
+  await withPage(async (page, errors) => {
+    await page.waitForSelector("#ecosystem");
+    await page.waitForSelector(".host-row .machine");
+    const rows = await page.evaluate(() =>
+      [...document.querySelectorAll(".host-row")]
+        .map((row) => row.querySelectorAll(".machine").length)
+    );
+    assert.deepEqual(rows, [5, 5]);
+    assert.deepEqual(errors, []);
+  }, {
+    dashboardHome: false,
+    dashboards: false,
+    nodes,
+    modulesByNode,
+    localStorage: { "orqella.rail.collapsed": "1" },
+    viewport: { width: 1400, height: 800 },
+  });
+});
+
+test("ecosystem adds host rows below the fold instead of shrinking past three modules", { skip: domSkip }, async () => {
+  const nodes = Array.from({ length: 10 }, (_, index) => ({
+    id: `host-${index}`,
+    name: `Host ${index + 1}`,
+    online: true,
+    local: index === 0,
+    latency_ms: 0,
+  }));
+  const modulesByNode = Object.fromEntries(nodes.map((node, nodeIndex) => [
+    node.id,
+    Array.from({ length: 12 }, (_, moduleIndex) => ({
+      ...demoPage,
+      id: `${node.id}-module-${moduleIndex}`,
+      name: `Module ${nodeIndex + 1}.${moduleIndex + 1}`,
+    })),
+  ]));
+  await withPage(async (page, errors) => {
+    await page.waitForSelector("#ecosystem");
+    await page.waitForSelector(".host-row .machine");
+    const state = await page.evaluate(() => {
+      const machines = document.querySelector("#ecoMachines");
+      const rows = [...document.querySelectorAll(".host-row")];
+      const apps = document.querySelector(".host-row .machine .apps");
+      const appsRect = apps.getBoundingClientRect();
+      const fullyVisible = [...apps.querySelectorAll(".app-tile")].filter((tile) => {
+        const rect = tile.getBoundingClientRect();
+        return rect.top >= appsRect.top - 0.5 && rect.bottom <= appsRect.bottom + 0.5;
+      }).length;
+      return {
+        rowCount: rows.length,
+        heights: rows.map((row) => Math.round(row.getBoundingClientRect().height)),
+        scrolls: machines.scrollHeight > machines.clientHeight + 1,
+        innerScrolls: apps.scrollHeight > apps.clientHeight + 1,
+        overflow: getComputedStyle(apps).overflowY,
+        fullyVisible,
+      };
+    });
+    assert.ok(state.rowCount >= 2);
+    assert.ok(state.heights[0] >= 240, `row height ${state.heights[0]}`);
+    assert.ok(state.fullyVisible >= 3, `only ${state.fullyVisible} module rows fit`);
+    assert.ok(state.scrolls, "the host area should scroll for extra rows");
+    assert.equal(state.innerScrolls, true);
+    assert.match(state.overflow, /auto|scroll/);
+    assert.deepEqual(errors, []);
+  }, {
+    dashboardHome: false,
+    dashboards: false,
+    nodes,
+    modulesByNode,
+    localStorage: { "orqella.rail.collapsed": "1" },
+    viewport: { width: 1200, height: 300 },
+  });
+});
+
+test("ecosystem keeps the mobile host layout", { skip: domSkip }, async () => {
+  await withPage(async (page, errors) => {
+    await page.waitForSelector("#ecosystem");
+    await page.waitForSelector(".machine");
+    const state = await page.evaluate(() => ({
+      mobile: document.querySelector("#ecosystem")?.dataset.mobile,
+      hostBoard: document.querySelector("#ecoMachines")?.classList.contains("host-board"),
+      hostRows: document.querySelectorAll(".host-row").length,
+    }));
+    assert.equal(state.mobile, "true");
+    assert.equal(state.hostBoard, false);
+    assert.equal(state.hostRows, 0);
+    assert.deepEqual(errors, []);
+  }, {
+    dashboardHome: false,
+    dashboards: false,
+    modules: [demoModule, demoPage, demoLauncher],
+    viewport: { width: 390, height: 844 },
   });
 });
 
