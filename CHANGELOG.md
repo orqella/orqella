@@ -3,8 +3,10 @@
 All notable changes to the open-source Orqella core, dashboard, browser client,
 and desktop client are recorded here.
 
-## 0.15.0 — unreleased
+## 0.15.0 — 2026-12-09
 
+- Update serde_json to 1.0.157 for RUSTSEC-2026-0649, RUSTSEC-2026-0650, and
+  RUSTSEC-2026-0659, which affect parsing untrusted JSON.
 - Modules may declare exact HTTPS embed origins with `[ui] frame_origins`.
   The daemon adds them to the module document's CSP `frame-src`, including
   per-module browser origins and relayed module documents, without changing
@@ -26,6 +28,8 @@ and desktop client are recorded here.
   longest module name, balanced across rows when they do not fit. Row splitting
   stops before a host drops below its header and three module rows; further
   hosts scroll below. Mobile keeps the existing card layout.
+- The README publishes the minisign release key and a command for verifying
+  release manifests.
 
 ## Desktop 0.4.3 — 2026-12-07
 
