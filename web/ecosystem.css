@@ -343,15 +343,13 @@
   align-items: flex-start;
   gap: 10px;
   flex: 0 0 auto;
-  height: var(--row-height);
   min-height: 0;
 }
 .machines.host-board .host-row .machine {
   flex: 0 0 var(--host-width);
   width: var(--host-width);
   max-width: var(--host-width);
-  height: 100%;
-  max-height: 100%;
+  max-height: var(--row-max-height);
   min-height: 0;
   overflow: hidden;
 }

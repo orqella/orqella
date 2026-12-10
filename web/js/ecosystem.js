@@ -16,7 +16,7 @@
   const REFRESH_SECONDS = 30;
   const MODULE_ICON_EXTENSIONS = /\.(svg|png|jpe?g|gif|webp|ico)$/i;
   const HOST_GAP = 10;
-  const HOST_MIN_WIDTH = 200;
+  const HOST_MIN_WIDTH = 220;
   const HOST_MAX_WIDTH = 320;
   // Icon, pin, gaps, padding, borders, and a small inner-scrollbar allowance.
   const HOST_CHROME = 104;
@@ -674,7 +674,7 @@
       const group = online.slice(offset, offset + size);
       offset += size;
       const height = index < visibleRows ? rowHeight : HOST_MIN_HEIGHT;
-      return `<div class="host-row" style="--row-height:${Math.floor(height)}px">${group.map(renderMachine).join("")}</div>`;
+      return `<div class="host-row" style="--row-max-height:${Math.floor(height)}px">${group.map(renderMachine).join("")}</div>`;
     }).join("");
     els.machines.style.setProperty("--host-width", `${hostWidth}px`);
     els.machines.innerHTML = rows;
