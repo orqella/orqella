@@ -1,12 +1,10 @@
 name: CI
 
-# Automatic CI is paused to conserve GitHub Actions minutes. Run it from the
-# Actions tab or with `gh workflow run CI` when a manual check is wanted.
-# Restore automatic runs by replacing the trigger below with:
-#   push:
-#     branches: [main]
-#   pull_request:
+# Standard GitHub-hosted runners are free for public repositories.
 on:
+  push:
+    branches: [main]
+  pull_request:
   workflow_dispatch:
 
 permissions:
