@@ -290,9 +290,10 @@ shell passes `{url, handoff, title}` after resolving the app origin and skips
 the `appFrame` iframe. Returning `false` falls back to the iframe. The mobile
 shells use this to open full apps in a top-level WebView on an isolated
 loopback origin, which preserves first-party app cookies and avoids frame
-restrictions. Android uses a distinct `127.0.0.x` address; iOS uses a unique
-`localhost` port because only `127.0.0.1` is available on `lo0` and iOS 26
-WebKit stalls WebSockets on literal IP origins. This hook is optional; browser
+restrictions. Both mobile platforms use a unique `localhost` port allocated by
+their Tailscale bridge: only `127.0.0.1` is available on iOS `lo0`, and iOS 26
+WebKit stalls WebSockets on literal IP origins. The app surface is separate
+from the shell origin, so app cookies do not mix with the dashboard session. This hook is optional; browser
 and desktop clients do not need it.
 
 The browser client uses a separate origin per app and maps that origin’s HTTP,
