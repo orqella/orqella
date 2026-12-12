@@ -113,7 +113,14 @@ impl ShellStatus {
     }
 }
 
+/// The shell's own version, pinned from `orqella-shell`'s `package.json` at
+/// build time. This is independent of the daemon version.
 pub fn embedded_version() -> &'static str {
+    option_env!("ORQELLA_SHELL_VERSION").unwrap_or(env!("CARGO_PKG_VERSION"))
+}
+
+/// The daemon binary version, reported separately from the shell version.
+pub fn daemon_version() -> &'static str {
     env!("CARGO_PKG_VERSION")
 }
 
@@ -476,12 +483,13 @@ fn prune_bundles(paths: &Paths, keep: &str) {
         .collect();
     versions.sort();
     versions.reverse();
+    let keep = parse_version(keep);
     for version in versions.into_iter().skip(3) {
-        let name = version.to_string();
-        if name == keep {
+        if Some(&version) == keep.as_ref() {
             continue;
         }
-        let _ = std::fs::remove_dir_all(paths.shell_dir().join("bundles").join(&name));
+        let _ =
+            std::fs::remove_dir_all(paths.shell_dir().join("bundles").join(version.to_string()));
     }
 }
 

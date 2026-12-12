@@ -338,7 +338,7 @@ async fn health_reports_the_api_and_shell_versions() {
     assert_eq!(response.status(), StatusCode::OK);
     let value = body_json(response).await;
     assert_eq!(value["api_version"], "1");
-    assert_eq!(value["shell_version"], env!("CARGO_PKG_VERSION"));
+    assert_eq!(value["shell_version"], orqella::shells::embedded_version());
     assert_eq!(value["shell_source"], "embedded");
 }
 
@@ -515,8 +515,14 @@ async fn info_redacts_secrets_and_theme_assets_include_user_overrides() {
     assert_eq!(value["broker_protocol"], 1);
     assert_eq!(value["dashboard_document"]["current"], 3);
     assert_eq!(value["shell"]["source"], "embedded");
-    assert_eq!(value["shell"]["version"], env!("CARGO_PKG_VERSION"));
-    assert_eq!(value["shell"]["bundled_version"], env!("CARGO_PKG_VERSION"));
+    assert_eq!(
+        value["shell"]["version"],
+        orqella::shells::embedded_version()
+    );
+    assert_eq!(
+        value["shell"]["bundled_version"],
+        orqella::shells::embedded_version()
+    );
     assert!(
         value["capabilities"]
             .as_array()
