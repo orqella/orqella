@@ -248,6 +248,7 @@ mod tests {
             host: Some("opencode.orqella.localhost".into()),
             websocket: true,
             frame: false,
+            rewrite_origin: false,
         });
         config.peers.push(PeerConfig {
             id: "peer-laptop".into(),

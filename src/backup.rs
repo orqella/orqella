@@ -924,6 +924,7 @@ mod tests {
             host: None,
             websocket: true,
             frame: false,
+            rewrite_origin: false,
         });
         let destination = root.path().join("support.zip");
         create_support_bundle(&paths, &config, &destination).unwrap();

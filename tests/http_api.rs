@@ -500,6 +500,7 @@ async fn info_redacts_secrets_and_theme_assets_include_user_overrides() {
                 host: None,
                 websocket: true,
                 frame: false,
+                rewrite_origin: false,
             });
         })
         .unwrap();

@@ -248,17 +248,20 @@ async fn proxy_http(
     let url = upstream_url(&config, &rest, parts.uri.query());
     let mut builder = state.client.request(parts.method.clone(), &url);
     for (name, value) in parts.headers.iter() {
-        if skip_request_header(name.as_str()) {
+        if name == header::ORIGIN || skip_request_header(name.as_str()) {
             continue;
         }
         builder = builder.header(name, value);
     }
     // Preserve a browser-supplied Origin so the upstream app can enforce its
-    // own CSRF/CSWSH policy. Only synthesize one for non-browser clients.
-    if !parts.headers.contains_key(header::ORIGIN)
-        && let Ok(upstream_origin) = origin_of(&config.base_url)
-    {
-        builder = builder.header(header::ORIGIN, upstream_origin);
+    // own CSRF/CSWSH policy. Only synthesize one for non-browser clients,
+    // except on mounts that opt into presenting the upstream's own origin.
+    let browser_origin = parts
+        .headers
+        .get(header::ORIGIN)
+        .and_then(|value| value.to_str().ok());
+    if let Some(origin) = forwarded_origin(&config, browser_origin) {
+        builder = builder.header(header::ORIGIN, origin);
     }
     let upstream = match builder
         .body(reqwest::Body::wrap_stream(limited_body(body)))
@@ -360,7 +363,11 @@ async fn proxy_websocket(
     } else {
         return (StatusCode::BAD_GATEWAY, "unsupported upstream scheme").into_response();
     };
-    let upstream_origin = origin_of(&config.base_url).ok();
+    let browser_origin = headers
+        .get(header::ORIGIN)
+        .and_then(|value| value.to_str().ok())
+        .map(str::to_string);
+    let origin = forwarded_origin(&config, browser_origin.as_deref());
     ws.on_upgrade(move |socket| async move {
         let mut request = match ws_url.as_str().into_client_request() {
             Ok(request) => request,
@@ -369,11 +376,6 @@ async fn proxy_websocket(
                 return;
             }
         };
-        let origin = headers
-            .get(header::ORIGIN)
-            .and_then(|value| value.to_str().ok())
-            .map(str::to_string)
-            .or(upstream_origin);
         if let Some(origin) = origin
             && let Ok(value) = HeaderValue::from_str(&origin)
         {
@@ -470,6 +472,21 @@ fn upstream_url(config: &ProxyConfig, rest: &str, query: Option<&str>) -> String
 fn origin_of(url: &str) -> Result<String, url::ParseError> {
     let parsed = url::Url::parse(url)?;
     Ok(format!("{}://{}", parsed.scheme(), parsed.authority()))
+}
+
+/// The Origin header to present to the upstream.
+///
+/// By default the browser's Origin is forwarded so the app can enforce its own
+/// CSRF/CSWSH policy, and non-browser clients get the upstream origin. Mounts
+/// with `rewrite_origin` always present the upstream's own origin so loopback
+/// apps that compare Host and Origin (ComfyUI) accept proxied requests.
+fn forwarded_origin(config: &ProxyConfig, browser_origin: Option<&str>) -> Option<String> {
+    if config.rewrite_origin {
+        return origin_of(&config.base_url).ok();
+    }
+    browser_origin
+        .map(str::to_string)
+        .or_else(|| origin_of(&config.base_url).ok())
 }
 
 fn is_loopback_host(host: &str) -> bool {
@@ -726,6 +743,44 @@ mod tests {
     }
 
     #[test]
+    fn keeps_browser_origin_by_default() {
+        let config = proxy_config(false);
+        assert_eq!(
+            forwarded_origin(&config, Some("http://comfyui.orqella.localhost")),
+            Some("http://comfyui.orqella.localhost".to_string())
+        );
+        assert_eq!(
+            forwarded_origin(&config, None),
+            Some("http://127.0.0.1:8188".to_string())
+        );
+    }
+
+    #[test]
+    fn rewrite_origin_presents_the_upstream_origin() {
+        let config = proxy_config(true);
+        assert_eq!(
+            forwarded_origin(&config, Some("http://comfyui.orqella.localhost")),
+            Some("http://127.0.0.1:8188".to_string())
+        );
+        assert_eq!(
+            forwarded_origin(&config, None),
+            Some("http://127.0.0.1:8188".to_string())
+        );
+    }
+
+    fn proxy_config(rewrite_origin: bool) -> ProxyConfig {
+        ProxyConfig {
+            id: "comfyui".into(),
+            title: "ComfyUI".into(),
+            base_url: "http://127.0.0.1:8188".into(),
+            host: Some("comfyui.orqella.localhost".into()),
+            websocket: true,
+            frame: false,
+            rewrite_origin,
+        }
+    }
+
+    #[test]
     fn path_mode_rewrites_upstream_redirects() {
         let config = ProxyConfig {
             id: "demo".into(),
@@ -734,6 +789,7 @@ mod tests {
             host: None,
             websocket: true,
             frame: false,
+            rewrite_origin: false,
         };
         let value = HeaderValue::from_static("/login");
         assert_eq!(

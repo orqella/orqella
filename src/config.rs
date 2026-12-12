@@ -580,6 +580,12 @@ pub struct ProxyConfig {
     /// this for a trusted app that sends X-Frame-Options/CSP frame-ancestors.
     #[serde(default)]
     pub frame: bool,
+    /// Present the upstream's own origin instead of the browser's. For
+    /// loopback apps that reject a foreign Host/Origin pair (CSWSH checks),
+    /// such as ComfyUI. The proxy is the authenticated boundary, so this does
+    /// not widen access beyond what the mount already grants.
+    #[serde(default)]
+    pub rewrite_origin: bool,
 }
 
 /// How a peer route reaches another machine.
@@ -1170,6 +1176,7 @@ mod tests {
             host: None,
             websocket: true,
             frame: false,
+            rewrite_origin: false,
         });
         config.peers.push(PeerConfig {
             id: "tailnet-demo".into(),
@@ -1547,6 +1554,7 @@ token = "legacy"
             host: None,
             websocket: true,
             frame: false,
+            rewrite_origin: false,
         });
         assert_eq!(
             config.proxy("demo").map(|mount| mount.id.as_str()),

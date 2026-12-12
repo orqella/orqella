@@ -150,6 +150,12 @@ permission-checked RPC. `moduleOrigins=0` is the fail-closed kill switch.
   iframe. The proxy preserves framing protection by allowing only the shell
   origin. Keep this off unless the upstream is explicitly intended to be
   embedded (Home Assistant needs it).
+- A proxy mount can set `rewrite_origin = true` to present the upstream's own
+  origin to it instead of the browser's. This is for loopback apps that reject a
+  foreign Host/Origin pair (ComfyUI does, to stop cross-site workflow
+  submission). Requests reach such an app only through the authenticated proxy,
+  so the substitution does not widen access; leave it off for apps that rely on
+  the browser origin for their own CSRF policy.
 - Tailscale peers are reached through a pair token or a verified fleet Serve
   identity over the peer API.
 - WebSocket and HTTP header handling should be covered by upstream-specific tests.

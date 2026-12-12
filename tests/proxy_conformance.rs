@@ -86,6 +86,23 @@ async fn mock_origin(headers: HeaderMap) -> Response {
         .into_response()
 }
 
+async fn mock_origin_count(headers: HeaderMap) -> Response {
+    let values = headers
+        .get_all(header::ORIGIN)
+        .iter()
+        .filter_map(|value| value.to_str().ok())
+        .collect::<Vec<_>>();
+    (
+        [(header::CONTENT_TYPE, "text/plain")],
+        format!(
+            "count={} origin={}",
+            values.len(),
+            values.first().copied().unwrap_or("absent")
+        ),
+    )
+        .into_response()
+}
+
 async fn mock_sse() -> Response {
     let stream = futures_util::stream::iter(vec![
         Ok::<_, std::io::Error>(axum::body::Bytes::from_static(b"data: one\n\n")),
@@ -105,6 +122,7 @@ async fn start_mock() -> (SocketAddr, tokio::task::JoinHandle<()>) {
         .route("/headers", get(mock_headers))
         .route("/cookie", get(mock_cookie))
         .route("/origin", get(mock_origin))
+        .route("/origin-count", get(mock_origin_count))
         .route("/sse", get(mock_sse))
         .route("/ws", get(mock_ws));
     let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
@@ -131,6 +149,7 @@ async fn proxies_http_and_sse() {
             host: Some("mock.orqella.localhost".into()),
             websocket: true,
             frame: false,
+            rewrite_origin: false,
         }];
         let state = AppState::new(paths, config).await.unwrap();
         let app = router(state);
@@ -264,6 +283,7 @@ async fn proxies_websocket_frames_both_directions() {
         host: Some("mock.orqella.localhost".into()),
         websocket: true,
         frame: false,
+        rewrite_origin: false,
     }];
     let state = AppState::new(paths, config).await.unwrap();
     let app = router(state);
@@ -327,6 +347,7 @@ async fn proxies_remote_http_and_websocket_through_peer_api() {
         host: Some("mock.orqella.localhost".into()),
         websocket: true,
         frame: false,
+        rewrite_origin: false,
     }];
     let node_state = AppState::new(node_paths, node_config).await.unwrap();
     let node_app = router(node_state);
@@ -348,6 +369,7 @@ async fn proxies_remote_http_and_websocket_through_peer_api() {
         host: Some("mock.orqella.localhost".into()),
         websocket: true,
         frame: false,
+        rewrite_origin: false,
     }];
     hub_config.peers = vec![orqella::config::PeerConfig {
         id: "node".into(),
@@ -440,4 +462,45 @@ async fn proxies_remote_http_and_websocket_through_peer_api() {
     mock_task.abort();
     node_task.abort();
     hub_task.abort();
+}
+
+#[tokio::test]
+async fn rewrite_origin_presents_one_upstream_origin() {
+    let (mock, mock_task) = start_mock().await;
+    let temp = tempfile::tempdir().unwrap();
+    let paths = test_paths_from(temp.path());
+    paths.ensure().unwrap();
+    let mut config = Config::default();
+    config.server.port = 0;
+    config.proxy = vec![orqella::config::ProxyConfig {
+        id: "mock".into(),
+        title: "Mock".into(),
+        base_url: format!("http://{mock}"),
+        host: Some("mock.orqella.localhost".into()),
+        websocket: true,
+        frame: false,
+        rewrite_origin: true,
+    }];
+    let state = AppState::new(paths, config).await.unwrap();
+    let app = router(state);
+    let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let actual = listener.local_addr().unwrap();
+    let task = tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+    let client = reqwest::Client::new();
+    let response = client
+        .get(format!("http://{actual}/p/mock/origin-count"))
+        .header(header::HOST, "mock.orqella.localhost")
+        .header(header::ORIGIN, "http://mock.orqella.localhost")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(
+        response.text().await.unwrap(),
+        format!("count=1 origin=http://127.0.0.1:{}", mock.port())
+    );
+    mock_task.abort();
+    task.abort();
 }

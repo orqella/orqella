@@ -14,6 +14,7 @@ fn config() -> Config {
         host: Some("demo.orqella.localhost".into()),
         websocket: true,
         frame: false,
+        rewrite_origin: false,
     });
     config
 }

@@ -354,6 +354,7 @@ pub(super) async fn rpc(
                 params.get("host").and_then(Value::as_str),
                 params.get("websocket").and_then(Value::as_bool),
                 params.get("frame").and_then(Value::as_bool),
+                params.get("rewrite_origin").and_then(Value::as_bool),
                 params.get("title").and_then(Value::as_str),
             )?;
             state.update_config(|config| config.proxy = next.proxy)?;
@@ -365,6 +366,7 @@ pub(super) async fn rpc(
                     "host": updated.host,
                     "websocket": updated.websocket,
                     "frame": updated.frame,
+                    "rewrite_origin": updated.rewrite_origin,
                 }),
             );
             let url = app_url_for_node(&state, mount, "local").unwrap_or_default();
@@ -377,6 +379,7 @@ pub(super) async fn rpc(
                     "host": updated.host,
                     "websocket": updated.websocket,
                     "frame": updated.frame,
+                    "rewrite_origin": updated.rewrite_origin,
                 },
                 "url": url,
             }))
@@ -787,6 +790,7 @@ async fn module_inventory(state: &Arc<AppState>) -> Result<Value> {
 /// `<mount>.<canonical-host>` so the app keeps its isolated origin. The
 /// upstream must be a plain HTTP(S) URL without embedded credentials, a query,
 /// or a fragment.
+#[allow(clippy::too_many_arguments)]
 fn configure_proxy_mount(
     config: &mut Config,
     mount: &str,
@@ -794,6 +798,7 @@ fn configure_proxy_mount(
     host: Option<&str>,
     websocket: Option<bool>,
     frame: Option<bool>,
+    rewrite_origin: Option<bool>,
     title: Option<&str>,
 ) -> Result<ProxyConfig> {
     if !valid_host_label(mount) {
@@ -838,6 +843,10 @@ fn configure_proxy_mount(
         .map(|entry| entry.websocket)
         .unwrap_or(true);
     let default_frame = existing.as_ref().map(|entry| entry.frame).unwrap_or(false);
+    let default_rewrite_origin = existing
+        .as_ref()
+        .map(|entry| entry.rewrite_origin)
+        .unwrap_or(false);
     let default_title = existing
         .as_ref()
         .map(|entry| entry.title.clone())
@@ -854,6 +863,7 @@ fn configure_proxy_mount(
         host: Some(host),
         websocket: websocket.unwrap_or(default_websocket),
         frame: frame.unwrap_or(default_frame),
+        rewrite_origin: rewrite_origin.unwrap_or(default_rewrite_origin),
     };
     if let Some(entry) = config.proxy.iter_mut().find(|entry| entry.id == mount) {
         *entry = updated.clone();
@@ -983,6 +993,7 @@ mod tests {
             None,
             Some(true),
             Some(true),
+            Some(true),
             Some("Home Assistant"),
         )
         .expect("configure");
@@ -994,6 +1005,7 @@ mod tests {
         );
         assert!(updated.websocket);
         assert!(updated.frame);
+        assert!(updated.rewrite_origin);
         assert_eq!(
             config
                 .proxy
@@ -1011,11 +1023,13 @@ mod tests {
             None,
             None,
             None,
+            None,
         )
         .expect("update");
         assert_eq!(updated.base_url, "https://ha.example.com/subpath");
         assert!(updated.websocket);
         assert!(updated.frame);
+        assert!(updated.rewrite_origin);
         assert_eq!(updated.title, "Home Assistant");
         assert_eq!(
             config
@@ -1043,6 +1057,7 @@ mod tests {
                     "homeassistant",
                     base_url,
                     host,
+                    None,
                     None,
                     None,
                     None

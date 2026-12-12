@@ -817,6 +817,7 @@ fn ensure_opencode_proxy(
         host: Some(OPENCODE_PROXY_HOST.into()),
         websocket: true,
         frame: false,
+        rewrite_origin: false,
     });
     actions.push(format!(
         "Added the OpenCode app surface ({OPENCODE_PROXY_HOST})"
