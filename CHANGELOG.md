@@ -3,6 +3,16 @@
 All notable changes to the open-source Orqella core, dashboard, browser client,
 and desktop client are recorded here.
 
+## 0.17.0 — 2026-12-12
+
+- Proxy mounts can present the upstream's own Origin instead of the browser's.
+  `rewrite_origin` is available on `[[proxy]]` and through `proxy.configure`, so
+  a loopback app that rejects a foreign Host/Origin pair, such as ComfyUI,
+  works behind an Orqella app surface without disabling its CSRF guard. Off by
+  default; existing mounts and their Origin handling are unchanged.
+- The proxy no longer forwards a duplicate Origin header when it synthesizes
+  one, and the Origin substitution is covered by the proxy conformance tests.
+
 ## 0.16.1 — 2026-12-12
 
 - Shell updates work without any signing-key setup. The daemon embeds the
