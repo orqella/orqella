@@ -503,18 +503,26 @@ const MAX_METADATA_BYTES: usize = 256 * 1024;
 const MAX_ARCHIVE_BYTES: usize = 64 * 1024 * 1024;
 const USER_AGENT: &str = "orqella-shell-updater";
 
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 struct RemoteRelease {
     version: Version,
     tag: String,
     assets: HashMap<String, String>,
 }
 
+#[derive(Debug)]
 struct Candidate {
     release: RemoteRelease,
     manifest: ShellManifest,
 }
 
+/// Resolve the minisign key that verifies shell bundles.
+///
+/// Explicit configuration wins, then the environment, then a key compiled
+/// into the binary. The build script embeds the committed official release
+/// key, so an untouched install or source build can verify official bundles
+/// without the user configuring anything. A fork overrides it with
+/// `[shell] public_key` or `[update] public_key`.
 fn shell_public_key(config: &Config) -> String {
     let configured = config.shell.public_key.trim();
     if !configured.is_empty() {
@@ -536,9 +544,16 @@ fn shell_public_key(config: &Config) -> String {
     }
     option_env!("ORQELLA_SHELL_PUBLIC_KEY")
         .or(option_env!("ORQELLA_UPDATE_PUBLIC_KEY"))
+        .or(option_env!("ORQELLA_BUILTIN_UPDATE_PUBLIC_KEY"))
         .unwrap_or_default()
         .trim()
         .to_string()
+}
+
+/// Whether this daemon has any usable shell signing key, including the
+/// official key compiled into the binary.
+pub(crate) fn shell_key_configured(config: &Config) -> bool {
+    !shell_public_key(config).is_empty()
 }
 
 fn decode_public_key(value: &str) -> Result<PublicKey> {
@@ -633,8 +648,9 @@ pub async fn check_remote(
     };
     match fetch_releases(client, config).await {
         Ok(releases) => {
-            let require_signature = !shell_public_key(config).is_empty();
-            match newest_compatible(client, config, &releases, require_signature).await {
+            // Check and apply use the same policy. A signed bundle that apply
+            // would refuse must never be advertised as an available update.
+            match newest_compatible(client, config, &releases).await {
                 Ok(Some(candidate)) => {
                     let active = resolve(paths, config);
                     // Compare against an installed bundle, never the daemon
@@ -723,13 +739,12 @@ fn parse_manifest(manifest_bytes: &[u8], expected: &Version) -> Result<ShellMani
 /// Find the newest release whose manifest supports this daemon's API.
 ///
 /// A release without a manifest is not a shell release and is skipped. A
-/// release whose manifest fails signature verification aborts the search
-/// rather than silently downgrading to an older bundle.
+/// bundle must be signed: a missing or invalid signature aborts the search
+/// rather than silently downgrading to an older or unsigned bundle.
 async fn newest_compatible(
     client: &reqwest::Client,
     config: &Config,
     releases: &[RemoteRelease],
-    require_signature: bool,
 ) -> Result<Option<Candidate>> {
     for release in releases {
         if !release.assets.contains_key(UPDATE_MANIFEST) {
@@ -741,17 +756,14 @@ async fn newest_compatible(
             MAX_METADATA_BYTES,
         )
         .await?;
-        let manifest = if require_signature {
-            let signature_bytes = download(
-                client,
-                asset_url(release, UPDATE_SIGNATURE)?,
-                MAX_METADATA_BYTES,
-            )
-            .await?;
-            verify_manifest(config, &manifest_bytes, &signature_bytes, &release.version)?
-        } else {
-            parse_manifest(&manifest_bytes, &release.version)?
-        };
+        let signature_bytes = download(
+            client,
+            asset_url(release, UPDATE_SIGNATURE)?,
+            MAX_METADATA_BYTES,
+        )
+        .await?;
+        let manifest =
+            verify_manifest(config, &manifest_bytes, &signature_bytes, &release.version)?;
         if api_compatible(&manifest.api_min, &manifest.api_max) {
             return Ok(Some(Candidate {
                 release: release.clone(),
@@ -796,7 +808,7 @@ pub async fn apply_remote(
     paths: &Paths,
 ) -> Result<ShellManifest> {
     let releases = fetch_releases(client, config).await?;
-    let Candidate { release, .. } = newest_compatible(client, config, &releases, true)
+    let Candidate { release, .. } = newest_compatible(client, config, &releases)
         .await?
         .context("the shell release index has no compatible signed shell-v* release")?;
 
@@ -866,31 +878,88 @@ pub fn spawn_auto_check(state: Arc<crate::state::AppState>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use base64::Engine;
+    use blake2::{Blake2b512, Digest};
+    use ed25519_dalek::{Signer, SigningKey};
 
-    #[tokio::test]
-    async fn newest_compatible_skips_a_newer_incompatible_release() {
-        use axum::routing::get;
+    const TEST_KEY_ID: [u8; 8] = [1, 2, 3, 4, 5, 6, 7, 8];
 
-        async fn incompatible() -> &'static str {
-            r#"{"schema":1,"version":"0.2.0","api_min":"2","api_max":"3","tree_sha256":"x"}"#
-        }
-        async fn compatible() -> &'static str {
-            r#"{"schema":1,"version":"0.1.0","api_min":"1","api_max":"1","tree_sha256":"y"}"#
-        }
+    fn sign_manifest(manifest: &[u8], key: &SigningKey, trusted: &str) -> String {
+        let digest = Blake2b512::digest(manifest);
+        let signature = key.sign(&digest);
+        let mut signature_bin = vec![b'E', b'D'];
+        signature_bin.extend_from_slice(&TEST_KEY_ID);
+        signature_bin.extend_from_slice(&signature.to_bytes());
+        let mut global_input = signature.to_bytes().to_vec();
+        global_input.extend_from_slice(trusted.as_bytes());
+        let global = key.sign(&global_input);
+        let encoder = base64::engine::general_purpose::STANDARD;
+        format!(
+            "untrusted comment: test\n{}\ntrusted comment: {trusted}\n{}",
+            encoder.encode(signature_bin),
+            encoder.encode(global.to_bytes())
+        )
+    }
 
+    fn public_key_base64(key: &SigningKey) -> String {
+        let mut bin = vec![b'E', b'd'];
+        bin.extend_from_slice(&TEST_KEY_ID);
+        bin.extend_from_slice(key.verifying_key().as_bytes());
+        base64::engine::general_purpose::STANDARD.encode(bin)
+    }
+
+    async fn serve(routes: Vec<(&'static str, String)>) -> String {
+        let router = routes
+            .into_iter()
+            .fold(axum::Router::new(), |router, (path, body)| {
+                router.route(
+                    path,
+                    axum::routing::get(move || {
+                        let body = body.clone();
+                        async move { body }
+                    }),
+                )
+            });
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let base = format!("http://{}", listener.local_addr().unwrap());
         tokio::spawn(async move {
-            let app = axum::Router::new()
-                .route("/m2", get(incompatible))
-                .route("/m1", get(compatible));
-            axum::serve(listener, app).await.unwrap();
+            axum::serve(listener, router).await.unwrap();
         });
+        base
+    }
+
+    #[test]
+    fn the_official_release_key_is_embedded() {
+        assert!(!shell_public_key(&Config::default()).is_empty());
+    }
+
+    #[tokio::test]
+    async fn newest_compatible_skips_a_newer_incompatible_release() {
+        let key = SigningKey::from_bytes(&[9u8; 32]);
+        let newer_manifest =
+            r#"{"schema":1,"version":"0.2.0","api_min":"2","api_max":"3","tree_sha256":"x"}"#;
+        let older_manifest =
+            r#"{"schema":1,"version":"0.1.0","api_min":"1","api_max":"1","tree_sha256":"y"}"#;
+        let base = serve(vec![
+            ("/m2", newer_manifest.to_string()),
+            (
+                "/m2.minisig",
+                sign_manifest(newer_manifest.as_bytes(), &key, "version:0.2.0"),
+            ),
+            ("/m1", older_manifest.to_string()),
+            (
+                "/m1.minisig",
+                sign_manifest(older_manifest.as_bytes(), &key, "version:0.1.0"),
+            ),
+        ])
+        .await;
 
         let mut newer = HashMap::new();
         newer.insert(UPDATE_MANIFEST.to_string(), format!("{base}/m2"));
+        newer.insert(UPDATE_SIGNATURE.to_string(), format!("{base}/m2.minisig"));
         let mut older = HashMap::new();
         older.insert(UPDATE_MANIFEST.to_string(), format!("{base}/m1"));
+        older.insert(UPDATE_SIGNATURE.to_string(), format!("{base}/m1.minisig"));
         let releases = vec![
             RemoteRelease {
                 version: Version::new(0, 2, 0),
@@ -904,13 +973,64 @@ mod tests {
             },
         ];
 
+        let mut config = Config::default();
+        config.shell.public_key = public_key_base64(&key);
         let client = reqwest::Client::new();
-        let selected = newest_compatible(&client, &Config::default(), &releases, false)
+        let selected = newest_compatible(&client, &config, &releases)
             .await
             .unwrap()
             .expect("a compatible release");
         assert_eq!(selected.manifest.version, "0.1.0");
         assert_eq!(selected.release.version, Version::new(0, 1, 0));
+    }
+
+    #[tokio::test]
+    async fn an_unsigned_release_is_refused() {
+        let manifest = r#"{"schema":1,"version":"0.1.0","api_min":"1","api_max":"1"}"#;
+        let base = serve(vec![("/m", manifest.to_string())]).await;
+        let mut assets = HashMap::new();
+        assets.insert(UPDATE_MANIFEST.to_string(), format!("{base}/m"));
+        let releases = vec![RemoteRelease {
+            version: Version::new(0, 1, 0),
+            tag: "shell-v0.1.0".into(),
+            assets,
+        }];
+        let key = SigningKey::from_bytes(&[9u8; 32]);
+        let mut config = Config::default();
+        config.shell.public_key = public_key_base64(&key);
+        let error = newest_compatible(&reqwest::Client::new(), &config, &releases)
+            .await
+            .unwrap_err();
+        assert!(format!("{error:#}").contains(UPDATE_SIGNATURE));
+    }
+
+    #[tokio::test]
+    async fn a_signature_from_a_different_key_is_refused() {
+        let manifest = r#"{"schema":1,"version":"0.1.0","api_min":"1","api_max":"1"}"#;
+        let signer = SigningKey::from_bytes(&[9u8; 32]);
+        let other = SigningKey::from_bytes(&[7u8; 32]);
+        let base = serve(vec![
+            ("/m", manifest.to_string()),
+            (
+                "/m.minisig",
+                sign_manifest(manifest.as_bytes(), &signer, "version:0.1.0"),
+            ),
+        ])
+        .await;
+        let mut assets = HashMap::new();
+        assets.insert(UPDATE_MANIFEST.to_string(), format!("{base}/m"));
+        assets.insert(UPDATE_SIGNATURE.to_string(), format!("{base}/m.minisig"));
+        let releases = vec![RemoteRelease {
+            version: Version::new(0, 1, 0),
+            tag: "shell-v0.1.0".into(),
+            assets,
+        }];
+        let mut config = Config::default();
+        config.shell.public_key = public_key_base64(&other);
+        let error = newest_compatible(&reqwest::Client::new(), &config, &releases)
+            .await
+            .unwrap_err();
+        assert!(format!("{error:#}").contains("signature did not verify"));
     }
 
     #[test]

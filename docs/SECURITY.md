@@ -299,8 +299,9 @@ The dashboard shell is served from the daemon's own origin whether it comes
 from the embedded fallback or an installed bundle, so cookies, CSP, storage, the
 module broker, downloads, and app framing are unchanged. A remote shell bundle
 must be minisign-signed (`[shell] public_key`, falling back to
-`[update] public_key`), and the daemon verifies both the archive checksum and
-the manifest `tree_sha256` before activating it. A bundle that does not cover
+`[update] public_key`, then the official key compiled in from
+`release/orqella-update.pub`), and the daemon verifies both the archive
+checksum and the manifest `tree_sha256` before activating it. A bundle that does not cover
 the daemon's `api_version` is refused. Shell code runs with the privileged
 session, so the bundle store is daemon-owned and must not live in a module,
 sidecar, or sync-writable tree. See [`SHELL.md`](SHELL.md).

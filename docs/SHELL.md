@@ -91,11 +91,18 @@ verified Tailscale fleet identity.
 auto_check = true      # background check every six hours
 auto_apply = false     # never enabled by default
 repository = "orqella/orqella-shell"
-public_key = ""        # falls back to [update] public_key
+public_key = ""        # empty uses [update] public_key, then the built-in key
 
 [server]
 # web_dir = "~/dev/orqella-shell"   # development only
 ```
+
+The build embeds the official release public key from
+`release/orqella-update.pub`, so an untouched install or a source build verifies
+official bundles without any user setup. Users never have to copy a signing key
+into their configuration. A fork that publishes its own shell sets
+`[shell] public_key` (or `[update] public_key`); a non-empty value always
+overrides the built-in key.
 
 `auto_check` is safe: it only reads release metadata and writes
 `update-status.json`. `auto_apply` installs a compatible bundle into the
@@ -104,7 +111,9 @@ privileged shell origin and should be enabled deliberately.
 The updater selects the newest release whose manifest covers this daemon's API
 range. A newer release that targets a different API major is skipped in favour
 of an older compatible one; a release whose signature does not verify aborts
-the update instead of silently downgrading.
+the update instead of silently downgrading. Active checks and the apply path
+use the same signature requirement, so a bundle that cannot be installed is
+never reported as an available update.
 
 `orqella backup create` includes `<data>/shell/` (bundles, `current.json`, and
 the last update status), and `orqella backup restore` reinstates it.
@@ -119,8 +128,9 @@ grant `backend`, and drive sidecars as the user. Treat shell bytes as trusted
 code:
 
 - Remote bundles require a minisign signature over the manifest; the manifest
-  pins the tree digest and the archive checksum.
-- The key stays offline, like `[update] public_key`.
+  pins the tree digest and the archive checksum. The official public key is
+  compiled into the daemon, so users do not configure it.
+- The secret key stays offline, like `[update] public_key`.
 - The bundle directory is daemon-owned under the data directory. Do not point
   `web_dir` or the bundle store at a module, sidecar, or sync-writable tree.
 - A bundle cannot change the serving origin, so cookies, CSP, `localStorage`,

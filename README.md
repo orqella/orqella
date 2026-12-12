@@ -338,8 +338,9 @@ RWRP5+b47V4umgilAlQCjW3X+lteYnVqTvwlZK+XVOSlKbpeCamU8AdG
 ```
 
 The key is also committed at
-[`release/orqella-update.pub`](release/orqella-update.pub). To verify a release
-manifest:
+[`release/orqella-update.pub`](release/orqella-update.pub) and is compiled into
+the daemon as the default shell bundle trust root, so shell updates verify with
+no user configuration. To verify a release manifest:
 
 ```bash
 minisign -Vm ORQELLA_UPDATE.json -p release/orqella-update.pub

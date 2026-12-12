@@ -28,8 +28,9 @@ The shell repository runs its own release workflow. It verifies the tag against
 `package.json`, builds the deterministic bundle, signs
 `ORQELLA_SHELL_UPDATE.json` with minisign, and publishes the archive, checksum,
 and signature. The daemon verifies the signature against `[shell] public_key`
-(falling back to `[update] public_key`) before installing. See
-[`SHELL.md`](SHELL.md).
+(falling back to `[update] public_key`, then the official key compiled in from
+`release/orqella-update.pub`) before installing. The built-in key means users
+never configure shell signing themselves. See [`SHELL.md`](SHELL.md).
 
 Expected secrets:
 
@@ -159,10 +160,12 @@ changing the tag:
 scripts/attach-update-manifest.sh v0.6.0 ~/.config/orqella/orqella-update.key
 ```
 
-Official builds can embed the public key with
-`ORQELLA_UPDATE_PUBLIC_KEY=<base64>` at build time. A source build can instead
-set `[update] public_key` in its config. When a key is configured, a release
-without a valid manifest is refused.
+Shell bundles always verify the official key: `build.rs` embeds the base64 key
+from `release/orqella-update.pub` as `ORQELLA_BUILTIN_UPDATE_PUBLIC_KEY`.
+Override it with `[shell] public_key`, `[update] public_key`, the environment,
+or that build variable when releasing a fork. Official daemon builds can embed
+the daemon update key with `ORQELLA_UPDATE_PUBLIC_KEY=<base64>` at build time.
+When a key is configured, a release without a valid manifest is refused.
 
 The daemon records the highest applied release version in
 `<data>/update-state.json` and refuses a release that is not newer than that

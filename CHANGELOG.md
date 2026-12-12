@@ -3,6 +3,19 @@
 All notable changes to the open-source Orqella core, dashboard, browser client,
 and desktop client are recorded here.
 
+## Unreleased
+
+- Shell updates work without any signing-key setup. The daemon embeds the
+  official release public key from `release/orqella-update.pub` at build time
+  and uses it when `[shell] public_key` and `[update] public_key` are empty.
+  Previously a machine with no configured key reported an available update but
+  every apply failed with `no shell signing key is configured`.
+- Shell checks and applies now share one signature policy. A bundle that apply
+  would refuse is no longer advertised as an available update, and a missing or
+  invalid signature fails the check with a visible error.
+- Fleet shell updates log the machine and reason when a peer fails, and report
+  the action as failed instead of installed when the peer returns `ok: false`.
+
 ## 0.16.0 — 2026-12-12
 
 - The dashboard shell moved to the public

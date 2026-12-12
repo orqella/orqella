@@ -10,8 +10,7 @@ fn local_status_value(state: &AppState) -> Value {
             "auto_check": config.shell.auto_check,
             "auto_apply": config.shell.auto_apply,
             "repository": config.shell.repository,
-            "public_key_configured": !config.shell.public_key.trim().is_empty()
-                || !config.update.public_key.trim().is_empty(),
+            "public_key_configured": crate::shells::shell_key_configured(&config),
         },
     })
 }
@@ -46,15 +45,19 @@ async fn apply_node_inner(state: &AppState, node: &str) -> Value {
                 "action": "installed",
                 "shell": manifest,
             }),
-            Err(error) => json!({
-                "node": "local",
-                "ok": false,
-                "action": "failed",
-                "error": format!("{error:#}"),
-            }),
+            Err(error) => {
+                tracing::warn!(%error, "shell update failed on this machine");
+                json!({
+                    "node": "local",
+                    "ok": false,
+                    "action": "failed",
+                    "error": format!("{error:#}"),
+                })
+            }
         };
     }
     let Some(peer) = state.resolve_peer(node) else {
+        tracing::warn!(node, "shell update skipped: unknown machine");
         return json!({
             "node": node,
             "ok": false,
@@ -121,7 +124,10 @@ pub(super) async fn peer_apply(State(state): State<Arc<AppState>>, headers: Head
     let config = state.config();
     match apply_local(&state, &config).await {
         Ok(manifest) => Json(json!({ "ok": true, "shell": manifest })).into_response(),
-        Err(error) => Json(json!({ "ok": false, "error": format!("{error:#}") })).into_response(),
+        Err(error) => {
+            tracing::warn!(%error, "remote-requested shell update failed on this machine");
+            Json(json!({ "ok": false, "error": format!("{error:#}") })).into_response()
+        }
     }
 }
 
@@ -163,6 +169,7 @@ async fn fetch_peer_shell_status(state: &AppState, peer: &crate::config::PeerCon
 
 async fn fetch_peer_shell_apply(state: &AppState, peer: &crate::config::PeerConfig) -> Value {
     let Some(url) = state.peer_url(peer) else {
+        tracing::warn!(peer = %peer.name, "shell update skipped: peer has no reachable URL");
         return json!({
             "id": peer.id,
             "name": peer.name,
@@ -192,15 +199,31 @@ async fn fetch_peer_shell_apply(state: &AppState, peer: &crate::config::PeerConf
                     json!({ "ok": false, "error": body })
                 }
             });
+            let ok =
+                status.is_success() && value.get("ok").and_then(Value::as_bool).unwrap_or(false);
+            let error = value
+                .get("error")
+                .and_then(Value::as_str)
+                .map(str::to_string);
+            if !ok {
+                tracing::warn!(
+                    peer = %peer.name,
+                    %status,
+                    error = error.as_deref().unwrap_or("peer did not report an error"),
+                    "shell update failed on a peer"
+                );
+            }
             json!({
                 "id": peer.id,
                 "name": peer.name,
-                "ok": status.is_success() && value.get("ok").and_then(Value::as_bool).unwrap_or(false),
-                "action": if status.is_success() { "installed" } else { "failed" },
+                "ok": ok,
+                "action": if ok { "installed" } else { "failed" },
+                "error": error,
                 "result": value,
             })
         }
         Err(error) => {
+            tracing::warn!(peer = %peer.name, %error, "could not reach a peer for a shell update");
             json!({
                 "id": peer.id,
                 "name": peer.name,
