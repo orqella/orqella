@@ -18,7 +18,6 @@ use axum::routing::{any, delete, get, post, put};
 use axum::{Json, Router};
 use base64::Engine as _;
 use futures_util::{StreamExt, stream};
-use rust_embed::RustEmbed;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::future::IntoFuture;
@@ -29,10 +28,6 @@ use tokio::io::AsyncReadExt;
 use tokio::net::TcpListener;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tower::{ServiceExt, make::Shared};
-
-#[derive(RustEmbed)]
-#[folder = "web"]
-struct WebAssets;
 
 mod build;
 mod dashboards;
@@ -50,6 +45,7 @@ mod rpc;
 mod settings;
 mod setup;
 mod shell;
+mod shell_updates;
 mod tailnet;
 mod updates;
 
@@ -70,6 +66,7 @@ pub async fn serve(
     let state = AppState::new(paths.clone(), config.clone()).await?;
     supervisors::refresh_all_peers(Arc::clone(&state)).await;
     tokio::spawn(supervisors::peer_refresh_loop(Arc::clone(&state)));
+    crate::shells::spawn_auto_check(Arc::clone(&state));
 
     let app = router(Arc::clone(&state));
     let trusted_token = state.bootstrap_token.clone();
@@ -376,6 +373,14 @@ pub fn router(state: Arc<AppState>) -> Router {
             post(updates::update_apply_node),
         )
         .route("/api/v1/update/status", get(updates::update_status))
+        .route("/api/v1/shell/status", get(shell_updates::status))
+        .route("/api/v1/shell/peer-status", get(shell_updates::peer_status))
+        .route("/api/v1/shell/check", post(shell_updates::check))
+        .route("/api/v1/shell/apply", post(shell_updates::apply_all))
+        .route(
+            "/api/v1/shell/apply/{node}",
+            post(shell_updates::apply_node),
+        )
         .route(
             "/api/v1/update/peer-status",
             get(updates::update_peer_status),
@@ -414,6 +419,11 @@ pub fn router(state: Arc<AppState>) -> Router {
             "/api/v1/peer/update/status",
             get(updates::peer_update_status),
         )
+        .route(
+            "/api/v1/peer/shell/status",
+            get(shell_updates::peer_status_endpoint),
+        )
+        .route("/api/v1/peer/shell/apply", post(shell_updates::peer_apply))
         .route("/api/v1/peer/modules", get(module_pages::peer_modules))
         .route("/api/v1/peer/module-index", get(modules::peer_module_index))
         .route(
@@ -638,6 +648,7 @@ async fn host_and_csrf(
             || path == "/api/v1/fs/dirs"
             || path.ends_with("/fs/dirs")
             || path == "/api/v1/module-index"
+            || path == "/api/v1/shell/peer-status"
             || (path.starts_with("/api/v1/nodes/") && path.ends_with("/module-index"))
             || path.starts_with("/api/v1/proxy/"))
         && request
@@ -857,6 +868,8 @@ fn privileged_api_path(method: &Method, path: &str) -> bool {
                 | "/api/v1/config/audit"
                 | "/api/v1/config/theme/agent"
                 | "/api/v1/update/apply"
+                | "/api/v1/shell/check"
+                | "/api/v1/shell/apply"
                 | "/api/v1/pairing/start"
                 | "/api/v1/pairing/connect"
                 | "/api/v1/pairing/revoke"
@@ -868,6 +881,7 @@ fn privileged_api_path(method: &Method, path: &str) -> bool {
             return true;
         }
         if path.starts_with("/api/v1/update/apply/")
+            || path.starts_with("/api/v1/shell/apply/")
             || path.starts_with("/api/v1/peers/")
             || path.starts_with("/api/v1/mcp/module-tools/")
             || (path.starts_with("/api/v1/nodes/")

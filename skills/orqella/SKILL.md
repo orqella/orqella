@@ -206,7 +206,17 @@ orqella service install
 orqella service status
 orqella service uninstall
 orqella doctor
+orqella shell status           # active shell bundle, source, last check
+orqella shell update           # install the latest signed shell bundle
+orqella shell install <path>   # install a local bundle directory or .tar.gz
 ```
+
+The dashboard shell is a static application from the
+[`orqella-shell`](https://github.com/orqella/orqella-shell) repository. It is
+embedded in the daemon as a fallback and can be replaced by a signed, versioned
+bundle under `<data>/shell/` without rebuilding or restarting the daemon. A
+bundle that does not support the daemon's `api_version` is ignored and the
+embedded shell is served. See `docs/SHELL.md`.
 
 `orqella setup` updates the module store and config on disk. It stops and
 restarts a managed per-user service automatically; stop a manual `orqella

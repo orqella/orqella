@@ -78,7 +78,7 @@ Open a new terminal after installing so `cargo`, `git`, and `python` are on
 ## 3. Clone and verify the source tree
 
 ```bash
-git clone https://github.com/orqella/orqella.git
+git clone --recurse-submodules https://github.com/orqella/orqella.git
 cd orqella
 git status --short
 ```

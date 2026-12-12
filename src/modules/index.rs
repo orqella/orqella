@@ -745,7 +745,7 @@ fn extract_archive(bytes: &[u8], format: &str) -> Result<TempDir> {
     }
 }
 
-fn extract_tar_gz(bytes: &[u8]) -> Result<TempDir> {
+pub(crate) fn extract_tar_gz(bytes: &[u8]) -> Result<TempDir> {
     let dir = tempfile::tempdir().context("could not create a module archive directory")?;
     let decoder = flate2::read::GzDecoder::new(Cursor::new(bytes));
     let mut archive = tar::Archive::new(decoder);

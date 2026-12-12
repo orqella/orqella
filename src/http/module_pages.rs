@@ -123,7 +123,7 @@ pub(super) async fn serve_module_file(
     let mime = mime_guess::from_path(&path).first_or_octet_stream();
     if mime.type_() == mime_guess::mime::TEXT && mime.subtype() == "html" {
         let html = String::from_utf8_lossy(&bytes);
-        let sdk = include_str!("../../web/sdk.js");
+        let sdk = include_str!("../assets/sdk.js");
         let parent = std::path::Path::new(&relative)
             .parent()
             .unwrap_or_else(|| std::path::Path::new(""))
@@ -597,7 +597,7 @@ pub(super) async fn remote_module_file(
         // Use this daemon's SDK for remote pages too. Besides keeping the
         // frame nonce contract consistent across a rolling upgrade, it avoids
         // trusting a peer's older (or modified) SDK for the local frame.
-        let sdk = include_str!("../../web/sdk.js");
+        let sdk = include_str!("../assets/sdk.js");
         let inject = format!("<script>{sdk}</script>");
         html = if let Some(head) = html.find("<head>") {
             let insert = head + "<head>".len();

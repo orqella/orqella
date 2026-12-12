@@ -3,7 +3,7 @@ import { readFileSync } from "node:fs";
 import { test } from "node:test";
 import vm from "node:vm";
 
-const source = readFileSync(new URL("../sdk.js", import.meta.url), "utf8");
+const source = readFileSync(new URL("../../src/assets/sdk.js", import.meta.url), "utf8");
 
 function harness({ hash = "", websocket = true } = {}) {
   const sent = [];

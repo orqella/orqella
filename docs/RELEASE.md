@@ -8,6 +8,7 @@ The repository has two tag-driven release workflows:
 | --- | --- | --- | --- |
 | Daemon / CLI | `v0.8.0` | `.github/workflows/release.yml` | Linux x86_64, macOS Intel/Apple Silicon, Windows x86_64, Windows combined setup, `install.sh` |
 | Desktop | `desktop-v0.2.1` | `.github/workflows/release-desktop.yml` | Tauri bundles for Linux, macOS, Windows |
+| Shell | `shell-v0.2.0` | `orqella-shell` `.github/workflows/release.yml` | Signed shell bundle, checksum, `ORQELLA_SHELL_UPDATE.json` |
 
 Both workflows can also be dispatched manually with an existing tag. The version
 in `Cargo.toml` (daemon) or `client/Cargo.toml` (desktop) must match the tag.
@@ -23,8 +24,17 @@ with Azure Artifact Signing; see `docs/WINDOWS_SIGNING.md` for the required
 release environment secrets and variables. Tauri updater signing is separate
 and uses `TAURI_SIGNING_PRIVATE_KEY` and `TAURI_SIGNING_PRIVATE_KEY_PASSWORD`.
 
+The shell repository runs its own release workflow. It verifies the tag against
+`package.json`, builds the deterministic bundle, signs
+`ORQELLA_SHELL_UPDATE.json` with minisign, and publishes the archive, checksum,
+and signature. The daemon verifies the signature against `[shell] public_key`
+(falling back to `[update] public_key`) before installing. See
+[`SHELL.md`](SHELL.md).
+
 Expected secrets:
 
+- Shell: `MINISIGN_SECRET_KEY` in the `orqella-shell` repository (the same
+  offline key may sign daemon and shell manifests)
 - macOS: `APPLE_CERTIFICATE`, `APPLE_CERTIFICATE_PASSWORD`,
   `APPLE_SIGNING_IDENTITY`, `APPLE_API_KEY`, `APPLE_API_KEY_P8`,
   `APPLE_API_ISSUER`, `APPLE_TEAM_ID`

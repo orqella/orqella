@@ -7,7 +7,9 @@ gateway, and desktop client.
 ## Included
 
 - The Rust daemon in `src/`.
-- The dashboard shell and module assets in `web/`.
+- The dashboard shell and module assets in `web/`, pinned from the
+  [`orqella-shell`](https://github.com/orqella/orqella-shell) repository as a
+  git submodule. The shell is also published there as signed, versioned bundles.
 - The Tailscale browser gateway in `web-tailscale-spike/`.
 - The native desktop client in `client/`.
 - The module SDK, host API, theme contract, installers, examples, and public

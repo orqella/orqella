@@ -43,6 +43,7 @@ pub struct AppState {
     ws_tokens: RwLock<HashMap<String, String>>,
     audit_lock: Mutex<()>,
     pub update_lock: tokio::sync::Mutex<()>,
+    pub shell_lock: tokio::sync::Mutex<()>,
     pub dashboards_lock: tokio::sync::Mutex<()>,
     pub client: reqwest::Client,
     /// Client for the module index and its release archives. Unlike the
@@ -142,6 +143,7 @@ impl AppState {
             ws_tokens: RwLock::new(HashMap::new()),
             audit_lock: Mutex::new(()),
             update_lock: tokio::sync::Mutex::new(()),
+            shell_lock: tokio::sync::Mutex::new(()),
             dashboards_lock: tokio::sync::Mutex::new(()),
             client,
             index_client,

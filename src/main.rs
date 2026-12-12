@@ -125,6 +125,11 @@ enum Command {
         #[command(subcommand)]
         command: UpdateCommand,
     },
+    /// Manage the dashboard shell bundle (list, check, update, install).
+    Shell {
+        #[command(subcommand)]
+        command: ShellCommand,
+    },
     /// Check the local installation.
     Doctor,
     /// Rotate this machine's peer API secret.
@@ -287,6 +292,18 @@ enum ServiceCommand {
     Install,
     Uninstall,
     Status,
+}
+
+#[derive(Subcommand)]
+enum ShellCommand {
+    /// Show the active shell version, source, and last update check.
+    Status,
+    /// Check the shell release repository for a newer bundle.
+    Check,
+    /// Download, verify, and install the latest compatible shell bundle.
+    Update,
+    /// Install a local bundle directory or `.tar.gz` archive.
+    Install { path: PathBuf },
 }
 
 #[derive(Subcommand)]
@@ -482,6 +499,7 @@ async fn main() -> Result<()> {
                 .context("update task failed")??;
             }
         },
+        Command::Shell { command } => shell_command(command, &paths, &config).await?,
         Command::Doctor => doctor(paths, config).await?,
         Command::RotatePeer => peer_rotate(paths, config).await?,
         Command::Uninstall { purge, yes } => uninstall(paths, &config, purge, yes)?,
@@ -1607,11 +1625,68 @@ async fn setup_command(
     Ok(())
 }
 
+async fn shell_command(command: ShellCommand, paths: &Paths, config: &Config) -> Result<()> {
+    match command {
+        ShellCommand::Status => {
+            let shell = orqella::shells::resolve(paths, config);
+            let update = orqella::shells::read_update_status(paths);
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&serde_json::json!({
+                    "active": shell.to_json(),
+                    "update": update,
+                }))?
+            );
+        }
+        ShellCommand::Check => {
+            let client = shell_client()?;
+            let update = orqella::shells::check_remote(&client, config, paths).await?;
+            println!("{}", serde_json::to_string_pretty(&update)?);
+        }
+        ShellCommand::Update => {
+            let client = shell_client()?;
+            let manifest = orqella::shells::apply_remote(&client, config, paths).await?;
+            println!(
+                "installed shell {} ({} bytes digest); no daemon restart required",
+                manifest.version,
+                manifest.tree_sha256.len()
+            );
+        }
+        ShellCommand::Install { path } => {
+            let manifest = if path.is_dir() {
+                orqella::shells::install_bundle_dir(paths, &path)?
+            } else {
+                let bytes = std::fs::read(&path)
+                    .with_context(|| format!("could not read {}", path.display()))?;
+                orqella::shells::install_archive_bytes(paths, &bytes)?
+            };
+            println!(
+                "installed shell {}; the running daemon will serve it on the next request",
+                manifest.version
+            );
+        }
+    }
+    Ok(())
+}
+
+fn shell_client() -> Result<reqwest::Client> {
+    reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::limited(5))
+        .timeout(std::time::Duration::from_secs(120))
+        .build()
+        .context("could not build the shell download client")
+}
+
 async fn doctor(paths: Paths, config: Config) -> Result<()> {
     println!("Orqella {}", env!("CARGO_PKG_VERSION"));
     println!("config      {}", paths.config_file.display());
     println!("data        {}", paths.data_dir.display());
     println!("modules     {}", paths.modules_dir.display());
+    let shell = orqella::shells::resolve(&paths, &config);
+    println!(
+        "shell       v{} ({:?}) · embedded v{}",
+        shell.version, shell.source, shell.bundled_version
+    );
     println!(
         "dashboard   {}",
         if config.server.dashboard {

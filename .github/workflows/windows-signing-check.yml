@@ -24,6 +24,8 @@ jobs:
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
+          submodules: recursive
+        with:
           persist-credentials: false
       - name: Check signing configuration
         shell: pwsh

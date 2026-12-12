@@ -137,7 +137,7 @@ plan to use modules with Python sidecars. Linux, macOS, and Windows are
 supported.
 
 ```bash
-git clone https://github.com/orqella/orqella.git
+git clone --recurse-submodules https://github.com/orqella/orqella.git
 cd orqella
 cargo build --release
 ./target/release/orqella serve

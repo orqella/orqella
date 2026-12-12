@@ -46,10 +46,10 @@ pub(super) async fn shell(State(state): State<Arc<AppState>>, headers: HeaderMap
         }))
         .into_response();
     }
-    let mut response = match WebAssets::get("index.html") {
-        Some(asset) => Html(String::from_utf8_lossy(&asset.data).to_string()).into_response(),
-        None => return (StatusCode::INTERNAL_SERVER_ERROR, "shell missing").into_response(),
+    let Some(index) = crate::shells::read_index(&state.paths, &state.config()) else {
+        return (StatusCode::INTERNAL_SERVER_ERROR, "shell missing").into_response();
     };
+    let mut response = Html(index).into_response();
     // A direct browser visit must remain usable without a local CLI. Mint a
     // read-only session on document navigation; privileged actions still
     // require the bootstrap capability or the Tailscale Serve exchange.
@@ -420,9 +420,10 @@ pub(super) async fn theme_css(State(state): State<Arc<AppState>>) -> Response {
     let mut css = theme::custom_css(&state.paths.config_dir, &config.theme)
         .or_else(|| {
             let selected = theme::normalize(&config.theme);
-            WebAssets::get(&theme::asset_path(selected))
-                .or_else(|| WebAssets::get("theme.css"))
-                .map(|asset| String::from_utf8_lossy(&asset.data).to_string())
+            let path = theme::asset_path(selected);
+            crate::shells::read_asset(&state.paths, &config, &path)
+                .or_else(|| crate::shells::read_asset(&state.paths, &config, "theme.css"))
+                .map(|bytes| String::from_utf8_lossy(&bytes).to_string())
         })
         .unwrap_or_default();
     let custom = state.paths.config_dir.join("theme.css");
@@ -440,8 +441,11 @@ pub(super) async fn theme_css(State(state): State<Arc<AppState>>) -> Response {
         .into_response()
 }
 
-pub(super) async fn asset(Path(path): Path<String>) -> Response {
-    let Some(asset) = WebAssets::get(&path) else {
+pub(super) async fn asset(
+    State(state): State<Arc<AppState>>,
+    Path(path): Path<String>,
+) -> Response {
+    let Some(bytes) = crate::shells::read_asset(&state.paths, &state.config(), &path) else {
         return StatusCode::NOT_FOUND.into_response();
     };
     let mime = mime_guess::from_path(&path).first_or_octet_stream();
@@ -450,7 +454,7 @@ pub(super) async fn asset(Path(path): Path<String>) -> Response {
             (header::CONTENT_TYPE, mime.as_ref()),
             (header::CACHE_CONTROL, "no-cache"),
         ],
-        asset.data.to_vec(),
+        bytes,
     )
         .into_response()
 }
@@ -460,17 +464,14 @@ pub(super) async fn favicon() -> Response {
 }
 
 pub(super) async fn sdk() -> Response {
-    match WebAssets::get("sdk.js") {
-        Some(asset) => (
-            [
-                (header::CONTENT_TYPE, "application/javascript"),
-                (header::CACHE_CONTROL, "no-store"),
-            ],
-            asset.data.to_vec(),
-        )
-            .into_response(),
-        None => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
-    }
+    (
+        [
+            (header::CONTENT_TYPE, "application/javascript"),
+            (header::CACHE_CONTROL, "no-store"),
+        ],
+        include_str!("../assets/sdk.js"),
+    )
+        .into_response()
 }
 
 /// The module bootstrap is served on every per-module origin. It is deliberately
@@ -548,6 +549,7 @@ pub(super) async fn module_bridge() -> Response {
 }
 
 pub(super) async fn health(State(state): State<Arc<AppState>>) -> Response {
+    let shell = crate::shells::resolve(&state.paths, &state.config());
     Json(json!({
         "ok": true,
         "name": "Orqella",
@@ -555,24 +557,49 @@ pub(super) async fn health(State(state): State<Arc<AppState>>) -> Response {
         "commit": option_env!("ORQELLA_BUILD_COMMIT").unwrap_or("unknown"),
         "uptime_secs": state.started.elapsed().as_secs(),
         "dashboard": state.config().server.dashboard,
+        "api_version": crate::shells::API_VERSION,
+        "shell_version": shell.version,
+        "shell_source": shell.source,
     }))
     .into_response()
 }
 
 pub(super) async fn info(State(state): State<Arc<AppState>>) -> Response {
     let config = state.config();
+    let shell = crate::shells::resolve(&state.paths, &config);
     Json(json!({
         "name": "Orqella",
         "version": env!("CARGO_PKG_VERSION"),
         "commit": option_env!("ORQELLA_BUILD_COMMIT").unwrap_or("unknown"),
-        "api_version": "1",
+        "api_version": crate::shells::API_VERSION,
+        "api": {
+            "current": crate::shells::API_VERSION,
+            "min": crate::shells::API_FLOOR,
+        },
+        "shell": shell.to_json(),
+        "sdk_protocol": crate::shells::SDK_PROTOCOL,
+        "broker_protocol": crate::shells::BROKER_PROTOCOL,
+        "dashboard_document": {
+            "current": crate::shells::DASHBOARD_DOCUMENT_VERSION,
+            "min": crate::shells::DASHBOARD_DOCUMENT_VERSION,
+        },
+        "config_version": config.config_version,
         "node": {
             "id": "local",
             "name": local_name(),
             "dashboard": config.server.dashboard,
             "origin": config.origin(),
         },
-        "capabilities": ["system", "modules", "proxy", "peers", "agent", "hooks"],
+        "capabilities": [
+            "system",
+            "modules",
+            "proxy",
+            "peers",
+            "agent",
+            "hooks",
+            "shell.bundles",
+            "shell.remote",
+        ],
         "onboarding": config.onboarding,
         "themes": theme::catalog(&state.paths.config_dir),
         "theme_path": state.paths.config_dir.join("theme.css").display().to_string(),

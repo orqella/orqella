@@ -16,6 +16,7 @@ pub mod pairing;
 pub mod peers;
 pub mod proxy;
 pub mod setup;
+pub mod shells;
 pub mod skill;
 pub mod state;
 pub mod supervisors;

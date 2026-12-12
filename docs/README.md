@@ -2,6 +2,7 @@
 
 - [Public scope](PUBLIC_SCOPE.md) — what is in this repository and what is not.
 - [Architecture](ARCHITECTURE.md) — daemon boundaries and transports.
+- [Shell bundles](SHELL.md) — dashboard shell packaging, versioning, and updates.
 - [Module specification](MODULE_SPEC.md) — module package and surfaces.
 - [Module author guide](MODULE_AGENT.md) — build a module with an AI agent.
 - [Agent skill](../skills/orqella/SKILL.md) — installable Orqella guide for

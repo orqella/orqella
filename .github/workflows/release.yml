@@ -37,6 +37,8 @@ jobs:
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
+          submodules: recursive
+        with:
           ref: ${{ env.RELEASE_TAG }}
           persist-credentials: false
       - id: version
@@ -60,6 +62,8 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          submodules: recursive
         with:
           ref: ${{ needs.prepare.outputs.tag }}
           persist-credentials: false
@@ -123,6 +127,8 @@ jobs:
       ARTIFACT_SIGNING_PROFILE: ${{ vars.ARTIFACT_SIGNING_PROFILE }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          submodules: recursive
         with:
           ref: ${{ needs.prepare.outputs.tag }}
           persist-credentials: false
@@ -314,6 +320,8 @@ jobs:
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
+          submodules: recursive
+        with:
           ref: ${{ needs.prepare.outputs.tag }}
           persist-credentials: false
       - name: Check Windows signing configuration
@@ -438,6 +446,8 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          submodules: recursive
         with:
           ref: ${{ needs.prepare.outputs.tag }}
           persist-credentials: false

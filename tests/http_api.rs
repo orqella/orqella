@@ -330,6 +330,19 @@ async fn start_fake_peer(peer: FakePeer) -> String {
 }
 
 #[tokio::test]
+async fn health_reports_the_api_and_shell_versions() {
+    let harness = Harness::new().await;
+    let response = harness
+        .request(Method::GET, "/healthz", harness.admin_headers(), None)
+        .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let value = body_json(response).await;
+    assert_eq!(value["api_version"], "1");
+    assert_eq!(value["shell_version"], env!("CARGO_PKG_VERSION"));
+    assert_eq!(value["shell_source"], "embedded");
+}
+
+#[tokio::test]
 async fn rejects_unknown_hosts_and_accepts_loopback_aliases() {
     let harness = Harness::new().await;
     let mut headers = HeaderMap::new();
@@ -496,6 +509,21 @@ async fn info_redacts_secrets_and_theme_assets_include_user_overrides() {
     assert_eq!(response.status(), StatusCode::OK);
     let value = body_json(response).await;
     assert_eq!(value["version"], env!("CARGO_PKG_VERSION"));
+    assert_eq!(value["api_version"], "1");
+    assert_eq!(value["api"]["current"], "1");
+    assert_eq!(value["sdk_protocol"], 1);
+    assert_eq!(value["broker_protocol"], 1);
+    assert_eq!(value["dashboard_document"]["current"], 3);
+    assert_eq!(value["shell"]["source"], "embedded");
+    assert_eq!(value["shell"]["version"], env!("CARGO_PKG_VERSION"));
+    assert_eq!(value["shell"]["bundled_version"], env!("CARGO_PKG_VERSION"));
+    assert!(
+        value["capabilities"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|capability| capability == "shell.bundles")
+    );
     assert_eq!(value["config"]["agent"]["env"]["TOKEN"], "[redacted]");
     let base = value["config"]["proxy"][0]["base_url"].as_str().unwrap();
     assert!(!base.contains("user"), "{base}");

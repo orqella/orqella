@@ -20,6 +20,8 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          submodules: recursive
       - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
         with:
           components: rustfmt, clippy
@@ -58,8 +60,10 @@ jobs:
           fi
       - name: Dashboard and browser tests
         run: |
+          cp src/assets/sdk.js web/sdk.js
           node --check web/app.js
           node --test web/tests/*.test.mjs
+          node --test tests/js/*.test.mjs
       - name: Installer checks
         run: |
           set -euo pipefail
@@ -88,6 +92,8 @@ jobs:
         working-directory: client
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          submodules: recursive
       - name: Install Tauri dependencies
         run: |
           sudo apt-get update
@@ -123,6 +129,8 @@ jobs:
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          submodules: recursive
       - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
       - uses: Swatinem/rust-cache@e9d7b9f1e587218970671bac74e5511ed9506e6a # v2
       - name: Check workspace

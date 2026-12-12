@@ -46,6 +46,8 @@ pub struct Config {
     pub onboarding: OnboardingConfig,
     #[serde(default)]
     pub update: UpdateConfig,
+    #[serde(default)]
+    pub shell: ShellConfig,
     #[serde(default = "default_theme")]
     pub theme: String,
     #[serde(default)]
@@ -67,6 +69,11 @@ pub struct ServerConfig {
     /// private network or tunnel.
     #[serde(default)]
     pub allow_remote: bool,
+    /// Optional external shell directory (development / hotfix use). When set
+    /// and it contains `index.html`, it takes precedence over installed
+    /// bundles and the embedded shell. `ORQELLA_WEB_DIR` overrides this.
+    #[serde(default)]
+    pub web_dir: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -444,6 +451,40 @@ fn default_update_repository() -> String {
     "orqella/orqella".into()
 }
 
+/// Dashboard shell bundle distribution.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ShellConfig {
+    /// Check the shell release repository in the background.
+    #[serde(default = "default_true")]
+    pub auto_check: bool,
+    /// Install a compatible bundle automatically after a background check.
+    /// Off by default: a shell runs with the privileged session.
+    #[serde(default)]
+    pub auto_apply: bool,
+    /// GitHub repository that publishes shell bundles, as `owner/repo`.
+    #[serde(default = "default_shell_repository")]
+    pub repository: String,
+    /// Optional minisign public key for shell bundles. Falls back to
+    /// `[update] public_key`.
+    #[serde(default)]
+    pub public_key: String,
+}
+
+impl Default for ShellConfig {
+    fn default() -> Self {
+        Self {
+            auto_check: true,
+            auto_apply: false,
+            repository: default_shell_repository(),
+            public_key: String::new(),
+        }
+    }
+}
+
+fn default_shell_repository() -> String {
+    "orqella/orqella-shell".into()
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct OnboardingConfig {
     #[serde(default)]
@@ -637,6 +678,7 @@ impl Default for Config {
             trusted_module_keys: Vec::new(),
             onboarding: OnboardingConfig::default(),
             update: UpdateConfig::default(),
+            shell: ShellConfig::default(),
             theme: default_theme(),
             peer_token: None,
         }
@@ -651,6 +693,7 @@ impl Default for ServerConfig {
             dashboard: true,
             canonical_host: default_canonical_host(),
             allow_remote: false,
+            web_dir: None,
         }
     }
 }
@@ -749,6 +792,7 @@ impl Paths {
             &self.modules_dir,
             &self.workshop_dir,
             &self.logs_dir,
+            &self.shell_dir(),
             &self.runtime_dir,
         ] {
             std::fs::create_dir_all(dir)
@@ -760,6 +804,11 @@ impl Paths {
 
     pub fn module_dir(&self, id: &str) -> PathBuf {
         self.modules_dir.join(id)
+    }
+
+    /// Installed shell bundles plus the active-bundle pointer.
+    pub fn shell_dir(&self) -> PathBuf {
+        self.data_dir.join("shell")
     }
 }
 
@@ -1017,6 +1066,7 @@ impl Config {
             "sidecar": self.sidecar,
             "onboarding": self.onboarding,
             "update": self.update,
+            "shell": self.shell,
             "theme": self.theme.clone(),
             "tailnet": {
                 "enabled": self.tailnet.enabled,

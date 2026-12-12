@@ -14,7 +14,7 @@ fn module_icons_are_escaped_and_peer_metadata_is_validated() {
 #[test]
 fn module_frames_require_a_document_nonce() {
     let shell = include_str!("../web/js/frames.js");
-    let sdk = include_str!("../web/sdk.js");
+    let sdk = include_str!("../src/assets/sdk.js");
     assert!(shell.contains("__orqella_frame"));
     assert!(shell.contains("frameNonceMatches"));
     assert!(shell.contains("state.readyFrames"));

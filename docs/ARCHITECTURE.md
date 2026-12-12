@@ -10,7 +10,7 @@ browser / native WebView
         ▼
 ┌─────────────────────────────────────────────┐
 │ Orqella daemon                              │
-│  shell + assets + SDK                       │
+│  shell (embedded fallback + bundles) + SDK  │
 │  /api/v1/* core API                         │
 │  /m/<id>/* sandboxed module assets           │
 │  /api/v1/modules/<id>/rpc bridge             │
@@ -33,6 +33,58 @@ browser / native WebView
 - Remote full app: `http://<mount>.<node>.orqella.localhost:<port>`.
 
 The top-level host rewrite maps an app host to `/p/<mount>/...` or `/n/<node>/p/<mount>/...` before Axum routing. This gives full apps a distinct browser origin instead of sharing the shell origin.
+
+## Shell bundles
+
+The dashboard shell is a static browser application. It is compiled into the
+daemon from the `web/` git submodule ([`orqella-shell`](https://github.com/orqella/orqella-shell))
+as a pinned fallback, and it can also be installed as a signed, versioned
+bundle at runtime:
+
+```text
+<data>/shell/
+├── current.json                     # {"version": "0.2.0"}
+├── update-status.json               # last remote check
+└── bundles/<version>/
+    ├── manifest.json
+    └── web/                         # index.html, app.js, js/, css, themes
+```
+
+Resolution order, evaluated per request so a CLI-installed bundle is picked up
+without a restart:
+
+1. `ORQELLA_WEB_DIR` or `[server] web_dir` (development / hotfix directory).
+2. The bundle named by `current.json`, if its manifest is compatible.
+3. The embedded copy pinned at build time.
+
+The daemon always serves the shell from its own origin. Bundles never change
+the browser origin, cookies, CSP, module broker, downloads, or app framing.
+
+### Version contract
+
+`GET /api/v1/info` reports `api` (`current`/`min`), `shell`
+(`version`/`source`/`api_min`/`api_max`/`bundled_version`/`compatible`),
+`sdk_protocol`, `broker_protocol`, `dashboard_document`, and `config_version`.
+`GET /healthz` also reports `api_version`, `shell_version`, and `shell_source`.
+A bundle declares `api_min`/`api_max`; an incompatible bundle is refused and the
+daemon keeps serving the embedded shell.
+
+`/api/v1` is additive-only within a major. Breaking changes go to a new major
+served alongside the old one during transition. The shell also refuses to run
+when the daemon's API major falls outside its own declared range.
+
+### Distribution
+
+`orqella shell status|check|update|install <path>` manages bundles locally.
+`GET/POST /api/v1/shell/{status,peer-status,check,apply,apply/{node}}` exposes
+the same operations to the shell and to peers; the fleet path fans out over
+`/api/v1/peer/shell/{status,apply}`. Background checking is controlled by
+`[shell] auto_check` (default on); `[shell] auto_apply` is off by default
+because the shell runs with the privileged session.
+
+A remote bundle must be minisign-signed (`[shell] public_key`, falling back to
+`[update] public_key`) and its archive checksum and `tree_sha256` are both
+verified before activation. See [`SHELL.md`](SHELL.md).
 
 ## Tailscale browser gateway
 

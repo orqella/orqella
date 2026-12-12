@@ -62,9 +62,10 @@ pub(super) async fn start_theme_agent(
     let base_css = theme::custom_css(&state.paths.config_dir, &base_theme)
         .or_else(|| {
             let selected = theme::normalize(&base_theme);
-            WebAssets::get(&theme::asset_path(selected))
-                .or_else(|| WebAssets::get("theme.css"))
-                .map(|asset| String::from_utf8_lossy(&asset.data).to_string())
+            let path = theme::asset_path(selected);
+            crate::shells::read_asset(&state.paths, &config, &path)
+                .or_else(|| crate::shells::read_asset(&state.paths, &config, "theme.css"))
+                .map(|bytes| String::from_utf8_lossy(&bytes).to_string())
         })
         .unwrap_or_default();
     if base_css.is_empty() {

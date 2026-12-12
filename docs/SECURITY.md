@@ -294,4 +294,14 @@ Module installation preserves existing grants. If an update adds permissions, th
 
 The update path queries the configured GitHub repository for its newest published stable daemon release. It selects the archive for the build platform, verifies the matching `SHA256SUMS.txt` entry, extracts the binary, atomically replaces the running executable, and restarts the per-user service. It does not execute a git checkout or an installer script. A high-water mark in `<data>/update-state.json` and the running version reject rollbacks. Local updates require the shell CSRF header; remote updates require the peer token and use the peer's own `[update]` configuration.
 
+The dashboard shell is served from the daemon's own origin whether it comes
+from the embedded fallback or an installed bundle, so cookies, CSP, storage, the
+module broker, downloads, and app framing are unchanged. A remote shell bundle
+must be minisign-signed (`[shell] public_key`, falling back to
+`[update] public_key`), and the daemon verifies both the archive checksum and
+the manifest `tree_sha256` before activating it. A bundle that does not cover
+the daemon's `api_version` is refused. Shell code runs with the privileged
+session, so the bundle store is daemon-owned and must not live in a module,
+sidecar, or sync-writable tree. See [`SHELL.md`](SHELL.md).
+
 When `[update] public_key` is configured, the release must also carry a valid minisign-signed `ORQELLA_UPDATE.json` and `.minisig`, and the manifest version must match the release tag. The release secret key stays offline. Official builds can embed the public key with `ORQELLA_UPDATE_PUBLIC_KEY`; a source build can set `[update] public_key`. Without a configured key, the updater verifies the release archive checksum. See [`RELEASE.md`](RELEASE.md) for the signing flow.
