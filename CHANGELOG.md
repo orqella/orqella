@@ -3,6 +3,36 @@
 All notable changes to the open-source Orqella core, dashboard, browser client,
 and desktop client are recorded here.
 
+## 0.16.0 — 2026-12-12
+
+- The dashboard shell moved to the public
+  [`orqella-shell`](https://github.com/orqella/orqella-shell) repository and is
+  pinned as the `web/` submodule. The daemon still embeds that copy as a
+  fallback.
+- Shell bundles: the daemon can install a signed, versioned dashboard shell
+  under `<data>/shell/` and serve it from its own origin, with no daemon
+  rebuild, binary replacement, or restart. `orqella shell
+  status|check|update|install` manages bundles locally; incompatible bundles
+  are refused and the embedded shell is served.
+- Remote bundles are minisign-signed and require both an archive checksum and a
+  verified `tree_sha256`. The updater selects the newest release compatible
+  with the daemon's API range and aborts on a signature failure instead of
+  silently downgrading.
+- `GET /api/v1/info` now reports `api`, `shell` (version, source, supported API
+  range, bundled fallback), `sdk_protocol`, `broker_protocol`,
+  `dashboard_document`, and `config_version`; `/healthz` reports
+  `api_version`, `shell_version`, and `shell_source`. `api_version` remains
+  `"1"`, so desktop, mobile, and browser clients need no changes.
+- Settings → General → Shell shows the active shell and provides Check,
+  Update this machine, and Update all machines. Fleet updates fan out over the
+  existing peer routes.
+- MCP: `orqella_shell` (read) and `orqella_shell_update` (dev, apply requires
+  `confirm: true`).
+- `orqella backup` includes installed shell bundles and restores them.
+- `sdk.js` is owned by the daemon (`src/assets/sdk.js`) and injected into every
+  module document, so a shell bundle cannot replace the module compatibility
+  anchor.
+
 ## Desktop 0.4.4 — 2026-12-10
 
 - Auto-connect to the local Orqella daemon on launch when it is running for the
