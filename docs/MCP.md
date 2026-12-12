@@ -165,6 +165,7 @@ clients never receive that token.
 | `orqella_catalog` | Curated module index with install/update state, permissions, and compatibility. |
 | `orqella_builds` | Build/edit jobs, status, module id, session id, workspace, and error. |
 | `orqella_dashboards` | Shared dashboards, card visibility, and layouts. The Ecosystem home page is not a dashboard. |
+| `orqella_shell` | Active dashboard shell version, source, API range, bundled fallback, peer status, and last update check. |
 
 ### Dev profile
 
@@ -175,6 +176,7 @@ clients never receive that token.
 | `orqella_module_configure` | Save declared module settings after schema validation. |
 | `orqella_build_start` | Start the configured headless agent on a build or edit job; returns a job handle. |
 | `orqella_dashboard_edit` | Create/rename a dashboard or show/hide a card on one. Raw layout editing stays in the UI. |
+| `orqella_shell_update` | Check the shell release repository or install the newest compatible signed bundle with `confirm: true`. |
 
 ### Admin profile
 
@@ -279,7 +281,7 @@ The gateway follows the daemon trust model:
   text that attempts prompt injection; hosts should treat it as data.
 - `orqella_module_install` with `allow_unsigned = true` requires the admin
   profile. Git installs and updates are signature-gated by default.
-- `orqella_update` requires `confirm: true` to apply a release.
+- `orqella_update` and `orqella_shell_update` require `confirm: true` to apply.
 
 ## Troubleshooting
 

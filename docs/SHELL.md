@@ -101,6 +101,17 @@ public_key = ""        # falls back to [update] public_key
 `update-status.json`. `auto_apply` installs a compatible bundle into the
 privileged shell origin and should be enabled deliberately.
 
+The updater selects the newest release whose manifest covers this daemon's API
+range. A newer release that targets a different API major is skipped in favour
+of an older compatible one; a release whose signature does not verify aborts
+the update instead of silently downgrading.
+
+`orqella backup create` includes `<data>/shell/` (bundles, `current.json`, and
+the last update status), and `orqella backup restore` reinstates it.
+
+The MCP gateway exposes `orqella_shell` in the read profile and
+`orqella_shell_update` in the dev profile; applying requires `confirm: true`.
+
 ## Security
 
 The shell runs with the privileged session cookie and can install modules,

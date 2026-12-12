@@ -340,6 +340,8 @@ impl OrqellaMcp {
             "orqella_dashboard_edit" => self.dashboard_edit(args).await,
             "orqella_module_update" => self.module_update(args).await,
             "orqella_node_wake" => self.node_wake(args).await,
+            "orqella_shell" => self.shell_status(args).await,
+            "orqella_shell_update" => self.shell_update(args).await,
             "orqella_update" => self.update(args).await,
             other => Err(format!("unknown tool `{other}`")),
         }
@@ -779,6 +781,54 @@ impl OrqellaMcp {
             )),
         }
     }
+
+    async fn shell_status(&self, args: Value) -> Result<Value, String> {
+        let args: ShellStatusArgs = parse_args(args)?;
+        let node = args.node.unwrap_or_else(|| "local".into());
+        if node == "local" {
+            return self.client.get("/api/v1/shell/status").await;
+        }
+        let peers = self.client.get("/api/v1/shell/peer-status").await?;
+        peers
+            .as_array()
+            .and_then(|peers| {
+                peers
+                    .iter()
+                    .find(|peer| peer.get("id").and_then(Value::as_str) == Some(node.as_str()))
+            })
+            .cloned()
+            .ok_or_else(|| format!("unknown machine `{node}`"))
+    }
+
+    async fn shell_update(&self, args: Value) -> Result<Value, String> {
+        let args: UpdateArgs = parse_args(args)?;
+        let action = args.action.trim().to_ascii_lowercase();
+        let node = args.node.unwrap_or_else(|| "local".into());
+        match action.as_str() {
+            "check" => {
+                if node != "local" {
+                    return Err(
+                        "shell checks run on the local daemon; use action `apply` with a node to install"
+                            .into(),
+                    );
+                }
+                self.client.post("/api/v1/shell/check", json!({})).await
+            }
+            "apply" => {
+                if args.confirm != Some(true) {
+                    return Err(
+                        "set `confirm: true` after reviewing orqella_shell before installing"
+                            .into(),
+                    );
+                }
+                let path = format!("/api/v1/shell/apply/{node}");
+                self.client.post(&path, json!({})).await
+            }
+            other => Err(format!(
+                "unknown shell action `{other}`; use check or apply"
+            )),
+        }
+    }
 }
 
 impl ServerHandler for OrqellaMcp {
@@ -1202,6 +1252,12 @@ struct ModuleUpdateArgs {
 #[derive(Debug, Deserialize)]
 struct NodeArgs {
     node: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct ShellStatusArgs {
+    #[serde(default)]
+    node: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -2173,6 +2229,34 @@ fn tool_specs() -> Vec<ToolSpec> {
             open_world: false,
         },
         ToolSpec {
+            name: "orqella_shell".into(),
+            title: "Read the dashboard shell status".into(),
+            description: "Show the active dashboard shell version, source (embedded, installed bundle, or development directory), supported API range, bundled fallback version, peer status, and last update check. Use before updating the shell.".into(),
+            profile: McpProfile::Read,
+            schema: schema(json!({
+                "node": { "type": "string", "description": "Node id; defaults to `local`." }
+            }), &[]),
+            read_only: true,
+            destructive: false,
+            idempotent: true,
+            open_world: false,
+        },
+        ToolSpec {
+            name: "orqella_shell_update".into(),
+            title: "Check or install dashboard shell bundles".into(),
+            description: "Check the shell release repository, or install the newest compatible signed bundle with `action: \"apply\"` and `confirm: true`. The shell is served from the daemon origin and updates do not restart the daemon.".into(),
+            profile: McpProfile::Dev,
+            schema: schema(json!({
+                "action": { "type": "string", "enum": ["check", "apply"] },
+                "node": { "type": "string", "description": "Node id; defaults to `local`." },
+                "confirm": { "type": "boolean", "description": "Required true for apply." }
+            }), &["action"]),
+            read_only: false,
+            destructive: true,
+            idempotent: false,
+            open_world: true,
+        },
+        ToolSpec {
             name: "orqella_update".into(),
             title: "Check or apply daemon updates".into(),
             description: "Check for a newer Orqella release, or apply one after `confirm: true`. Applying replaces the running binary and restarts the service; use only on explicit request.".into(),
@@ -2809,5 +2893,22 @@ mod tests {
             },
         );
         assert!(unknown.is_err());
+    }
+
+    #[test]
+    fn shell_tools_are_gated_by_profile() {
+        let specs = tool_specs();
+        let status = specs
+            .iter()
+            .find(|spec| spec.name == "orqella_shell")
+            .expect("shell status tool");
+        assert_eq!(status.profile, McpProfile::Read);
+        assert!(status.read_only);
+        let update = specs
+            .iter()
+            .find(|spec| spec.name == "orqella_shell_update")
+            .expect("shell update tool");
+        assert_eq!(update.profile, McpProfile::Dev);
+        assert!(!update.read_only);
     }
 }

@@ -135,6 +135,7 @@ pub fn create_backup(paths: &Paths, destination: &Path) -> Result<PathBuf> {
             "module-signing.key",
             &paths.data_dir.join("module-signing.key"),
         )?;
+        add_tree(zip, options, "shell", &paths.shell_dir(), &[], false)?;
         Ok(())
     })
 }
@@ -457,6 +458,7 @@ enum EntryKind {
     ModuleSigningKey,
     Module,
     ModuleData,
+    Shell,
 }
 
 struct PlannedEntry {
@@ -580,6 +582,10 @@ pub fn restore_backup(paths: &Paths, source: &Path) -> Result<RestoreReport> {
         existing_directory(&staging_root.join("module-data")),
         &paths.data_dir.join("module-data"),
     )?;
+    replace_directory(
+        existing_directory(&staging_root.join("shell")),
+        &paths.shell_dir(),
+    )?;
 
     drop(staging);
     paths.ensure()?;
@@ -678,6 +684,7 @@ fn classify_entry(name: &str) -> Result<(EntryKind, PathBuf)> {
         "module-signing.key" if parts.len() == 1 => EntryKind::ModuleSigningKey,
         "modules" if parts.len() >= 2 => EntryKind::Module,
         "module-data" if parts.len() >= 2 => EntryKind::ModuleData,
+        "shell" if parts.len() >= 2 => EntryKind::Shell,
         "config.redacted.toml" | "doctor.txt" | "logs" => {
             bail!(
                 "this archive looks like an Orqella support bundle, not a backup; support bundles cannot be restored"
@@ -713,6 +720,7 @@ fn summarize(planned: &[PlannedEntry]) -> BackupSummary {
                 }
             }
             EntryKind::ModuleData => summary.module_data_files += 1,
+            EntryKind::Shell => {}
         }
     }
     summary.modules = modules.into_iter().collect();
@@ -1058,6 +1066,15 @@ mod tests {
             "{\"saved\":true}",
         )
         .unwrap();
+        let source_bundle = source.shell_dir().join("bundles/0.1.0");
+        std::fs::create_dir_all(source_bundle.join("web")).unwrap();
+        std::fs::write(source_bundle.join("web/index.html"), "<html>bundle</html>").unwrap();
+        std::fs::write(source_bundle.join("manifest.json"), "{\"schema\":1}").unwrap();
+        std::fs::write(
+            source.shell_dir().join("current.json"),
+            "{\"version\":\"0.1.0\"}",
+        )
+        .unwrap();
 
         let destination = source_root.path().join("backup.zip");
         create_backup(&source, &destination).unwrap();
@@ -1118,6 +1135,15 @@ mod tests {
         assert_eq!(
             std::fs::read_to_string(target.data_dir.join("module-signing.key")).unwrap(),
             "signing-secret"
+        );
+        assert_eq!(
+            std::fs::read_to_string(target.shell_dir().join("current.json")).unwrap(),
+            "{\"version\":\"0.1.0\"}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(target.shell_dir().join("bundles/0.1.0/web/index.html"))
+                .unwrap(),
+            "<html>bundle</html>"
         );
         #[cfg(unix)]
         {

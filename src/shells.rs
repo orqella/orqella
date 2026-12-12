@@ -503,10 +503,16 @@ const MAX_METADATA_BYTES: usize = 256 * 1024;
 const MAX_ARCHIVE_BYTES: usize = 64 * 1024 * 1024;
 const USER_AGENT: &str = "orqella-shell-updater";
 
+#[derive(Clone)]
 struct RemoteRelease {
     version: Version,
     tag: String,
     assets: HashMap<String, String>,
+}
+
+struct Candidate {
+    release: RemoteRelease,
+    manifest: ShellManifest,
 }
 
 fn shell_public_key(config: &Config) -> String {
@@ -627,12 +633,24 @@ pub async fn check_remote(
     };
     match fetch_releases(client, config).await {
         Ok(releases) => {
-            let current = active_version(&resolve(paths, config));
-            if let Some(latest) = releases.first() {
-                update.latest = Some(latest.version.to_string());
-                update.update_available = current
-                    .map(|current| latest.version > current)
-                    .unwrap_or(true);
+            let require_signature = !shell_public_key(config).is_empty();
+            match newest_compatible(client, config, &releases, require_signature).await {
+                Ok(Some(candidate)) => {
+                    let active = resolve(paths, config);
+                    // Compare against an installed bundle, never the daemon
+                    // version. The embedded fallback is a build pin, not a
+                    // release train.
+                    let current = match active.source {
+                        ShellSource::Bundle | ShellSource::Directory => active_version(&active),
+                        ShellSource::Embedded => None,
+                    };
+                    update.latest = Some(candidate.manifest.version.clone());
+                    update.update_available = current
+                        .map(|current| candidate.release.version > current)
+                        .unwrap_or(true);
+                }
+                Ok(None) => update.latest = None,
+                Err(error) => update.error = Some(format!("{error:#}")),
             }
         }
         Err(error) => update.error = Some(format!("{error:#}")),
@@ -687,6 +705,63 @@ async fn download(client: &reqwest::Client, url: &str, cap: usize) -> Result<Vec
     Ok(bytes)
 }
 
+fn parse_manifest(manifest_bytes: &[u8], expected: &Version) -> Result<ShellManifest> {
+    let manifest: ShellManifest =
+        serde_json::from_slice(manifest_bytes).context("shell manifest is not valid JSON")?;
+    if manifest.schema != BUNDLE_SCHEMA {
+        bail!("unsupported shell manifest schema {}", manifest.schema);
+    }
+    if parse_version(&manifest.version).as_ref() != Some(expected) {
+        bail!(
+            "shell manifest version {} does not match release {expected}",
+            manifest.version
+        );
+    }
+    Ok(manifest)
+}
+
+/// Find the newest release whose manifest supports this daemon's API.
+///
+/// A release without a manifest is not a shell release and is skipped. A
+/// release whose manifest fails signature verification aborts the search
+/// rather than silently downgrading to an older bundle.
+async fn newest_compatible(
+    client: &reqwest::Client,
+    config: &Config,
+    releases: &[RemoteRelease],
+    require_signature: bool,
+) -> Result<Option<Candidate>> {
+    for release in releases {
+        if !release.assets.contains_key(UPDATE_MANIFEST) {
+            continue;
+        }
+        let manifest_bytes = download(
+            client,
+            asset_url(release, UPDATE_MANIFEST)?,
+            MAX_METADATA_BYTES,
+        )
+        .await?;
+        let manifest = if require_signature {
+            let signature_bytes = download(
+                client,
+                asset_url(release, UPDATE_SIGNATURE)?,
+                MAX_METADATA_BYTES,
+            )
+            .await?;
+            verify_manifest(config, &manifest_bytes, &signature_bytes, &release.version)?
+        } else {
+            parse_manifest(&manifest_bytes, &release.version)?
+        };
+        if api_compatible(&manifest.api_min, &manifest.api_max) {
+            return Ok(Some(Candidate {
+                release: release.clone(),
+                manifest,
+            }));
+        }
+    }
+    Ok(None)
+}
+
 fn verify_manifest(
     config: &Config,
     manifest_bytes: &[u8],
@@ -712,18 +787,7 @@ fn verify_manifest(
     decode_public_key(&key)?
         .verify(manifest_bytes, &signature, false)
         .context("shell manifest signature did not verify")?;
-    let manifest: ShellManifest =
-        serde_json::from_slice(manifest_bytes).context("shell manifest is not valid JSON")?;
-    if manifest.schema != BUNDLE_SCHEMA {
-        bail!("unsupported shell manifest schema {}", manifest.schema);
-    }
-    if parse_version(&manifest.version).as_ref() != Some(expected) {
-        bail!(
-            "shell manifest version {} does not match release {expected}",
-            manifest.version
-        );
-    }
-    Ok(manifest)
+    parse_manifest(manifest_bytes, expected)
 }
 
 pub async fn apply_remote(
@@ -732,35 +796,13 @@ pub async fn apply_remote(
     paths: &Paths,
 ) -> Result<ShellManifest> {
     let releases = fetch_releases(client, config).await?;
-    let release = releases
-        .first()
-        .context("the shell release index has no shell-v* releases")?;
-    let manifest_bytes = download(
-        client,
-        asset_url(release, UPDATE_MANIFEST)?,
-        MAX_METADATA_BYTES,
-    )
-    .await?;
-    let signature_bytes = download(
-        client,
-        asset_url(release, UPDATE_SIGNATURE)?,
-        MAX_METADATA_BYTES,
-    )
-    .await?;
-    let manifest = verify_manifest(config, &manifest_bytes, &signature_bytes, &release.version)?;
-    if !api_compatible(&manifest.api_min, &manifest.api_max) {
-        bail!(
-            "shell {} targets API {}..{}, but this daemon serves {}",
-            manifest.version,
-            manifest.api_min,
-            manifest.api_max,
-            API_VERSION
-        );
-    }
+    let Candidate { release, .. } = newest_compatible(client, config, &releases, true)
+        .await?
+        .context("the shell release index has no compatible signed shell-v* release")?;
 
     let checksum_text = download(
         client,
-        asset_url(release, &checksum_name(&release.version))?,
+        asset_url(&release, &checksum_name(&release.version))?,
         MAX_METADATA_BYTES,
     )
     .await?;
@@ -772,7 +814,7 @@ pub async fn apply_remote(
         .to_ascii_lowercase();
     let archive = download(
         client,
-        asset_url(release, &archive_name(&release.version))?,
+        asset_url(&release, &archive_name(&release.version))?,
         MAX_ARCHIVE_BYTES,
     )
     .await?;
@@ -824,6 +866,52 @@ pub fn spawn_auto_check(state: Arc<crate::state::AppState>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn newest_compatible_skips_a_newer_incompatible_release() {
+        use axum::routing::get;
+
+        async fn incompatible() -> &'static str {
+            r#"{"schema":1,"version":"0.2.0","api_min":"2","api_max":"3","tree_sha256":"x"}"#
+        }
+        async fn compatible() -> &'static str {
+            r#"{"schema":1,"version":"0.1.0","api_min":"1","api_max":"1","tree_sha256":"y"}"#
+        }
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            let app = axum::Router::new()
+                .route("/m2", get(incompatible))
+                .route("/m1", get(compatible));
+            axum::serve(listener, app).await.unwrap();
+        });
+
+        let mut newer = HashMap::new();
+        newer.insert(UPDATE_MANIFEST.to_string(), format!("{base}/m2"));
+        let mut older = HashMap::new();
+        older.insert(UPDATE_MANIFEST.to_string(), format!("{base}/m1"));
+        let releases = vec![
+            RemoteRelease {
+                version: Version::new(0, 2, 0),
+                tag: "shell-v0.2.0".into(),
+                assets: newer,
+            },
+            RemoteRelease {
+                version: Version::new(0, 1, 0),
+                tag: "shell-v0.1.0".into(),
+                assets: older,
+            },
+        ];
+
+        let client = reqwest::Client::new();
+        let selected = newest_compatible(&client, &Config::default(), &releases, false)
+            .await
+            .unwrap()
+            .expect("a compatible release");
+        assert_eq!(selected.manifest.version, "0.1.0");
+        assert_eq!(selected.release.version, Version::new(0, 1, 0));
+    }
 
     #[test]
     fn api_ranges_cover_the_current_major() {
