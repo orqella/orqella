@@ -12,7 +12,6 @@ use crate::config::{Config, Paths};
 use crate::modules::signing;
 use anyhow::{Context, Result, bail};
 use axum::http::header;
-use base64::Engine as _;
 use minisign_verify::{PublicKey, Signature};
 use rust_embed::RustEmbed;
 use semver::Version;
@@ -536,11 +535,7 @@ fn decode_public_key(value: &str) -> Result<PublicKey> {
     if value.contains(std::path::MAIN_SEPARATOR) && path.is_file() {
         return PublicKey::from_file(path).context("invalid shell signing public key");
     }
-    let raw = base64::engine::general_purpose::STANDARD
-        .decode(value.trim())
-        .context("shell signing public key is not base64")?;
-    let text = String::from_utf8(raw).context("shell signing public key is not UTF-8")?;
-    PublicKey::decode(&text).context("invalid shell signing public key")
+    PublicKey::from_base64(value.trim()).context("invalid shell signing public key")
 }
 
 async fn fetch_releases(client: &reqwest::Client, config: &Config) -> Result<Vec<RemoteRelease>> {
