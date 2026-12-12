@@ -1,7 +1,7 @@
 {
   "channel": "stable",
-  "commit": "6f191aa26db693ec74502c6297ea4c4aaea54b09",
-  "published_at": "2026-12-10T03:56:07Z",
+  "commit": "11d94b542c2a7922e4c4ef98083948b3978d109b",
+  "published_at": "2026-12-12T03:05:49Z",
   "schema": 1,
-  "version": "0.15.0"
+  "version": "0.16.0"
 }
