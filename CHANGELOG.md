@@ -3,7 +3,7 @@
 All notable changes to the open-source Orqella core, dashboard, browser client,
 and desktop client are recorded here.
 
-## Unreleased
+## 0.16.1 — 2026-12-12
 
 - Shell updates work without any signing-key setup. The daemon embeds the
   official release public key from `release/orqella-update.pub` at build time
