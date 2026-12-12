@@ -139,6 +139,7 @@ supported.
 ```bash
 git clone --recurse-submodules https://github.com/orqella/orqella.git
 cd orqella
+# Existing checkout? git submodule update --init --recursive
 cargo build --release
 ./target/release/orqella serve
 ```
