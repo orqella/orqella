@@ -1,4 +1,4 @@
-// Builds the patched tsconnect WASM bridge used by the browser spike.
+// Builds the patched tsconnect WASM bridge used by the browser gateway.
 //
 // The patch adds two APIs to the Tailscale browser client:
 //

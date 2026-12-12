@@ -2416,19 +2416,19 @@ mod tests {
             "installed": true,
             "running": true,
             "serve_configured": true,
-            "serve_url": "https://hub.tail2be64f.ts.net:9443",
-            "tailnet": "tail2be64f.ts.net",
+            "serve_url": "https://hub.tailnet-name.ts.net:9443",
+            "tailnet": "tailnet-name.ts.net",
             "serve_port": 9443,
             "peers": [
                 {"online": true, "paired": true},
                 {"online": false, "paired": false}
             ]
         }));
-        assert!(ready[0].contains("tail2be64f.ts.net"));
+        assert!(ready[0].contains("tailnet-name.ts.net"));
         assert!(
             ready
                 .iter()
-                .any(|line| line.contains("https://hub.tail2be64f.ts.net:9443"))
+                .any(|line| line.contains("https://hub.tailnet-name.ts.net:9443"))
         );
         assert!(
             ready

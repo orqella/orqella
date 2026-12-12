@@ -816,12 +816,12 @@ mod tests {
         let value = json!({
             "Version": "1.104.2",
             "BackendState": "Running",
-            "CurrentTailnet": {"Name": "tail2be64f.ts.net", "MagicDNSEnabled": true},
+            "CurrentTailnet": {"Name": "tailnet-name.ts.net", "MagicDNSEnabled": true},
             "Self": {
                 "ID": "n123",
                 "UserID": 7,
                 "HostName": "eoluDESK",
-                "DNSName": "eoludesk.tail2be64f.ts.net.",
+                "DNSName": "desk.tailnet-name.ts.net.",
                 "TailscaleIPs": ["100.80.80.91"]
             },
             "User": {
@@ -831,12 +831,12 @@ mod tests {
                     "DisplayName": "Hub Owner"
                 }
             },
-            "CertDomains": ["eoludesk.tail2be64f.ts.net"],
+            "CertDomains": ["desk.tailnet-name.ts.net"],
             "Peer": {
                 "key": {
                     "ID": "n456",
                     "HostName": "eoluSERV",
-                    "DNSName": "eoluserv.tail2be64f.ts.net.",
+                    "DNSName": "server.tailnet-name.ts.net.",
                     "Online": true,
                     "OS": "linux",
                     "Tags": ["tag:hub"]
@@ -850,10 +850,10 @@ mod tests {
         assert_eq!(status.version, "1.104.2");
         assert_eq!(status.login_name, "owner@example.com");
         assert_eq!(status.display_name, "Hub Owner");
-        assert_eq!(status.dns_name, "eoludesk.tail2be64f.ts.net");
-        assert_eq!(status.serve_url, "https://eoludesk.tail2be64f.ts.net:9443");
+        assert_eq!(status.dns_name, "desk.tailnet-name.ts.net");
+        assert_eq!(status.serve_url, "https://desk.tailnet-name.ts.net:9443");
         assert_eq!(status.peers.len(), 1);
-        assert_eq!(status.peers[0].dns_name, "eoluserv.tail2be64f.ts.net");
+        assert_eq!(status.peers[0].dns_name, "server.tailnet-name.ts.net");
         assert!(status.peers[0].online);
         assert!(!status.peers[0].paired);
     }
@@ -862,8 +862,8 @@ mod tests {
     fn parses_numeric_status_node_ids() {
         let value = json!({
             "BackendState": "Running",
-            "Self": {"ID": 7, "DNSName": "hub.tail2be64f.ts.net.", "TailscaleIPs": ["100.64.0.1"]},
-            "Peer": {"peer-8": {"ID": 8, "HostName": "peer", "DNSName": "peer.tail2be64f.ts.net.", "Online": true}}
+            "Self": {"ID": 7, "DNSName": "hub.tailnet-name.ts.net.", "TailscaleIPs": ["100.64.0.1"]},
+            "Peer": {"peer-8": {"ID": 8, "HostName": "peer", "DNSName": "peer.tailnet-name.ts.net.", "Online": true}}
         });
         let status = parse_status(&value, &config());
         assert_eq!(status.node_id, "7");
@@ -873,8 +873,8 @@ mod tests {
     #[test]
     fn transient_status_errors_preserve_serve_endpoints() {
         let previous = TailnetStatus {
-            dns_name: "hub.tail2be64f.ts.net".into(),
-            serve_url: "https://hub.tail2be64f.ts.net:9443".into(),
+            dns_name: "hub.tailnet-name.ts.net".into(),
+            serve_url: "https://hub.tailnet-name.ts.net:9443".into(),
             serve_configured: true,
             ..TailnetStatus::default()
         };
@@ -891,12 +891,12 @@ mod tests {
     #[test]
     fn formats_default_https_port_without_a_port_suffix() {
         assert_eq!(
-            format_serve_url("hub.tail2be64f.ts.net", 9443),
-            "https://hub.tail2be64f.ts.net:9443"
+            format_serve_url("hub.tailnet-name.ts.net", 9443),
+            "https://hub.tailnet-name.ts.net:9443"
         );
         assert_eq!(
-            format_serve_url("hub.tail2be64f.ts.net", 443),
-            "https://hub.tail2be64f.ts.net"
+            format_serve_url("hub.tailnet-name.ts.net", 443),
+            "https://hub.tailnet-name.ts.net"
         );
     }
 
@@ -918,7 +918,7 @@ mod tests {
             9443
         ));
         assert!(serve_port_configured(
-            r#"{"Web":{"eoludesk.tail2be64f.ts.net:9443":{"Handlers":{}}}}"#,
+            r#"{"Web":{"desk.tailnet-name.ts.net:9443":{"Handlers":{}}}}"#,
             9443
         ));
         assert!(!serve_port_configured(
@@ -931,9 +931,9 @@ mod tests {
 
     #[test]
     fn detects_another_app_on_the_orqella_serve_port() {
-        let ours = r#"{"TCP":{"9443":{"HTTPS":true}},"Web":{"eoludesk.tail2be64f.ts.net:9443":{"Handlers":{"/":{"Proxy":"http://127.0.0.1:9477"}}}}}"#;
+        let ours = r#"{"TCP":{"9443":{"HTTPS":true}},"Web":{"desk.tailnet-name.ts.net:9443":{"Handlers":{"/":{"Proxy":"http://127.0.0.1:9477"}}}}}"#;
         assert!(serve_port_owned_by(ours, 9443, 9477));
-        let other = r#"{"TCP":{"9443":{"HTTPS":true}},"Web":{"eoludesk.tail2be64f.ts.net:9443":{"Handlers":{"/":{"Proxy":"http://127.0.0.1:8080"}}}}}"#;
+        let other = r#"{"TCP":{"9443":{"HTTPS":true}},"Web":{"desk.tailnet-name.ts.net:9443":{"Handlers":{"/":{"Proxy":"http://127.0.0.1:8080"}}}}}"#;
         assert!(!serve_port_owned_by(other, 9443, 9477));
         let cross_port = r#"{"Web":{"host:9443":{"Handlers":{"/":{"Proxy":"http://127.0.0.1:8080"}}},"host:8443":{"Handlers":{"/":{"Proxy":"http://127.0.0.1:9477"}}}}}"#;
         assert!(!serve_port_owned_by(cross_port, 9443, 9477));
@@ -944,14 +944,14 @@ mod tests {
     fn refreshes_dns_names_by_node_id_and_preserves_the_port() {
         let peers = vec![route(
             "pair-machine-serv",
-            "https://old-name.tail2be64f.ts.net:9443",
+            "https://old-name.tailnet-name.ts.net:9443",
             "n456",
         )];
         let status = TailnetStatus {
             peers: vec![TailnetPeer {
                 node_id: "n456".into(),
                 hostname: "eoluSERV".into(),
-                dns_name: "eoluserv.tail2be64f.ts.net".into(),
+                dns_name: "server.tailnet-name.ts.net".into(),
                 online: true,
                 os: "linux".into(),
                 tags: Vec::new(),
@@ -962,12 +962,12 @@ mod tests {
         };
         let updates = route_updates(&peers, &status);
         assert_eq!(updates.len(), 1);
-        assert_eq!(updates[0].url, "https://eoluserv.tail2be64f.ts.net:9443");
+        assert_eq!(updates[0].url, "https://server.tailnet-name.ts.net:9443");
         assert_eq!(updates[0].node_id, "n456");
 
         let current = vec![route(
             "pair-machine-serv",
-            "https://eoluserv.tail2be64f.ts.net:9443",
+            "https://server.tailnet-name.ts.net:9443",
             "n456",
         )];
         assert!(route_updates(&current, &status).is_empty());
@@ -977,14 +977,14 @@ mod tests {
     fn discovers_the_node_id_from_a_matching_dns_name() {
         let peers = vec![route(
             "pair-machine-serv",
-            "https://eoluserv.tail2be64f.ts.net:9443",
+            "https://server.tailnet-name.ts.net:9443",
             "",
         )];
         let status = TailnetStatus {
             peers: vec![TailnetPeer {
                 node_id: "n456".into(),
                 hostname: "eoluSERV".into(),
-                dns_name: "eoluserv.tail2be64f.ts.net".into(),
+                dns_name: "server.tailnet-name.ts.net".into(),
                 online: true,
                 os: "linux".into(),
                 tags: Vec::new(),
@@ -996,7 +996,7 @@ mod tests {
         let updates = route_updates(&peers, &status);
         assert_eq!(updates.len(), 1);
         assert_eq!(updates[0].node_id, "n456");
-        assert_eq!(updates[0].url, "https://eoluserv.tail2be64f.ts.net:9443");
+        assert_eq!(updates[0].url, "https://server.tailnet-name.ts.net:9443");
     }
 
     #[test]
@@ -1006,7 +1006,7 @@ mod tests {
                 TailnetPeer {
                     node_id: "n456".into(),
                     hostname: "eoluSERV".into(),
-                    dns_name: "eoluserv.tail2be64f.ts.net".into(),
+                    dns_name: "server.tailnet-name.ts.net".into(),
                     online: true,
                     os: "linux".into(),
                     tags: Vec::new(),
@@ -1016,7 +1016,7 @@ mod tests {
                 TailnetPeer {
                     node_id: "n789".into(),
                     hostname: "other".into(),
-                    dns_name: "other.tail2be64f.ts.net".into(),
+                    dns_name: "other.tailnet-name.ts.net".into(),
                     online: true,
                     os: "linux".into(),
                     tags: Vec::new(),
@@ -1030,7 +1030,7 @@ mod tests {
             &mut status,
             &[route(
                 "pair-machine-serv",
-                "https://eoluserv.tail2be64f.ts.net:9443",
+                "https://server.tailnet-name.ts.net:9443",
                 "n456",
             )],
         );
@@ -1045,7 +1045,7 @@ mod tests {
                 TailnetPeer {
                     node_id: "n456".into(),
                     hostname: "eoluSERV".into(),
-                    dns_name: "eoluserv.tail2be64f.ts.net".into(),
+                    dns_name: "server.tailnet-name.ts.net".into(),
                     online: true,
                     os: "linux".into(),
                     tags: Vec::new(),
@@ -1055,7 +1055,7 @@ mod tests {
                 TailnetPeer {
                     node_id: "n789".into(),
                     hostname: "other".into(),
-                    dns_name: "other.tail2be64f.ts.net".into(),
+                    dns_name: "other.tailnet-name.ts.net".into(),
                     online: true,
                     os: "linux".into(),
                     tags: Vec::new(),
@@ -1071,8 +1071,8 @@ mod tests {
                 node_id: "n456".into(),
                 machine_id: "machine-serv".into(),
                 name: "eoluSERV".into(),
-                dns_name: "eoluserv.tail2be64f.ts.net".into(),
-                url: "https://eoluserv.tail2be64f.ts.net:9443".into(),
+                dns_name: "server.tailnet-name.ts.net".into(),
+                url: "https://server.tailnet-name.ts.net:9443".into(),
                 online: true,
                 version: "0.13.0".into(),
                 latency_ms: 2,
@@ -1173,7 +1173,7 @@ mod tests {
         let value = json!({
             "Node": {
                 "StableID": "nBFieCNxq211CNTRL",
-                "Name": "eoludesk.tail2be64f.ts.net.",
+                "Name": "desk.tailnet-name.ts.net.",
                 "Hostinfo": {"Hostname": "eoluDESK"},
                 "Addresses": ["100.80.80.91/32"],
                 "Tags": ["tag:orqella"]
@@ -1186,7 +1186,7 @@ mod tests {
         });
         let identity = parse_whois(&value);
         assert_eq!(identity.node_id, "nBFieCNxq211CNTRL");
-        assert_eq!(identity.dns_name, "eoludesk.tail2be64f.ts.net");
+        assert_eq!(identity.dns_name, "desk.tailnet-name.ts.net");
         assert_eq!(identity.hostname, "eoluDESK");
         assert_eq!(identity.login_name, "gsoneill1003@gmail.com");
         assert_eq!(identity.display_name, "Griffin O'Neill");
@@ -1219,7 +1219,7 @@ mod tests {
             &binary,
             r#"#!/bin/sh
 cat <<'JSON'
-{"BackendState":"Running","Version":"1.80.0","Self":{"DNSName":"hub.tail2be64f.ts.net.","HostName":"hub","ID":"n1","UserID":1},"User":{"1":{"LoginName":"user@example.com","DisplayName":"User"}},"CurrentTailnet":{"Name":"tail2be64f.ts.net","MagicDNSEnabled":true},"CertDomains":["hub.tail2be64f.ts.net"]}
+{"BackendState":"Running","Version":"1.80.0","Self":{"DNSName":"hub.tailnet-name.ts.net.","HostName":"hub","ID":"n1","UserID":1},"User":{"1":{"LoginName":"user@example.com","DisplayName":"User"}},"CurrentTailnet":{"Name":"tailnet-name.ts.net","MagicDNSEnabled":true},"CertDomains":["hub.tailnet-name.ts.net"]}
 JSON
 "#,
         )
@@ -1231,8 +1231,8 @@ JSON
         assert!(probe.running);
         assert_eq!(probe.version, "1.80.0");
         assert_eq!(probe.login_name, "user@example.com");
-        assert_eq!(probe.tailnet, "tail2be64f.ts.net");
-        assert_eq!(probe.dns_name, "hub.tail2be64f.ts.net");
+        assert_eq!(probe.tailnet, "tailnet-name.ts.net");
+        assert_eq!(probe.dns_name, "hub.tailnet-name.ts.net");
         assert!(probe.https_enabled);
         assert!(probe.error.is_none());
     }

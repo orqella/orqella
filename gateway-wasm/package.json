@@ -1,0 +1,12 @@
+{
+  "name": "orqella-gateway-wasm",
+  "private": true,
+  "type": "module",
+  "description": "Builds the patched Tailscale WASM client used by the Orqella browser gateway served at orqella.io/connect.",
+  "scripts": {
+    "vendor": "node scripts/vendor.mjs",
+    "build:wasm": "node scripts/build-wasm.mjs",
+    "build": "npm run vendor && npm run build:wasm",
+    "test": "node scripts/check-wasm.mjs"
+  }
+}

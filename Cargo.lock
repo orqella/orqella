@@ -1350,12 +1350,10 @@ dependencies = [
  "sysinfo",
  "tar",
  "tempfile",
- "thiserror",
  "tokio",
  "tokio-tungstenite 0.28.0",
  "toml",
  "tower",
- "tower-http",
  "tracing",
  "tracing-subscriber",
  "url",
@@ -2440,7 +2438,6 @@ dependencies = [
  "tower",
  "tower-layer",
  "tower-service",
- "tracing",
  "url",
 ]
 

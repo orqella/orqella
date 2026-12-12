@@ -1761,18 +1761,18 @@ mod tests {
             installed: true,
             running: true,
             login_name: "user@example.com".into(),
-            tailnet: "tail2be64f.ts.net".into(),
-            dns_name: "hub.tail2be64f.ts.net".into(),
+            tailnet: "tailnet-name.ts.net".into(),
+            dns_name: "hub.tailnet-name.ts.net".into(),
             https_enabled: true,
             direct_enabled: false,
-            serve_url: "https://hub.tail2be64f.ts.net:9443".into(),
+            serve_url: "https://hub.tailnet-name.ts.net:9443".into(),
             ..TailscaleReport::default()
         };
         let lines = tailscale_lines(&report);
         assert!(
             lines
                 .iter()
-                .any(|line| line.contains("connected · user@example.com · tail2be64f.ts.net"))
+                .any(|line| line.contains("connected · user@example.com · tailnet-name.ts.net"))
         );
         assert!(
             lines
@@ -1789,7 +1789,7 @@ mod tests {
         assert!(
             lines
                 .iter()
-                .any(|line| line.contains("enabled · https://hub.tail2be64f.ts.net:9443"))
+                .any(|line| line.contains("enabled · https://hub.tailnet-name.ts.net:9443"))
         );
         assert!(tailscale_ready(&ready));
     }

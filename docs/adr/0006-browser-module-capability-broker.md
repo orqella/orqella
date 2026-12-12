@@ -3,8 +3,10 @@
 Status: superseded by the Tailscale browser gateway.
 
 > Historical record. The WebRTC/Link transport described below was removed in
-the Tailscale-native pivot. The module-origin broker and isolation rules still
-apply, but the transport is now `web-tailscale-spike/`.
+the Tailscale-native pivot, and file paths named in the body predate it. The
+module-origin broker and isolation rules still apply, but the transport is now
+the Tailscale browser gateway: the UI lives in the website repository under
+`connect/`, and this repository builds its WASM client in `gateway-wasm/`.
 
 ## Context
 

@@ -17,7 +17,7 @@ pub(super) struct IdentityQuery {
 /// Resolve the browser/node identity behind a request. This is informational:
 /// authorization still comes from Tailscale ACLs and the local session model.
 /// Serve supplies `Tailscale-User-*` headers and `X-Forwarded-For`; the query
-/// parameter is useful for the browser spike, which already knows its own
+/// parameter is useful for the browser gateway, which already knows its own
 /// tailnet address from the netmap.
 pub(super) async fn tailnet_identity(
     headers: HeaderMap,

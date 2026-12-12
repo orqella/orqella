@@ -1,0 +1,33 @@
+# gateway-wasm
+
+Builds the patched Tailscale browser client (WASM) and the vendored
+`@tailscale/connect` package for the Orqella browser gateway.
+
+**The gateway UI is not here.** It lives in the website repository under
+`connect/` and is served from <https://orqella.io/connect/>. This directory is a
+build tool: the website's Pages workflow runs it, then copies the generated
+`vendor/` assets into the deployed site.
+
+## What it produces
+
+- `vendor/pkg.js`, `vendor/pkg.css`, `vendor/main.wasm` — the pinned
+  `@tailscale/connect` package.
+- A patched Tailscale WASM module that adds `ipn.dialTLS` / `ipn.dialTCP`
+  through Tailscale's netstack (`wasm-dial-tls.patch`).
+
+Generated files are not committed; `vendor/` and `.build/` are gitignored.
+
+## Use
+
+```bash
+npm ci
+npm run build     # vendor + patched WASM
+npm test          # load the built WASM and assert the patched API exists
+```
+
+`scripts/vendor.mjs` pins the `@tailscale/connect` version.
+`scripts/build-wasm.mjs` pins the Tailscale Go version and applies
+`wasm-dial-tls.patch`.
+
+Gateway transport and UI tests live in the website repository
+(`website/tests/`), next to the code they exercise.

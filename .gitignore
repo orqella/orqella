@@ -7,15 +7,13 @@
 __pycache__/
 *.pyc
 /dist/
-/supabase/.temp/
 
 # Generated browser-client build output
 /web-client/pkg/
 /web-client/wasm/target/
-/web-tailscale-spike/vendor/
-/web-tailscale-spike/.build/
-/web-tailscale-spike/node_modules/
-/web-tailscale-spike/live-acceptance.json
+/gateway-wasm/vendor/
+/gateway-wasm/.build/
+/gateway-wasm/node_modules/
 
 # Local config and signing material
 .env

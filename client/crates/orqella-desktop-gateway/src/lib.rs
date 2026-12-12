@@ -2397,14 +2397,14 @@ mod tests {
     }
     #[test]
     fn https_upstreams_use_tls_for_http_and_websockets() {
-        let upstream = Upstream::https("eoludesk.tail2be64f.ts.net", 9443);
+        let upstream = Upstream::https("desk.tailnet-name.ts.net", 9443);
         assert!(upstream.tls);
         assert_eq!(
             upstream.http_base(),
-            "https://eoludesk.tail2be64f.ts.net:9443"
+            "https://desk.tailnet-name.ts.net:9443"
         );
-        assert_eq!(upstream.ws_base(), "wss://eoludesk.tail2be64f.ts.net:9443");
-        assert_eq!(upstream.origin(), "https://eoludesk.tail2be64f.ts.net:9443");
+        assert_eq!(upstream.ws_base(), "wss://desk.tailnet-name.ts.net:9443");
+        assert_eq!(upstream.origin(), "https://desk.tailnet-name.ts.net:9443");
     }
 
     #[test]
@@ -2432,7 +2432,7 @@ mod tests {
         let mut headers = HeaderMap::new();
         headers.insert(
             LOCATION,
-            HeaderValue::from_static("https://eoludesk.tail2be64f.ts.net:9443/login"),
+            HeaderValue::from_static("https://desk.tailnet-name.ts.net:9443/login"),
         );
         headers.insert(
             SET_COOKIE,
@@ -2444,7 +2444,7 @@ mod tests {
             &mut headers,
             Some("http://127.0.0.1:19477"),
             "https",
-            "eoludesk.tail2be64f.ts.net",
+            "desk.tailnet-name.ts.net",
             9443,
         );
         rewrite_cookie_headers(&mut headers);

@@ -2,7 +2,7 @@
 
 This repository contains the open, local-first part of Orqella. It is the
 canonical source for the daemon, dashboard, module runtime, Tailscale browser
-gateway, and desktop client.
+gateway WASM build, and desktop client.
 
 ## Included
 
@@ -10,7 +10,8 @@ gateway, and desktop client.
 - The dashboard shell and module assets in `web/`, pinned from the
   [`orqella-shell`](https://github.com/orqella/orqella-shell) repository as a
   git submodule. The shell is also published there as signed, versioned bundles.
-- The Tailscale browser gateway in `web-tailscale-spike/`.
+- The Tailscale WASM build used by the browser gateway in `gateway-wasm/`.
+  The gateway UI and its deployment live in the website repository.
 - The native desktop client in `client/`.
 - The module SDK, host API, theme contract, installers, examples, and public
   documentation.

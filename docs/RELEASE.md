@@ -80,7 +80,7 @@ git push origin desktop-v0.2.1
 ```
 
 The website reads published GitHub releases through
-`scripts/fetch_releases.py`; no version is hard-coded in the marketing site.
+`website/scripts/fetch_releases.py`; no version is hard-coded in the marketing site.
 
 ## Daemon release updates
 
@@ -129,7 +129,7 @@ releases, verifies both checksums, installs both apps for the current user,
 runs `orqella setup` to install the Agent Harness module and connect an
 existing coding agent, and installs the per-user service. Publish it as a
 release asset and copy it into the website build with
-`scripts/vendor_install.py`.
+`website/scripts/vendor_install.py`.
 
 The signed manifest is optional, but required when a public key is configured.
 The release signing key stays offline. The release workflow fails closed when

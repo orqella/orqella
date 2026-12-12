@@ -630,7 +630,7 @@ mod coverage_tests {
         let hub = TailnetHub {
             machine_id: "hub-1".into(),
             name: "eoluDESK".into(),
-            base_url: "https://eoludesk.tail2be64f.ts.net:9443".into(),
+            base_url: "https://desk.tailnet-name.ts.net:9443".into(),
             token: "pair-token".into(),
             tailnet_node_id: "n123".into(),
         };
@@ -643,21 +643,21 @@ mod coverage_tests {
     #[test]
     fn tailnet_urls_require_a_host_and_https_outside_loopback() {
         assert_eq!(
-            tailnet_url("eoludesk.tail2be64f.ts.net.", 9443).unwrap(),
-            "https://eoludesk.tail2be64f.ts.net:9443"
+            tailnet_url("desk.tailnet-name.ts.net.", 9443).unwrap(),
+            "https://desk.tailnet-name.ts.net:9443"
         );
         assert!(tailnet_url("  ", 9443).is_err());
-        assert!(hub_base_url("https://eoludesk.tail2be64f.ts.net:9443/").is_ok());
+        assert!(hub_base_url("https://desk.tailnet-name.ts.net:9443/").is_ok());
         assert!(hub_base_url("http://127.0.0.1:9477").is_ok());
-        assert!(hub_base_url("http://eoludesk.tail2be64f.ts.net:9443").is_err());
-        assert!(hub_base_url("https://user:pass@eoludesk.tail2be64f.ts.net").is_err());
+        assert!(hub_base_url("http://desk.tailnet-name.ts.net:9443").is_err());
+        assert!(hub_base_url("https://user:pass@desk.tailnet-name.ts.net").is_err());
     }
 
     #[tokio::test]
     async fn pairing_and_native_unlock_reject_incomplete_input() {
         assert!(
             pair_tailnet(
-                "https://eoludesk.tail2be64f.ts.net:9443",
+                "https://desk.tailnet-name.ts.net:9443",
                 "  ",
                 "desktop-1",
                 "Desktop"
@@ -667,7 +667,7 @@ mod coverage_tests {
         );
         assert!(
             pair_tailnet(
-                "https://eoludesk.tail2be64f.ts.net:9443",
+                "https://desk.tailnet-name.ts.net:9443",
                 "code",
                 "",
                 "Desktop"
@@ -677,7 +677,7 @@ mod coverage_tests {
         );
         assert!(
             pair_tailnet(
-                "http://eoludesk.tail2be64f.ts.net:9443",
+                "http://desk.tailnet-name.ts.net:9443",
                 "code",
                 "desktop-1",
                 "D"
@@ -688,7 +688,7 @@ mod coverage_tests {
         let hub = TailnetHub {
             machine_id: "hub-1".into(),
             name: "eoluDESK".into(),
-            base_url: "https://eoludesk.tail2be64f.ts.net:9443".into(),
+            base_url: "https://desk.tailnet-name.ts.net:9443".into(),
             token: " ".into(),
             tailnet_node_id: "n123".into(),
         };
@@ -719,7 +719,7 @@ mod coverage_tests {
                     "name": "eoluDESK",
                     "transport": "tailnet",
                     "tailnet_node_id": "n123",
-                    "serve_url": "https://eoludesk.tail2be64f.ts.net:9443"
+                    "serve_url": "https://desk.tailnet-name.ts.net:9443"
                 },
                 "token": "pair-token"
             }))
@@ -740,9 +740,9 @@ mod coverage_tests {
                 "enabled": true,
                 "installed": true,
                 "running": true,
-                "tailnet": "tail2be64f.ts.net",
-                "dns_name": "eoludesk.tail2be64f.ts.net",
-                "serve_url": "https://eoludesk.tail2be64f.ts.net:9443",
+                "tailnet": "tailnet-name.ts.net",
+                "dns_name": "desk.tailnet-name.ts.net",
+                "serve_url": "https://desk.tailnet-name.ts.net:9443",
                 "serve_port": 9443,
                 "peers": []
             }))
@@ -800,15 +800,15 @@ mod coverage_tests {
             "BackendState": "Running",
             "AuthURL": "",
             "CurrentTailnet": {
-                "Name": "tail2be64f.ts.net",
-                "MagicDNSSuffix": "tail2be64f.ts.net",
+                "Name": "tailnet-name.ts.net",
+                "MagicDNSSuffix": "tailnet-name.ts.net",
                 "MagicDNSEnabled": true
             },
             "Self": {
                 "ID": "n123",
                 "UserID": 7,
                 "HostName": "eoluDESK",
-                "DNSName": "eoludesk.tail2be64f.ts.net."
+                "DNSName": "desk.tailnet-name.ts.net."
             },
             "User": {
                 "7": {
@@ -819,12 +819,12 @@ mod coverage_tests {
             "Peer": {
                 "nodekey:one": {
                     "HostName": "eoluSERV",
-                    "DNSName": "eoluserv.tail2be64f.ts.net.",
+                    "DNSName": "server.tailnet-name.ts.net.",
                     "Online": true
                 },
                 "nodekey:two": {
                     "HostName": "eoluMSI",
-                    "DNSName": "eolumsi.tail2be64f.ts.net.",
+                    "DNSName": "laptop.tailnet-name.ts.net.",
                     "Online": false
                 }
             }
@@ -839,15 +839,15 @@ mod coverage_tests {
         assert!(status.running);
         assert!(!status.needs_login);
         assert_eq!(status.login_name, "owner@example.com");
-        assert_eq!(status.tailnet, "tail2be64f.ts.net");
-        assert_eq!(status.dns_name, "eoludesk.tail2be64f.ts.net");
+        assert_eq!(status.tailnet, "tailnet-name.ts.net");
+        assert_eq!(status.dns_name, "desk.tailnet-name.ts.net");
         assert_eq!(status.peers.len(), 2);
         let candidates = hub_candidates(&status.peers, 9443);
         assert_eq!(
             candidates,
             vec![DiscoveredHub {
                 name: "eoluSERV".into(),
-                url: "https://eoluserv.tail2be64f.ts.net:9443".into(),
+                url: "https://server.tailnet-name.ts.net:9443".into(),
             }]
         );
     }
@@ -962,13 +962,13 @@ mod coverage_tests {
                 "installed": true,
                 "running": true,
                 "login_name": "owner@example.com",
-                "tailnet": "tail2be64f.ts.net",
-                "dns_name": "eoludesk.tail2be64f.ts.net",
-                "serve_url": "https://eoludesk.tail2be64f.ts.net:9443",
+                "tailnet": "tailnet-name.ts.net",
+                "dns_name": "desk.tailnet-name.ts.net",
+                "serve_url": "https://desk.tailnet-name.ts.net:9443",
                 "serve_port": 9443,
                 "peers": [{
                     "hostname": "eoluSERV",
-                    "dns_name": "eoluserv.tail2be64f.ts.net",
+                    "dns_name": "server.tailnet-name.ts.net",
                     "online": true,
                     "fleet": true
                 }]

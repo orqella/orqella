@@ -10,17 +10,14 @@ description = "Loopback origin gateway for the Orqella desktop client"
 anyhow.workspace = true
 axum = { version = "0.8", features = ["ws"] }
 bytes.workspace = true
-clap = { version = "4", features = ["derive"] }
 futures-util.workspace = true
 http.workspace = true
 reqwest.workspace = true
 serde.workspace = true
 serde_json.workspace = true
-thiserror.workspace = true
 tokio.workspace = true
 tokio-tungstenite.workspace = true
 tracing.workspace = true
-tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 url.workspace = true
 uuid = { version = "1", features = ["v4"] }
 

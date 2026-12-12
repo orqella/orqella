@@ -950,16 +950,16 @@ mod coverage_tests {
         paths.ensure().unwrap();
         let state = AppState::new(paths, Config::default()).await.unwrap();
         state.set_tailnet_endpoints(
-            Some("eoludesk.tail2be64f.ts.net."),
-            Some("https://eoludesk.tail2be64f.ts.net:9443/"),
+            Some("desk.tailnet-name.ts.net."),
+            Some("https://desk.tailnet-name.ts.net:9443/"),
         );
-        assert!(state.tailnet_host_allowed("eoludesk.tail2be64f.ts.net"));
-        assert!(state.tailnet_host_allowed("EOLUDESK.tail2be64f.ts.net."));
-        assert!(state.tailnet_origin_allowed("https://eoludesk.tail2be64f.ts.net:9443"));
-        assert!(!state.tailnet_origin_allowed("https://evil.tail2be64f.ts.net:9443"));
-        assert!(!state.tailnet_host_allowed("eoluserv.tail2be64f.ts.net"));
+        assert!(state.tailnet_host_allowed("desk.tailnet-name.ts.net"));
+        assert!(state.tailnet_host_allowed("DESK.tailnet-name.ts.net."));
+        assert!(state.tailnet_origin_allowed("https://desk.tailnet-name.ts.net:9443"));
+        assert!(!state.tailnet_origin_allowed("https://evil.tailnet-name.ts.net:9443"));
+        assert!(!state.tailnet_host_allowed("server.tailnet-name.ts.net"));
         state.stop_tailnet();
-        assert!(!state.tailnet_host_allowed("eoludesk.tail2be64f.ts.net"));
-        assert!(!state.tailnet_origin_allowed("https://eoludesk.tail2be64f.ts.net:9443"));
+        assert!(!state.tailnet_host_allowed("desk.tailnet-name.ts.net"));
+        assert!(!state.tailnet_origin_allowed("https://desk.tailnet-name.ts.net:9443"));
     }
 }

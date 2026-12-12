@@ -405,11 +405,11 @@ mod tests {
     #[test]
     fn tailnet_pairing_requires_https() {
         assert!(valid_transport_url(
-            "https://hub.tail2be64f.ts.net:9443",
+            "https://hub.tailnet-name.ts.net:9443",
             "tailnet"
         ));
         assert!(!valid_transport_url(
-            "http://hub.tail2be64f.ts.net:9443",
+            "http://hub.tailnet-name.ts.net:9443",
             "tailnet"
         ));
         assert!(valid_transport_url("http://192.168.1.5:9477", "direct"));

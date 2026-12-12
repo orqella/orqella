@@ -372,8 +372,8 @@ fn enable_tailnet_session(harness: &Harness) {
         })
         .unwrap();
     harness.state.set_tailnet_endpoints(
-        Some("hub.tail2be64f.ts.net"),
-        Some("https://hub.tail2be64f.ts.net:9443"),
+        Some("hub.tailnet-name.ts.net"),
+        Some("https://hub.tailnet-name.ts.net:9443"),
     );
 }
 
@@ -381,7 +381,7 @@ fn tailnet_headers(harness: &Harness) -> HeaderMap {
     let mut headers = harness.admin_headers();
     headers.insert(
         header::HOST,
-        HeaderValue::from_static("hub.tail2be64f.ts.net"),
+        HeaderValue::from_static("hub.tailnet-name.ts.net"),
     );
     headers
 }
@@ -2151,8 +2151,8 @@ async fn nodes_merge_multiple_routes_for_one_machine() {
 #[tokio::test]
 async fn tailnet_hosts_and_origins_are_allowed_only_while_published() {
     let harness = Harness::new().await;
-    let tailnet_host = "eoludesk.tail2be64f.ts.net:9443";
-    let tailnet_origin = "https://eoludesk.tail2be64f.ts.net:9443";
+    let tailnet_host = "desk.tailnet-name.ts.net:9443";
+    let tailnet_origin = "https://desk.tailnet-name.ts.net:9443";
 
     let response = harness
         .request(
@@ -2175,7 +2175,7 @@ async fn tailnet_hosts_and_origins_are_allowed_only_while_published() {
 
     harness
         .state
-        .set_tailnet_endpoints(Some("eoludesk.tail2be64f.ts.net"), Some(tailnet_origin));
+        .set_tailnet_endpoints(Some("desk.tailnet-name.ts.net"), Some(tailnet_origin));
     let response = harness
         .request(Method::GET, "/api/v1/info", headers, None)
         .await;
@@ -2202,7 +2202,7 @@ async fn tailnet_hosts_and_origins_are_allowed_only_while_published() {
     evil_headers.insert(header::HOST, HeaderValue::from_static(tailnet_host));
     evil_headers.insert(
         header::ORIGIN,
-        HeaderValue::from_static("https://evil.tail2be64f.ts.net:9443"),
+        HeaderValue::from_static("https://evil.tailnet-name.ts.net:9443"),
     );
     evil_headers.insert(
         header::CONTENT_TYPE,
@@ -2339,7 +2339,7 @@ async fn tailnet_browser_session_accepts_a_verified_serve_identity() {
 case "$1" in
   whois)
     cat <<'JSON'
-{"Node":{"StableID":"n-browser","Name":"browser.tail2be64f.ts.net.","Hostinfo":{"Hostname":"browser"},"Addresses":["100.64.0.9/32"],"MachineAuthorized":true},"UserProfile":{"ID":42,"LoginName":"user@example.com","DisplayName":"Browser User"}}
+{"Node":{"StableID":"n-browser","Name":"browser.tailnet-name.ts.net.","Hostinfo":{"Hostname":"browser"},"Addresses":["100.64.0.9/32"],"MachineAuthorized":true},"UserProfile":{"ID":42,"LoginName":"user@example.com","DisplayName":"Browser User"}}
 JSON
     ;;
   *) exit 1 ;;
@@ -2404,7 +2404,7 @@ async fn tailnet_browser_session_accepts_a_read_only_shell_session() {
 case "$1" in
   whois)
     cat <<'JSON'
-{"Node":{"StableID":"n-browser","Name":"browser.tail2be64f.ts.net.","Hostinfo":{"Hostname":"browser"},"Addresses":["100.64.0.9/32"],"MachineAuthorized":true},"UserProfile":{"ID":42,"LoginName":"user@example.com","DisplayName":"Browser User"}}
+{"Node":{"StableID":"n-browser","Name":"browser.tailnet-name.ts.net.","Hostinfo":{"Hostname":"browser"},"Addresses":["100.64.0.9/32"],"MachineAuthorized":true},"UserProfile":{"ID":42,"LoginName":"user@example.com","DisplayName":"Browser User"}}
 JSON
     ;;
   *) exit 1 ;;
@@ -2591,7 +2591,7 @@ async fn fleet_peer_api_accepts_a_verified_serve_identity() {
 case "$1" in
   whois)
     cat <<'JSON'
-{"Node":{"StableID":"n-fleet","Name":"studio.tail2be64f.ts.net.","Hostinfo":{"Hostname":"studio"},"Addresses":["100.64.0.9/32"],"MachineAuthorized":true},"UserProfile":{"ID":42,"LoginName":"user@example.com","DisplayName":"Fleet User"}}
+{"Node":{"StableID":"n-fleet","Name":"studio.tailnet-name.ts.net.","Hostinfo":{"Hostname":"studio"},"Addresses":["100.64.0.9/32"],"MachineAuthorized":true},"UserProfile":{"ID":42,"LoginName":"user@example.com","DisplayName":"Fleet User"}}
 JSON
     ;;
   *) exit 1 ;;
@@ -2673,8 +2673,8 @@ async fn fleet_peers_merge_into_machine_views_without_a_pairing() {
         node_id: "n-fleet".into(),
         machine_id: "machine-fleet".into(),
         name: "Studio".into(),
-        dns_name: "studio.tail2be64f.ts.net".into(),
-        url: "https://studio.tail2be64f.ts.net:9443".into(),
+        dns_name: "studio.tailnet-name.ts.net".into(),
+        url: "https://studio.tailnet-name.ts.net:9443".into(),
         online: true,
         version: "0.13.0".into(),
         latency_ms: 7,
@@ -2697,7 +2697,7 @@ async fn fleet_peers_merge_into_machine_views_without_a_pairing() {
     assert!(peer.token.is_empty());
     assert_eq!(
         peer.url.as_deref(),
-        Some("https://studio.tail2be64f.ts.net:9443")
+        Some("https://studio.tailnet-name.ts.net:9443")
     );
     assert_eq!(peer.tailnet_node_id, "n-fleet");
 }

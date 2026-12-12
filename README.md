@@ -282,8 +282,10 @@ cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
 ```
 
-The dashboard is plain HTML/CSS/JavaScript in `web/`. The browser transport
-spike is in `web-tailscale-spike/`. The native desktop client is in `client/`.
+The dashboard is plain HTML/CSS/JavaScript in `web/`. The browser gateway is
+served at <https://orqella.io/connect/> from the website repository; this
+repository builds its Tailscale WASM client in `gateway-wasm/`. The native
+desktop client is in `client/`.
 See [the architecture notes](docs/ARCHITECTURE.md) for the daemon boundaries,
 [the public scope](docs/PUBLIC_SCOPE.md) for what is and is not in this
 repository, and [the release checklist](docs/RELEASE.md) for packaging.

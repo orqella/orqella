@@ -94,9 +94,10 @@ hub owner or named in `browser_users`. Set `browser_control = false` to reject
 every privileged Tailscale session; an empty `browser_users` still denies
 other tailnet users.
 
-The browser gateway in `web-tailscale-spike/` joins the tailnet as an ephemeral
-WASM node. It uses the patched `@tailscale/connect` stream for HTTP and
-WebSockets; the hub sees the browser as a real tailnet device. The gateway
+The browser gateway (served from the website at <https://orqella.io/connect/>,
+WASM built from `gateway-wasm/`) joins the tailnet as an ephemeral WASM node. It
+uses the patched `@tailscale/connect` stream for HTTP and WebSockets; the hub
+sees the browser as a real tailnet device. The gateway
 strips Tailscale forwarding headers before proxying, and app origins are
 isolated under `*.orqella.localhost`.
 

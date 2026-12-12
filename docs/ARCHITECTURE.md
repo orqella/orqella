@@ -90,10 +90,13 @@ verified before activation. See [`SHELL.md`](SHELL.md).
 
 The daemon stays bound to loopback. When Direct over Tailscale is enabled, the
 daemon publishes itself through a dedicated Tailscale Serve HTTPS port. The
-browser gateway in `web-tailscale-spike/` joins the tailnet as an ephemeral WASM
-node, implements the HTTP/WebSocket transport over the patched
-`@tailscale/connect` stream, and runs the shell through controller and
-per-origin service workers. No Orqella cloud, relay, or account is involved.
+browser gateway joins the tailnet as an ephemeral WASM node, implements the
+HTTP/WebSocket transport over the patched `@tailscale/connect` stream, and runs
+the shell through controller and per-origin service workers. The gateway UI is
+served from the website at <https://orqella.io/connect/> (source in the
+`orqella.io` repository under `connect/`); this repository builds its Tailscale
+WASM client from `gateway-wasm/`. No Orqella cloud, relay, or account is
+involved.
 On the static public gateway, module frames share the gateway origin so the
 root service worker can proxy their assets, APIs, SSE, and WebSockets. The
 public page keeps no Tailscale node state, IPN, or auth key.
@@ -124,14 +127,15 @@ traversal, DERP, and DNS; Orqella supplies the app platform:
 - **Another Orqella daemon** is discovered automatically over Tailscale Serve
   when fleet mode is on, or reached through a paired peer route; the dashboard
   machine selector switches the page context.
-- **A browser** uses the Tailscale browser gateway in
-  `web-tailscale-spike/`. It joins the tailnet as an ephemeral WASM node and
-  loads the shell through Serve.
+- **A browser** uses the Tailscale browser gateway at
+  <https://orqella.io/connect/>. It joins the tailnet as an ephemeral WASM node
+  and loads the shell through Serve.
 - **The desktop client** in `client/` loads the same shell through a local
   loopback gateway and uses paired or discovered fleet hubs over Tailscale
   Direct.
-- **The mobile shells** use the system Tailscale app, load the hub Serve URL in
-  a native WebView, and do not start an Orqella tunnel.
+- **The mobile shells** default to an embedded userspace Tailscale node for
+  login and hub discovery, with the system Tailscale app as an advanced
+  fallback; neither mode starts an Orqella tunnel.
 
 Application data stays on the user's tailnet. The daemon never creates a second
 control plane or a relay service.

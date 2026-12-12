@@ -3302,7 +3302,7 @@ mod tests {
             name: "eoluDESK".into(),
             last_connected_at: String::new(),
             machine_id: "hub-1".into(),
-            tailnet_url: "https://eoludesk.tail2be64f.ts.net:9443".into(),
+            tailnet_url: "https://desk.tailnet-name.ts.net:9443".into(),
             tailnet_node_id: "n123".into(),
             tailnet_token: String::new(),
             auth: HubAuth::Paired,
