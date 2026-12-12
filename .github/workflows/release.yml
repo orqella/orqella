@@ -55,8 +55,8 @@ jobs:
           echo "version=${version}" >> "$GITHUB_OUTPUT"
           echo "tag=${RELEASE_TAG}" >> "$GITHUB_OUTPUT"
 
-  verify:
-    name: Verify signed update manifest
+  sign:
+    name: Sign update manifest
     needs: prepare
     runs-on: ubuntu-24.04
     steps:
@@ -65,35 +65,83 @@ jobs:
           submodules: recursive
           ref: ${{ needs.prepare.outputs.tag }}
           persist-credentials: false
-          # release-verify.sh resolves the signed release commit with git
-          # merge-base, so the job needs the tagged commit's history.
+          # release-verify.sh resolves a committed manifest's release commit
+          # with git merge-base, so keep the tagged commit's history.
           fetch-depth: 0
       - name: Install minisign
         run: sudo apt-get update && sudo apt-get install -y minisign
-      - name: Verify manifest when present
+      - name: Sign or verify the update manifest
+        id: manifest
         env:
+          VERSION: ${{ needs.prepare.outputs.version }}
           ORQELLA_UPDATE_PUBLIC_KEY: ${{ secrets.ORQELLA_UPDATE_PUBLIC_KEY }}
+          MINISIGN_PRIVATE_KEY: ${{ secrets.MINISIGN_PRIVATE_KEY }}
+          MINISIGN_PASSWORD: ${{ secrets.MINISIGN_PASSWORD }}
         shell: bash
         run: |
           set -euo pipefail
-          if [ ! -f ORQELLA_UPDATE.json ]; then
-            if [ -n "${ORQELLA_UPDATE_PUBLIC_KEY}" ]; then
-              echo "ORQELLA_UPDATE_PUBLIC_KEY is configured, so this release must include a signed ORQELLA_UPDATE.json and .minisig." >&2
-              echo "Run scripts/release-sign.sh with the offline key before tagging; see docs/RELEASE.md." >&2
+          if [ -n "${MINISIGN_PRIVATE_KEY}" ]; then
+            if [ -z "${ORQELLA_UPDATE_PUBLIC_KEY}" ]; then
+              echo "ORQELLA_UPDATE_PUBLIC_KEY is required when MINISIGN_PRIVATE_KEY signs releases" >&2
               exit 1
             fi
-            echo "No ORQELLA_UPDATE.json in this tag; publishing checksum-only assets."
+            key="${RUNNER_TEMP}/orqella-update.key"
+            printf '%s\n' "${MINISIGN_PRIVATE_KEY}" > "${key}"
+            if ! grep -q '^untrusted comment:' "${key}"; then
+              # Also accept a base64-encoded copy of the key file.
+              if base64 -d "${key}" > "${key}.decoded" 2>/dev/null &&
+                grep -q '^untrusted comment:' "${key}.decoded"; then
+                mv "${key}.decoded" "${key}"
+              else
+                echo "MINISIGN_PRIVATE_KEY is not a minisign secret-key file" >&2
+                exit 1
+              fi
+            fi
+            chmod 600 "${key}"
+            # Replace any committed manifest from an earlier release.
+            rm -f ORQELLA_UPDATE.json ORQELLA_UPDATE.json.minisig
+            MINISIGN_SECRET_KEY="${key}" \
+              MINISIGN_PASSWORD="${MINISIGN_PASSWORD}" \
+              VERSION="${VERSION}" \
+              COMMIT="$(git rev-parse HEAD)" \
+              scripts/release-sign.sh
+            # The signed manifest names the tagged commit itself, so allow the
+            # current commit instead of requiring the manifest-only commit.
+            ALLOW_CURRENT_COMMIT=1 \
+              ORQELLA_UPDATE_PUBLIC_KEY="${ORQELLA_UPDATE_PUBLIC_KEY}" \
+              scripts/release-verify.sh
+            echo "present=true" >> "$GITHUB_OUTPUT"
             exit 0
           fi
-          if [ -z "${ORQELLA_UPDATE_PUBLIC_KEY}" ]; then
-            echo "ORQELLA_UPDATE_PUBLIC_KEY is required to publish a signed update manifest" >&2
+          if [ -f ORQELLA_UPDATE.json ] && [ -f ORQELLA_UPDATE.json.minisig ]; then
+            if [ -z "${ORQELLA_UPDATE_PUBLIC_KEY}" ]; then
+              echo "ORQELLA_UPDATE_PUBLIC_KEY is required to verify a committed update manifest" >&2
+              exit 1
+            fi
+            ORQELLA_UPDATE_PUBLIC_KEY="${ORQELLA_UPDATE_PUBLIC_KEY}" \
+              scripts/release-verify.sh
+            echo "present=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          if [ -n "${ORQELLA_UPDATE_PUBLIC_KEY}" ]; then
+            echo "ORQELLA_UPDATE_PUBLIC_KEY is configured, so this release must include a signed ORQELLA_UPDATE.json and .minisig." >&2
+            echo "Set MINISIGN_PRIVATE_KEY to sign in CI, or run scripts/release-sign.sh before tagging; see docs/RELEASE.md." >&2
             exit 1
           fi
-          scripts/release-verify.sh
+          echo "No update manifest is configured; publishing checksum-only assets."
+          echo "present=false" >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        if: steps.manifest.outputs.present == 'true'
+        with:
+          name: orqella-update-manifest
+          path: |
+            ORQELLA_UPDATE.json
+            ORQELLA_UPDATE.json.minisig
+          if-no-files-found: error
 
   build:
     name: Build ${{ matrix.platform }}
-    needs: [prepare, verify]
+    needs: [prepare, sign]
     environment: release
     permissions:
       contents: write
@@ -438,7 +486,7 @@ jobs:
 
   publish:
     name: Publish GitHub release
-    needs: [prepare, build, windows-installer]
+    needs: [prepare, sign, build, windows-installer]
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
@@ -459,7 +507,9 @@ jobs:
             (cd artifacts && sha256sum install.sh > install.sh.sha256)
           fi
           cat artifacts/*.sha256 > artifacts/SHA256SUMS.txt
-          if [ -f ORQELLA_UPDATE.json ]; then
+          # A CI-signed or committed manifest arrives in the merged artifact
+          # download. Keep the checkout copy as a fallback for older workflows.
+          if [ ! -f artifacts/ORQELLA_UPDATE.json ] && [ -f ORQELLA_UPDATE.json ]; then
             cp ORQELLA_UPDATE.json artifacts/
             cp ORQELLA_UPDATE.json.minisig artifacts/
           fi

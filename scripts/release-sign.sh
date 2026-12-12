@@ -4,6 +4,9 @@
 # Run this after committing the code for a release and BEFORE committing the
 # manifest itself. The manifest points at the current HEAD; the following
 # commit may add only ORQELLA_UPDATE.json and its .minisig file.
+#
+# In CI, set MINISIGN_PASSWORD to the secret-key passphrase. The script signs
+# on a pseudo-terminal because minisign has no non-interactive password input.
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -57,7 +60,15 @@ with open(out, "w", encoding="utf-8") as handle:
     handle.write("\n")
 PY
 
-minisign -S -s "$KEY" -m "$OUT" -t "version:$VERSION commit:$COMMIT channel:$CHANNEL"
+trusted="version:$VERSION commit:$COMMIT channel:$CHANNEL"
+if [[ -n "${MINISIGN_PASSWORD:-}" ]]; then
+  # CI has no controlling terminal; answer minisign's passphrase prompt on a
+  # pty. The password stays in the environment and out of the command line.
+  MINISIGN_PASSWORD="$MINISIGN_PASSWORD" \
+    python3 "$ROOT/scripts/minisign-sign.py" "$KEY" "$OUT" "$trusted"
+else
+  minisign -S -s "$KEY" -m "$OUT" -t "$trusted"
+fi
 
 cat <<EOF
 Signed release $VERSION for commit $COMMIT.

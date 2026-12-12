@@ -13,10 +13,12 @@ The repository has two tag-driven release workflows:
 Both workflows can also be dispatched manually with an existing tag. The version
 in `Cargo.toml` (daemon) or `client/Cargo.toml` (desktop) must match the tag.
 The daemon workflow publishes `SHA256SUMS.txt`; the desktop workflow adds
-`SHA256SUMS.txt` after all matrix jobs finish. If `ORQELLA_UPDATE.json` exists
-in the tagged revision, the daemon workflow verifies and attaches it. When
-`ORQELLA_UPDATE_PUBLIC_KEY` is configured, a tag without a signed manifest
-fails the release; otherwise it publishes binary assets only.
+`SHA256SUMS.txt` after all matrix jobs finish. The daemon workflow can sign the
+update manifest itself: when `MINISIGN_PRIVATE_KEY` is configured it signs a
+fresh `ORQELLA_UPDATE.json` for the tagged commit, verifies it, and attaches it
+to the release. Without that secret it verifies a manifest committed in the
+tagged revision. When `ORQELLA_UPDATE_PUBLIC_KEY` is configured, a tag without
+a signed manifest fails the release; otherwise it publishes binary assets only.
 
 Desktop releases sign macOS with a Developer ID certificate and notarize with
 Apple. Windows desktop bundles and the daemon/CLI Windows assets are signed
@@ -34,6 +36,11 @@ never configure shell signing themselves. See [`SHELL.md`](SHELL.md).
 
 Expected secrets:
 
+- Daemon update manifest: `ORQELLA_UPDATE_PUBLIC_KEY` in `orqella/orqella`
+  (required for verification), plus `MINISIGN_PRIVATE_KEY` and
+  `MINISIGN_PASSWORD` to sign in CI. `MINISIGN_PRIVATE_KEY` is the secret-key
+  file content or a base64-encoded copy; the password may be empty when the
+  key is unencrypted.
 - Shell: `MINISIGN_SECRET_KEY` in the `orqella-shell` repository (the same
   offline key may sign daemon and shell manifests)
 - macOS: `APPLE_CERTIFICATE`, `APPLE_CERTIFICATE_PASSWORD`,
@@ -45,9 +52,9 @@ Expected secrets:
 
 Windows signing also uses the `ARTIFACT_SIGNING_ENDPOINT`,
 `ARTIFACT_SIGNING_ACCOUNT`, and `ARTIFACT_SIGNING_PROFILE` environment
-variables. The update signing key stays offline. CI verifies a signed update
-manifest; it never receives the minisign secret key. Run
-`windows-signing-check.yml` after changing Azure credentials or roles.
+variables. CI can sign the update manifest from repository secrets, or verify a
+manifest signed offline; the offline path never gives CI the minisign secret
+key. Run `windows-signing-check.yml` after changing Azure credentials or roles.
 
 ## Local checks
 
@@ -133,14 +140,44 @@ release asset and copy it into the website build with
 `website/scripts/vendor_install.py`.
 
 The signed manifest is optional, but required when a public key is configured.
-The release signing key stays offline. The release workflow fails closed when
-`ORQELLA_UPDATE_PUBLIC_KEY` is configured but the tag has no signed manifest.
+The release workflow fails closed when `ORQELLA_UPDATE_PUBLIC_KEY` is configured
+but it cannot sign or verify one.
+
+### CI signing
+
+Add these repository secrets once (Settings → Secrets and variables → Actions):
+
+- `MINISIGN_PRIVATE_KEY` — the minisign secret-key file, or its base64
+- `MINISIGN_PASSWORD` — the key passphrase; leave empty for an unencrypted key
+- `ORQELLA_UPDATE_PUBLIC_KEY` — the matching public key
+
+The private key may remain encrypted. The workflow writes it to a temporary
+file, signs on a pseudo-terminal, and never prints the passphrase. Secrets are
+available to tag and default-branch workflows, not fork pull requests, but any
+workflow with access can read them; restrict who can push tags and edit
+workflows. With the secrets in place, cutting a release is just the tag:
+
+```bash
+git tag v0.8.0
+git push origin v0.8.0
+```
+
+The `sign` job attaches `ORQELLA_UPDATE.json` and its `.minisig` to the
+release. Use a protected `release` environment for the workflow if the secret
+needs an approval gate.
+
+### Offline signing
+
+When CI signing is not configured, the key stays offline and the manifest is
+committed in the tag:
 
 ```bash
 # One-time, offline. Back up the secret key and commit/publish only the .pub.
 minisign -G -p orqella-update.pub -s orqella-update.key
 
 # After committing the release code, before committing the manifest:
+# scripts/release-sign.sh prompts for the key passphrase. Set
+# MINISIGN_PASSWORD instead to sign non-interactively.
 VERSION=0.8.0 scripts/release-sign.sh orqella-update.key
 
 git add ORQELLA_UPDATE.json ORQELLA_UPDATE.json.minisig

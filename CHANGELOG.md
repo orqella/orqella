@@ -15,6 +15,9 @@ and desktop client are recorded here.
   invalid signature fails the check with a visible error.
 - Fleet shell updates log the machine and reason when a peer fails, and report
   the action as failed instead of installed when the peer returns `ok: false`.
+- The daemon release workflow can sign the update manifest in CI from
+  `MINISIGN_PRIVATE_KEY` and `MINISIGN_PASSWORD`, including a passphrase-protected
+  key. Offline signing with `scripts/release-sign.sh` still works.
 
 ## 0.16.0 — 2026-12-12
 
