@@ -3,6 +3,14 @@
 All notable changes to the open-source Orqella core, dashboard, browser client,
 and desktop client are recorded here.
 
+## 0.17.2 — 2026-12-13
+
+- Proxy mounts with `rewrite_origin` also present `Sec-Fetch-Site: same-origin`
+  upstream. ComfyUI rejects every cross-site request before its app loads, and
+  the desktop client serves each app on its own loopback IP, which browsers
+  classify as a different site. The app rendered a blank page there; same-site
+  browser app origins were unaffected.
+
 ## 0.17.1 — 2026-12-13
 
 - The proxy preserves a trailing slash on the forwarded path. Upstreams that
