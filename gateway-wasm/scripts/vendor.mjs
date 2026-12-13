@@ -1,5 +1,6 @@
 // Vendors the pinned @tailscale/connect package without adding node_modules
-// or a 40 MB WASM binary to git. The resulting files are ignored by git.import { execFileSync } from "node:child_process";
+// or a 40 MB WASM binary to git. The resulting files are ignored by git.
+import { execFileSync } from "node:child_process";
 import { cpSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
