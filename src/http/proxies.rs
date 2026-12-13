@@ -82,6 +82,8 @@ pub(super) async fn remote_proxy(
     let Some(rest) = proxy::safe_rest(&rest) else {
         return (StatusCode::BAD_REQUEST, "invalid proxy path").into_response();
     };
+    let raw_rest =
+        proxy::raw_proxy_rest(request.uri().path(), &mount).unwrap_or_else(|| rest.clone());
     let canonical = state.config().canonical_host().to_string();
     let expected_host = format!("{mount}.{node}.{canonical}");
     let host_mode = request
@@ -134,7 +136,7 @@ pub(super) async fn remote_proxy(
             "{}/api/v1/peer/proxy/{}/{}{}",
             ws_base.trim_end_matches('/'),
             mount,
-            rest.trim_start_matches('/'),
+            raw_rest.trim_start_matches('/'),
             query
         );
         let token = peer.token.clone();
@@ -166,7 +168,7 @@ pub(super) async fn remote_proxy(
         "{}/api/v1/peer/proxy/{}/{}{}",
         peer_url.trim_end_matches('/'),
         mount,
-        rest.trim_start_matches('/'),
+        raw_rest.trim_start_matches('/'),
         query
     );
     let (mut parts, body) = request.into_parts();

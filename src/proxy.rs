@@ -83,10 +83,13 @@ pub fn safe_rest(rest: &str) -> Option<String> {
 /// The raw, still-percent-encoded remainder after `/p/<mount>` (or
 /// `/n/<node>/p/<mount>`). Axum's `Path` extractor decodes `%2F` to `/`, which
 /// changes the upstream path for APIs that encode a file path in one segment.
-fn raw_proxy_rest(path: &str, mount: &str) -> Option<String> {
-    let marker = format!("/p/{mount}");
-    let index = path.find(&marker)?;
-    let rest = &path[index + marker.len()..];
+pub(crate) fn raw_proxy_rest(path: &str, mount: &str) -> Option<String> {
+    let markers = [format!("/p/{mount}"), format!("/api/v1/peer/proxy/{mount}")];
+    let (index, len) = markers
+        .iter()
+        .filter_map(|marker| path.find(marker).map(|index| (index, marker.len())))
+        .min_by_key(|(index, _)| *index)?;
+    let rest = &path[index + len..];
     Some(rest.strip_prefix('/').unwrap_or(rest).to_string())
 }
 
@@ -818,6 +821,10 @@ mod tests {
         assert_eq!(
             raw_proxy_rest("/p/comfyui/", "comfyui").as_deref(),
             Some("")
+        );
+        assert_eq!(
+            raw_proxy_rest("/api/v1/peer/proxy/comfyui/raw/a%2Fb", "comfyui").as_deref(),
+            Some("raw/a%2Fb")
         );
     }
 

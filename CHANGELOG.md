@@ -3,6 +3,12 @@
 All notable changes to the open-source Orqella core, dashboard, browser client,
 and desktop client are recorded here.
 
+## 0.17.4 — 2026-12-13
+
+- Remote app proxies forward the raw percent-encoded path too, so an encoded
+  path segment (such as ComfyUI's `workflows%2F<file>`) works on a peer machine
+  as well as on the local hub.
+
 ## 0.17.3 — 2026-12-13
 
 - The proxy forwards the raw, percent-encoded path instead of the decoded

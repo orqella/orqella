@@ -485,6 +485,16 @@ async fn proxies_remote_http_and_websocket_through_peer_api() {
         "peer=absent admin=absent"
     );
 
+    let encoded = client
+        .get(format!("http://{hub_address}/n/node/p/mock/raw/a%2Fb"))
+        .header("x-orqella-admin-token", &hub_admin)
+        .header("x-orqella-app-mode", "1")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(encoded.status(), StatusCode::OK);
+    assert_eq!(encoded.text().await.unwrap(), "/raw/a%2Fb");
+
     let mut ws_request = format!("ws://{hub_address}/n/node/p/mock/ws")
         .into_client_request()
         .unwrap();
