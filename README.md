@@ -61,11 +61,7 @@ You can change these choices later:
 Shown with optional modules installed. You choose which apps to add.
 
 <p align="center">
-  <a href="docs/screenshots/dashboard.png"><img src="docs/screenshots/dashboard.png" alt="Orqella dashboard with Agent Harness, System, and Voice Assistant cards" width="900"></a>
-</p>
-
-<p align="center">
-  <a href="docs/screenshots/themes.png"><img src="docs/screenshots/themes.png" alt="The same Orqella dashboard in Nocturne, Signal, Daybreak, and Cyber themes" width="900"></a>
+  <a href="https://orqella.io/assets/home/ecosystem-foundry.webp"><img src="https://orqella.io/assets/home/ecosystem-foundry.webp" alt="Orqella home" width="900"></a>
 </p>
 
 <p align="center">
