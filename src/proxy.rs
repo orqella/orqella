@@ -231,6 +231,7 @@ async fn proxy_http(
 ) -> Response {
     let (mut parts, body) = request.into_parts();
     strip_session_cookie(&mut parts.headers);
+    let rest = upstream_rest(&rest, parts.uri.path());
     let referer = parts
         .headers
         .get(header::REFERER)
@@ -451,6 +452,17 @@ pub(crate) async fn bridge(
                 if client_tx.send(outbound).await.is_err() { break; }
             }
         }
+    }
+}
+
+/// Axum's wildcard capture drops a trailing slash. Put it back so upstreams
+/// that route `/dir` and `/dir/` differently (ComfyUI serves CueForge at
+/// `/mobile/`) do not redirect into a loop through the proxy.
+fn upstream_rest(rest: &str, request_path: &str) -> String {
+    if !rest.is_empty() && request_path.ends_with('/') && !rest.ends_with('/') {
+        format!("{rest}/")
+    } else {
+        rest.to_string()
     }
 }
 
@@ -766,6 +778,15 @@ mod tests {
             forwarded_origin(&config, None),
             Some("http://127.0.0.1:8188".to_string())
         );
+    }
+
+    #[test]
+    fn keeps_trailing_slashes_through_the_wildcard_capture() {
+        assert_eq!(upstream_rest("mobile", "/mobile/"), "mobile/");
+        assert_eq!(upstream_rest("mobile", "/mobile"), "mobile");
+        assert_eq!(upstream_rest("a/b", "/a/b/"), "a/b/");
+        assert_eq!(upstream_rest("a/b/", "/a/b/"), "a/b/");
+        assert_eq!(upstream_rest("", "/"), "");
     }
 
     fn proxy_config(rewrite_origin: bool) -> ProxyConfig {

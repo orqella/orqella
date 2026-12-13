@@ -1,5 +1,6 @@
 use axum::Router;
 use axum::body::Body;
+use axum::extract::OriginalUri;
 use axum::extract::ws::{Message, WebSocketUpgrade};
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
@@ -103,6 +104,10 @@ async fn mock_origin_count(headers: HeaderMap) -> Response {
         .into_response()
 }
 
+async fn mock_path(OriginalUri(uri): OriginalUri) -> String {
+    uri.path().to_string()
+}
+
 async fn mock_sse() -> Response {
     let stream = futures_util::stream::iter(vec![
         Ok::<_, std::io::Error>(axum::body::Bytes::from_static(b"data: one\n\n")),
@@ -123,6 +128,7 @@ async fn start_mock() -> (SocketAddr, tokio::task::JoinHandle<()>) {
         .route("/cookie", get(mock_cookie))
         .route("/origin", get(mock_origin))
         .route("/origin-count", get(mock_origin_count))
+        .route("/path/{*rest}", get(mock_path))
         .route("/sse", get(mock_sse))
         .route("/ws", get(mock_ws));
     let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
@@ -238,6 +244,15 @@ async fn proxies_http_and_sse() {
         .unwrap();
     let missing_origin = missing_origin.text().await.unwrap();
     assert!(missing_origin.starts_with("origin=http://127.0.0.1:"));
+
+    let trailing = client
+        .get(format!("http://{temp}/p/mock/path/dir/"))
+        .header(header::HOST, "mock.orqella.localhost")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(trailing.status(), StatusCode::OK);
+    assert_eq!(trailing.text().await.unwrap(), "/path/dir/");
 
     let traversal = client
         .get(format!("http://{temp}/p/mock/%2e%2e/api/v1/audit"))
