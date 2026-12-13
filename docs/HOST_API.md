@@ -264,9 +264,10 @@ HTTP(S) URL with a host and no embedded credentials, query, or fragment.
 `frame` relaxes framing protection for a trusted upstream and should stay off
 unless the app is meant to run embedded (Home Assistant needs it).
 `rewrite_origin` presents the upstream's own origin to it instead of the
-browser's Origin. Use it for a loopback app that rejects a foreign Host/Origin
-pair, such as ComfyUI; the proxy is the authenticated boundary, so this does not
-grant access the mount would not otherwise have. It stays off by default.
+browser's Origin, and normalizes `Sec-Fetch-Site` to `same-origin`. Use it for a
+loopback app that rejects a foreign Host/Origin pair or a cross-site fetch, such
+as ComfyUI; the proxy is the authenticated boundary, so this does not grant
+access the mount would not otherwise have. It stays off by default.
 The operation is audited and writes the mount to `config.toml`.
 
 ## `app.open`

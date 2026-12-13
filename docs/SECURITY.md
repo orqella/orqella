@@ -151,8 +151,9 @@ permission-checked RPC. `moduleOrigins=0` is the fail-closed kill switch.
   origin. Keep this off unless the upstream is explicitly intended to be
   embedded (Home Assistant needs it).
 - A proxy mount can set `rewrite_origin = true` to present the upstream's own
-  origin to it instead of the browser's. This is for loopback apps that reject a
-  foreign Host/Origin pair (ComfyUI does, to stop cross-site workflow
+  origin to it instead of the browser's, and to normalize `Sec-Fetch-Site` to
+  `same-origin`. This is for loopback apps that reject a foreign Host/Origin
+  pair or a cross-site fetch (ComfyUI does both, to stop cross-site workflow
   submission). Requests reach such an app only through the authenticated proxy,
   so the substitution does not widen access; leave it off for apps that rely on
   the browser origin for their own CSRF policy.

@@ -104,6 +104,18 @@ async fn mock_origin_count(headers: HeaderMap) -> Response {
         .into_response()
 }
 
+async fn mock_fetch_site(headers: HeaderMap) -> Response {
+    let site = headers
+        .get("sec-fetch-site")
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or("absent");
+    (
+        [(header::CONTENT_TYPE, "text/plain")],
+        format!("site={site}"),
+    )
+        .into_response()
+}
+
 async fn mock_path(OriginalUri(uri): OriginalUri) -> String {
     uri.path().to_string()
 }
@@ -128,6 +140,7 @@ async fn start_mock() -> (SocketAddr, tokio::task::JoinHandle<()>) {
         .route("/cookie", get(mock_cookie))
         .route("/origin", get(mock_origin))
         .route("/origin-count", get(mock_origin_count))
+        .route("/fetch-site", get(mock_fetch_site))
         .route("/path/{*rest}", get(mock_path))
         .route("/sse", get(mock_sse))
         .route("/ws", get(mock_ws));
@@ -244,6 +257,15 @@ async fn proxies_http_and_sse() {
         .unwrap();
     let missing_origin = missing_origin.text().await.unwrap();
     assert!(missing_origin.starts_with("origin=http://127.0.0.1:"));
+
+    let fetch_site = client
+        .get(format!("http://{temp}/p/mock/fetch-site"))
+        .header(header::HOST, "mock.orqella.localhost")
+        .header("sec-fetch-site", "cross-site")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(fetch_site.text().await.unwrap(), "site=cross-site");
 
     let trailing = client
         .get(format!("http://{temp}/p/mock/path/dir/"))
@@ -516,6 +538,15 @@ async fn rewrite_origin_presents_one_upstream_origin() {
         response.text().await.unwrap(),
         format!("count=1 origin=http://127.0.0.1:{}", mock.port())
     );
+
+    let site = client
+        .get(format!("http://{actual}/p/mock/fetch-site"))
+        .header(header::HOST, "mock.orqella.localhost")
+        .header("sec-fetch-site", "cross-site")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(site.text().await.unwrap(), "site=same-origin");
     mock_task.abort();
     task.abort();
 }

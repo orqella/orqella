@@ -249,7 +249,10 @@ async fn proxy_http(
     let url = upstream_url(&config, &rest, parts.uri.query());
     let mut builder = state.client.request(parts.method.clone(), &url);
     for (name, value) in parts.headers.iter() {
-        if name == header::ORIGIN || skip_request_header(name.as_str()) {
+        if name == header::ORIGIN
+            || (config.rewrite_origin && name.as_str() == "sec-fetch-site")
+            || skip_request_header(name.as_str())
+        {
             continue;
         }
         builder = builder.header(name, value);
@@ -263,6 +266,13 @@ async fn proxy_http(
         .and_then(|value| value.to_str().ok());
     if let Some(origin) = forwarded_origin(&config, browser_origin) {
         builder = builder.header(header::ORIGIN, origin);
+    }
+    // Apps that check `Sec-Fetch-Site` (ComfyUI rejects `cross-site`) must see
+    // the same trusted-proxy request a same-origin client would send. The
+    // desktop client serves each app on its own loopback IP, which browsers
+    // classify as a different site even though the proxy is the real boundary.
+    if config.rewrite_origin {
+        builder = builder.header("sec-fetch-site", "same-origin");
     }
     let upstream = match builder
         .body(reqwest::Body::wrap_stream(limited_body(body)))
