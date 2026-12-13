@@ -3,6 +3,12 @@
 All notable changes to the open-source Orqella core, dashboard, browser client,
 and desktop client are recorded here.
 
+## 0.17.1 — 2026-12-13
+
+- The proxy preserves a trailing slash on the forwarded path. Upstreams that
+  route `/dir` and `/dir/` differently, such as ComfyUI's CueForge app at
+  `/mobile/`, no longer redirect into a loop behind an app surface.
+
 ## 0.17.0 — 2026-12-12
 
 - Proxy mounts can present the upstream's own Origin instead of the browser's.
