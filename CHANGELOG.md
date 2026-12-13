@@ -3,6 +3,12 @@
 All notable changes to the open-source Orqella core, dashboard, browser client,
 and desktop client are recorded here.
 
+## Desktop 0.4.7 — 2026-12-13
+
+- Restore automatic connection to local and saved hubs running Orqella
+  0.18.x. Desktop now accepts HTTP API `1.1` and other numeric `1.x`
+  versions as well as `1`, instead of returning to the connection screen.
+
 ## 0.18.1 — 2026-12-13
 
 - Bundles [Shell 0.3.0](https://github.com/orqella/orqella-shell/releases/tag/shell-v0.3.0)

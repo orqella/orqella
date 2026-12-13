@@ -2326,11 +2326,7 @@ async fn probe_hub_with_bootstrap(base: &str, token: &str) -> Result<HubInfo> {
     if !response.status().is_success() {
         anyhow::bail!("local hub returned {}", response.status());
     }
-    let body: HubInfo = response.json().await?;
-    if body.api_version != "1" {
-        anyhow::bail!("unsupported hub API version {}", body.api_version);
-    }
-    Ok(body)
+    response.json::<HubInfo>().await?.validate_api()
 }
 
 /// Give a known local install a short window to finish starting at login
@@ -3058,6 +3054,19 @@ struct HubInfo {
     config: HubConfig,
 }
 
+impl HubInfo {
+    fn validate_api(self) -> Result<Self> {
+        // /api/v1 is additive. Older hubs report "1", newer hubs "1.1", etc.
+        let mut parts = self.api_version.split('.');
+        if parts.next() != Some("1")
+            || !parts.all(|part| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit()))
+        {
+            anyhow::bail!("unsupported hub API version {}", self.api_version);
+        }
+        Ok(self)
+    }
+}
+
 #[derive(Debug, Clone, Default, Deserialize)]
 struct HubConfig {
     #[serde(default)]
@@ -3109,11 +3118,7 @@ async fn probe_hub(saved: &SavedHub, token: &str) -> Result<HubInfo> {
     if !response.status().is_success() {
         anyhow::bail!("hub returned {}", response.status());
     }
-    let body: HubInfo = response.json().await?;
-    if body.api_version != "1" {
-        anyhow::bail!("unsupported hub API version {}", body.api_version);
-    }
-    Ok(body)
+    response.json::<HubInfo>().await?.validate_api()
 }
 
 fn session_cookie(headers: &reqwest::header::HeaderMap) -> Option<String> {
@@ -3365,6 +3370,23 @@ mod tests {
         assert_eq!(first.mode, "local");
     }
 
+    #[test]
+    fn desktop_accepts_additive_v1_hubs_only() {
+        let check = |version: &str| {
+            HubInfo {
+                api_version: version.into(),
+                config: HubConfig::default(),
+            }
+            .validate_api()
+        };
+        for version in ["1", "1.0", "1.1", "1.12", "1.2.3"] {
+            assert!(check(version).is_ok(), "{version:?}");
+        }
+        for version in ["", "0.1", "2", "10.1", "1.", "1..1", "1.bad", "1.1-beta"] {
+            assert!(check(version).is_err(), "{version:?}");
+        }
+    }
+
     #[tokio::test]
     async fn local_bootstrap_probe_rejects_another_users_daemon() {
         use std::io::{Read, Write};
@@ -3380,7 +3402,7 @@ mod tests {
                 let request = String::from_utf8_lossy(&buffer[..read]).to_ascii_lowercase();
                 let authorized = request.contains("x-orqella-bootstrap: good");
                 let (status, body) = if authorized {
-                    ("200 OK", r#"{"api_version":"1","config":{}}"#)
+                    ("200 OK", r#"{"api_version":"1.1","config":{}}"#)
                 } else {
                     ("401 Unauthorized", "unauthorized")
                 };
@@ -3396,7 +3418,7 @@ mod tests {
         let hub = probe_hub_with_bootstrap(&format!("http://{address}"), "good")
             .await
             .expect("bootstrap probe");
-        assert_eq!(hub.api_version, "1");
+        assert_eq!(hub.api_version, "1.1");
         let error = probe_hub_with_bootstrap(&format!("http://{address}"), "wrong")
             .await
             .expect_err("another user's token must be rejected");
@@ -3422,7 +3444,7 @@ mod tests {
                     if path == "/api/v1/info" {
                         assert_eq!(headers["cookie"], "orqella_session=probe");
                         assert!(!headers.contains_key("authorization"));
-                        return Json(json!({"api_version":"1"})).into_response();
+                        return Json(json!({"api_version":"1.1"})).into_response();
                     }
                     assert_eq!(headers["x-orqella"], "1");
                     assert!(!headers.contains_key("cookie"));
