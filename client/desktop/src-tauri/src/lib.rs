@@ -763,11 +763,25 @@ fn new_window_action(state: &AppState, url: &url::Url) -> NewWindowAction {
     if !matches!(url.scheme(), "http" | "https") {
         return NewWindowAction::Ignore;
     }
+    if is_embedded_auth_frame(url) {
+        return NewWindowAction::Ignore;
+    }
     if desktop_navigation_allowed(state, url) {
         NewWindowAction::Navigate
     } else {
         NewWindowAction::External
     }
+}
+
+/// Hidden cross-origin auth frames, such as Firebase's `/__/auth/iframe`, are
+/// embedded by the page. WebKit can surface their creation as a new-window
+/// request; they must never open the system browser.
+fn is_embedded_auth_frame(url: &url::Url) -> bool {
+    let Some(host) = url.host_str() else {
+        return false;
+    };
+    (host.ends_with(".firebaseapp.com") || host.ends_with(".firebase.com"))
+        && url.path().starts_with("/__/auth/iframe")
 }
 
 #[cfg(target_os = "linux")]
@@ -1028,6 +1042,9 @@ pub fn run() {
 fn navigation_plugin<R: tauri::Runtime>(state: Arc<AppState>) -> tauri::plugin::TauriPlugin<R> {
     tauri::plugin::Builder::new("orqella-navigation")
         .on_navigation(move |_webview, url| {
+            if is_embedded_auth_frame(url) {
+                return false;
+            }
             if desktop_navigation_allowed(&state, url) {
                 return true;
             }
@@ -3792,6 +3809,20 @@ mod tests {
         );
         assert_eq!(action("file:///tmp/x"), NewWindowAction::Ignore);
         assert_eq!(action("mailto:dev@example.com"), NewWindowAction::Ignore);
+        assert_eq!(
+            action(
+                "https://dreamboothy.firebaseapp.com/__/auth/iframe?apiKey=x&parent=http%3A%2F%2F127.0.0.4%3A19477"
+            ),
+            NewWindowAction::Ignore
+        );
+        assert_eq!(
+            action("https://dreamboothy.firebaseapp.com/__/auth/handler?apiKey=x"),
+            NewWindowAction::External
+        );
+        assert_eq!(
+            action("https://example.com/__/auth/iframe"),
+            NewWindowAction::External
+        );
     }
 
     #[test]
