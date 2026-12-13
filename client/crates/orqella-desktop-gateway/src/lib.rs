@@ -11,8 +11,8 @@ use axum::body::Body;
 use axum::extract::ws::{CloseFrame, Message as ClientMessage, WebSocket, WebSocketUpgrade};
 use axum::extract::{FromRequestParts, Path, Request, State};
 use axum::http::header::{
-    CACHE_CONTROL, CONNECTION, CONTENT_SECURITY_POLICY, CONTENT_TYPE, HOST, LOCATION, ORIGIN,
-    REFERER, SET_COOKIE, TRANSFER_ENCODING, UPGRADE,
+    CACHE_CONTROL, CONNECTION, CONTENT_SECURITY_POLICY, CONTENT_TYPE, COOKIE, HOST, LOCATION,
+    ORIGIN, REFERER, SET_COOKIE, TRANSFER_ENCODING, UPGRADE,
 };
 use axum::http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode};
 use axum::response::{IntoResponse, Response};
@@ -206,6 +206,9 @@ struct ProxyState {
     upstream_origin: String,
     /// Whether this listener serves the hub shell rather than an isolated app.
     shell: bool,
+    /// Loopback ports share a cookie jar. Scope the WebView's session to
+    /// this gateway so it cannot be forwarded to the next hub.
+    session_prefix: Option<String>,
     /// Address this listener is bound to. A request must address this exact
     /// loopback address (or, for app listeners, the app's canonical host).
     bind: IpAddr,
@@ -438,6 +441,7 @@ impl AppOriginManager {
                 self.upstream.canonical_port
             ),
             shell: false,
+            session_prefix: None,
             bind,
             canonical_host: browser_host.into(),
             upstream_canonical_host: upstream_canonical_host.into(),
@@ -711,6 +715,7 @@ impl Gateway {
             upstream_origin: config.upstream.origin(),
             upstream: config.upstream.clone(),
             shell: true,
+            session_prefix: Some(format!("orqella_session={}.", Uuid::new_v4())),
             bind: config.bind,
             canonical_host: config.shell_host.clone(),
             upstream_canonical_host: config.shell_host.clone(),
@@ -1435,6 +1440,9 @@ async fn proxy(State(state): State<Arc<ProxyState>>, mut request: Request) -> Re
     if matches!(request.method(), &Method::CONNECT | &Method::TRACE) {
         return (StatusCode::METHOD_NOT_ALLOWED, "method is not proxied").into_response();
     }
+    if let Some(prefix) = &state.session_prefix {
+        forward_shell_session(request.headers_mut(), prefix);
+    }
     let is_websocket = request
         .headers()
         .get(UPGRADE)
@@ -1522,7 +1530,7 @@ async fn proxy_http(state: Arc<ProxyState>, request: Request) -> Response {
             &state.upstream_canonical_host,
             state.upstream.canonical_port,
         );
-        rewrite_cookie_headers(&mut headers);
+        rewrite_cookie_headers(&mut headers, state.session_prefix.as_deref());
     }
 
     if state.shell && is_shell_document {
@@ -1546,12 +1554,12 @@ async fn proxy_http(state: Arc<ProxyState>, request: Request) -> Response {
                 "<span id=\"__orqella_native_marker\" hidden></span><script src=\"{}\"></script>",
                 state.shim_path
             );
-            if html.contains("<script src=\"/assets/app.js\"></script>") {
-                html = html.replace(
-                    "<script src=\"/assets/app.js\"></script>",
-                    &format!("{shim}<script src=\"/assets/app.js\"></script>"),
-                );
-            } else if let Some(index) = html.rfind("</body>") {
+            // Native detection runs during bootstrap. Load the shim before
+            // shell scripts even when their URLs are pinned or cache-busted.
+            if let Some(index) = html
+                .find("<script src=\"/assets/")
+                .or_else(|| html.rfind("</body>"))
+            {
                 html.insert_str(index, &shim);
             }
             rewrite_shell_csp(&mut headers, &state);
@@ -1738,10 +1746,27 @@ fn rewrite_location_header(
     }
 }
 
+/// Only the current gateway's shell cookie belongs on this upstream. Apply
+/// before the HTTP/WebSocket split, leaving isolated app cookies alone.
+fn forward_shell_session(headers: &mut HeaderMap, prefix: &str) {
+    let session = headers
+        .get_all(COOKIE)
+        .iter()
+        .filter_map(|value| value.to_str().ok())
+        .flat_map(|value| value.split(';'))
+        .find_map(|pair| pair.trim().strip_prefix(prefix))
+        .filter(|token| !token.is_empty())
+        .and_then(|token| HeaderValue::from_str(&format!("orqella_session={token}")).ok());
+    headers.remove(COOKIE);
+    if let Some(session) = session {
+        headers.insert(COOKIE, session);
+    }
+}
+
 /// Cookies from an HTTPS hub carry `Secure`, which a loopback HTTP WebView
 /// will not store. Strip `Domain` and `Secure` while preserving `HttpOnly`
 /// and `SameSite`.
-fn rewrite_cookie_headers(headers: &mut HeaderMap) {
+fn rewrite_cookie_headers(headers: &mut HeaderMap, session_prefix: Option<&str>) {
     let cookies = headers
         .get_all(SET_COOKIE)
         .iter()
@@ -1755,7 +1780,7 @@ fn rewrite_cookie_headers(headers: &mut HeaderMap) {
         let Ok(text) = value.to_str() else {
             continue;
         };
-        let rebuilt = text
+        let mut rebuilt = text
             .split(';')
             .filter(|part| {
                 let name = part.trim().to_ascii_lowercase();
@@ -1763,6 +1788,12 @@ fn rewrite_cookie_headers(headers: &mut HeaderMap) {
             })
             .collect::<Vec<_>>()
             .join(";");
+        if let Some(prefix) = session_prefix {
+            let Some(rest) = rebuilt.trim_start().strip_prefix("orqella_session=") else {
+                continue;
+            };
+            rebuilt = format!("{prefix}{rest}");
+        }
         if let Ok(value) = HeaderValue::from_str(&rebuilt) {
             headers.append(SET_COOKIE, value);
         }
@@ -1787,7 +1818,7 @@ fn rewrite_app_response_headers(
     // Upstream cookies belong to the upstream host. The desktop app origin is
     // a loopback alias, so an explicit Domain or Secure attribute would be
     // rejected by the WebView.
-    rewrite_cookie_headers(headers);
+    rewrite_cookie_headers(headers, None);
     constrain_app_frame_ancestors(headers, shell_origin);
     // Keep origins origin-keyed so `document.domain` cannot relax two apps on
     // the same registrable domain (notably `*.orqella.local` on macOS) into
@@ -2112,7 +2143,7 @@ mod tests {
                         ),
                     ],
                     format!(
-                        "<html><body>host={host}<script src=\"/assets/app.js\"></script></body></html>"
+                        "<html><body>host={host}<script src=\"/assets/_shell/abc/app.js?v=1\"></script></body></html>"
                     ),
                 )
             }))
@@ -2357,7 +2388,11 @@ mod tests {
         );
         let html = shell.text().await.unwrap();
         assert!(html.contains("__orqella_native_marker"), "{html}");
-        assert!(html.contains(gateway.shim_path()), "{html}");
+        assert!(
+            html.find(gateway.shim_path()).unwrap()
+                < html.find("/assets/_shell/abc/app.js?v=1").unwrap(),
+            "{html}"
+        );
         let shim = client
             .get(format!(
                 "{}{}",
@@ -2447,7 +2482,8 @@ mod tests {
             "desk.tailnet-name.ts.net",
             9443,
         );
-        rewrite_cookie_headers(&mut headers);
+        let prefix = "orqella_session=current.";
+        rewrite_cookie_headers(&mut headers, Some(prefix));
         assert_eq!(
             headers.get(LOCATION).unwrap().to_str().unwrap(),
             "http://127.0.0.1:19477/login"
@@ -2456,6 +2492,18 @@ mod tests {
         assert!(!cookie.to_ascii_lowercase().contains("secure"), "{cookie}");
         assert!(cookie.contains("HttpOnly"), "{cookie}");
         assert!(cookie.contains("SameSite=Strict"), "{cookie}");
+        let pair = cookie.split(';').next().unwrap();
+        let mut request = HeaderMap::new();
+        request.insert(
+            COOKIE,
+            HeaderValue::from_str(&format!("orqella_session=legacy; {pair}; other=secret"))
+                .unwrap(),
+        );
+        let mut other_hub = request.clone();
+        forward_shell_session(&mut request, prefix);
+        assert_eq!(request[COOKIE], "orqella_session=abc");
+        forward_shell_session(&mut other_hub, "orqella_session=other.");
+        assert!(!other_hub.contains_key(COOKIE));
     }
 
     #[test]

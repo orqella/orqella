@@ -291,7 +291,7 @@ fn redaction_patterns() -> &'static [(regex::Regex, &'static str)] {
             ),
             (
                 regex::Regex::new(
-                    r#"(?i)\b(authorization|token|access_token|refresh_token|ws_token|device_code|user_code|confirmation_code|ticket|nonce|password|secret|api[_-]?key)\b("?\s*[:=]\s*"?)(?:bearer\s+)?([^\s,;"'&}]+)"#,
+                    r#"(?i)\b(authorization|token|access_token|refresh_token|ws_token|device_code|user_code|confirmation_code|orqella_bootstrap|orqella_native|orqella_session|x-orqella-bootstrap|ticket|nonce|password|secret|api[_-]?key)\b("?\s*[:=]\s*"?)(?:bearer\s+)?([^\s,;"'&}]+)"#,
                 )
                 .expect("credential redaction pattern"),
                 "$1$2[REDACTED]",
@@ -1619,13 +1619,37 @@ struct SavedHub {
 
 impl SavedHub {
     fn token(&self) -> String {
-        if !self.tailnet_token.trim().is_empty() {
-            self.tailnet_token.clone()
-        } else if self.auth == HubAuth::Tailscale {
+        if self.auth == HubAuth::Tailscale {
             String::new()
+        } else if !self.tailnet_token.trim().is_empty() {
+            self.tailnet_token.clone()
         } else {
             load_tailnet_token(&self.machine_id).unwrap_or_default()
         }
+    }
+
+    /// Each consumer (probe or WebView) needs its own single-use code.
+    async fn native_code(&self, token: &str) -> Result<Option<String>> {
+        if self.auth == HubAuth::Tailscale {
+            return Ok(None);
+        }
+        if token.trim().is_empty() {
+            anyhow::bail!("this paired machine has no saved token; pair it again");
+        }
+        let hub = TailnetHub {
+            machine_id: self.machine_id.clone(),
+            name: self.name.clone(),
+            base_url: self.tailnet_url.clone(),
+            token: token.to_owned(),
+            tailnet_node_id: self.tailnet_node_id.clone(),
+        };
+        let native = native_unlock_code(&hub)
+            .await
+            .context("request a native unlock code")?;
+        if native.code.trim().is_empty() {
+            anyhow::bail!("hub returned an empty native unlock code");
+        }
+        Ok(Some(native.code))
     }
 }
 
@@ -2287,6 +2311,7 @@ async fn probe_local_hub() -> Result<HubInfo> {
 async fn probe_hub_with_bootstrap(base: &str, token: &str) -> Result<HubInfo> {
     let client = reqwest::Client::builder()
         .timeout(Duration::from_secs(4))
+        .redirect(reqwest::redirect::Policy::none())
         .no_proxy()
         .build()?;
     let base = base.trim_end_matches('/');
@@ -2400,9 +2425,6 @@ async fn connect_saved_hub(
 ) -> Result<StatusPayload> {
     let session = state.session.load(Ordering::SeqCst);
     let token = saved.token();
-    if saved.auth == HubAuth::Paired && token.trim().is_empty() {
-        anyhow::bail!("this paired machine has no saved token; pair it again");
-    }
     let parsed = url::Url::parse(&saved.tailnet_url).context("invalid machine URL")?;
     if parsed.scheme() != "https" {
         anyhow::bail!("Tailscale hubs must use an https Serve URL");
@@ -2412,7 +2434,7 @@ async fn connect_saved_hub(
         .context("machine URL has no host")?
         .to_string();
     let port = parsed.port_or_known_default().unwrap_or(443);
-    let hub_info = probe_hub(&saved.tailnet_url).await?;
+    let hub_info = probe_hub(&saved, &token).await?;
     ensure_session_current(state, session)?;
     start_gateway(
         app,
@@ -2878,26 +2900,10 @@ async fn navigate_main(app: &tauri::AppHandle, state: &Arc<AppState>) -> Result<
                 .cloned()
                 .context("saved machine is no longer available")?
         };
-        let token = saved.token();
-        if saved.auth == HubAuth::Paired && token.trim().is_empty() {
-            anyhow::bail!("this paired machine has no saved token; pair it again");
-        }
-        // A discovered Tailscale hub authorizes the Serve identity, so the
-        // dashboard upgrades the session itself. Only paired hubs have a
-        // one-time native unlock code to redeem.
-        if !token.trim().is_empty() {
-            let hub = TailnetHub {
-                machine_id: saved.machine_id.clone(),
-                name: saved.name.clone(),
-                base_url: saved.tailnet_url.clone(),
-                token,
-                tailnet_node_id: saved.tailnet_node_id.clone(),
-            };
-            let native = native_unlock_code(&hub)
-                .await
-                .context("request a native unlock code")?;
+        // For discovered hubs the shell performs its own Serve exchange.
+        if let Some(code) = saved.native_code(&saved.token()).await? {
             url.push_str("#orqella_native=");
-            url.push_str(&native.code);
+            url.push_str(&code);
         }
     }
     let window = app
@@ -2913,6 +2919,12 @@ async fn navigate_main(app: &tauri::AppHandle, state: &Arc<AppState>) -> Result<
 }
 
 async fn stop_gateway(state: &Arc<AppState>) {
+    // A reconnect while settings are open must run navigate_main again
+    // to supply fresh proof, even if the gateway reuses its previous port.
+    *state
+        .settings_return_url
+        .lock()
+        .expect("settings return lock") = None;
     *state.gateway_origin.lock().expect("gateway origin lock") = None;
     state
         .navigation_origins
@@ -3063,27 +3075,37 @@ struct HubProxy {
     host: Option<String>,
 }
 
-async fn probe_hub(base: &str) -> Result<HubInfo> {
+async fn probe_hub(saved: &SavedHub, token: &str) -> Result<HubInfo> {
+    let base = hub_base_url(&saved.tailnet_url)?;
     let client = reqwest::Client::builder()
         .timeout(Duration::from_secs(4))
+        .redirect(reqwest::redirect::Policy::none())
         .no_proxy()
         .build()?;
-    let base = base.trim_end_matches('/');
-    let info_url = format!("{base}/api/v1/info");
-
-    // The daemon requires a browser session for /api. A paired tailnet hub
-    // does not expose the remote admin token, so bootstrap the same way the
-    // webview does: a document navigation to / mints a session cookie.
-    let mut response = client.get(&info_url).send().await?;
-    if response.status() == reqwest::StatusCode::UNAUTHORIZED
-        && let Some(cookie) = mint_session_cookie(&client, base).await?
-    {
-        response = client
-            .get(&info_url)
-            .header(reqwest::header::COOKIE, cookie)
-            .send()
-            .await?;
+    // Authorize before reading any hub configuration. Never pass the probe
+    // cookie to the WebView or fall back to another identity on denial.
+    let exchange = match saved.native_code(token).await? {
+        Some(code) => client
+            .post(format!("{base}/__orqella/native-session"))
+            .json(&serde_json::json!({ "code": code })),
+        None => client.post(format!("{base}/__orqella/tailnet-session")),
+    };
+    let session = exchange.header("X-Orqella", "1").send().await?;
+    if !session.status().is_success() {
+        let status = session.status();
+        match saved.auth {
+            HubAuth::Tailscale => anyhow::bail!(
+                "hub denied Tailscale access ({status}); check Serve identity and the hub's browser access policy"
+            ),
+            HubAuth::Paired => anyhow::bail!("hub rejected native unlock ({status})"),
+        }
     }
+    let cookie = session_cookie(session.headers()).context("hub did not issue a session cookie")?;
+    let response = client
+        .get(format!("{base}/api/v1/info"))
+        .header(reqwest::header::COOKIE, cookie)
+        .send()
+        .await?;
     if !response.status().is_success() {
         anyhow::bail!("hub returned {}", response.status());
     }
@@ -3092,23 +3114,6 @@ async fn probe_hub(base: &str) -> Result<HubInfo> {
         anyhow::bail!("unsupported hub API version {}", body.api_version);
     }
     Ok(body)
-}
-
-/// Ask the daemon for a browser session by requesting the shell document.
-/// The request deliberately matches the daemon's document-navigation
-/// heuristic: no Origin or X-Orqella header, a browser user agent, and an
-/// HTML accept header.
-async fn mint_session_cookie(client: &reqwest::Client, base: &str) -> Result<Option<String>> {
-    let response = client
-        .get(format!("{base}/"))
-        .header(reqwest::header::ACCEPT, "text/html")
-        .header(reqwest::header::USER_AGENT, "Mozilla/5.0 (Orqella Desktop)")
-        .send()
-        .await?;
-    if !response.status().is_success() {
-        return Ok(None);
-    }
-    Ok(session_cookie(response.headers()))
 }
 
 fn session_cookie(headers: &reqwest::header::HeaderMap) -> Option<String> {
@@ -3399,6 +3404,100 @@ mod tests {
         task.join().unwrap();
     }
 
+    #[tokio::test]
+    async fn saved_hub_probe_authenticates_before_info_and_stops_on_denial() {
+        use axum::http::{HeaderMap, Method, StatusCode, Uri};
+        use axum::response::IntoResponse;
+        use axum::{Json, Router};
+        use serde_json::json;
+
+        let calls = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen = calls.clone();
+        let app = Router::new().fallback(
+            move |method: Method, uri: Uri, headers: HeaderMap, body: String| {
+                let seen = seen.clone();
+                async move {
+                    let path = uri.path();
+                    seen.lock().unwrap().push(format!("{method} {path}"));
+                    if path == "/api/v1/info" {
+                        assert_eq!(headers["cookie"], "orqella_session=probe");
+                        assert!(!headers.contains_key("authorization"));
+                        return Json(json!({"api_version":"1"})).into_response();
+                    }
+                    assert_eq!(headers["x-orqella"], "1");
+                    assert!(!headers.contains_key("cookie"));
+                    if path == "/api/v1/pairing/native/start" {
+                        assert_eq!(headers["authorization"], "Bearer paired");
+                        return Json(json!({"code":"once","expires_in_secs":60})).into_response();
+                    }
+                    assert!(!headers.contains_key("authorization"));
+                    match path {
+                        "/__orqella/native-session" => {
+                            assert_eq!(
+                                serde_json::from_str::<serde_json::Value>(&body).unwrap(),
+                                json!({"code":"once"})
+                            );
+                        }
+                        "/__orqella/tailnet-session" => assert!(body.is_empty()),
+                        _ => return StatusCode::NOT_FOUND.into_response(),
+                    }
+                    (
+                        [("set-cookie", "orqella_session=probe; HttpOnly; Secure")],
+                        "ok",
+                    )
+                        .into_response()
+                }
+            },
+        );
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .unwrap();
+        let mut saved: SavedHub = serde_json::from_value(json!({
+            "id":"test", "name":"Test", "auth":"tailscale", "tailnet_token":"paired",
+            "tailnet_url":format!("http://{}/", listener.local_addr().unwrap())
+        }))
+        .unwrap();
+        let task = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        assert!(saved.token().is_empty());
+        probe_hub(&saved, &saved.token()).await.unwrap();
+        saved.auth = HubAuth::Paired;
+        assert!(probe_hub(&saved, "").await.is_err());
+        probe_hub(&saved, &saved.token()).await.unwrap();
+        assert_eq!(
+            *calls.lock().unwrap(),
+            [
+                "POST /__orqella/tailnet-session",
+                "GET /api/v1/info",
+                "POST /api/v1/pairing/native/start",
+                "POST /__orqella/native-session",
+                "GET /api/v1/info",
+            ]
+        );
+        task.abort();
+
+        saved.auth = HubAuth::Tailscale;
+        for status in [
+            StatusCode::FORBIDDEN,
+            StatusCode::OK,
+            StatusCode::TEMPORARY_REDIRECT,
+        ] {
+            let seen = calls.clone();
+            calls.lock().unwrap().clear();
+            let app = Router::new().fallback(move |uri: Uri| {
+                seen.lock().unwrap().push(uri.path().to_string());
+                async move { (status, [("location", "/")]) }
+            });
+            let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+                .await
+                .unwrap();
+            saved.tailnet_url = format!("http://{}", listener.local_addr().unwrap());
+            let task = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+            assert!(probe_hub(&saved, "").await.is_err());
+            assert_eq!(*calls.lock().unwrap(), ["/__orqella/tailnet-session"]);
+            task.abort();
+        }
+    }
+
     #[test]
     fn hub_auth_defaults_to_paired_and_tailscale_hubs_are_tokenless() {
         let profile: Profile = serde_json::from_str(
@@ -3485,6 +3584,13 @@ mod tests {
             ("Set-Cookie: session=abc; Path=/", "Set-Cookie: [REDACTED]"),
             ("ws_token=term_secret&x=1", "ws_token=[REDACTED]&x=1"),
             ("device_code=dev_secret", "device_code=[REDACTED]"),
+            ("#orqella_native=once", "#orqella_native=[REDACTED]"),
+            ("#orqella_bootstrap=local", "#orqella_bootstrap=[REDACTED]"),
+            ("orqella_session=abc", "orqella_session=[REDACTED]"),
+            (
+                "X-Orqella-Bootstrap: abc",
+                "X-Orqella-Bootstrap: [REDACTED]",
+            ),
         ];
         for (input, expected) in cases {
             let redacted = redact_text(input);

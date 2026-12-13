@@ -465,6 +465,9 @@ pub fn hub_base_url(url: &str) -> Result<String> {
     if !parsed.username().is_empty() || parsed.password().is_some() {
         bail!("the hub URL must not contain credentials");
     }
+    if parsed.path() != "/" || parsed.query().is_some() || parsed.fragment().is_some() {
+        bail!("use the hub origin without a path, query or fragment");
+    }
     let host = parsed.host_str().context("the hub URL has no host")?;
     let loopback = host.eq_ignore_ascii_case("localhost")
         || host
@@ -474,6 +477,15 @@ pub fn hub_base_url(url: &str) -> Result<String> {
         bail!("paired devices require HTTPS outside loopback");
     }
     Ok(url.to_string())
+}
+
+/// Pairing codes, bootstrap headers and sessions belong to the selected hub.
+fn hub_client() -> Result<reqwest::Client> {
+    Ok(reqwest::Client::builder()
+        .timeout(Duration::from_secs(10))
+        .redirect(reqwest::redirect::Policy::none())
+        .no_proxy()
+        .build()?)
 }
 
 /// Pair this desktop with a hub over the tailnet. The hub records this device
@@ -492,11 +504,7 @@ pub async fn pair_tailnet(
     if machine_id.trim().is_empty() || name.trim().is_empty() {
         bail!("a machine id and name are required");
     }
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(10))
-        .no_proxy()
-        .build()?;
-    let response = client
+    let response = hub_client()?
         .post(format!("{base}/api/v1/pairing/claim"))
         .header("X-Orqella", "1")
         .json(&serde_json::json!({
@@ -544,11 +552,7 @@ pub async fn native_unlock_code(hub: &TailnetHub) -> Result<NativeCode> {
     if hub.token.trim().is_empty() {
         bail!("this hub has no paired device token");
     }
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(10))
-        .no_proxy()
-        .build()?;
-    let response = client
+    let response = hub_client()?
         .post(format!("{base}/api/v1/pairing/native/start"))
         .header("X-Orqella", "1")
         .bearer_auth(hub.token.trim())
@@ -568,11 +572,7 @@ pub async fn native_unlock_code(hub: &TailnetHub) -> Result<NativeCode> {
 /// daemon endpoint is session-authenticated.
 pub async fn tailnet_status(base_url: &str, session_cookie: Option<&str>) -> Result<TailnetStatus> {
     let base = hub_base_url(base_url)?;
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(10))
-        .no_proxy()
-        .build()?;
-    let mut request = client.get(format!("{base}/api/v1/tailnet"));
+    let mut request = hub_client()?.get(format!("{base}/api/v1/tailnet"));
     if let Some(cookie) = session_cookie.filter(|value| !value.trim().is_empty()) {
         request = request.header(reqwest::header::COOKIE, cookie);
     }
@@ -600,11 +600,7 @@ pub async fn local_tailnet_status(base_url: &str, bootstrap_token: &str) -> Resu
     if token.is_empty() {
         bail!("a local bootstrap token is required");
     }
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(10))
-        .no_proxy()
-        .build()?;
-    let response = client
+    let response = hub_client()?
         .get(format!("{base}/api/v1/tailnet"))
         .header("x-orqella-bootstrap", token)
         .send()
@@ -651,6 +647,9 @@ mod coverage_tests {
         assert!(hub_base_url("http://127.0.0.1:9477").is_ok());
         assert!(hub_base_url("http://desk.tailnet-name.ts.net:9443").is_err());
         assert!(hub_base_url("https://user:pass@desk.tailnet-name.ts.net").is_err());
+        assert!(hub_base_url("https://desk.tailnet-name.ts.net/path").is_err());
+        assert!(hub_base_url("https://desk.tailnet-name.ts.net/?query").is_err());
+        assert!(hub_base_url("https://desk.tailnet-name.ts.net/#fragment").is_err());
     }
 
     #[tokio::test]

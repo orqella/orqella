@@ -75,27 +75,27 @@
   <div class="page-head">
     <div>
       <h1 id="pageTitle">Welcome to Orqella</h1>
-      <p id="subtitle">Use the Orqella service on this computer, or find a hub on your Tailscale tailnet.</p>
+      <p id="subtitle">Where do you want to run your apps?</p>
     </div>
     <button id="close" class="icon-button" type="button" aria-label="Close settings" title="Close settings" hidden>×</button>
   </div>
 
   <section id="localSection">
     <div class="row spread">
-      <div><h2>This computer</h2><p id="localDetail">Connects automatically when this user's Orqella daemon is running at 127.0.0.1:9477.</p></div>
-      <button id="local">Use Local Service</button>
+      <div><h2>This computer</h2><p id="localDetail">Start here if you just installed Orqella on this computer. No Tailscale sign-in needed.</p></div>
+      <button id="local" class="primary">Use Local Service</button>
     </div>
   </section>
 
   <section id="tailnetSection">
     <div class="row spread">
       <div>
-        <h2>Direct over Tailscale</h2>
-        <p id="tailnetDetail">Connect to a hub on your own tailnet. If a local Orqella daemon is running, its Tailscale connection is used automatically.</p>
+        <h2>Another computer</h2>
+        <p id="tailnetDetail">On the computer running your apps (the hub), enable Direct over Tailscale in Settings → General. Then connect here using the same Tailscale network.</p>
       </div>
     </div>
     <div class="row">
-      <button id="tailnetLogin" class="primary">Log in with Tailscale</button>
+      <button id="tailnetLogin">Log in with Tailscale</button>
     </div>
     <p id="tailnetStatus" class="status" role="status" aria-live="polite"></p>
     <div id="tailnetHubs"></div>
@@ -107,7 +107,7 @@
         <input id="tailnetCode" placeholder="Pairing code" autocomplete="off" spellcheck="false" style="flex:0 1 170px">
         <button id="tailnetPair">Pair machine</button>
       </div>
-      <p class="status">On the hub, open Settings → General → Direct over Tailscale → Pair this machine. Pairing gives the desktop a privileged native session.</p>
+      <p class="status">On the hub, open Settings → General → Machines &amp; daemon updates → Advanced: manual pairing → Create code on serving hub. Pairing gives this desktop full access.</p>
     </details>
   </section>
 
@@ -159,7 +159,7 @@
     $("pageTitle").textContent = connected ? "Orqella Settings" : "Welcome to Orqella";
     $("subtitle").textContent = connected
       ? "Manage your connection, Tailscale hubs, and updates."
-      : "Use the Orqella service on this computer, or find a hub on your Tailscale tailnet.";
+      : "Where do you want to run your apps?";
     $("close").hidden = !connected;
     $("connectionSection").hidden = !connected;
   }

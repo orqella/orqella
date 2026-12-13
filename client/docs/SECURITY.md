@@ -16,6 +16,8 @@
 - Rewrites the upstream Host and app cookie domains. Origin/Referer are rewritten
   only for requests from the local app origin; cross-site requests keep their
   real origin.
+- Loopback ports share a cookie jar. Only a shell session issued through the
+  current gateway is forwarded to the hub, including on WebSocket requests.
 - Confines app framing to the shell origin with `frame-ancestors`, and marks
   app responses `Origin-Agent-Cluster: ?1` so sibling app subdomains cannot
   relax to one another with `document.domain`.
@@ -73,7 +75,7 @@
 
 - The client auto-connects to `127.0.0.1:9477` only when this user's bootstrap
   token is accepted by the daemon. A daemon run by another account on the same
-  machine is rejected instead of being opened read-only.
+  machine is rejected.
 - The bootstrap token is read from the current user's Orqella data directory
   and sent only to the loopback daemon.
 
@@ -83,14 +85,16 @@
   read or log node keys, auth keys, or other credentials.
 - With a local daemon, discovery uses that daemon's `/api/v1/tailnet` peer list
   and the same bootstrap token; it never joins Tailscale separately.
-- Candidate hubs must answer `/healthz` as Orqella. The client then uses the
-  hub's Tailscale Serve URL, where Serve verifies the desktop's tailnet
-  identity. A discovered session is read-only until the hub's
-  `tailnet-session` exchange accepts the login under its browser-control policy.
+- Candidate hubs must answer `/healthz` as Orqella. For discovered hubs the
+  desktop must complete `POST /__orqella/tailnet-session` over Serve before
+  reading hub configuration. The hub verifies the login and applies its
+  browser access policy. If denied, the connection stops.
 - Pairing claims a short-lived code from the hub's `/api/v1/pairing/claim`
   endpoint and stores the returned device token.
-- Native unlock exchanges that token locally for a one-time code handed to the
-  webview; the token never enters the page.
+- Paired hubs use the device token to obtain separate one-time codes for
+  the probe and WebView. Each redeems its code at `POST /__orqella/native-session`,
+  independently of Serve browser policy. Neither the device token nor the
+  probe cookie enters the page.
 - Paired devices require an HTTPS tailnet URL. Plain HTTP is accepted only for
   loopback addresses used by tests and the local daemon.
 

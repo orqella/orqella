@@ -1,9 +1,16 @@
 # Orqella desktop client
 
-A native Tauri 2 desktop client for Orqella on macOS, Windows, and Linux.
+Open your Orqella apps in a desktop window on macOS, Windows or Linux.
+The computer running the apps is your **hub**.
 
-The client loads your existing Orqella dashboard and modules in a native window.
-It does not reimplement the dashboard. Local traffic goes through a loopback
+- **This computer is the hub:** [install Orqella](../README.md#install), then
+  launch Desktop. If asked, choose **Use Local Service**. Choose **Find System**
+  to try a live CPU and memory dashboard, or **Browse apps** to pick another app.
+- **The hub is elsewhere:** [enable Direct on that hub](../README.md#remote-machines-and-tailscale)
+  and sign in to Tailscale on this computer. Choose the hub in Desktop settings.
+  The standalone client is enough for this computer.
+
+The Tauri client loads the same dashboard as the browser. Local traffic goes through a loopback
 origin gateway; a remote hub is reached directly over your Tailscale tailnet
 through the same gateway.
 
