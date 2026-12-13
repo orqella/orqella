@@ -129,28 +129,31 @@ curl -fsSL https://orqella.io/install.sh | sh
 ```
 
 The installer verifies SHA-256 checksums, installs for the current user, and
-does not need Rust, Git, or `sudo`. Add `--dry-run` to print the resolved
+does not need Rust, Git, or `sudo`. It also installs the Agent Harness module,
+connects an existing OpenCode, Claude Code, Codex, or Gemini CLI, installs this
+skill for coding agents, and offers to install OpenCode with a free default
+model when no coding agent is found. Add `--dry-run` to print the resolved
 versions and URLs first:
 
 ```bash
 curl -fsSL https://orqella.io/install.sh | sh -s -- --dry-run
 ```
 
+Skip the module with `--no-agent-harness`. Install OpenCode without prompting
+with `--opencode`, or never offer it with `--no-opencode`. The equivalent
+environment variables are `ORQELLA_NO_AGENT_HARNESS` and `ORQELLA_OPENCODE`
+(`ask`, `install`, or `skip`).
+
 On Windows, download the combined Orqella setup from
 https://orqella.io/#download; it installs the daemon, CLI, desktop app, and
-startup entry together.
-
-Open Desktop or run `orqella open`. Choose **Find System** for a first app,
-or **Continue to Home** to skip setup. The default installers leave coding
-agents, Agent Harness, this skill and Tailscale alone. Use Settings → Agents
-for Build and the optional workspace. For other devices, install Tailscale
-separately and review access before enabling Direct in Settings → General.
+startup entry together. Its components page includes the Agent Harness
+workspace and an optional OpenCode install.
 
 Source builds require Rust stable, Git, and Python 3.11+ if you use Python
 sidecars. Build and run from a checkout:
 
 ```bash
-git clone --recurse-submodules https://github.com/orqella/orqella.git
+git clone https://github.com/orqella/orqella.git
 cd orqella
 cargo build --release
 ./target/release/orqella serve
@@ -178,7 +181,7 @@ Platform installers build, install, restart the service, and check health:
 The macOS installer does not edit `/etc/hosts`; Safari host entries are an
 optional `orqella hosts install` step. `orqella update apply` downloads the
 latest published GitHub release for this platform, verifies its checksum,
-replaces the binary, refreshes installed skill copies, and restarts the daemon. It
+replaces the binary, refreshes the agent skill, and restarts the daemon. It
 does not use a git checkout.
 
 ## Everyday CLI
@@ -189,7 +192,7 @@ Run the daemon and manage the service:
 orqella serve                  # foreground on the configured port
 orqella serve --port 9478      # temporary alternate port
 orqella serve --no-dashboard   # API and peer endpoints only
-orqella open                   # open an authorized local dashboard tab
+orqella open                   # print and open the dashboard URL
 orqella setup                  # install Agent Harness and connect a coding agent
 orqella setup --install-opencode
 orqella setup --status --json
@@ -218,14 +221,14 @@ embedded shell is served. See `docs/SHELL.md`.
 `orqella setup` updates the module store and config on disk. It stops and
 restarts a managed per-user service automatically; stop a manual `orqella
 serve` first. `--status` does not install modules or change Orqella config.
-`--needs-opencode` exits 0 when no usable coding agent was found. Full setup
-checks Tailscale readiness. `orqella setup --install-opencode --no-agent-harness`
-sets up only OpenCode, without the skill or Tailscale check.
+`--needs-opencode` exits 0 when no usable coding agent was found. Setup and the
+installers end with a Tailscale check that reports whether it is installed,
+connected, and ready for Direct.
 
 **Settings → Agents** also has an **Install OpenCode** action that downloads the
-official build and tries to select a free default model on a fresh install.
+official build and selects a free default model while the daemon is running.
 
-Full `orqella setup` installs this skill into the standard agent discovery paths.
+`orqella setup` installs this skill into the standard agent discovery paths.
 Install or refresh it separately with:
 
 ```bash
@@ -270,7 +273,6 @@ orqella backup create           # zip of config, themes, state, modules, module 
 orqella backup restore <file>   # restore a backup zip
 orqella backup                  # print backup help
 orqella support                 # redacted troubleshooting bundle
-orqella support --preview       # list files without creating an archive
 orqella update check
 orqella update apply
 orqella rotate-peer
@@ -333,12 +335,10 @@ Private git modules need credentials that git itself can use, such as an SSH
 agent or a token embedded in the URL. The daemon disables credential helpers
 and terminal prompts.
 
-Same-source updates keep `data/` and host storage. A checkpoint commits locally
-without pushing or clearing customization status. Review changes before
-replacing customized code or switching sources. `module remove` and source
-switches keep data separately. Use Settings → Modules → History & recovery to
-restore code, confirm both sources before restoring retained data, or delete a
-retained copy. Code restore does not undo data migrations; export saves code only.
+Updates fast-forward from the module's `origin`, refuse a dirty checkout, and
+preserve the module's `data/` directory. A checkpoint commits locally without
+pushing. `module remove` deletes the installed checkout, including its runtime
+`data/`; back that up first if it matters.
 
 ## Build a module
 
@@ -414,7 +414,7 @@ At least one of `entry` or `overview` must exist. Modules with only an overview
 card do not appear in page navigation. `page_default = false` keeps a page out
 of the tab list until the user enables it in Settings → Modules. Overview cards
 declare a preferred size (default `2×3`); users can move and resize them from
-**Edit** on a dashboard. Entry, overview, settings, and
+**Edit** on the Overview or a custom dashboard. Entry, overview, settings, and
 icon paths are relative to the module root and must exist; icons must be image
 files.
 
@@ -684,29 +684,23 @@ may keep its session running.
 
 ## Dashboards, settings, and themes
 
-Use **Search** (Ctrl/⌘ K) for apps, dashboards and build sessions. The last
-20 destinations are shared on the serving hub. **Clear recents** clears them
-for all clients. Search and Ecosystem share machine-specific pins.
-
 Settings has five tabs:
 
-- **General** — daemon settings, theme, Tailscale Direct, machines, local
-  change history and module installation/creation.
+- **General** — daemon settings, theme, Tailscale Direct, machines, and module
+  installation/creation.
 - **Agents** — the daemon's headless default agent, the default agent for new
   conversations, workspace behavior, and the embedded agent registry.
-- **Dashboards** — create, rename and delete dashboards, or share a JSON
-  recipe. Review missing cards and map machines before importing.
+- **Dashboards** — create, rename, and delete custom dashboards.
 - **Modules** — select a module, enable/disable it, open it, export or remove
   it, review permissions, edit generated settings, inspect repository state,
-  restart the sidecar, show its log, or review saved code and retained data
-  under **History & recovery**.
+  restart the sidecar, and show its log.
 - **Fleet** — a machine × module version matrix across every reachable
   machine, with per-cell, per-module, and per-machine update actions. Index-
   managed modules update from the module index; git checkouts update from
   their origin.
 
-The Orqella brand opens **Ecosystem**, the home launcher. A fresh hub seeds a
-deletable **Dashboard** for overview cards. Dashboards are shell pages,
+The **Overview** dashboard is the protected default. It opens from the Orqella
+brand in the top-left and cannot be deleted. Custom dashboards are shell pages,
 not modules: they have no manifest, page iframe, sidecar, permissions, or
 package. Dashboard definitions, selected cards, and layouts are shared with
 every client connected to the same machine. Each dashboard stores an
@@ -826,9 +820,8 @@ used.
   peers. Fleet machines do not use the peer secret.
 - Wake-on-LAN is available for peers that support it.
 - Browser access uses `[tailnet] browser_control = true` (the default) and a
-  Tailscale Serve endpoint. ACL-authorized, verified users have full access by
-  default; use `browser_users` for explicit restrictions. Local browsers
-  require `orqella open` to unlock the shell. The daemon never binds a
+  Tailscale Serve endpoint. The hub owner's Tailscale login is allowed
+  automatically; add other users to `browser_users`. The daemon never binds a
   public TCP port.
 - Set `[tailnet] fleet = false` to disable automatic discovery and fleet
   authorization on a hub.
