@@ -193,6 +193,9 @@ pub struct SidecarManager {
     client: reqwest::Client,
     artifact_client: reqwest::Client,
     start_locks: Mutex<HashMap<String, Arc<AsyncMutex<()>>>>,
+    // A supervisor pass may already hold a pre-swap module snapshot when
+    // a publication begins. None is a tombstone for a removed checkout.
+    published: Mutex<HashMap<String, Option<String>>>,
     policy: SidecarPolicy,
     sandbox_dir: PathBuf,
     logs_dir: PathBuf,
@@ -242,6 +245,7 @@ impl SidecarManager {
                 .build()
                 .unwrap_or_default(),
             start_locks: Mutex::new(HashMap::new()),
+            published: Mutex::default(),
             policy,
             sandbox_dir,
             logs_dir,
@@ -491,13 +495,23 @@ impl SidecarManager {
                 module.manifest.id
             );
         }
-        crate::modules::ensure_module_data_dir(&module.root)?;
-        let home = prepare_module_home(&module.root)?;
         let start_lock = self.start_lock_for(&module.manifest.id);
         let _start_guard = start_lock.lock().await;
+        if self
+            .published
+            .lock()
+            .expect("published sidecars")
+            .get(&module.manifest.id)
+            .is_some_and(|live| live.as_ref() != Some(&module.state.installed_at))
+        {
+            // Do not even create data/ on a removed or replaced module.
+            return Ok(());
+        }
         if self.is_running(&module.manifest.id) {
             return Ok(());
         }
+        crate::modules::ensure_module_data_dir(&module.root)?;
+        let home = prepare_module_home(&module.root)?;
         let requested = wants_sandbox(self.policy.sandbox, module.manifest.backend.sandbox);
         #[cfg(target_os = "linux")]
         if requested && !command_exists("bwrap") {
@@ -753,6 +767,43 @@ impl SidecarManager {
     pub fn stop(&self, id: &str) {
         self.remove_process(id);
         self.clear_failure(id);
+    }
+
+    /// Called only by the store, which holds this guard until it records
+    /// the new generation. Never block waiting for a startup that may need
+    /// the store lock to finish. Leave the checkout intact on any error.
+    pub(crate) fn quiesce(&self, id: &str) -> Result<tokio::sync::OwnedMutexGuard<()>> {
+        let guard = self
+            .start_lock_for(id)
+            .try_lock_owned()
+            .context("sidecar is starting; retry after startup finishes")?;
+        let mut processes = self.processes.lock().expect("sidecar lock");
+        if let Some(process) = processes.get_mut(id) {
+            if process.child.try_wait()?.is_none() {
+                process
+                    .child
+                    .start_kill()
+                    .context("could not stop sidecar")?;
+                let deadline = Instant::now() + Duration::from_secs(2);
+                while process.child.try_wait()?.is_none() {
+                    if Instant::now() >= deadline {
+                        bail!("sidecar did not exit; module left untouched");
+                    }
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+            }
+            processes.remove(id);
+        }
+        drop(processes);
+        self.clear_failure(id);
+        Ok(guard)
+    }
+
+    pub(crate) fn published(&self, id: &str, installed_at: Option<String>) {
+        self.published
+            .lock()
+            .expect("published sidecars")
+            .insert(id.to_owned(), installed_at);
     }
 
     pub fn status(&self, id: &str) -> SidecarStatus {
@@ -1514,6 +1565,41 @@ fn reap_child(mut child: Child) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn lifecycle_guard_excludes_start_and_reaps_the_previous_child() {
+        let manager = SidecarManager::default();
+        let id = "test";
+        let lock = manager.start_lock_for(id);
+        let starting = lock.lock().await;
+        assert!(manager.quiesce(id).is_err());
+        drop(starting);
+        let child = Command::new("sleep")
+            .arg("60")
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        let pid = child.id().unwrap();
+        manager.processes.lock().unwrap().insert(
+            id.to_owned(),
+            Sidecar {
+                child,
+                port: 0,
+                token: String::new(),
+                log_path: PathBuf::new(),
+            },
+        );
+        let publishing = manager.quiesce(id).unwrap();
+        assert!(!manager.is_running(id));
+        #[cfg(target_os = "linux")]
+        assert!(!Path::new(&format!("/proc/{pid}")).exists());
+        #[cfg(not(target_os = "linux"))]
+        let _ = pid;
+        assert!(lock.try_lock().is_err());
+        drop(publishing);
+        assert!(lock.try_lock().is_ok());
+    }
 
     #[test]
     fn unsandboxed_modules_do_not_request_sandboxing() {

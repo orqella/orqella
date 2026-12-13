@@ -55,8 +55,7 @@ pub struct TailnetStatus {
     pub tailnet: String,
     pub node_id: String,
     /// Tailscale login that owns this hub. Empty for tagged nodes without a
-    /// user owner. The owner is allowed to control the hub without being
-    /// listed in `browser_users`.
+    /// user owner. Informational; browser authorization uses the Serve login.
     pub login_name: String,
     pub display_name: String,
     pub hostname: String,
@@ -288,23 +287,18 @@ pub async fn detect_status(config: &TailnetConfig) -> Result<TailnetStatus> {
 
 /// Whether a verified tailnet identity may open a privileged browser session.
 ///
-/// The hub owner is always allowed when `browser_control` is on. Other
-/// tailnet users must be named in `browser_users`; an empty list on a shared
-/// tailnet must not grant every member. Display names are never
-/// authorization identities.
-pub fn browser_identity_allowed(config: &TailnetConfig, login: &str, owner_login: &str) -> bool {
-    if !config.browser_control || login.trim().is_empty() {
+/// Serve ACLs are the default. A nonempty allowlist restricts all verified
+/// logins, including the hub owner. Display names are never identities.
+pub fn browser_identity_allowed(config: &TailnetConfig, login: &str) -> bool {
+    if !config.enabled || !config.browser_control || login.trim().is_empty() {
         return false;
     }
     let login = login.trim();
-    let owner_login = owner_login.trim();
-    if !owner_login.is_empty() && login.eq_ignore_ascii_case(owner_login) {
-        return true;
-    }
-    config.browser_users.iter().any(|allowed| {
-        let allowed = allowed.trim();
-        !allowed.is_empty() && allowed.eq_ignore_ascii_case(login)
-    })
+    config.browser_users.is_empty()
+        || config
+            .browser_users
+            .iter()
+            .any(|allowed| allowed.trim().eq_ignore_ascii_case(login))
 }
 
 /// Resolve a tailnet IP to its Tailscale node and user identity.
@@ -1095,40 +1089,21 @@ mod tests {
     }
 
     #[test]
-    fn browser_control_allows_the_owner_and_honors_the_allowlist() {
+    fn browser_control_defaults_to_acl_and_honors_the_allowlist() {
         let mut config = config();
-        config.browser_control = false;
-        assert!(!browser_identity_allowed(
-            &config,
-            "owner@example.com",
-            "owner@example.com"
-        ));
-        config.browser_control = true;
-
-        // The hub owner does not need to list their own login.
-        assert!(browser_identity_allowed(
-            &config,
-            "OWNER@example.com",
-            "owner@example.com"
-        ));
-        assert!(browser_identity_allowed(
-            &config,
-            "owner@example.com",
-            "owner@example.com"
-        ));
-        assert!(!browser_identity_allowed(
-            &config,
-            "other@example.com",
-            "owner@example.com"
-        ));
-        assert!(!browser_identity_allowed(&config, "", "owner@example.com"));
-
-        // Tagged hubs have no owner; only the explicit allowlist applies.
+        assert!(browser_identity_allowed(&config, "other@example.com"));
+        assert!(!browser_identity_allowed(&config, " "));
         config.browser_users = vec!["user@example.com".into()];
-        assert!(browser_identity_allowed(&config, "USER@example.com", ""));
-        assert!(!browser_identity_allowed(&config, "other@example.com", ""));
+        assert!(browser_identity_allowed(&config, "USER@example.com"));
+        assert!(!browser_identity_allowed(&config, "owner@example.com"));
+        config.browser_control = false;
+        assert!(!browser_identity_allowed(&config, "user@example.com"));
+        config.browser_control = true;
         config.browser_users = vec!["Browser User".into()];
-        assert!(!browser_identity_allowed(&config, "other@example.com", ""));
+        assert!(!browser_identity_allowed(&config, "other@example.com"));
+        config.enabled = false;
+        config.browser_users.clear();
+        assert!(!browser_identity_allowed(&config, "user@example.com"));
     }
 
     #[test]

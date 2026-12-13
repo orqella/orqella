@@ -1,6 +1,7 @@
 use crate::config::{AgentConfig, Paths};
 use crate::modules::manifest::Manifest;
 use crate::modules::sidecar::SidecarManager;
+use crate::modules::signing::digest_tree;
 use crate::modules::store::ModuleStore;
 use crate::theme;
 use crate::util;
@@ -42,6 +43,12 @@ pub struct BuildJob {
     pub status: String,
     pub error: Option<String>,
     pub module_id: Option<String>,
+    /// Digest of the editable snapshot, never inferred from the live tree at recovery.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_digest: Option<String>,
+    /// Installation can finish even if restarting the sidecar fails.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub installed: bool,
     pub workspace: String,
     pub kind: String,
     pub started_at: String,
@@ -95,6 +102,9 @@ pub struct BuildManager {
     jobs_dir: PathBuf,
     agent: RwLock<AgentConfig>,
     sidecars: Arc<SidecarManager>,
+    // Serialize the stop/swap/restart sequence across managed jobs. The
+    // store independently checks the precondition under its operation lock.
+    installation: tokio::sync::Mutex<()>,
     jobs: Arc<RwLock<HashMap<String, BuildJob>>>,
     processes: Arc<RwLock<HashMap<String, u32>>>,
 }
@@ -111,6 +121,7 @@ impl BuildManager {
             jobs_dir,
             agent: RwLock::new(agent),
             sidecars,
+            installation: tokio::sync::Mutex::new(()),
             jobs: Arc::new(RwLock::new(jobs)),
             processes: Arc::new(RwLock::new(HashMap::new())),
         };
@@ -229,91 +240,132 @@ impl BuildManager {
         id: &str,
         modules: Arc<ModuleStore>,
     ) -> Result<BuildJob> {
-        let job = self.get(id).context("build job not found")?;
-        if !is_build_job(&job) {
-            anyhow::bail!("build job not found");
-        }
-        if is_active_job(&job) {
-            anyhow::bail!("this build session is still running");
-        }
-        if job.status == "succeeded" {
-            anyhow::bail!("this build session already succeeded");
-        }
-        let workspace = PathBuf::from(&job.workspace);
-        let jobs_root = self.paths.workshop_dir.join("jobs");
-        if workspace.parent() != Some(jobs_root.as_path()) || !workspace.is_dir() {
-            anyhow::bail!("the workshop copy for this build session is missing");
-        }
-        let manifest = Manifest::load(&workspace)
-            .context("the workshop copy does not contain a valid module")?;
-        manifest
-            .validate(&workspace)
-            .context("the workshop copy does not contain a valid module")?;
-        let _ = util::init_git_repo(&workspace);
-        let installed = match job.kind.as_str() {
-            "edit" => {
-                let expected = job
-                    .module_id
-                    .as_deref()
-                    .context("this build session does not record which module it edits")?;
-                if manifest.id != expected {
-                    anyhow::bail!(
-                        "the workshop copy contains `{}`, not the edited module `{expected}`",
-                        manifest.id
-                    );
-                }
-                if let Some(current) = modules.get(expected) {
-                    copy_git_metadata(&current.root, &workspace)?;
-                }
-                util::git_commit(&workspace, "Orqella agent module edit recovery");
-                let was_running = self.sidecars.is_running(expected);
-                let installed = modules
-                    .install_from_path_preserving_git(&workspace)
-                    .context("the workshop copy could not be installed")?;
-                if was_running {
-                    self.sidecars.stop(expected);
-                    if let Some(module) = modules.get(expected)
-                        && let Err(error) = self.sidecars.start(&module).await
-                    {
-                        warn!(
-                            module = %expected,
-                            "module recovered, but its sidecar did not restart: {error:#}"
-                        );
-                    }
-                }
-                installed
+        // Claim the job before yielding: another client cannot recover it
+        // twice or clear its workshop while the installation is in progress.
+        let job = {
+            let mut jobs = self.jobs.write().expect("build jobs lock");
+            let job = jobs
+                .get_mut(id)
+                .filter(|job| is_build_job(job))
+                .context("build job not found")?;
+            if is_active_job(job) {
+                anyhow::bail!("this build session is still running");
             }
-            _ => {
-                util::git_commit(&workspace, "Orqella agent module recovery");
-                let was_running = self.sidecars.is_running(&manifest.id);
-                let installed = modules
-                    .install_from_path(&workspace)
-                    .context("the workshop copy could not be installed")?;
-                if was_running {
-                    self.sidecars.stop(&installed.manifest.id);
-                    if let Some(module) = modules.get(&installed.manifest.id)
-                        && let Err(error) = self.sidecars.start(&module).await
-                    {
-                        warn!(
-                            module = %installed.manifest.id,
-                            "module recovered, but its sidecar did not restart: {error:#}"
-                        );
-                    }
-                }
-                installed
+            if job.installed || job.status == "succeeded" {
+                anyhow::bail!("this build result was already installed");
             }
-        };
-        self.update(id, |job| {
-            job.status = "succeeded".into();
+            job.status = "running".into();
             job.error = None;
-            job.module_id = Some(installed.manifest.id.clone());
-            job.finished_at = Some(util::now_iso());
-            job.recovered = true;
-        });
-        self.get(id).context("build job disappeared after recovery")
+            job.finished_at = None;
+            job.clone()
+        };
+        self.persist(&job);
+        // A disconnected HTTP client must not cancel a sidecar restart.
+        let manager = Arc::clone(self);
+        tokio::spawn(async move { manager.finish_build(&job, &modules, true).await }).await?
     }
 
-    fn check_capacity(&self) -> Result<()> {
+    fn fail_job(&self, id: &str, error: &anyhow::Error) {
+        self.update(id, |job| {
+            job.status = "failed".into();
+            job.error = Some(format!("{error:#}"));
+            job.finished_at = Some(util::now_iso());
+        });
+    }
+
+    async fn finish_build(
+        &self,
+        job: &BuildJob,
+        modules: &ModuleStore,
+        recovered: bool,
+    ) -> Result<BuildJob> {
+        if let Err(error) = self.install_result(job, modules, recovered).await {
+            self.fail_job(&job.id, &error);
+            return Err(error);
+        }
+        self.update(&job.id, |job| {
+            job.status = "succeeded".into();
+            job.error = None;
+            job.finished_at = Some(util::now_iso());
+        });
+        self.get(&job.id)
+            .context("build job disappeared after installation")
+    }
+
+    async fn install_result(
+        &self,
+        job: &BuildJob,
+        modules: &ModuleStore,
+        recovered: bool,
+    ) -> Result<()> {
+        let workspace = Path::new(&job.workspace);
+        if workspace.parent() != Some(self.paths.workshop_dir.join("jobs").as_path())
+            || workspace.file_name() != Some(job.id.as_ref())
+            || !std::fs::symlink_metadata(workspace).is_ok_and(|m| m.is_dir())
+        {
+            anyhow::bail!("the workshop copy for this build session is missing");
+        }
+        // Pin the tree being validated. Never import agent-created Git history
+        // (including legacy work orders) or modify the retained workshop.
+        let stage = tempfile::tempdir_in(&self.paths.workshop_dir)?;
+        let source = stage.path();
+        copy_editable_tree_inner(workspace, source, workspace)?;
+        let manifest =
+            Manifest::load(source).context("the workshop copy does not contain a valid module")?;
+        manifest.validate(source)?;
+        let id = &manifest.id;
+        if job.kind == "edit" && job.module_id.as_ref() != Some(id) {
+            anyhow::bail!(
+                "the workshop ID `{id}` does not match the original module; restore its ID before recovery"
+            );
+        }
+        self.update(&job.id, |job| job.module_id = Some(id.clone()));
+        check_work_order(source, &job.prompt)?;
+
+        // The store owns Git history, quiesces the sidecar under the same
+        // lock as the digest check, and restores service on rollback.
+        let _installation = self.installation.lock().await;
+        modules.attach_sidecars(&self.sidecars);
+        let was_running = job.kind == "edit" && self.sidecars.is_running(id);
+        if job.kind == "edit" {
+            let base = job.base_digest.as_deref().context(
+                "this older edit has no base digest; compare the workshop with a fresh edit",
+            )?;
+            modules.install_edit_if_unchanged(source, base)
+        } else {
+            modules.install_new_from_path(source)
+        }
+        .context("could not install the module; workshop retained for comparison")?;
+        self.mark_installed(&job.id, recovered);
+        if let Some(module) = modules.get(id)
+            && module.state.enabled
+            && (was_running || module.grants("backend"))
+            && let Err(error) = self.sidecars.start(&module).await
+        {
+            self.sidecars.record_failure(id, error.to_string());
+            anyhow::bail!("Installed · needs attention: sidecar restart failed: {error:#}");
+        }
+        Ok(())
+    }
+
+    fn mark_installed(&self, id: &str, recovered: bool) {
+        self.update(id, |job| {
+            job.installed = true;
+            job.recovered = recovered;
+        });
+    }
+
+    fn check_can_start(&self) -> Result<()> {
+        if self
+            .agent
+            .read()
+            .expect("agent config lock")
+            .command
+            .trim()
+            .is_empty()
+        {
+            anyhow::bail!("Choose a coding agent in Settings → Agents on this machine first.");
+        }
         let jobs = self.jobs.read().expect("build jobs lock");
         let active = jobs
             .values()
@@ -345,63 +397,13 @@ impl BuildManager {
 
     fn persist(&self, job: &BuildJob) {
         let path = self.jobs_dir.join(format!("{}.json", job.id));
-        let write = || -> Result<()> {
-            std::fs::create_dir_all(&self.jobs_dir)?;
-            write_job(&path, job)
-        };
-        if let Err(error) = write() {
+        if let Err(error) = write_job(&path, job) {
             warn!(job = %job.id, %error, "could not persist agent job");
         }
     }
 
     pub fn start(self: &Arc<Self>, modules: Arc<ModuleStore>, prompt: String) -> Result<BuildJob> {
-        if prompt.trim().is_empty() {
-            anyhow::bail!("describe the module you want");
-        }
-        self.check_capacity()?;
-        self.prune_jobs();
-        let id = uuid::Uuid::new_v4().simple().to_string();
-        let workspace = self.paths.workshop_dir.join("jobs").join(&id);
-        std::fs::create_dir_all(&workspace)?;
-        std::fs::write(workspace.join("AGENTS.md"), agent_guidance())?;
-        std::fs::write(
-            workspace.join("TASK.md"),
-            format!(
-                "# Module request\n\n{}\n\nCreate the module in this directory. Put `module.toml` at the root and the page under `ui/`.\n",
-                prompt.trim()
-            ),
-        )?;
-        let _ = util::init_git_repo(&workspace);
-        let job = BuildJob {
-            id: id.clone(),
-            prompt: prompt.clone(),
-            status: "queued".into(),
-            error: None,
-            module_id: None,
-            workspace: workspace.to_string_lossy().to_string(),
-            kind: "module".into(),
-            started_at: util::now_iso(),
-            finished_at: None,
-            session_id: None,
-            recovered: false,
-        };
-        self.jobs
-            .write()
-            .expect("build jobs lock")
-            .insert(id.clone(), job.clone());
-        self.persist(&job);
-        let manager = Arc::clone(self);
-        tokio::spawn(async move {
-            let runner = Arc::clone(&manager);
-            if let Err(error) = runner.run(id.clone(), workspace, prompt, modules).await {
-                manager.update(&id, |job| {
-                    job.status = "failed".into();
-                    job.error = Some(format!("{error:#}"));
-                    job.finished_at = Some(util::now_iso());
-                });
-            }
-        });
-        Ok(job)
+        self.start_module(modules, None, prompt)
     }
 
     pub fn start_edit(
@@ -410,60 +412,101 @@ impl BuildManager {
         module_id: String,
         prompt: String,
     ) -> Result<BuildJob> {
+        self.start_module(modules, Some(module_id), prompt)
+    }
+
+    fn prepare_module(
+        &self,
+        modules: &ModuleStore,
+        module_id: Option<String>,
+        prompt: String,
+    ) -> Result<BuildJob> {
         if prompt.trim().is_empty() {
-            anyhow::bail!("describe the modification you want");
+            anyhow::bail!("describe the module or modification you want");
         }
-        self.check_capacity()?;
+        self.check_can_start()?;
         self.prune_jobs();
-        let installed = modules
-            .get(&module_id)
-            .with_context(|| format!("module {module_id} is not installed"))?;
         let id = uuid::Uuid::new_v4().simple().to_string();
         let workspace = self.paths.workshop_dir.join("jobs").join(&id);
-        copy_editable_tree(&installed.root, &workspace)?;
-        std::fs::write(workspace.join("AGENTS.md"), agent_guidance())?;
-        std::fs::write(
-            workspace.join("TASK.md"),
-            format!(
-                "# Module edit request\n\nModule: {} (`{}`)\n\n{}\n\nModify the existing module in this directory. Keep the module id `{}` and preserve the published contract.\n",
-                installed.manifest.name,
-                module_id,
-                prompt.trim(),
-                module_id
-            ),
-        )?;
+        let base_digest = if let Some(module_id) = &module_id {
+            let installed = modules
+                .get(module_id)
+                .with_context(|| format!("module {module_id} is not installed"))?;
+            let base = digest_tree(&installed.root)?;
+            copy_editable_tree(&installed.root, &workspace)?;
+            if digest_tree(&workspace)? != base {
+                let _ = std::fs::remove_dir_all(&workspace);
+                anyhow::bail!(
+                    "could not take a consistent snapshot of `{module_id}`; check for symlinks or concurrent changes and retry"
+                );
+            }
+            Some(base)
+        } else {
+            std::fs::create_dir_all(&workspace)?;
+            None
+        };
+        // Do not checkpoint legacy generated task files into a fresh repo.
+        if let Err(error) = check_work_order(&workspace, &prompt) {
+            let _ = std::fs::remove_dir_all(&workspace);
+            return Err(error);
+        }
         let _ = util::init_git_repo(&workspace);
         let job = BuildJob {
             id: id.clone(),
-            prompt: prompt.clone(),
+            prompt,
             status: "queued".into(),
             error: None,
-            module_id: Some(module_id.clone()),
+            kind: if module_id.is_some() {
+                "edit"
+            } else {
+                "module"
+            }
+            .into(),
+            module_id,
+            base_digest,
+            installed: false,
             workspace: workspace.to_string_lossy().to_string(),
-            kind: "edit".into(),
             started_at: util::now_iso(),
             finished_at: None,
             session_id: None,
             recovered: false,
         };
+        // The private history record is the work order. It is a sibling of
+        // jobs/, never part of a checkout or an exported package.
+        write_job(&self.jobs_dir.join(format!("{id}.json")), &job)?;
         self.jobs
             .write()
             .expect("build jobs lock")
-            .insert(id.clone(), job.clone());
-        self.persist(&job);
+            .insert(id, job.clone());
+        Ok(job)
+    }
+
+    fn start_module(
+        self: &Arc<Self>,
+        modules: Arc<ModuleStore>,
+        module_id: Option<String>,
+        prompt: String,
+    ) -> Result<BuildJob> {
+        let job = self.prepare_module(&modules, module_id, prompt)?;
         let manager = Arc::clone(self);
+        let task = job.clone();
         tokio::spawn(async move {
-            let runner = Arc::clone(&manager);
-            if let Err(error) = runner
-                .run_edit(id.clone(), workspace, prompt, modules, module_id)
+            manager.update(&task.id, |job| job.status = "running".into());
+            let prompt = module_prompt(task.module_id.as_deref(), &task.prompt);
+            if let Err(error) = manager
+                .clone()
+                .execute_agent(
+                    task.id.clone(),
+                    manager.agent_snapshot(),
+                    prompt,
+                    task.workspace.clone().into(),
+                )
                 .await
             {
-                manager.update(&id, |job| {
-                    job.status = "failed".into();
-                    job.error = Some(format!("{error:#}"));
-                    job.finished_at = Some(util::now_iso());
-                });
+                manager.fail_job(&task.id, &error);
+                return;
             }
+            let _ = manager.finish_build(&task, &modules, false).await;
         });
         Ok(job)
     }
@@ -472,7 +515,7 @@ impl BuildManager {
         if request.prompt.trim().is_empty() {
             anyhow::bail!("describe the theme you want");
         }
-        self.check_capacity()?;
+        self.check_can_start()?;
         self.prune_jobs();
         let id = uuid::Uuid::new_v4().simple().to_string();
         let workspace = self.paths.workshop_dir.join("jobs").join(&id);
@@ -491,6 +534,8 @@ impl BuildManager {
         let job = BuildJob {
             id: id.clone(),
             prompt: request.prompt.clone(),
+            base_digest: None,
+            installed: false,
             status: "queued".into(),
             error: None,
             module_id: None,
@@ -524,7 +569,7 @@ impl BuildManager {
         if prompt.trim().is_empty() {
             anyhow::bail!("describe what the agent should do");
         }
-        self.check_capacity()?;
+        self.check_can_start()?;
         self.prune_jobs();
         let root = std::path::PathBuf::from(shellexpand_home(&root));
         let root = root.canonicalize().context("agent root does not exist")?;
@@ -538,6 +583,8 @@ impl BuildManager {
         let job = BuildJob {
             id: id.clone(),
             prompt: prompt.clone(),
+            base_digest: None,
+            installed: false,
             status: "queued".into(),
             error: None,
             module_id: None,
@@ -582,84 +629,6 @@ impl BuildManager {
             .await?;
         self.update(&id, |job| {
             job.status = "succeeded".into();
-            job.finished_at = Some(util::now_iso());
-        });
-        Ok(())
-    }
-
-    async fn run(
-        self: Arc<Self>,
-        id: String,
-        workspace: std::path::PathBuf,
-        prompt: String,
-        modules: Arc<ModuleStore>,
-    ) -> Result<()> {
-        self.update(&id, |job| {
-            job.status = "running".into();
-        });
-        let agent = self.agent_snapshot();
-        let build_prompt = module_build_prompt(&prompt);
-        self.clone()
-            .execute_agent(id.clone(), agent, build_prompt, workspace.clone())
-            .await?;
-        util::git_commit(&workspace, "Orqella agent module");
-        let installed = modules
-            .install_from_path(&workspace)
-            .context("agent finished, but no valid module was produced")?;
-        self.update(&id, |job| {
-            job.status = "succeeded".into();
-            job.module_id = Some(installed.manifest.id.clone());
-            job.finished_at = Some(util::now_iso());
-        });
-        Ok(())
-    }
-
-    async fn run_edit(
-        self: Arc<Self>,
-        id: String,
-        workspace: std::path::PathBuf,
-        prompt: String,
-        modules: Arc<ModuleStore>,
-        module_id: String,
-    ) -> Result<()> {
-        self.update(&id, |job| {
-            job.status = "running".into();
-        });
-        let agent = self.agent_snapshot();
-        let edit_prompt = module_edit_prompt(&module_id, &prompt);
-        self.clone()
-            .execute_agent(id.clone(), agent, edit_prompt, workspace.clone())
-            .await?;
-        let edited = Manifest::load(&workspace)
-            .context("agent finished, but no valid module was produced")?;
-        if edited.id != module_id {
-            anyhow::bail!(
-                "agent changed the module id from `{module_id}` to `{}`; the edit was not installed",
-                edited.id
-            );
-        }
-        if let Some(current) = modules.get(&module_id) {
-            copy_git_metadata(&current.root, &workspace)?;
-        }
-        util::git_commit(&workspace, "Orqella agent module edit");
-        let was_running = self.sidecars.is_running(&module_id);
-        let installed = modules
-            .install_from_path_preserving_git(&workspace)
-            .context("agent finished, but the edited module could not be installed")?;
-        if was_running {
-            self.sidecars.stop(&module_id);
-            if let Some(module) = modules.get(&module_id)
-                && let Err(error) = self.sidecars.start(&module).await
-            {
-                warn!(
-                    module = %module_id,
-                    "module installed, but its sidecar did not restart: {error:#}"
-                );
-            }
-        }
-        self.update(&id, |job| {
-            job.status = "succeeded".into();
-            job.module_id = Some(installed.manifest.id.clone());
             job.finished_at = Some(util::now_iso());
         });
         Ok(())
@@ -901,32 +870,6 @@ impl BuildManager {
     }
 }
 
-fn copy_git_metadata(installed: &Path, workspace: &Path) -> Result<()> {
-    let source = installed.join(".git");
-    if !source.is_dir() {
-        return Ok(());
-    }
-    let target = workspace.join(".git");
-    if target.exists() {
-        std::fs::remove_dir_all(&target)?;
-    }
-    copy_tree(&source, &target)
-}
-
-fn copy_tree(src: &Path, dst: &Path) -> Result<()> {
-    std::fs::create_dir_all(dst)?;
-    for entry in std::fs::read_dir(src)? {
-        let entry = entry?;
-        let target = dst.join(entry.file_name());
-        if entry.file_type()?.is_dir() {
-            copy_tree(&entry.path(), &target)?;
-        } else if entry.file_type()?.is_file() {
-            std::fs::copy(entry.path(), target)?;
-        }
-    }
-    Ok(())
-}
-
 fn copy_editable_tree(src: &Path, dst: &Path) -> Result<()> {
     if dst.exists() {
         std::fs::remove_dir_all(dst)?;
@@ -998,12 +941,7 @@ fn timeout_after(seconds: u64) -> Option<Duration> {
 }
 
 fn write_job(path: &Path, job: &BuildJob) -> Result<()> {
-    let data = serde_json::to_vec_pretty(job)?;
-    let temp = path.with_extension("json.tmp");
-    std::fs::write(&temp, data)?;
-    let _ = util::restrict_file(&temp);
-    std::fs::rename(&temp, path)?;
-    Ok(())
+    util::write_atomic(path, &serde_json::to_vec_pretty(job)?)
 }
 
 fn load_jobs(dir: &Path) -> HashMap<String, BuildJob> {
@@ -1035,7 +973,11 @@ fn load_jobs(dir: &Path) -> HashMap<String, BuildJob> {
                 .error
                 .as_deref()
                 .is_some_and(|error| error.starts_with(RESTART_INTERRUPTED_PREFIX));
-        if was_active || was_restart_failure {
+        if was_active && job.installed {
+            job.status = "failed".into();
+            job.error = Some("Installed · needs attention: Orqella restarted before sidecar startup was confirmed. Check the module and its log.".into());
+            job.finished_at = Some(util::now_iso());
+        } else if was_active || was_restart_failure {
             job.status = "interrupted".into();
             job.error = Some(interrupted_message());
             if job.finished_at.is_none() {
@@ -1100,18 +1042,34 @@ async fn terminate_tree(child: &mut tokio::process::Child) {
     let _ = child.kill().await;
 }
 
-fn agent_guidance() -> &'static str {
-    include_str!("../docs/MODULE_AGENT.md")
+fn module_prompt(module_id: Option<&str>, prompt: &str) -> String {
+    let task = match module_id {
+        Some(id) => format!("Edit the existing Orqella dashboard module. Keep its ID `{id}`."),
+        None => "Build a new Orqella dashboard module with an unused ID.".into(),
+    };
+    let guide = include_str!("../docs/MODULE_AGENT.md")
+        .split("## Standalone authoring only")
+        .next()
+        .unwrap_or_default();
+    format!("Managed job: {task}\n\n{guide}\nPrivate user request:\n\n{prompt}")
 }
 
-fn module_build_prompt(prompt: &str) -> String {
-    format!("Build an Orqella dashboard module for this request:\n\n{prompt}")
-}
-
-fn module_edit_prompt(module_id: &str, prompt: &str) -> String {
-    format!(
-        "Edit the existing Orqella dashboard module `{module_id}` for this request:\n\n{prompt}"
-    )
+// Older daemons wrote a work order into the checkout. Keep legitimate
+// project-owned TASK.md files, but fail closed on a private or generated one.
+fn check_work_order(root: &Path, prompt: &str) -> Result<()> {
+    let path = root.join("TASK.md");
+    if path.is_file() {
+        let text = std::fs::read_to_string(path)?.replace("\r\n", "\n");
+        if text.lines().any(|line| line.trim() == prompt.trim())
+            || text.contains(&format!("\n\n{}\n\n", prompt.trim()))
+            || crate::modules::package::legacy_request(&text)
+        {
+            anyhow::bail!(
+                "TASK.md may contain a private work order. Inspect the file and remove private instructions before continuing."
+            );
+        }
+    }
+    Ok(())
 }
 
 fn theme_guidance() -> &'static str {
@@ -1241,21 +1199,17 @@ mod tests {
     }
 
     #[test]
-    fn module_prompts_keep_the_request_as_the_task() {
-        let build = module_build_prompt("show my CPU");
-        assert_eq!(
-            build,
-            "Build an Orqella dashboard module for this request:\n\nshow my CPU"
-        );
-        let edit = module_edit_prompt("com.example.demo", "add a chart");
-        assert_eq!(
-            edit,
-            "Edit the existing Orqella dashboard module `com.example.demo` for this request:\n\nadd a chart"
-        );
-        for prompt in [build, edit] {
-            let lower = prompt.to_ascii_lowercase();
-            assert!(!lower.contains("untrusted"));
-            assert!(!lower.contains("do not modify anything outside"));
+    fn managed_jobs_only_receive_managed_authoring_instructions() {
+        for id in [None, Some("com.example.demo")] {
+            let prompt = module_prompt(id, "private request");
+            assert!(prompt.ends_with("private request"));
+            assert!(prompt.contains("orqella module check ."));
+            assert!(prompt.contains("Do not commit, install"));
+            assert!(!prompt.contains("orqella module dev ."));
+            assert!(!prompt.contains("orqella module install ."));
+            if let Some(id) = id {
+                assert!(prompt.contains(id));
+            }
         }
     }
 
@@ -1270,6 +1224,8 @@ mod tests {
         let dir = tempfile::tempdir().expect("temp dir");
         let running = BuildJob {
             id: "running-job".into(),
+            installed: false,
+            base_digest: None,
             prompt: "build it".into(),
             status: "running".into(),
             error: None,
@@ -1337,6 +1293,8 @@ mod tests {
         let dir = tempfile::tempdir().expect("temp dir");
         let job = BuildJob {
             id: "legacy-job".into(),
+            installed: false,
+            base_digest: None,
             prompt: "build it".into(),
             status: "failed".into(),
             error: Some(
@@ -1373,11 +1331,25 @@ mod tests {
         );
     }
 
-    #[tokio::test]
-    async fn recovers_an_interrupted_build_from_its_workshop_copy() {
-        let root = tempfile::tempdir().unwrap();
-        let paths = Paths::from_root(root.path()).unwrap();
-        let workspace = paths.workshop_dir.join("jobs/recover-me");
+    const TEST_ID: &str = "com.example.recovered";
+    const REQUEST: &str = "private-work-order-218b7b51";
+
+    fn test_manager(paths: &Paths) -> Arc<BuildManager> {
+        let sidecars = Arc::new(SidecarManager::new(
+            crate::config::SidecarPolicy::default(),
+            paths.data_dir.join("sidecar"),
+            paths.logs_dir.clone(),
+            paths.data_dir.join("venvs"),
+            Vec::new(),
+        ));
+        Arc::new(BuildManager::new(
+            paths.clone(),
+            AgentConfig::default(),
+            sidecars,
+        ))
+    }
+
+    fn write_module(workspace: &Path) {
         std::fs::create_dir_all(workspace.join("ui")).unwrap();
         std::fs::write(workspace.join("ui/index.html"), "<html>recovered</html>").unwrap();
         std::fs::write(
@@ -1392,67 +1364,264 @@ entry = "ui/index.html"
 "#,
         )
         .unwrap();
-        let jobs_dir = paths.workshop_dir.join("agent-jobs");
-        std::fs::create_dir_all(&jobs_dir).unwrap();
-        let job = BuildJob {
-            id: "recover-me".into(),
-            prompt: "build it".into(),
-            status: "interrupted".into(),
-            error: Some(interrupted_message()),
-            module_id: None,
-            workspace: workspace.to_string_lossy().into_owned(),
-            kind: "module".into(),
-            started_at: "2026-11-11T20:00:00.000Z".into(),
-            finished_at: Some("2026-11-11T20:10:00.000Z".into()),
-            session_id: None,
-            recovered: false,
-        };
-        std::fs::write(
-            jobs_dir.join("recover-me.json"),
-            serde_json::to_vec(&job).unwrap(),
-        )
-        .unwrap();
-        let sidecars = Arc::new(SidecarManager::new(
-            crate::config::SidecarPolicy::default(),
-            root.path().join("sidecar"),
-            root.path().join("logs"),
-            root.path().join("venvs"),
-            Vec::new(),
-        ));
-        let manager = Arc::new(BuildManager::new(
-            paths.clone(),
-            AgentConfig::default(),
-            sidecars,
-        ));
-        let modules = Arc::new(ModuleStore::load(paths).await.unwrap());
-        let recovered = manager
-            .recover_build("recover-me", Arc::clone(&modules))
-            .await
-            .expect("recover build");
-        assert_eq!(recovered.status, "succeeded");
-        assert!(recovered.recovered);
-        assert_eq!(
-            recovered.module_id.as_deref(),
-            Some("com.example.recovered")
-        );
-        assert!(modules.get("com.example.recovered").is_some());
     }
 
-    #[test]
-    fn git_metadata_is_copied_into_an_edited_workspace() {
-        let installed = tempfile::tempdir().unwrap();
-        std::fs::create_dir_all(installed.path().join(".git/objects")).unwrap();
-        std::fs::write(installed.path().join(".git/config"), "git").unwrap();
-        std::fs::write(installed.path().join(".git/objects/blob"), "object").unwrap();
-        let workspace = tempfile::tempdir().unwrap();
-        copy_git_metadata(installed.path(), workspace.path()).unwrap();
-        assert!(workspace.path().join(".git/config").is_file());
-        assert!(workspace.path().join(".git/objects/blob").is_file());
+    #[tokio::test]
+    async fn skipping_agent_setup_rejects_jobs_before_creating_a_workspace() {
+        let root = tempfile::tempdir().unwrap();
+        let paths = Paths::from_root(root.path()).unwrap();
+        let manager = test_manager(&paths);
+        manager.set_agent(crate::config::Config::load_or_create(&paths).unwrap().agent);
+        let error = manager
+            .start_agent(REQUEST.into(), root.path().display().to_string())
+            .unwrap_err();
+        assert!(error.to_string().contains("Settings → Agents"));
+        assert!(manager.jobs.read().unwrap().is_empty());
+    }
 
-        // A workspace without source metadata stays untouched.
-        let plain = tempfile::tempdir().unwrap();
-        copy_git_metadata(plain.path(), workspace.path()).unwrap();
-        assert!(workspace.path().join(".git/config").is_file());
+    #[tokio::test]
+    async fn managed_build_and_edit_keep_requests_out_of_source_history_and_export() {
+        let root = tempfile::tempdir().unwrap();
+        let paths = Paths::from_root(root.path()).unwrap();
+        let manager = test_manager(&paths);
+        let modules = ModuleStore::load(paths.clone()).await.unwrap();
+        let build = manager
+            .prepare_module(&modules, None, REQUEST.into())
+            .unwrap();
+        let tree = Path::new(&build.workspace);
+        assert!(!tree.join("TASK.md").exists());
+        assert!(!tree.join("AGENTS.md").exists());
+        write_module(tree);
+        std::fs::write(tree.join("AGENTS.md"), "Run the local asset checker").unwrap();
+        std::fs::write(tree.join("TASK.md"), "Project checklist").unwrap();
+        manager.finish_build(&build, &modules, false).await.unwrap();
+
+        let edit = manager
+            .prepare_module(&modules, Some(TEST_ID.into()), format!("Edit: {REQUEST}"))
+            .unwrap();
+        let tree = Path::new(&edit.workspace);
+        assert_eq!(
+            std::fs::read_to_string(tree.join("AGENTS.md")).unwrap(),
+            "Run the local asset checker"
+        );
+        std::fs::write(tree.join("ui/index.html"), "edited").unwrap();
+        manager.finish_build(&edit, &modules, false).await.unwrap();
+        let installed = modules.get(TEST_ID).unwrap();
+        let bytes = crate::modules::package::export(&installed).unwrap();
+        let export = crate::modules::package::import(&bytes).unwrap();
+        for dir in [installed.root.as_path(), export.path()] {
+            assert_eq!(
+                std::fs::read_to_string(dir.join("AGENTS.md")).unwrap(),
+                "Run the local asset checker"
+            );
+            assert_eq!(
+                std::fs::read_to_string(dir.join("TASK.md")).unwrap(),
+                "Project checklist"
+            );
+            assert_eq!(
+                std::fs::read_to_string(dir.join("ui/index.html")).unwrap(),
+                "edited"
+            );
+        }
+        if util::git_available() {
+            let history =
+                crate::modules::git::run(&installed.root, &["log", "--all", "-p"]).unwrap();
+            assert!(history.contains("recovered</html>"));
+            assert!(history.contains("+edited"));
+            assert!(!history.contains(REQUEST));
+        }
+        let reloaded = test_manager(&paths);
+        assert_eq!(reloaded.get(&build.id).unwrap().prompt, REQUEST);
+        assert_eq!(reloaded.get(&edit.id).unwrap().prompt, edit.prompt);
+    }
+
+    #[tokio::test]
+    async fn recovery_rejects_legacy_request_and_cannot_reinstall_a_completed_result() {
+        let root = tempfile::tempdir().unwrap();
+        let paths = Paths::from_root(root.path()).unwrap();
+        let modules = Arc::new(ModuleStore::load(paths.clone()).await.unwrap());
+        let job = test_manager(&paths)
+            .prepare_module(&modules, None, REQUEST.into())
+            .unwrap();
+        let tree = Path::new(&job.workspace);
+        write_module(tree);
+        std::fs::write(
+            tree.join("TASK.md"),
+            format!("# Module request\n\n{REQUEST}\n"),
+        )
+        .unwrap();
+        let manager = test_manager(&paths);
+        assert_eq!(manager.get(&job.id).unwrap().status, "interrupted");
+        assert!(
+            manager
+                .recover_build(&job.id, modules.clone())
+                .await
+                .is_err()
+        );
+        assert!(modules.get(TEST_ID).is_none());
+        assert!(tree.join("TASK.md").is_file());
+        std::fs::remove_file(tree.join("TASK.md")).unwrap();
+        let recovered = manager
+            .recover_build(&job.id, modules.clone())
+            .await
+            .unwrap();
+        assert_eq!(recovered.status, "succeeded");
+        assert!(recovered.recovered);
+        assert!(recovered.installed);
+        assert!(modules.get(TEST_ID).is_some());
+        modules.remove(TEST_ID).unwrap();
+        assert!(
+            manager
+                .recover_build(&job.id, modules.clone())
+                .await
+                .is_err()
+        );
+        assert!(modules.get(TEST_ID).is_none());
+    }
+
+    #[tokio::test]
+    async fn collision_drift_and_removal_preserve_both_trees_even_after_restart() {
+        let root = tempfile::tempdir().unwrap();
+        let paths = Paths::from_root(root.path()).unwrap();
+        let modules = Arc::new(ModuleStore::load(paths.clone()).await.unwrap());
+        let manager = test_manager(&paths);
+        let new = manager
+            .prepare_module(&modules, None, REQUEST.into())
+            .unwrap();
+        write_module(Path::new(&new.workspace));
+        let existing = root.path().join("existing");
+        write_module(&existing);
+        modules.install_new_from_path(&existing).unwrap();
+        let edit = manager
+            .prepare_module(&modules, Some(TEST_ID.into()), REQUEST.into())
+            .unwrap();
+        let page = paths.module_dir(TEST_ID).join("ui/index.html");
+        std::fs::write(&page, "another device").unwrap();
+        for job in [&new, &edit] {
+            assert!(manager.finish_build(job, &modules, false).await.is_err());
+            assert_eq!(std::fs::read_to_string(&page).unwrap(), "another device");
+            assert_eq!(manager.get(&job.id).unwrap().status, "failed");
+        }
+        let manager = test_manager(&paths);
+        assert!(manager.get(&edit.id).unwrap().base_digest.is_some());
+        for job in [&new, &edit] {
+            assert!(
+                manager
+                    .recover_build(&job.id, modules.clone())
+                    .await
+                    .is_err()
+            );
+            assert_eq!(std::fs::read_to_string(&page).unwrap(), "another device");
+            assert!(Path::new(&job.workspace).join("module.toml").exists());
+        }
+        let removed = manager
+            .prepare_module(&modules, Some(TEST_ID.into()), REQUEST.into())
+            .unwrap();
+        modules.remove(TEST_ID).unwrap();
+        assert!(
+            manager
+                .finish_build(&removed, &modules, false)
+                .await
+                .is_err()
+        );
+        assert!(
+            manager
+                .recover_build(&removed.id, modules.clone())
+                .await
+                .is_err()
+        );
+        assert!(!page.exists());
+    }
+
+    #[tokio::test]
+    async fn failed_sidecar_start_is_an_installed_failure_not_a_second_install() {
+        let root = tempfile::tempdir().unwrap();
+        let paths = Paths::from_root(root.path()).unwrap();
+        let modules = Arc::new(ModuleStore::load(paths.clone()).await.unwrap());
+        let manager = test_manager(&paths);
+        let existing = root.path().join("existing");
+        write_module(&existing);
+        let manifest = existing.join("module.toml");
+        let mut text = std::fs::read_to_string(&manifest).unwrap();
+        text.push_str("permissions = [\"backend\"]\n[backend]\nkind = \"sidecar\"\ncommand = [\"unused-test-command\"]\n");
+        std::fs::write(manifest, text).unwrap();
+        modules.install_new_from_path(&existing).unwrap();
+        modules
+            .set_permissions(TEST_ID, vec!["backend".into()])
+            .unwrap();
+        // Fail in home validation, before any process or socket is created.
+        let live = paths.module_dir(TEST_ID);
+        std::fs::create_dir_all(live.join("data")).unwrap();
+        std::fs::write(live.join("data/home"), "not a directory").unwrap();
+        let job = manager
+            .prepare_module(&modules, Some(TEST_ID.into()), REQUEST.into())
+            .unwrap();
+        std::fs::write(Path::new(&job.workspace).join("ui/index.html"), "updated").unwrap();
+        let manager = test_manager(&paths);
+        assert!(
+            manager
+                .recover_build(&job.id, modules.clone())
+                .await
+                .is_err()
+        );
+        let failed = manager.get(&job.id).unwrap();
+        assert!(failed.installed && failed.recovered);
+        assert_eq!(failed.status, "failed");
+        assert!(
+            failed
+                .error
+                .unwrap()
+                .contains("module home path is not a directory")
+        );
+        assert_eq!(
+            std::fs::read_to_string(live.join("ui/index.html")).unwrap(),
+            "updated"
+        );
+        assert_eq!(manager.sidecars.status(TEST_ID).attempts, 1);
+        assert!(
+            manager
+                .recover_build(&job.id, modules)
+                .await
+                .unwrap_err()
+                .to_string()
+                .contains("already installed")
+        );
+    }
+
+    #[tokio::test]
+    async fn recovery_never_guesses_a_missing_base_or_retries_an_unconfirmed_restart() {
+        let root = tempfile::tempdir().unwrap();
+        let paths = Paths::from_root(root.path()).unwrap();
+        let modules = Arc::new(ModuleStore::load(paths.clone()).await.unwrap());
+        let manager = test_manager(&paths);
+        let existing = root.path().join("existing");
+        write_module(&existing);
+        modules.install_new_from_path(&existing).unwrap();
+        let edit = manager
+            .prepare_module(&modules, Some(TEST_ID.into()), REQUEST.into())
+            .unwrap();
+        manager.update(&edit.id, |job| job.base_digest = None);
+        let legacy = test_manager(&paths);
+        assert!(
+            legacy
+                .recover_build(&edit.id, modules.clone())
+                .await
+                .unwrap_err()
+                .to_string()
+                .contains("no base digest")
+        );
+
+        // Simulate a crash after installation, before the restart returned.
+        let pending = manager
+            .prepare_module(&modules, Some(TEST_ID.into()), REQUEST.into())
+            .unwrap();
+        manager.mark_installed(&pending.id, false);
+        let reloaded = test_manager(&paths);
+        let job = reloaded.get(&pending.id).unwrap();
+        assert!(job.installed);
+        assert_eq!(job.status, "failed");
+        assert!(job.error.unwrap().contains("needs attention"));
+        assert!(reloaded.recover_build(&pending.id, modules).await.is_err());
     }
 
     #[test]
@@ -1557,6 +1726,8 @@ entry = "ui/index.html"
 
         let job = |id: &str, status: &str, kind: &str| BuildJob {
             id: id.into(),
+            installed: false,
+            base_digest: None,
             prompt: "build it".into(),
             status: status.into(),
             error: None,

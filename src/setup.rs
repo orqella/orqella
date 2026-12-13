@@ -1,14 +1,7 @@
-//! First-run provisioning for the default agent workspace and Tailscale
-//! readiness check.
-//!
-//! `orqella setup` keeps the one-command installer small: the installer only
-//! places the binary, then this module installs the first-party Agent Harness
-//! module, installs the bundled agent skill, grants the access that module
-//! declares, detects the coding agents already on the machine, points
-//! Orqella at a usable default, and reports whether Tailscale is ready for
-//! remote access. It deliberately does not require Git: the
-//! module index resolves a pinned tree and GitHub commit archives are accepted
-//! when the index source is a git URL.
+//! Optional provisioning. `orqella setup` is an explicit automation shortcut:
+//! install Agent Harness and its grants, install the skill, select a detected
+//! agent and report Tailscale readiness. The normal first-run UI keeps these
+//! decisions separate and uses the catalog's ordinary permission review.
 
 use anyhow::{Context, Result, bail};
 use serde::Serialize;
@@ -71,8 +64,7 @@ pub struct SetupReport {
     pub node: ToolReport,
     /// Tailscale and Direct readiness, checked without the daemon.
     pub tailscale: TailscaleReport,
-    /// True when no usable coding agent was found and OpenCode is not
-    /// installed. Installers use this to offer OpenCode.
+    /// True when no usable coding agent was found and OpenCode is absent.
     pub needs_opencode: bool,
     pub actions: Vec<String>,
     pub warnings: Vec<String>,
@@ -417,7 +409,15 @@ pub async fn run(
         stop_managed_service(paths).await?;
     }
 
-    let mut result = provision(paths, config, options, early_opencode).await;
+    // The running hub could have saved a different agent or proxy during the
+    // download. Reload after stopping it, keeping errors on the restart path.
+    let mut result = async {
+        if restart {
+            *config = Config::load_or_create(paths)?;
+        }
+        provision(paths, config, options, early_opencode).await
+    }
+    .await;
     if restart {
         match restart_managed_service().await {
             Ok(()) => {
@@ -447,6 +447,27 @@ async fn provision(
     options: &SetupOptions,
     early_opencode: Option<Result<(PathBuf, bool)>>,
 ) -> Result<SetupReport> {
+    // The installer automation flag (and its printed retry command) requests
+    // just OpenCode, not the workspace, skills, or a Tailscale check.
+    if !options.agent_harness
+        && let Some(download) = early_opencode
+    {
+        let mut setup = configure_opencode(download?).await;
+        apply_opencode_integration(config, &mut setup);
+        config
+            .save(paths)
+            .context("could not save OpenCode setup")?;
+        return Ok(SetupReport {
+            agent: AgentReport {
+                preset: config.agent.effective_preset(),
+                command: config.agent.command.clone(),
+            },
+            opencode: setup.opencode,
+            actions: setup.actions,
+            warnings: setup.warnings,
+            ..Default::default()
+        });
+    }
     let mut report = SetupReport {
         python: detect_python().await,
         node: detect_node(),
@@ -859,7 +880,36 @@ fn apply_daemon_config(
         ));
         return;
     }
-    let command = selected.headless_path.clone();
+    let (command, args) = launch_command(selected.headless_path.clone(), args);
+    config.agent.preset = selected.id.clone();
+    config.agent.command = command.clone();
+    config.agent.args = args;
+    report.actions.push(format!(
+        "Set the headless agent to {} ({command})",
+        selected.label
+    ));
+}
+
+/// Resolve presets for the dashboard without running any agent or adapter.
+/// User services may have a narrower PATH than the interactive shell.
+pub(crate) fn resolve_agent_presets(presets: &mut [Value]) {
+    for preset in presets {
+        let Some((name, args)) =
+            crate::config::preset_defaults(preset["id"].as_str().unwrap_or_default())
+        else {
+            continue;
+        };
+        let path = find_binary(name);
+        preset["detected"] = json!(path.is_some());
+        if let Some(path) = path {
+            let (command, args) = launch_command(path.display().to_string(), args);
+            preset["command"] = json!(command);
+            preset["args"] = json!(args);
+        }
+    }
+}
+
+fn launch_command(command: String, args: Vec<String>) -> (String, Vec<String>) {
     #[allow(unused_mut)]
     let mut args = args;
     #[cfg(windows)]
@@ -878,13 +928,7 @@ fn apply_daemon_config(
     } else {
         command
     };
-    config.agent.preset = selected.id.clone();
-    config.agent.command = command.clone();
-    config.agent.args = args;
-    report.actions.push(format!(
-        "Set the headless agent to {} ({command})",
-        selected.label
-    ));
+    (command, args)
 }
 
 fn agent_harness_report(view: &ModuleView, sidecar: &str) -> AgentHarnessReport {
@@ -1087,9 +1131,13 @@ async fn opencode_status(harnesses: &[HarnessReport], start_service: bool) -> Op
     let Some(harness) = harnesses.iter().find(|h| h.id == "opencode") else {
         return OpencodeReport::default();
     };
+    opencode_status_at(&harness.path, start_service).await
+}
+
+async fn opencode_status_at(path: &str, start_service: bool) -> OpencodeReport {
     let mut report = OpencodeReport {
-        installed: harness.installed,
-        path: harness.path.clone(),
+        installed: !path.is_empty(),
+        path: path.into(),
         service_url: OPENCODE_BASE_URL.into(),
         ..OpencodeReport::default()
     };
@@ -1318,11 +1366,12 @@ pub async fn install_opencode() -> Result<(PathBuf, bool)> {
     Ok((target, true))
 }
 
-/// Install OpenCode without touching the module store, and apply the daemon
-/// settings it enables. This is the post-install path used by the dashboard
-/// while the daemon is running. The caller persists `config`.
-pub async fn install_opencode_integration(config: &mut Config) -> Result<OpencodeSetup> {
-    let (path, installed) = install_opencode().await?;
+/// Install OpenCode without touching the module store or daemon config.
+pub async fn install_opencode_integration() -> Result<OpencodeSetup> {
+    Ok(configure_opencode(install_opencode().await?).await)
+}
+
+async fn configure_opencode((path, installed): (PathBuf, bool)) -> OpencodeSetup {
     let mut setup = OpencodeSetup::default();
     if installed {
         setup
@@ -1335,8 +1384,8 @@ pub async fn install_opencode_integration(config: &mut Config) -> Result<Opencod
         ));
     }
 
-    let harnesses = detect_harnesses();
-    setup.opencode = opencode_status(&harnesses, true).await;
+    // Use the actual install path even with a custom installation directory.
+    setup.opencode = opencode_status_at(&path.to_string_lossy(), true).await;
     if setup.opencode.installed && !setup.opencode.service_running {
         setup.warnings.push(format!(
             "OpenCode is installed, but its background service is not reachable at {}.",
@@ -1359,21 +1408,21 @@ pub async fn install_opencode_integration(config: &mut Config) -> Result<Opencod
         }
     }
 
-    if setup.opencode.installed {
-        ensure_opencode_proxy(config, setup.opencode.service_port(), &mut setup.actions);
+    setup
+}
+
+/// Merge into the current configuration after the download. Never replace a
+/// user's Build choice or a proxy added while setup was in progress.
+pub(crate) fn apply_opencode_integration(config: &mut Config, setup: &mut OpencodeSetup) {
+    ensure_opencode_proxy(config, setup.opencode.service_port(), &mut setup.actions);
+    if config.agent.command.is_empty() {
+        let defaults = crate::config::AgentConfig::default();
+        config.agent.preset = defaults.preset;
+        config.agent.args = defaults.args;
+        config.agent.command = setup.opencode.path.clone();
+    } else if config.agent.command == "opencode" {
+        config.agent.command = setup.opencode.path.clone();
     }
-    if let Some(selected) = preferred_harness(config, &harnesses).cloned() {
-        let mut report = SetupReport::default();
-        apply_daemon_config(
-            config,
-            &selected,
-            setup.opencode.service_port(),
-            &mut report,
-        );
-        setup.actions.extend(report.actions);
-        setup.warnings.extend(report.warnings);
-    }
-    Ok(setup)
 }
 
 fn opencode_download() -> Result<(String, &'static str)> {
@@ -1536,12 +1585,11 @@ pub fn find_binary(command: &str) -> Option<PathBuf> {
 }
 
 fn executable_names(command: &str) -> Vec<String> {
-    if cfg!(windows) {
-        let mut names = vec![command.to_string()];
-        for extension in ["exe", "cmd", "bat"] {
-            names.push(format!("{command}.{extension}"));
-        }
-        names
+    if cfg!(windows) && Path::new(command).extension().is_none() {
+        // npm may put an extensionless Unix script next to its Windows shim.
+        ["exe", "cmd", "bat"]
+            .map(|ext| format!("{command}.{ext}"))
+            .into()
     } else {
         vec![command.to_string()]
     }
@@ -1635,6 +1683,29 @@ async fn run_command(path: &Path, args: &[&str], timeout: Duration) -> Result<Co
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn explicit_install_selects_opencode_only_when_build_is_unconfigured() {
+        let root = tempfile::tempdir().unwrap();
+        let paths = Paths::from_root(root.path()).unwrap();
+        let mut config = Config::load_or_create(&paths).unwrap();
+        let mut setup = OpencodeSetup::default();
+        setup.opencode.path = "/tools/opencode".into();
+        apply_opencode_integration(&mut config, &mut setup);
+        assert_eq!(config.agent.command, "/tools/opencode");
+        assert_eq!(
+            config.agent.args,
+            crate::config::preset_defaults("opencode").unwrap().1
+        );
+        config.agent.preset = "codex".into();
+        config.agent.command = "codex".into();
+        config.agent.args = vec!["exec".into()];
+        apply_opencode_integration(&mut config, &mut setup);
+        assert_eq!(config.agent.command, "codex");
+        assert_eq!(config.agent.args, ["exec"]);
+        assert_eq!(config.proxy.len(), 1);
+        assert!(!config.tailnet.enabled);
+    }
 
     #[test]
     fn free_model_prefers_the_newest_zero_cost_model() {

@@ -6,6 +6,14 @@ use std::path::Path;
 use zip::write::SimpleFileOptions;
 use zip::{ZipArchive, ZipWriter};
 
+pub(crate) fn legacy_request(text: &str) -> bool {
+    matches!(
+        text.lines().next(),
+        Some("# Module request" | "# Module edit request")
+    ) && (text.contains("Create the module in this directory.")
+        || text.contains("Modify the existing module in this directory."))
+}
+
 pub fn export(module: &InstalledModule) -> Result<Vec<u8>> {
     export_inner(module, None)
 }
@@ -96,6 +104,12 @@ fn add_dir<W: Write + Seek>(
         if entry.file_type()?.is_dir() {
             add_dir(zip, root, &path, options)?;
         } else if entry.file_type()?.is_file() {
+            if dir == root && name == "TASK.md" && legacy_request(&std::fs::read_to_string(&path)?)
+            {
+                bail!(
+                    "TASK.md contains a previous private build request. Inspect and remove the request before exporting or sharing this module."
+                );
+            }
             zip.start_file(relative.to_string_lossy().replace('\\', "/"), options)?;
             let mut file = std::fs::File::open(&path)?;
             std::io::copy(&mut file, zip)?;
@@ -205,6 +219,15 @@ entry = "ui/index.html"
             label: "test".into(),
         }];
         signing::verify_tree(imported.path(), &trusted, false, false).unwrap();
+        let task = root.path().join("TASK.md");
+        std::fs::write(
+            &task,
+            "# Module request\n\nprivate\n\nCreate the module in this directory.",
+        )
+        .unwrap();
+        assert!(export_signed(&module, &key).is_err());
+        std::fs::write(&task, "Author's project checklist").unwrap();
+        assert!(export_signed(&module, &key).is_ok());
     }
 
     #[test]

@@ -57,6 +57,7 @@
   }
   const pending = new Map();
   const readyCallbacks = [];
+  const contextListeners = new Set();
   const queued = [];
 
   const resolveReady = () => {
@@ -65,17 +66,25 @@
     }
   };
 
+  const pendingThemes = new WeakMap();
   const refreshThemeStylesheet = () => {
     for (const link of document.querySelectorAll('link[rel="stylesheet"]')) {
       let path = "";
       try { path = new URL(link.href, location.href).pathname; } catch (_) {}
-      if (path !== "/assets/theme.css") continue;
+      if (path !== "/assets/theme.css" || link.dataset.orqellaPending) continue;
+      pendingThemes.get(link)?.remove();
       const next = link.cloneNode();
+      pendingThemes.set(link, next);
+      next.dataset.orqellaPending = "1";
       next.href = `/assets/theme.css?v=${Date.now()}`;
       next.onload = () => {
+        if (!link.isConnected || pendingThemes.get(link) !== next) return next.remove();
+        pendingThemes.delete(link);
         link.remove();
+        delete next.dataset.orqellaPending;
         document.dispatchEvent(new CustomEvent("orqella:theme-loaded"));
       };
+      next.onerror = () => next.remove();
       // Keep the theme ahead of module.css and the module's own stylesheet.
       // Appending it to the end of <head> would let the theme override module
       // rules on equal specificity after every live theme refresh.
@@ -113,22 +122,30 @@
       else readyCallbacks.push(callback);
     },
     onContext(callback) {
-      if (typeof callback === "function") readyCallbacks.push(callback);
+      if (typeof callback !== "function") return;
+      contextListeners.add(callback);
+      return () => contextListeners.delete(callback);
     },
   };
 
   const finishInit = () => {
     if (initialized) return;
     initialized = true;
-    document.documentElement.dataset.orqellaTheme = context?.theme || "dark";
     resolveReady();
     while (queued.length) queued.shift()();
   };
 
   const acceptContext = (next) => {
+    const previousTheme = context?.theme_id;
     context = next || context;
-    if (context?.ws_token) currentWsToken = context.ws_token;
-    refreshThemeStylesheet();
+    currentWsToken = context?.ws_token || "";
+    // A new document already requested the current no-store stylesheet.
+    // Re-fetch only for a live switch, not every handshake/config refresh.
+    if (initialized && previousTheme !== context?.theme_id) refreshThemeStylesheet();
+    document.documentElement.dataset.orqellaTheme = context?.theme || "dark";
+    for (const callback of [...contextListeners]) {
+      try { callback(context); } catch (error) { console.error(error); }
+    }
   };
 
   const acceptMessage = (message) => {
@@ -160,14 +177,15 @@
       return;
     }
     if (message.type === "orqella:init") {
-      context = message.context || {};
       const port = event.ports?.[0];
       if (port) {
+        contextPort?.close();
         contextPort = port;
         contextPort.onmessage = (portEvent) => acceptMessage(portEvent.data);
         // The private context (including ws_token) follows on the port.
         return;
       }
+      acceptContext(message.context || {});
       finishInit();
       return;
     }
@@ -176,9 +194,11 @@
     acceptMessage(message);
   });
 
+  let readyFallback;
   const announceReady = () => {
     if (announced) return;
     announced = true;
+    clearTimeout(readyFallback);
     parent.postMessage({ type: "orqella:frame-ready", nonce: frameNonce }, "*");
   };
 
@@ -258,6 +278,6 @@
     document.addEventListener("DOMContentLoaded", () => setTimeout(announceReady, 0), { once: true });
     // Some module documents are written after their load event. Keep a
     // fallback so a missed DOMContentLoaded cannot deadlock the frame.
-    setTimeout(announceReady, 3000);
+    readyFallback = setTimeout(announceReady, 3000);
   }
 })();

@@ -1,34 +1,30 @@
 #!/usr/bin/env bash
 # Build and install Orqella for the current user on Linux.
 #
-#   ./install-linux.sh [--no-agent-harness] [--opencode|--no-opencode]
+#   ./install-linux.sh [--opencode]
 #
-# The Agent Harness module is installed by default. Use --no-agent-harness to
-# skip it. When no coding agent is found, the installer offers OpenCode; use
-# --opencode for unattended installs, or --no-opencode to skip the offer.
+# AI and remote access are optional first-launch choices. Only explicit
+# --opencode or ORQELLA_OPENCODE=install requests OpenCode during installation.
 set -euo pipefail
 cd "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
-install_agent_harness=yes
-[ -n "${ORQELLA_NO_AGENT_HARNESS:-}" ] && install_agent_harness=no
-opencode_mode="${ORQELLA_OPENCODE:-ask}"
+opencode_mode="${ORQELLA_OPENCODE:-skip}"
 for arg in "$@"; do
   case "$arg" in
-    --no-agent-harness) install_agent_harness=no ;;
+    --no-agent-harness) ;; # Deprecated: already skipped.
     --opencode) opencode_mode=install ;;
-    --no-opencode) opencode_mode=skip ;;
+    --no-opencode) opencode_mode=skip ;; # Deprecated environment override.
     *)
-      echo "usage: $0 [--no-agent-harness] [--opencode|--no-opencode]" >&2
+      echo "usage: $0 [--opencode]" >&2
       exit 2
       ;;
   esac
 done
 case "$opencode_mode" in
-  ask|install|skip) ;;
-  1|yes|true) opencode_mode=install ;;
-  0|no|false) opencode_mode=skip ;;
+  install|1|yes|true) opencode_mode=install ;;
+  skip|ask|0|no|false) opencode_mode=skip ;;
   *)
-    echo "ORQELLA_OPENCODE must be ask, install, or skip" >&2
+    echo "ORQELLA_OPENCODE must be install or skip (legacy ask means skip)" >&2
     exit 2
     ;;
 esac
@@ -51,38 +47,12 @@ if [[ ! -x "$ORQELLA" ]]; then
   exit 1
 fi
 
-# Setup stops and restarts an existing managed daemon itself before changing
-# the module store and config.
-setup_args=()
-if [[ "$install_agent_harness" == no ]]; then
-  setup_args+=(--no-agent-harness)
-fi
 if [[ "$opencode_mode" == install ]]; then
-  setup_args+=(--install-opencode)
-elif [[ "$install_agent_harness" == yes && "$opencode_mode" == ask ]] \
-  && "$ORQELLA" setup --needs-opencode >/dev/null 2>&1; then
-  answer=
-  prompted=no
-  if [[ -t 0 ]]; then
-    prompted=yes
-    echo
-    echo "No coding agent was detected."
-    read -r -p "Install OpenCode now and use its default free model? [Y/n] " answer
-  fi
-  if [[ "$prompted" == yes ]]; then
-    case "${answer:-y}" in
-      y|Y|yes|YES) setup_args+=(--install-opencode) ;;
-    esac
+  echo "==> Setting up OpenCode"
+  if ! ORQELLA_INSTALLER=1 "$ORQELLA" setup --install-opencode --no-agent-harness; then
+    echo "warning: OpenCode setup did not finish; run '$ORQELLA setup --install-opencode --no-agent-harness' later." >&2
   fi
 fi
-
-if [[ "$install_agent_harness" == yes || "$opencode_mode" == install ]]; then
-  echo "==> Setting up the agent workspace"
-  if ! ORQELLA_INSTALLER=1 "$ORQELLA" setup "${setup_args[@]}"; then
-    echo "warning: agent workspace setup did not finish; run '$ORQELLA setup' later." >&2
-  fi
-fi
-
 
 ORIGIN="$("$ORQELLA" open --no-open 2>/dev/null || true)"
 ORIGIN="${ORIGIN:-http://orqella.localhost:9477}"
@@ -96,11 +66,8 @@ echo "==> Waiting for $HEALTH_URL"
 for ((attempt = 0; attempt < 30; attempt++)); do
   if curl -fsS --max-time 2 "$HEALTH_URL" >/dev/null 2>&1; then
     echo
-    echo "Orqella is running: $ORIGIN"
-    echo
-    if "$ORQELLA" tailnet check --help >/dev/null 2>&1; then
-      "$ORQELLA" tailnet check || true
-    fi
+    echo "Orqella is running. Run 'orqella open' to open the dashboard."
+    echo "On first launch, you can set up AI tools and Tailscale remote access or skip both."
     exit 0
   fi
   sleep 0.5

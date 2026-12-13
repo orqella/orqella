@@ -337,7 +337,7 @@ async fn health_reports_the_api_and_shell_versions() {
         .await;
     assert_eq!(response.status(), StatusCode::OK);
     let value = body_json(response).await;
-    assert_eq!(value["api_version"], "1");
+    assert_eq!(value["api_version"], "1.1");
     assert_eq!(value["shell_version"], orqella::shells::embedded_version());
     assert_eq!(value["shell_source"], "embedded");
 }
@@ -379,6 +379,7 @@ fn enable_tailnet_session(harness: &Harness) {
 
 fn tailnet_headers(harness: &Harness) -> HeaderMap {
     let mut headers = harness.admin_headers();
+    headers.remove("x-orqella-admin-token");
     headers.insert(
         header::HOST,
         HeaderValue::from_static("hub.tailnet-name.ts.net"),
@@ -387,38 +388,134 @@ fn tailnet_headers(harness: &Harness) -> HeaderMap {
 }
 
 #[tokio::test]
+async fn only_pinned_static_shell_bytes_are_reusable_across_launches() {
+    let harness = Harness::new().await;
+    let web = harness.paths.config_dir.join("web");
+    std::fs::create_dir(&web).unwrap();
+    std::fs::write(
+        web.join("index.html"),
+        r#"<script src="/assets/app.js?v=1"></script><link href="/assets/theme.css">"#,
+    )
+    .unwrap();
+    std::fs::write(web.join("app.js"), "first").unwrap();
+    std::fs::write(web.join("theme.css"), "base").unwrap();
+    let custom = harness.paths.config_dir.join("theme.css");
+    harness
+        .state
+        .update_config(|config| config.server.web_dir = Some("web".into()))
+        .unwrap();
+    let anonymous = HeaderMap::from_iter([(header::HOST, HeaderValue::from_static(HOST))]);
+    let get = async |path: &str| {
+        harness
+            .request(Method::GET, path, anonymous.clone(), None)
+            .await
+    };
+    let document = get("/").await;
+    assert_eq!(document.headers()[header::CACHE_CONTROL], "no-cache");
+    let html = body_text(document).await;
+    let script = html.split('"').nth(1).unwrap();
+    let theme = html.split('"').nth(3).unwrap();
+    assert!(script.starts_with("/assets/_shell/"));
+    assert_eq!(body_text(get("/").await).await, html);
+    for headers in [anonymous.clone(), harness.admin_headers()] {
+        let response = harness.request(Method::GET, script, headers, None).await;
+        assert_eq!(
+            response.headers()[header::CACHE_CONTROL],
+            "private, max-age=31536000, immutable"
+        );
+        assert_eq!(response.headers()[header::VARY], "Origin");
+        assert!(!response.headers().contains_key(header::SET_COOKIE));
+        assert_eq!(body_text(response).await, "first");
+    }
+    let mut foreign = anonymous.clone();
+    foreign.insert(
+        header::ORIGIN,
+        HeaderValue::from_static("https://untrusted.example"),
+    );
+    assert_eq!(
+        harness
+            .request(Method::GET, script, foreign, None)
+            .await
+            .status(),
+        StatusCode::FORBIDDEN
+    );
+    for value in ["private", "updated"] {
+        std::fs::write(&custom, value).unwrap();
+        let privileged = harness
+            .request(Method::GET, theme, harness.admin_headers(), None)
+            .await;
+        assert_eq!(privileged.headers()[header::CACHE_CONTROL], "no-store");
+        assert!(body_text(privileged).await.contains(value));
+        let public = get(theme).await;
+        assert_eq!(public.headers()[header::CACHE_CONTROL], "no-store");
+        assert_eq!(body_text(public).await, "base");
+    }
+    std::fs::write(web.join("app.js"), "other").unwrap();
+    let mutable = get("/assets/app.js?v=1").await;
+    assert_eq!(mutable.headers()[header::CACHE_CONTROL], "no-cache");
+    assert_eq!(body_text(mutable).await, "other");
+    let updated = body_text(get("/").await).await;
+    assert!(!updated.contains(script));
+    assert_eq!(body_text(get(script).await).await, "first");
+    assert_eq!(
+        body_text(get(updated.split('"').nth(1).unwrap()).await).await,
+        "other"
+    );
+    assert_eq!(
+        get("/assets/_shell/missing/app.js").await.status(),
+        StatusCode::NOT_FOUND
+    );
+}
+
+#[tokio::test]
 async fn shell_requires_bootstrap_for_a_privileged_session_and_csrf_for_mutations() {
     let harness = Harness::new().await;
     let mut headers = HeaderMap::new();
     headers.insert(header::HOST, HeaderValue::from_static(HOST));
-    let response = harness.request(Method::GET, "/", headers, None).await;
+    let response = harness
+        .request(Method::GET, "/", headers.clone(), None)
+        .await;
     assert_eq!(response.status(), StatusCode::OK);
-    assert!(response.headers().contains_key(header::SET_COOKIE));
+    assert!(!response.headers().contains_key(header::SET_COOKIE));
     assert!(
         response
             .headers()
             .contains_key(header::CONTENT_SECURITY_POLICY)
     );
-    let read_only_cookie = response
-        .headers()
-        .get(header::SET_COOKIE)
-        .unwrap()
-        .to_str()
-        .unwrap()
-        .split(';')
-        .next()
-        .unwrap()
-        .to_string();
-    let mut read_only_headers = HeaderMap::new();
-    read_only_headers.insert(header::HOST, HeaderValue::from_static(HOST));
-    read_only_headers.insert(
-        header::COOKIE,
-        HeaderValue::from_str(&read_only_cookie).unwrap(),
-    );
-    let response = harness
-        .request(Method::GET, "/api/v1/config", read_only_headers, None)
-        .await;
-    assert_eq!(response.status(), StatusCode::FORBIDDEN);
+    headers.insert("x-orqella", HeaderValue::from_static("1"));
+    for expired in [false, true] {
+        if expired {
+            headers.insert(
+                header::COOKIE,
+                HeaderValue::from_static("orqella_session=expired"),
+            );
+        }
+        let response = harness
+            .request(Method::GET, "/__orqella/session", headers.clone(), None)
+            .await;
+        assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
+        let status = body_json(response).await;
+        assert_eq!(status["authenticated"], false);
+        assert_eq!(status["privileged"], false);
+        assert_eq!(status["tailnet"], false);
+        for (method, path) in [
+            (Method::GET, "/api/v1/info"),
+            (Method::GET, "/api/v1/config"),
+            (Method::GET, "/api/v1/nodes"),
+            (Method::GET, "/api/v1/modules"),
+            (Method::GET, "/api/v1/nodes/local/modules"),
+            (Method::GET, "/api/v1/dashboards"),
+            (Method::PUT, "/api/v1/dashboards"),
+            (Method::PUT, "/api/v1/ecosystem/pins"),
+            (Method::POST, "/api/v1/onboarding/complete"),
+            (Method::POST, "/api/v1/modules/lifecycle"),
+            (Method::GET, "/m/demo/"),
+            (Method::GET, "/n/peer/m/demo/overview"),
+        ] {
+            let response = harness.request(method, path, headers.clone(), None).await;
+            assert_eq!(response.status(), StatusCode::UNAUTHORIZED, "{path}");
+        }
+    }
 
     let mut bootstrap = HeaderMap::new();
     bootstrap.insert(header::HOST, HeaderValue::from_static(HOST));
@@ -444,6 +541,14 @@ async fn shell_requires_bootstrap_for_a_privileged_session_and_csrf_for_mutation
     let mut headers = HeaderMap::new();
     headers.insert(header::HOST, HeaderValue::from_static(HOST));
     headers.insert(header::COOKIE, HeaderValue::from_str(&cookie).unwrap());
+    let response = harness
+        .request(Method::GET, "/__orqella/session", headers.clone(), None)
+        .await;
+    assert_eq!(body_json(response).await["privileged"], true);
+    let response = harness
+        .request(Method::GET, "/", headers.clone(), None)
+        .await;
+    assert!(!response.headers().contains_key(header::SET_COOKIE));
     let response = harness
         .request(Method::GET, "/api/v1/config", headers.clone(), None)
         .await;
@@ -510,8 +615,8 @@ async fn info_redacts_secrets_and_theme_assets_include_user_overrides() {
     assert_eq!(response.status(), StatusCode::OK);
     let value = body_json(response).await;
     assert_eq!(value["version"], env!("CARGO_PKG_VERSION"));
-    assert_eq!(value["api_version"], "1");
-    assert_eq!(value["api"]["current"], "1");
+    assert_eq!(value["api_version"], "1.1");
+    assert_eq!(value["api"]["current"], "1.1");
     assert_eq!(value["sdk_protocol"], 1);
     assert_eq!(value["broker_protocol"], 1);
     assert_eq!(value["dashboard_document"]["current"], 3);
@@ -557,6 +662,15 @@ async fn info_redacts_secrets_and_theme_assets_include_user_overrides() {
     let css = body_text(response).await;
     assert!(css.contains("--user-override"));
     assert!(css.contains("--bg"));
+    let response = harness
+        .request(
+            Method::GET,
+            "/assets/theme.css",
+            HeaderMap::from_iter([(header::HOST, HeaderValue::from_static(HOST))]),
+            None,
+        )
+        .await;
+    assert!(!body_text(response).await.contains("--user-override"));
 
     let response = harness
         .request(
@@ -634,6 +748,65 @@ async fn theme_and_agent_settings_validate_input() {
 }
 
 #[tokio::test]
+async fn module_storage_preserves_concurrent_keys_and_reports_io_failure() {
+    let harness = Harness::new().await;
+    let source = tempfile::tempdir().unwrap();
+    write_module(source.path());
+    let manifest = source.path().join("module.toml");
+    let raw = std::fs::read_to_string(&manifest).unwrap();
+    std::fs::write(&manifest, raw.replace("node.info", "storage")).unwrap();
+    let install = harness
+        .json(
+            Method::POST,
+            "/api/v1/modules/install",
+            json!({"path": source.path().to_string_lossy()}),
+        )
+        .await;
+    assert_eq!(
+        install.status(),
+        StatusCode::OK,
+        "{}",
+        body_text(install).await
+    );
+
+    let path = "/api/v1/modules/test.http/rpc";
+    let writes = (0..20).map(|i| {
+        harness.json(
+            Method::POST,
+            path,
+            json!({"method":"storage.set", "params":{"key":i.to_string(), "value":i}}),
+        )
+    });
+    for response in futures_util::future::join_all(writes).await {
+        assert_eq!(
+            response.status(),
+            StatusCode::OK,
+            "{}",
+            body_text(response).await
+        );
+    }
+    let file = harness.paths.data_dir.join("module-data/test.http.json");
+    let stored: Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+    for i in 0..20 {
+        assert_eq!(stored[i.to_string()], i);
+    }
+
+    // A non-directory ancestor fails reliably even in root-run CI.
+    let parent = file.parent().unwrap();
+    std::fs::rename(parent, parent.with_extension("saved")).unwrap();
+    std::fs::write(parent, "").unwrap();
+    let failed = harness
+        .json(
+            Method::POST,
+            path,
+            json!({"method":"storage.set", "params":{"key":"bad", "value":1}}),
+        )
+        .await;
+    assert_eq!(failed.status(), StatusCode::FORBIDDEN);
+    assert_eq!(body_json(failed).await["ok"], false);
+}
+
+#[tokio::test]
 async fn module_lifecycle_serves_assets_enforces_permissions_and_config() {
     let harness = Harness::new().await;
     let source = tempfile::tempdir().unwrap();
@@ -669,6 +842,26 @@ async fn module_lifecycle_serves_assets_enforces_permissions_and_config() {
             .iter()
             .any(|module| module["id"] == "test.http")
     );
+    assert!(modules[0]["ws_token"].is_string());
+    let peer = HeaderMap::from_iter([
+        (header::HOST, HeaderValue::from_static(HOST)),
+        (
+            "x-orqella-peer-token".parse().unwrap(),
+            HeaderValue::from_static("peer-secret"),
+        ),
+    ]);
+    let response = harness
+        .request(Method::GET, "/api/v1/peer/modules", peer, None)
+        .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let peer_modules = body_json(response).await;
+    assert_eq!(peer_modules[0]["id"], "test.http");
+    assert!(peer_modules[0].get("ws_token").is_none());
+    let mut expected = serde_json::to_value(&harness.state.modules.list()[0]).unwrap();
+    expected["sidecar"] = json!(harness.state.sidecars.status("test.http"));
+    assert_eq!(peer_modules[0], expected);
+    expected["ws_token"] = json!(harness.state.ws_token("test.http"));
+    assert_eq!(modules[0], expected);
 
     let response = harness
         .request(
@@ -691,6 +884,14 @@ async fn module_lifecycle_serves_assets_enforces_permissions_and_config() {
     assert!(page.contains("<base href=\"/m/test.http/ui/\">"));
     assert!(page.contains("window.orqella"));
     assert!(page.contains("page"));
+
+    let anonymous = HeaderMap::from_iter([(header::HOST, HeaderValue::from_static(HOST))]);
+    for path in ["/m/test.http/", "/m/test.http/ui/index%2ehtml"] {
+        let response = harness
+            .request(Method::GET, path, anonymous.clone(), None)
+            .await;
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED, "{path}");
+    }
 
     // Runtime data and private files never leave the daemon.
     for path in [
@@ -795,6 +996,28 @@ async fn module_lifecycle_serves_assets_enforces_permissions_and_config() {
         .json(Method::POST, "/api/v1/modules/test.http/enable", json!({}))
         .await;
     assert_eq!(response.status(), StatusCode::OK);
+
+    let changes = body_json(
+        harness
+            .request(
+                Method::GET,
+                "/api/v1/history",
+                harness.admin_headers(),
+                None,
+            )
+            .await,
+    )
+    .await;
+    assert!(
+        changes["events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|event| event["module"] == "test.http"
+                && event["action"] == "module.enable"
+                && event["initiator"] == "Admin client")
+    );
+    assert!(!changes.to_string().contains(&harness.state.admin_token));
 
     // Export produces a signed archive that can be removed and re-imported.
     let response = harness
@@ -1187,7 +1410,7 @@ async fn fresh_daemon_seeds_a_deletable_default_dashboard() {
         .json(
             Method::PUT,
             "/api/v1/dashboards",
-            json!({ "dashboards": [] }),
+            json!({ "revision": 0, "dashboards": [] }),
         )
         .await;
     assert_eq!(response.status(), StatusCode::OK);
@@ -1211,7 +1434,7 @@ async fn dashboard_layouts_require_a_known_dashboard() {
         .json(
             Method::PUT,
             "/api/v1/dashboards",
-            json!({ "dashboards": [{ "id": "ops", "name": "Ops" }] }),
+            json!({ "revision": 0, "dashboards": [{ "id": "ops", "name": "Ops" }] }),
         )
         .await;
     assert_eq!(response.status(), StatusCode::OK);
@@ -1220,6 +1443,7 @@ async fn dashboard_layouts_require_a_known_dashboard() {
             Method::PUT,
             "/api/v1/dashboards/ops/layout/desktop",
             json!({
+                "revision": 0,
                 "layout": {
                     "columns": 4,
                     "order": ["demo"],
@@ -1282,6 +1506,7 @@ async fn shared_dashboards_round_trip_validate_layouts() {
             Method::PUT,
             "/api/v1/dashboards",
             json!({
+                "revision": 0,
                 "dashboards": [
                     {
                         "id": "dashboard-work",
@@ -1315,6 +1540,7 @@ async fn shared_dashboards_round_trip_validate_layouts() {
             Method::PUT,
             "/api/v1/dashboards/dashboard-work/layout/desktop",
             json!({
+                "revision": 0,
                 "layout": {
                     "columns": 12,
                     "order": ["demo"],
@@ -1340,6 +1566,7 @@ async fn shared_dashboards_round_trip_validate_layouts() {
             Method::PUT,
             "/api/v1/dashboards/dashboard-work/layout/mobile",
             json!({
+                "revision": 0,
                 "layout": {
                     "order": ["demo"],
                     "sizes": { "demo": { "height": 4 } }
@@ -1382,7 +1609,7 @@ async fn shared_dashboards_round_trip_validate_layouts() {
         .json(
             Method::PUT,
             "/api/v1/dashboards",
-            json!({ "dashboards": [] }),
+            json!({ "revision": 3, "dashboards": [] }),
         )
         .await;
     assert_eq!(response.status(), StatusCode::OK);
@@ -1409,6 +1636,116 @@ async fn shared_dashboards_round_trip_validate_layouts() {
         let response = harness.json(Method::PUT, "/api/v1/dashboards", body).await;
         assert_eq!(response.status(), StatusCode::BAD_REQUEST);
     }
+}
+
+#[tokio::test]
+async fn recent_destinations_are_bounded_clearable_and_do_not_invalidate_dashboard_edits() {
+    let harness = Harness::new().await;
+    let url = "/api/v1/recents";
+    for invalid in [
+        json!({"kind":"module","node":"local","id":"files","path":"/private"}),
+        json!({"kind":"module","node":"local","id":"https://private"}),
+        json!({"kind":"build","node":"local","id":"private prompt"}),
+    ] {
+        assert!(
+            harness
+                .json(Method::POST, url, invalid)
+                .await
+                .status()
+                .is_client_error()
+        );
+    }
+    for n in (0..21).chain([1]) {
+        let item = json!({"kind":"module","node":"local","id":format!("app-{n}")});
+        assert_eq!(
+            harness.json(Method::POST, url, item).await.status(),
+            StatusCode::OK
+        );
+    }
+    let recent = body_json(
+        harness
+            .request(Method::GET, url, harness.admin_headers(), None)
+            .await,
+    )
+    .await;
+    let list = recent["recent"].as_array().unwrap();
+    assert_eq!(list.len(), 20);
+    assert_eq!(list[0]["id"], "app-1");
+    assert_eq!(list[1]["id"], "app-20");
+    assert_eq!(list.iter().filter(|d| d["id"] == "app-1").count(), 1);
+    assert!(list.iter().all(|d| d["id"] != "app-0"));
+    let cleared = body_json(
+        harness
+            .request(Method::DELETE, url, harness.admin_headers(), None)
+            .await,
+    )
+    .await;
+    assert_eq!(cleared["recent"], json!([]));
+    let doc = body_json(
+        harness
+            .request(
+                Method::GET,
+                "/api/v1/dashboards",
+                harness.admin_headers(),
+                None,
+            )
+            .await,
+    )
+    .await;
+    assert_eq!(doc["revision"], 0);
+    assert_eq!(doc["dashboards"][0]["name"], "Dashboard");
+}
+
+#[tokio::test]
+async fn stale_clients_cannot_erase_remote_dashboards_layouts_or_pins() {
+    let harness = Harness::new().await;
+    let url = "/api/v1/dashboards";
+    let body = json!({"revision":0, "dashboards":[{"id":"studio", "name":"Studio"}]});
+    assert_eq!(
+        harness.json(Method::PUT, url, body).await.status(),
+        StatusCode::OK
+    );
+    for (bad, code) in [
+        (json!({"dashboards":[]}), StatusCode::PRECONDITION_REQUIRED),
+        (json!({"revision":0,"dashboards":[]}), StatusCode::CONFLICT),
+    ] {
+        assert_eq!(harness.json(Method::PUT, url, bad).await.status(), code);
+    }
+    let layout = "/api/v1/dashboards/studio/layout/mobile";
+    let edit = json!({"revision":0,"layout":{"order":["files"]}});
+    for _ in 0..2 {
+        let saved = body_json(harness.json(Method::PUT, layout, edit.clone()).await).await;
+        assert_eq!(saved["revision"], 2);
+        assert_eq!(saved["layoutRevisions"]["studio"]["mobile"], 2);
+    }
+    assert_eq!(
+        harness
+            .json(Method::PUT, layout, json!({"revision":0,"layout":{}}))
+            .await
+            .status(),
+        StatusCode::CONFLICT
+    );
+    let pins = "/api/v1/ecosystem/pins";
+    for change in [
+        json!({"local\u{0}files":1}),
+        json!({"studio\u{0}feed":2}),
+        json!({"local\u{0}files":null}),
+    ] {
+        assert_eq!(
+            harness
+                .json(Method::PUT, pins, json!({"changes":change}))
+                .await
+                .status(),
+            StatusCode::OK
+        );
+    }
+    let saved = body_json(
+        harness
+            .request(Method::GET, pins, harness.admin_headers(), None)
+            .await,
+    )
+    .await;
+    assert_eq!(saved["pins"], json!({"studio\u{0}feed":2}));
 }
 
 #[tokio::test]
@@ -2236,8 +2573,16 @@ async fn tailnet_browser_session_requires_policy_and_serve_identity() {
         .json(Method::POST, "/__orqella/tailnet-session", json!({}))
         .await;
     assert_eq!(response.status(), StatusCode::FORBIDDEN);
+    assert_eq!(body_json(response).await["code"], "not_serve_host");
 
     enable_tailnet_session(&harness);
+    let mut unmarked = tailnet_headers(&harness);
+    unmarked.remove("x-orqella");
+    let response = harness
+        .request(Method::POST, "/__orqella/tailnet-session", unmarked, None)
+        .await;
+    assert_eq!(response.status(), StatusCode::FORBIDDEN);
+    assert_eq!(body_json(response).await["code"], "missing_csrf_header");
     let mut headers = tailnet_headers(&harness);
     headers.insert(
         header::CONTENT_TYPE,
@@ -2332,6 +2677,10 @@ async fn tailnet_browser_session_accepts_a_verified_serve_identity() {
 
     let harness = Harness::new().await;
     enable_tailnet_session(&harness);
+    harness
+        .state
+        .update_config(|config| config.tailnet.browser_users.clear())
+        .unwrap();
     let root = tempfile::tempdir().unwrap();
     let binary = root.path().join("tailscale");
     std::fs::write(
@@ -2339,6 +2688,7 @@ async fn tailnet_browser_session_accepts_a_verified_serve_identity() {
         r#"#!/bin/sh
 case "$1" in
   whois)
+    [ "$3" = "100.64.0.9" ] || exit 1
     cat <<'JSON'
 {"Node":{"StableID":"n-browser","Name":"browser.tailnet-name.ts.net.","Hostinfo":{"Hostname":"browser"},"Addresses":["100.64.0.9/32"],"MachineAuthorized":true},"UserProfile":{"ID":42,"LoginName":"user@example.com","DisplayName":"Browser User"}}
 JSON
@@ -2356,6 +2706,12 @@ esac
     }
 
     let mut headers = tailnet_headers(&harness);
+    let status = harness
+        .request(Method::GET, "/__orqella/session", headers.clone(), None)
+        .await;
+    let status = body_json(status).await;
+    assert_eq!(status["tailnet"], true);
+    assert_eq!(status["authenticated"], false);
     headers.insert(
         "tailscale-user-login",
         HeaderValue::from_static("user@example.com"),
@@ -2388,11 +2744,23 @@ esac
         "{:?}",
         body_text(response).await
     );
+    let cookie = response.headers()[header::SET_COOKIE]
+        .to_str()
+        .unwrap()
+        .split(';')
+        .next()
+        .unwrap();
+    let mut headers = tailnet_headers(&harness);
+    headers.insert(header::COOKIE, HeaderValue::from_str(cookie).unwrap());
+    let response = harness
+        .request(Method::GET, "/api/v1/config", headers, None)
+        .await;
+    assert_eq!(response.status(), StatusCode::OK);
 }
 
 #[cfg(unix)]
 #[tokio::test]
-async fn tailnet_browser_session_accepts_a_read_only_shell_session() {
+async fn tailnet_browser_session_denies_mismatch_allowlist_and_opt_out() {
     use std::os::unix::fs::PermissionsExt;
 
     let harness = Harness::new().await;
@@ -2420,29 +2788,10 @@ esac
         std::env::set_var("ORQELLA_TAILSCALE_BIN", &binary);
     }
 
-    let response = harness
-        .request(
-            Method::GET,
-            "/",
-            HeaderMap::from_iter([(header::HOST, HeaderValue::from_static(HOST))]),
-            None,
-        )
-        .await;
-    let cookie = response
-        .headers()
-        .get(header::SET_COOKIE)
-        .unwrap()
-        .to_str()
-        .unwrap()
-        .split(';')
-        .next()
-        .unwrap()
-        .to_string();
     let mut headers = tailnet_headers(&harness);
-    headers.insert(header::COOKIE, HeaderValue::from_str(&cookie).unwrap());
     headers.insert(
         "tailscale-user-login",
-        HeaderValue::from_static("user@example.com"),
+        HeaderValue::from_static("other@example.com"),
     );
     headers.insert(
         "x-forwarded-for",
@@ -2452,13 +2801,41 @@ esac
         header::CONTENT_TYPE,
         HeaderValue::from_static("application/json"),
     );
-    let response = harness
+    let mismatch = harness
         .request(
             Method::POST,
             "/__orqella/tailnet-session",
-            headers,
-            Some(Body::from("{}")),
+            headers.clone(),
+            None,
         )
+        .await;
+    headers.insert(
+        "tailscale-user-login",
+        HeaderValue::from_static("user@example.com"),
+    );
+    harness
+        .state
+        .update_config(|config| {
+            config.tailnet.browser_users = vec!["other@example.com".into()];
+        })
+        .unwrap();
+    let excluded = harness
+        .request(
+            Method::POST,
+            "/__orqella/tailnet-session",
+            headers.clone(),
+            None,
+        )
+        .await;
+    harness
+        .state
+        .update_config(|config| {
+            config.tailnet.browser_users.clear();
+            config.tailnet.browser_control = false;
+        })
+        .unwrap();
+    let disabled = harness
+        .request(Method::POST, "/__orqella/tailnet-session", headers, None)
         .await;
     unsafe {
         match previous {
@@ -2466,16 +2843,21 @@ esac
             None => std::env::remove_var("ORQELLA_TAILSCALE_BIN"),
         }
     }
-    assert_eq!(
-        response.status(),
-        StatusCode::OK,
-        "{:?}",
-        body_text(response).await
-    );
+    for (response, code) in [
+        (mismatch, "identity_mismatch"),
+        (excluded, "identity_not_allowed"),
+        (disabled, "browser_control_disabled"),
+    ] {
+        assert_eq!(response.status(), StatusCode::FORBIDDEN);
+        assert!(!response.headers().contains_key(header::SET_COOKIE));
+        let body = body_json(response).await;
+        assert_eq!(body["code"], code);
+        assert!(body.get("owner_login").is_none());
+    }
 }
 
 #[tokio::test]
-async fn tailnet_identity_requires_a_session_and_accepts_read_only() {
+async fn tailnet_identity_requires_a_session() {
     let harness = Harness::new().await;
     let mut headers = HeaderMap::new();
     headers.insert(header::HOST, HeaderValue::from_static(HOST));
@@ -2488,37 +2870,6 @@ async fn tailnet_identity_requires_a_session_and_accepts_read_only() {
         )
         .await;
     assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
-
-    let response = harness
-        .request(
-            Method::GET,
-            "/",
-            HeaderMap::from_iter([(header::HOST, HeaderValue::from_static(HOST))]),
-            None,
-        )
-        .await;
-    let cookie = response
-        .headers()
-        .get(header::SET_COOKIE)
-        .unwrap()
-        .to_str()
-        .unwrap()
-        .split(';')
-        .next()
-        .unwrap()
-        .to_string();
-    let mut headers = HeaderMap::new();
-    headers.insert(header::HOST, HeaderValue::from_static(HOST));
-    headers.insert(header::COOKIE, HeaderValue::from_str(&cookie).unwrap());
-    let response = harness
-        .request(
-            Method::GET,
-            "/api/v1/tailnet/identity?ip=not-an-ip",
-            headers,
-            None,
-        )
-        .await;
-    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
 }
 
 #[tokio::test]

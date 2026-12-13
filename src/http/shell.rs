@@ -50,20 +50,6 @@ pub(super) async fn shell(State(state): State<Arc<AppState>>, headers: HeaderMap
         return (StatusCode::INTERNAL_SERVER_ERROR, "shell missing").into_response();
     };
     let mut response = Html(index).into_response();
-    // A direct browser visit must remain usable without a local CLI. Mint a
-    // read-only session on document navigation; privileged actions still
-    // require the bootstrap capability or the Tailscale Serve exchange.
-    if super::api_auth_level(&state, &headers) == super::AuthLevel::None {
-        let session = state.issue_session(false);
-        let secure = request_is_https(&headers);
-        let cookie = format!(
-            "orqella_session={session}; Path=/; HttpOnly; SameSite=Strict; Max-Age=86400{}",
-            if secure { "; Secure" } else { "" }
-        );
-        if let Ok(value) = HeaderValue::from_str(&cookie) {
-            response.headers_mut().insert(header::SET_COOKIE, value);
-        }
-    }
     let shell_port = request_port(&headers, state.config().server.port);
     response.headers_mut().insert(
         header::CONTENT_SECURITY_POLICY,
@@ -84,9 +70,6 @@ pub(super) async fn shell(State(state): State<Arc<AppState>>, headers: HeaderMap
     response
 }
 
-/// Exchange the local bootstrap capability for a privileged browser session.
-/// The capability is delivered in the URL fragment by `orqella open` and is
-/// never accepted from a plain document navigation.
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -124,6 +107,8 @@ mod tests {
     }
 }
 
+/// Exchange the URL fragment from `orqella open`. A plain document navigation
+/// only delivers the static shell and never grants access.
 pub(super) async fn bootstrap(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
     let supplied = headers
         .get("x-orqella-bootstrap")
@@ -138,13 +123,17 @@ pub(super) async fn bootstrap(State(state): State<Arc<AppState>>, headers: Heade
         )
             .into_response();
     }
-    let session = state.issue_session(true);
-    let secure = request_is_https(&headers);
+    session_response(&state, &headers, json!({ "ok": true, "privileged": true }))
+}
+
+fn session_response(state: &AppState, headers: &HeaderMap, body: Value) -> Response {
+    let session = state.issue_session();
+    let secure = request_is_https(headers);
     let cookie = format!(
         "orqella_session={session}; Path=/; HttpOnly; SameSite=Strict; Max-Age=86400{}",
         if secure { "; Secure" } else { "" }
     );
-    let mut response = Json(json!({ "ok": true, "privileged": true })).into_response();
+    let mut response = Json(body).into_response();
     if let Ok(value) = HeaderValue::from_str(&cookie) {
         response.headers_mut().insert(header::SET_COOKIE, value);
     }
@@ -185,18 +174,16 @@ pub(super) async fn native_session(
         )
             .into_response();
     };
-    let session = state.issue_session(true);
-    let secure = request_is_https(&headers);
-    let cookie = format!(
-        "orqella_session={session}; Path=/; HttpOnly; SameSite=Strict; Max-Age=86400{}",
-        if secure { "; Secure" } else { "" }
-    );
-    let mut response = Json(json!({ "ok": true, "machine_id": machine_id })).into_response();
-    if let Ok(value) = HeaderValue::from_str(&cookie) {
-        response.headers_mut().insert(header::SET_COOKIE, value);
-    }
     state.audit("session.native_unlock", json!({ "machine_id": machine_id }));
-    response
+    session_response(
+        &state,
+        &headers,
+        json!({ "ok": true, "machine_id": machine_id, "privileged": true }),
+    )
+}
+
+fn serve_host(state: &AppState, headers: &HeaderMap) -> bool {
+    host_name(headers).is_some_and(|host| !host.is_empty() && state.tailnet_host_allowed(host))
 }
 
 /// Exchange a Tailscale Serve identity for a privileged Orqella session.
@@ -223,12 +210,13 @@ pub(super) async fn tailnet_session(
         )
             .into_response();
     }
-    if super::api_auth_level(&state, &headers) == super::AuthLevel::None {
+    if !serve_host(&state, &headers) {
         return (
-            StatusCode::UNAUTHORIZED,
+            StatusCode::FORBIDDEN,
             Json(json!({
-                "code": "no_session",
-                "error": "a local Orqella session is required",
+                "code": "not_serve_host",
+                "error": "this request did not come through the hub's tailnet Serve host",
+                "hint": "run `orqella open` on this machine for local access",
             })),
         )
             .into_response();
@@ -240,19 +228,6 @@ pub(super) async fn tailnet_session(
             Json(json!({
                 "code": "tailnet_disabled",
                 "error": "Direct over Tailscale is not enabled on this hub",
-                "hint": "enable Direct over Tailscale in Settings → General, then reload",
-            })),
-        )
-            .into_response();
-    }
-    let host = host_name(&headers).unwrap_or("");
-    if host.is_empty() || !state.tailnet_host_allowed(host) {
-        return (
-            StatusCode::FORBIDDEN,
-            Json(json!({
-                "code": "not_serve_host",
-                "error": "this request did not come through the hub's tailnet Serve host",
-                "hint": "open the hub through its Tailscale Serve URL",
             })),
         )
             .into_response();
@@ -262,8 +237,7 @@ pub(super) async fn tailnet_session(
             StatusCode::FORBIDDEN,
             Json(json!({
                 "code": "browser_control_disabled",
-                "error": "privileged Tailscale browser sessions are disabled",
-                "hint": "set [tailnet] browser_control = true on the hub and restart Orqella; the hub owner's Tailscale login is allowed automatically",
+                "error": "Tailscale browser access is disabled on this hub",
             })),
         )
             .into_response();
@@ -289,7 +263,9 @@ pub(super) async fn tailnet_session(
     // last entry so a client-supplied value earlier in the chain cannot choose
     // which address is checked by `tailscale whois`.
     let Some(source_ip) = headers
-        .get("x-forwarded-for")
+        .get_all("x-forwarded-for")
+        .iter()
+        .next_back()
         .and_then(|value| value.to_str().ok())
         .and_then(|value| value.split(',').next_back())
         .map(str::trim)
@@ -317,19 +293,18 @@ pub(super) async fn tailnet_session(
     }
     let identity = match crate::tailnet::whois(source_ip).await {
         Ok(identity) => identity,
-        Err(error) => {
+        Err(_) => {
             return (
                 StatusCode::FORBIDDEN,
                 Json(json!({
                     "code": "identity_unverified",
                     "error": "could not verify the tailnet identity",
-                    "detail": format!("{error:#}"),
                 })),
             )
                 .into_response();
         }
     };
-    if !identity.machine_authorized {
+    if identity.node_id.trim().is_empty() || !identity.machine_authorized {
         return (
             StatusCode::FORBIDDEN,
             Json(json!({
@@ -351,35 +326,20 @@ pub(super) async fn tailnet_session(
         )
             .into_response();
     }
-    let owner_login = state.tailnet_status().login_name;
-    if !crate::tailnet::browser_identity_allowed(
-        &config.tailnet,
-        &identity.login_name,
-        &owner_login,
-    ) {
-        let hint = if owner_login.is_empty() {
-            "add this Tailscale login to [tailnet] browser_users on the hub"
-        } else {
-            "ask the hub owner to add this Tailscale login to [tailnet] browser_users"
-        };
+    // Re-read policy after whois: Direct may have been disabled while it ran.
+    if !serve_host(&state, &headers)
+        || !crate::tailnet::browser_identity_allowed(&state.config().tailnet, &identity.login_name)
+    {
         return (
             StatusCode::FORBIDDEN,
             Json(json!({
                 "code": "identity_not_allowed",
                 "error": "this Tailscale user is not allowed to control this hub",
-                "login": identity.login_name,
-                "owner_login": owner_login,
-                "hint": hint,
+                "hint": "ask the hub owner to check [tailnet] browser_users",
             })),
         )
             .into_response();
     }
-    let session = state.issue_session(true);
-    let secure = request_is_https(&headers);
-    let cookie = format!(
-        "orqella_session={session}; Path=/; HttpOnly; SameSite=Strict; Max-Age=86400{}",
-        if secure { "; Secure" } else { "" }
-    );
     state.audit(
         "session.tailnet_unlock",
         json!({
@@ -388,41 +348,60 @@ pub(super) async fn tailnet_session(
             "source_ip": source_ip,
         }),
     );
-    let mut response = Json(json!({
-        "ok": true,
-        "privileged": true,
-        "login": identity.login_name,
-        "display_name": identity.display_name,
-        "node_id": identity.node_id,
-        "source_ip": source_ip,
-    }))
-    .into_response();
-    if let Ok(value) = HeaderValue::from_str(&cookie) {
-        response.headers_mut().insert(header::SET_COOKIE, value);
-    }
-    response
+    session_response(
+        &state,
+        &headers,
+        json!({
+            "ok": true,
+            "privileged": true,
+            "login": identity.login_name,
+            "display_name": identity.display_name,
+            "node_id": identity.node_id,
+            "source_ip": source_ip,
+        }),
+    )
 }
 
 pub(super) async fn session_status(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
 ) -> Response {
-    let level = super::api_auth_level(&state, &headers);
-    Json(json!({
-        "authenticated": level != super::AuthLevel::None,
-        "privileged": level == super::AuthLevel::Privileged,
-    }))
-    .into_response()
+    let authorized = api_auth_level(&state, &headers) == AuthLevel::Privileged;
+    (
+        [(header::CACHE_CONTROL, "no-store")],
+        Json(json!({
+            "authenticated": authorized,
+            "privileged": authorized,
+            "tailnet": serve_host(&state, &headers),
+        })),
+    )
+        .into_response()
 }
 
-pub(super) async fn theme_css(State(state): State<Arc<AppState>>) -> Response {
+pub(super) async fn theme_css(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
+    theme_response(state, headers, "")
+}
+
+fn theme_response(state: Arc<AppState>, headers: HeaderMap, prefix: &str) -> Response {
     let config = state.config();
+    let read =
+        |path: &str| crate::shells::read_asset(&state.paths, &config, &format!("{prefix}{path}"));
+    if api_auth_level(&state, &headers) == AuthLevel::None {
+        return (
+            [
+                (header::CONTENT_TYPE, "text/css; charset=utf-8"),
+                (header::CACHE_CONTROL, "no-store"),
+            ],
+            read("theme.css").unwrap_or_default(),
+        )
+            .into_response();
+    }
     let mut css = theme::custom_css(&state.paths.config_dir, &config.theme)
         .or_else(|| {
             let selected = theme::normalize(&config.theme);
             let path = theme::asset_path(selected);
-            crate::shells::read_asset(&state.paths, &config, &path)
-                .or_else(|| crate::shells::read_asset(&state.paths, &config, "theme.css"))
+            read(&path)
+                .or_else(|| read("theme.css"))
                 .map(|bytes| String::from_utf8_lossy(&bytes).to_string())
         })
         .unwrap_or_default();
@@ -444,15 +423,35 @@ pub(super) async fn theme_css(State(state): State<Arc<AppState>>) -> Response {
 pub(super) async fn asset(
     State(state): State<Arc<AppState>>,
     Path(path): Path<String>,
+    headers: HeaderMap,
 ) -> Response {
-    let Some(bytes) = crate::shells::read_asset(&state.paths, &state.config(), &path) else {
-        return StatusCode::NOT_FOUND.into_response();
+    let (bytes, cache) = if path.starts_with("_shell/") {
+        let Some(bytes) = crate::shells::pinned_asset(&state.paths, &path) else {
+            return StatusCode::NOT_FOUND.into_response();
+        };
+        if let Some(prefix) = path.strip_suffix("/theme.css") {
+            return theme_response(state, headers, &format!("{prefix}/"));
+        }
+        // Only immutable snapshot bytes, never the session-dependent theme
+        // or a document, can bypass the daemon on subsequent launches.
+        let cache = if path.ends_with("/index.html") {
+            "no-cache"
+        } else {
+            "private, max-age=31536000, immutable"
+        };
+        (bytes, cache)
+    } else {
+        let Some(bytes) = crate::shells::read_asset(&state.paths, &state.config(), &path) else {
+            return StatusCode::NOT_FOUND.into_response();
+        };
+        (bytes.into(), "no-cache")
     };
     let mime = mime_guess::from_path(&path).first_or_octet_stream();
     (
         [
             (header::CONTENT_TYPE, mime.as_ref()),
-            (header::CACHE_CONTROL, "no-cache"),
+            (header::CACHE_CONTROL, cache),
+            (header::VARY, "Origin"),
         ],
         bytes,
     )
@@ -567,6 +566,12 @@ pub(super) async fn health(State(state): State<Arc<AppState>>) -> Response {
 pub(super) async fn info(State(state): State<Arc<AppState>>) -> Response {
     let config = state.config();
     let shell = crate::shells::resolve(&state.paths, &config);
+    let mut summary = config.config_summary();
+    if (!config.onboarding.completed || config.agent.command.is_empty())
+        && let Some(presets) = summary["agent_presets"].as_array_mut()
+    {
+        crate::setup::resolve_agent_presets(presets);
+    }
     Json(json!({
         "name": "Orqella",
         "version": env!("CARGO_PKG_VERSION"),
@@ -601,9 +606,10 @@ pub(super) async fn info(State(state): State<Arc<AppState>>) -> Response {
             "shell.remote",
         ],
         "onboarding": config.onboarding,
+        "agent_available": crate::setup::find_binary(&config.agent.command).is_some(),
         "themes": theme::catalog(&state.paths.config_dir),
         "theme_path": state.paths.config_dir.join("theme.css").display().to_string(),
-        "config": config.config_summary(),
+        "config": summary,
     }))
     .into_response()
 }

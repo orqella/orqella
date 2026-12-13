@@ -7,7 +7,7 @@
 
 use crate::modules::git;
 use crate::modules::package;
-use crate::modules::store::{ModuleStore, ModuleView};
+use crate::modules::store::{ModuleStore, ModuleView, PreparedChange};
 use anyhow::{Context, Result, bail};
 use futures_util::StreamExt;
 use serde::{Deserialize, Serialize};
@@ -32,6 +32,8 @@ const DOWNLOAD_TIMEOUT_SECS: u64 = 300;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ModuleIndex {
+    #[serde(skip)]
+    index_url: String,
     pub schema: u32,
     #[serde(default)]
     pub updated_at: String,
@@ -138,6 +140,7 @@ fn default_backend_kind() -> String {
 /// A module version plus the distribution selected for this host.
 #[derive(Debug, Clone)]
 pub struct InstallTarget {
+    source_label: String,
     pub id: String,
     pub name: String,
     pub version: String,
@@ -178,7 +181,20 @@ pub struct CatalogModule {
     pub installed_version: Option<String>,
     pub installed_source: Option<String>,
     pub update_available: bool,
+    pub change_action: &'static str,
+    pub customized: bool,
     pub source_type: Option<String>,
+}
+
+fn source_label(id: &str, index_url: &str) -> String {
+    if index_url.is_empty() || index_url == crate::config::OFFICIAL_MODULE_INDEX_URL {
+        format!("index:{id}")
+    } else {
+        format!(
+            "index:{id}@{}",
+            crate::config::redact_url_userinfo(index_url)
+        )
+    }
 }
 
 impl ModuleIndex {
@@ -255,6 +271,7 @@ impl ModuleIndex {
                 incompatible_reason(module, requested_version, platform, api_version)
             })?;
         Ok(InstallTarget {
+            source_label: source_label(&module.id, &self.index_url),
             id: module.id.clone(),
             name: module.name.clone(),
             version: selected.version.version.clone(),
@@ -287,13 +304,28 @@ impl ModuleIndex {
                 let installed_version = installed
                     .as_ref()
                     .map(|entry| entry.manifest.version.clone());
-                let installed_source = installed.map(|entry| entry.state.source.clone());
-                let update_available = selected
+                let installed_source = installed
+                    .as_ref()
+                    .map(|entry| super::store::safe_source(&entry.state.source));
+                let customized = installed
+                    .as_ref()
+                    .is_some_and(|entry| store.customized(entry).unwrap_or(true));
+                let switching = installed_source
+                    .as_ref()
+                    .is_some_and(|s| s != &source_label(&module.id, index_url));
+                let newer = selected
                     .as_ref()
                     .zip(installed_version.as_ref())
                     .is_some_and(|(selected, installed)| {
                         version_cmp(&selected.version.version, installed) == Ordering::Greater
                     });
+                let change_action = if selected.is_none() {
+                    "unavailable"
+                } else if installed.is_some() && !switching && !customized && !newer {
+                    "installed"
+                } else {
+                    ModuleStore::change_action(installed.is_some(), switching, customized)
+                };
                 let backend = selected
                     .as_ref()
                     .and_then(|selected| selected.distribution.backend.clone());
@@ -329,7 +361,9 @@ impl ModuleIndex {
                     installed: installed_version.is_some(),
                     installed_version,
                     installed_source,
-                    update_available,
+                    update_available: change_action == "update",
+                    change_action,
+                    customized,
                     source_type: selected
                         .as_ref()
                         .map(|selected| source_type(&selected.distribution.source)),
@@ -523,7 +557,7 @@ fn remote_url_allowed(url: &str) -> bool {
     host == "127.0.0.1" || host == "localhost"
 }
 
-fn version_cmp(left: &str, right: &str) -> Ordering {
+pub(super) fn version_cmp(left: &str, right: &str) -> Ordering {
     let mut left_parts = version_parts(left);
     let mut right_parts = version_parts(right);
     let width = left_parts.len().max(right_parts.len()).max(3);
@@ -561,8 +595,9 @@ pub async fn fetch(client: &reqwest::Client, index_url: &str) -> Result<ModuleIn
         "module index",
     )
     .await?;
-    let index: ModuleIndex =
+    let mut index: ModuleIndex =
         serde_json::from_slice(&bytes).context("module index is not valid JSON")?;
+    index.index_url = index_url.to_owned();
     index.validate()?;
     Ok(index)
 }
@@ -572,7 +607,17 @@ pub async fn install(
     store: Arc<ModuleStore>,
     target: InstallTarget,
 ) -> Result<ModuleView> {
+    let change = prepare(client, Arc::clone(&store), target).await?;
+    tokio::task::spawn_blocking(move || store.apply(change, None)).await?
+}
+
+pub async fn prepare(
+    client: &reqwest::Client,
+    store: Arc<ModuleStore>,
+    target: InstallTarget,
+) -> Result<PreparedChange> {
     let InstallTarget {
+        source_label,
         id,
         version,
         distribution,
@@ -586,7 +631,14 @@ pub async fn install(
                     let temp = tempfile::tempdir().context("could not create a module checkout")?;
                     let checkout = temp.path().join("checkout");
                     git::clone_at_commit(&url, &commit, &checkout)?;
-                    store.install_from_index_tree(&checkout, true, &id, &version, &expected_digest)
+                    store.prepare_index_tree(
+                        &checkout,
+                        true,
+                        &id,
+                        &version,
+                        &expected_digest,
+                        &source_label,
+                    )
                 })
                 .await
                 .context("module install worker failed")?
@@ -604,7 +656,16 @@ pub async fn install(
                     "module archive",
                 )
                 .await?;
-                install_archive_bytes(store, &id, &version, &expected_digest, "tar.gz", bytes).await
+                prepare_archive(
+                    store,
+                    &id,
+                    &version,
+                    &expected_digest,
+                    "tar.gz",
+                    bytes,
+                    source_label,
+                )
+                .await
             }
         }
         DistributionSource::Archive {
@@ -614,7 +675,16 @@ pub async fn install(
             size,
         } => {
             let bytes = download_archive(client, &url, &sha256, size).await?;
-            install_archive_bytes(store, &id, &version, &expected_digest, &format, bytes).await
+            prepare_archive(
+                store,
+                &id,
+                &version,
+                &expected_digest,
+                &format,
+                bytes,
+                source_label,
+            )
+            .await
         }
     }
 }
@@ -633,13 +703,42 @@ pub async fn install_archive_bytes(
     format: &str,
     bytes: Vec<u8>,
 ) -> Result<ModuleView> {
+    let change = prepare_archive(
+        Arc::clone(&store),
+        id,
+        version,
+        tree_sha256,
+        format,
+        bytes,
+        format!("index:{id}"),
+    )
+    .await?;
+    tokio::task::spawn_blocking(move || store.apply(change, None)).await?
+}
+
+async fn prepare_archive(
+    store: Arc<ModuleStore>,
+    id: &str,
+    version: &str,
+    tree_sha256: &str,
+    format: &str,
+    bytes: Vec<u8>,
+    source_label: String,
+) -> Result<PreparedChange> {
     let id = id.to_string();
     let version = version.to_string();
     let tree_sha256 = tree_sha256.to_string();
     let format = format.to_string();
     tokio::task::spawn_blocking(move || {
         let temp = extract_archive(&bytes, &format)?;
-        store.install_from_index_tree(temp.path(), false, &id, &version, &tree_sha256)
+        store.prepare_index_tree(
+            temp.path(),
+            false,
+            &id,
+            &version,
+            &tree_sha256,
+            &source_label,
+        )
     })
     .await
     .context("module install worker failed")?
@@ -865,6 +964,45 @@ mod tests {
         assert_eq!(target.version, "0.2.0");
         let target = index.resolve("demo", None, "macos-aarch64", "1").unwrap();
         assert_eq!(target.version, "0.2.0");
+    }
+
+    #[tokio::test]
+    async fn catalog_distinguishes_other_sources_from_updates_and_committed_edits() {
+        let home = tempfile::tempdir().unwrap();
+        let paths = crate::config::Paths::from_root(home.path()).unwrap();
+        paths.ensure().unwrap();
+        let store = ModuleStore::load(paths.clone()).await.unwrap();
+        let src = home.path().join("src");
+        std::fs::create_dir(&src).unwrap();
+        std::fs::write(src.join("module.toml"), "schema=1\nid='demo'\nname='Demo'\nversion='0.1.0'\napi_version='1'\nentry='index.html'\n").unwrap();
+        std::fs::write(src.join("index.html"), "original").unwrap();
+        let status = |url: &str| {
+            index()
+                .catalog(&store, "linux-x86_64", "1", url)
+                .modules
+                .remove(0)
+        };
+        let official = crate::config::OFFICIAL_MODULE_INDEX_URL;
+        store.install_from_path(&src).unwrap();
+        let other = status(official);
+        assert_eq!(other.change_action, "switch_source");
+        assert!(!other.update_available);
+        store.remove("demo").unwrap();
+        let digest = crate::modules::signing::digest_tree(&src).unwrap();
+        store
+            .install_from_index_tree(&src, false, "demo", "0.1.0", &digest)
+            .unwrap();
+        assert!(status(official).update_available);
+        assert_eq!(
+            status("https://example.test/index.json").change_action,
+            "switch_source"
+        );
+        std::fs::write(paths.module_dir("demo").join("index.html"), "custom").unwrap();
+        assert_eq!(status(official).change_action, "customized");
+        store.checkpoint("demo", "saved customization").unwrap();
+        let edited = status(official);
+        assert!(edited.customized);
+        assert!(!edited.update_available);
     }
 
     #[test]

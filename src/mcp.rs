@@ -724,7 +724,8 @@ impl OrqellaMcp {
         let args: DashboardEditArgs = parse_args(args)?;
         let mut document = self.client.get("/api/v1/dashboards").await?;
         apply_dashboard_action(&mut document, &args)?;
-        let body = json!({ "dashboards": document["dashboards"] });
+        let body =
+            json!({ "dashboards": document["dashboards"], "revision": document["revision"] });
         self.client.put("/api/v1/dashboards", body).await
     }
 

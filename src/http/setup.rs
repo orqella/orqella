@@ -6,16 +6,14 @@ use super::*;
 /// daemon is live. The Agent Harness module discovers the new binary on its
 /// next probe; the daemon picks up the app surface and headless agent now.
 pub(super) async fn install_opencode(State(state): State<Arc<AppState>>) -> Response {
-    let mut updated = (*state.config()).clone();
-    let result = match crate::setup::install_opencode_integration(&mut updated).await {
+    let mut result = match crate::setup::install_opencode_integration().await {
         Ok(result) => result,
         Err(error) => {
             return (StatusCode::BAD_GATEWAY, format!("{error:#}")).into_response();
         }
     };
     if let Err(error) = state.update_config(|config| {
-        config.agent = updated.agent.clone();
-        config.proxy = updated.proxy.clone();
+        crate::setup::apply_opencode_integration(config, &mut result);
     }) {
         return (StatusCode::INTERNAL_SERVER_ERROR, error.to_string()).into_response();
     }

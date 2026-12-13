@@ -85,12 +85,77 @@ pub fn is_repo(root: &Path) -> bool {
     root.join(".git").exists()
 }
 
+fn origin(root: &Path) -> Option<String> {
+    run_allow_failure(root, &["config", "--get", "remote.origin.url"])
+        .filter(|value| !value.is_empty())
+}
+
+/// A single read-only scan for inventory and catalog views. Keep the explicit
+/// ref checks in `status` for update decisions and as a fallback for older Git.
+pub(super) fn worktree_status(root: &Path) -> RepoStatus {
+    if !is_repo(root) {
+        return RepoStatus::default();
+    }
+    let args = [
+        "--no-optional-locks",
+        "status",
+        "--porcelain=v2",
+        "--branch",
+        "--ahead-behind",
+    ];
+    run_allow_failure(root, &args)
+        .and_then(|output| parse_worktree_status(&output))
+        .unwrap_or_else(|| status(root))
+}
+
+fn parse_worktree_status(output: &str) -> Option<RepoStatus> {
+    let mut view = RepoStatus {
+        is_repo: true,
+        ..RepoStatus::default()
+    };
+    let mut head = None;
+    let mut counts = None;
+    for line in output.lines() {
+        if let Some(oid) = line.strip_prefix("# branch.oid ") {
+            view.commit = (oid != "(initial)").then(|| oid.to_owned());
+        } else if let Some(branch) = line.strip_prefix("# branch.head ") {
+            head = Some(branch);
+        } else if let Some(upstream) = line.strip_prefix("# branch.upstream ") {
+            view.upstream = Some(upstream.to_owned());
+        } else if let Some(ab) = line.strip_prefix("# branch.ab +") {
+            let (ahead, behind) = ab.split_once(" -")?;
+            counts = Some((ahead.parse().ok()?, behind.parse().ok()?));
+        } else if !line.starts_with('#') {
+            // Without -z Git quotes embedded newlines in filenames. All
+            // records after the headers are changes, including untracked files.
+            view.dirty = true;
+            break;
+        }
+    }
+    let head = head?;
+    if view.commit.is_some() && head != "(detached)" {
+        view.branch = Some(head.to_owned());
+    }
+    if view.upstream.is_some() {
+        // A gone upstream has no counts. Defer to the explicit ref lookup.
+        (view.ahead, view.behind) = counts?;
+    }
+    Some(view)
+}
+
+pub(super) fn inventory_status(root: &Path) -> RepoStatus {
+    let mut view = worktree_status(root);
+    if view.is_repo && view.repository.is_none() {
+        view.repository = origin(root);
+    }
+    view
+}
+
 pub fn status(root: &Path) -> RepoStatus {
     if !is_repo(root) {
         return RepoStatus::default();
     }
-    let repository = run_allow_failure(root, &["config", "--get", "remote.origin.url"])
-        .filter(|value| !value.is_empty());
+    let repository = origin(root);
     let branch = run_allow_failure(root, &["rev-parse", "--abbrev-ref", "HEAD"])
         .filter(|value| !value.is_empty() && value != "HEAD");
     let commit = run_allow_failure(root, &["rev-parse", "HEAD"]).filter(|value| !value.is_empty());
@@ -102,7 +167,8 @@ pub fn status(root: &Path) -> RepoStatus {
         &["rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{u}"],
     )
     .filter(|value| !value.is_empty());
-    let (ahead, behind) = upstream
+    // @{u} is the left side, so its unique commits are how far HEAD is behind.
+    let (behind, ahead) = upstream
         .as_deref()
         .and_then(|_| {
             run_allow_failure(
@@ -175,9 +241,20 @@ pub fn ensure_repo(root: &Path, message: &str) -> Result<bool> {
         return Ok(false);
     }
     ensure_gitignore(root)?;
+    init_checkout(root, message)
+}
+
+/// Installed distribution bytes are covered by the publisher and index
+/// digests. Never inject a tracked .gitignore into those bytes.
+pub fn init_checkout(root: &Path, message: &str) -> Result<bool> {
+    if is_repo(root) {
+        ensure_local_excludes(root)?;
+        return Ok(false);
+    }
     run(root, &["init", "-b", DEFAULT_BRANCH])
         .or_else(|_| run(root, &["init"]))
         .context("could not initialize the module repository")?;
+    ensure_local_excludes(root)?;
     commit_all(root, message)?;
     Ok(true)
 }
@@ -219,6 +296,14 @@ pub fn ensure_local_excludes(root: &Path) -> Result<()> {
 pub fn commit_all(root: &Path, message: &str) -> Result<bool> {
     if !is_repo(root) {
         bail!("module is not a git repository");
+    }
+    // A tracked file or a negated ignore rule in the distribution must not
+    // put runtime secrets into a checkpoint, even as staged Git objects.
+    if !run(root, &["ls-files", "--", "data"])?.is_empty()
+        || (root.join("data").try_exists()?
+            && run(root, &["check-ignore", "-q", "--", "data"]).is_err())
+    {
+        bail!("module repository must ignore runtime data");
     }
     git_identity(root, &["add", "-A"])?;
     let staged = run_allow_failure(root, &["diff", "--cached", "--quiet"]);
@@ -442,6 +527,54 @@ mod tests {
     use super::*;
 
     #[test]
+    fn inventory_matches_explicit_ref_checks_across_checkout_states() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let check = || {
+            let view = inventory_status(root);
+            let expected = status(root);
+            assert_eq!(view.is_repo, expected.is_repo);
+            assert_eq!(view.repository, expected.repository);
+            assert_eq!(view.branch, expected.branch);
+            assert_eq!(view.commit, expected.commit);
+            assert_eq!(view.dirty, expected.dirty);
+            assert_eq!(view.upstream, expected.upstream);
+            assert_eq!((view.ahead, view.behind), (expected.ahead, expected.behind));
+        };
+        check();
+        run(root, &["init", "-b", "main"]).unwrap();
+        std::fs::write(root.join("page"), "first").unwrap();
+        check(); // unborn branch, untracked file
+        commit_all(root, "first").unwrap();
+        run(
+            root,
+            &["remote", "add", "origin", "https://example.com/test"],
+        )
+        .unwrap();
+        run(root, &["update-ref", "refs/remotes/origin/main", "HEAD"]).unwrap();
+        run(root, &["branch", "--set-upstream-to=origin/main"]).unwrap();
+        check();
+        std::fs::write(root.join("page"), "second").unwrap();
+        check();
+        run(root, &["add", "page"]).unwrap();
+        check();
+        commit_all(root, "second").unwrap();
+        check();
+        let local = inventory_status(root);
+        assert_eq!((local.ahead, local.behind), (1, 0));
+        run(root, &["update-ref", "refs/remotes/origin/main", "HEAD"]).unwrap();
+        run(root, &["checkout", "-b", "older", "HEAD~1"]).unwrap();
+        run(root, &["branch", "--set-upstream-to=origin/main"]).unwrap();
+        check();
+        let older = inventory_status(root);
+        assert_eq!((older.ahead, older.behind), (0, 1));
+        run(root, &["update-ref", "-d", "refs/remotes/origin/main"]).unwrap();
+        check(); // gone upstream
+        run(root, &["checkout", "--detach", "HEAD"]).unwrap();
+        check();
+    }
+
+    #[test]
     fn recognizes_github_remotes() {
         assert_eq!(
             github_repository("git@github.com:acme/weather.git").as_deref(),
@@ -513,6 +646,7 @@ mod tests {
             .unwrap();
         assert!(configured.success());
         let _ = status(root.path());
+        let _ = inventory_status(root.path());
         assert!(!marker.exists(), "core.fsmonitor must not run");
     }
 

@@ -22,7 +22,7 @@ const CLAIM_ATTEMPT_WINDOW: Duration = Duration::from_secs(60);
 const MAX_CLAIM_ATTEMPTS: usize = 30;
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
-struct PairingData {
+pub(crate) struct PairingData {
     #[serde(default)]
     version: u32,
     #[serde(default)]

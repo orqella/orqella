@@ -1,0 +1,48 @@
+[
+  {
+    "name": "flagged release, draft and release candidate above stable",
+    "releases": [
+      {"tag_name":"v1.1.0","prerelease":true},
+      {"tag_name":"v1.0.0"},
+      {"tag_name":"v3.0.0","draft":true},
+      {"tag_name":"v2.0.0-rc.1","prerelease":false},
+      {"tag_name":"desktop-v1.1.0","prerelease":true},
+      {"tag_name":"desktop-v1.0.1"},
+      {"tag_name":"desktop-v2.0.0-beta.1"},
+      {"tag_name":"desktop-v3.0.0","draft":true}
+    ],
+    "daemon":"v1.0.0",
+    "desktop":"desktop-v1.0.1"
+  },
+  {
+    "name": "no stable release",
+    "releases": [
+      {"tag_name":"v2.0.0-rc.1"},
+      {"tag_name":"desktop-v2.0.0","prerelease":true}
+    ],
+    "daemon":null,
+    "desktop":null
+  },
+  {
+    "name": "numeric ordering and malformed tags",
+    "releases": [
+      {"tag_name":"v1.9.9"},
+      {"tag_name":"desktop-v1.10.0"},
+      {"tag_name":"1.11.0"},
+      {"tag_name":"v1.10.1"},
+      {"tag_name":"desktop-v1.9.9"},
+      {"tag_name":"desktop-2.0.0"},
+      {"tag_name":"v2.0"},
+      {"tag_name":"v03.0.0"},
+      {"tag_name":"nightly"}
+    ],
+    "daemon":"v1.10.1",
+    "desktop":"desktop-v1.10.0"
+  },
+  {
+    "name": "products selected independently",
+    "releases": [{"tag_name":"v2.0.0"},{"tag_name":"desktop-v3.0.0-alpha"}],
+    "daemon":"v2.0.0",
+    "desktop":null
+  }
+]

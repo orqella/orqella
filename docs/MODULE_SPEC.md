@@ -416,10 +416,13 @@ the Orqella repository.
 - Modules can also be exported as a `.orqella-module.zip` package and imported
   on another machine.
 - The validator checks the manifest, entry, permissions, backend shape, and ID.
-- Existing grants are preserved on update. New permissions appear as pending
+- Same-source updates preserve unchanged grants. Changing sources resets
+  grants and settings. New permissions appear as pending
   and must be reviewed in the Permissions sheet before the module can use them.
 - A failed update restores the previous module directory from `data/backups/modules`.
-- An existing module `data/` directory is preserved across updates.
+- Same-source updates keep `data/` and host storage. Uninstall and source
+  switches retain both separately until explicitly restored or deleted.
+  Code restore does not undo data migrations; export contains code only.
 - A module update that removes a permission drops the corresponding grant.
 - `data/`, `.venv/`, `node_modules/`, `target/`, `__pycache__/`, and
   `sidecar.log` are ignored by the module repository.

@@ -133,9 +133,9 @@ combined setup are Authenticode-signed with Azure Artifact Signing.
 
 `install.sh` is the Linux/macOS one-command installer served at
 `https://orqella.io/install.sh`. It resolves the latest daemon and desktop
-releases, verifies both checksums, installs both apps for the current user,
-runs `orqella setup` to install the Agent Harness module and connect an
-existing coding agent, and installs the per-user service. Publish it as a
+releases, verifies both checksums, installs both apps for the current user
+and registers the per-user service. Optional integrations belong to the
+first authorized dashboard session. Publish the script as a
 release asset and copy it into the website build with
 `website/scripts/vendor_install.py`.
 
@@ -271,18 +271,15 @@ updater keys stay outside the repository.
     without a signed manifest is refused.
 20. On a clean Linux or macOS VM, run `install.sh --dry-run`, then run the
     installer. Confirm it verifies both checksums, installs the daemon and
-    desktop app, installs Agent Harness, detects or offers OpenCode, installs
-    the per-user service, and reaches `/healthz`. Confirm the final Tailscale
-    check prints install or sign-in instructions when Tailscale is missing and
-    reports readiness when it is connected. Run it again over the installed
-    copy and confirm the upgrade succeeds. Repeat with a `PATH` that has no Git
-    to confirm the archive-backed Agent Harness install still works.
+    desktop app, installs the per-user service and reaches `/healthz`.
+    No agent, workspace, skill or Tailscale setup should run. Try **Find
+    System** without Git, install it, and open its page. Repeat the installer
+    and verify that settings and installed modules survive.
 21. On a clean Windows VM, run `Orqella-Setup-<version>-windows-x86_64.exe`.
     Confirm it installs the daemon and desktop app, adds the CLI to the user
-    PATH, installs Agent Harness, preselection of OpenCode matches the
-    installed coding agents, creates the startup entry, starts the daemon,
-    shows the Tailscale prompt when Tailscale is missing, and uninstalls both
-    apps and the startup entry.
+    PATH, creates the startup entry and starts the daemon without prompts
+    for optional integrations. Skip first-run setup and verify that it stays
+    skipped after restart. Confirm uninstall removes both apps and startup.
 22. On a machine with an existing OpenCode, Claude Code, Codex, or Gemini CLI,
     run `orqella setup` and confirm the registry probes it, the default
     conversation opens it, and the headless default agent works. On a machine

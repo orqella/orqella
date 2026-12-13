@@ -21,12 +21,9 @@ fn config() -> Config {
 
 #[test]
 fn mcp_bridge_routes_require_a_privileged_session() {
-    assert!(privileged_api_path(&Method::GET, "/api/v1/mcp/tools"));
-    assert!(privileged_api_path(
-        &Method::POST,
-        "/api/v1/mcp/module-tools/demo/status"
-    ));
-    assert!(!privileged_api_path(&Method::GET, "/api/v1/modules"));
+    assert!(privileged_api_path("/api/v1/mcp/tools"));
+    assert!(privileged_api_path("/api/v1/mcp/module-tools/demo/status"));
+    assert!(privileged_api_path("/api/v1/modules"));
 }
 
 #[test]
@@ -162,28 +159,27 @@ fn module_paths_allow_opaque_origins() {
 #[test]
 fn remote_module_assets_do_not_require_the_shell_session() {
     for path in [
+        "/m/files/",
+        "/m/files/ui/index.html",
+        "/n/laptop/m/files/ui/index.html",
         "/n/laptop/m/files",
         "/n/laptop/m/files/",
         "/n/laptop/m/files/overview",
         "/n/laptop/m/files/settings",
     ] {
-        assert!(
-            remote_module_requires_privileged_session(path),
-            "{path} is a module document"
-        );
+        assert!(module_document_path(path), "{path} is a module document");
     }
     for path in [
         "/n/laptop/m/files/ui/app.js",
         "/n/laptop/m/files/app.css",
         "/n/laptop/m/files/asset/ui/app.js",
-        "/n/laptop/m/files/ui/index.html",
         "/n/laptop/m/files/ws/stream",
         "/n/laptop/m/files/media/token/video.mp4",
         "/n/laptop/p/opencode/",
         "/m/files/ui/app.js",
     ] {
         assert!(
-            !remote_module_requires_privileged_session(path),
+            !module_document_path(path),
             "{path} is not a module document"
         );
     }
@@ -290,37 +286,27 @@ fn remote_build_open_payloads_target_the_peer() {
 }
 
 #[test]
-fn node_module_installs_require_a_privileged_session() {
-    assert!(privileged_api_path(
-        &Method::POST,
-        "/api/v1/nodes/local/modules/install"
-    ));
-    assert!(privileged_api_path(
-        &Method::POST,
-        "/api/v1/nodes/peer-a/modules/install"
-    ));
-    assert!(privileged_api_path(
-        &Method::POST,
-        "/api/v1/modules/install"
-    ));
-    assert!(privileged_api_path(
-        &Method::POST,
-        "/api/v1/nodes/peer-a/modules/demo/enable"
-    ));
-    assert!(privileged_api_path(
-        &Method::POST,
-        "/api/v1/nodes/peer-a/modules/demo/permissions"
-    ));
-    assert!(privileged_api_path(
-        &Method::POST,
-        "/api/v1/nodes/peer-a/modules/demo/sidecar/restart"
-    ));
-    assert!(privileged_api_path(
-        &Method::DELETE,
-        "/api/v1/nodes/peer-a/modules/demo"
-    ));
-    assert!(!privileged_api_path(
-        &Method::GET,
-        "/api/v1/nodes/local/module-index"
-    ));
+fn api_requires_a_session_except_for_independently_authenticated_routes() {
+    for path in [
+        "/api/v1/nodes/local/modules/install",
+        "/api/v1/nodes/peer-a/modules/install",
+        "/api/v1/modules/install",
+        "/api/v1/nodes/peer-a/modules/demo/enable",
+        "/api/v1/nodes/peer-a/modules/demo/permissions",
+        "/api/v1/nodes/peer-a/modules/demo/sidecar/restart",
+        "/api/v1/nodes/peer-a/modules/demo",
+        "/api/v1/nodes/local/module-index",
+        "/api/v1/pairing/start",
+        "/api/v1/peers",
+    ] {
+        assert!(privileged_api_path(path), "{path}");
+    }
+    for path in [
+        "/api/v1/peer/info",
+        "/api/v1/pairing/claim",
+        "/api/v1/pairing/native/start",
+        "/healthz",
+    ] {
+        assert!(!privileged_api_path(path), "{path}");
+    }
 }

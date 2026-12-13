@@ -339,7 +339,7 @@ async fn browser_session_cookie_requires_the_local_bootstrap_capability() {
         .await
         .unwrap();
     assert_eq!(page.status(), StatusCode::OK);
-    assert!(page.headers().get("set-cookie").is_some());
+    assert!(page.headers().get("set-cookie").is_none());
 
     let bootstrap_response = client
         .post(format!("http://{address}/__orqella/bootstrap"))

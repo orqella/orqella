@@ -18,6 +18,13 @@ state lives in `data/` and is ignored by the repository. This gives each module
 its own history, upstream, and release cadence while keeping the daemon source
 tree small.
 
+Local and peer inventory requests share Git status for up to two seconds per
+checkout. Replacing, removing or checkpointing a module invalidates its entry;
+a rescan clears all entries. The catalog checks for customizations against the
+installed distribution independently of this cache, and update approval uses
+fresh checkout state. Permissions, sidecar state and WebSocket credentials are
+not part of the Git cache.
+
 ## Install from the module index
 
 The dashboard lists curated modules from a static JSON index. The default is:
@@ -73,9 +80,9 @@ The daemon accepts a local folder, git URL, or module index ID through
 `GET /api/v1/module-index` returns the index filtered for the daemon's host
 platform, module API version, and installed module versions. The dashboard uses
 the machine selector: `GET /api/v1/nodes/{node}/module-index` and
-`POST /api/v1/nodes/{node}/modules/install` read installed state and install on
+`POST /api/v1/nodes/{node}/modules/lifecycle` read installed state and install on
 the selected machine, including a Tailscale peer. The hub forwards those requests to
-the peer's `/api/v1/peer/module-index` and `/api/v1/peer/modules/install`
+the peer's `/api/v1/peer/module-index` and `/api/v1/peer/modules/lifecycle`
 endpoints with its peer token.
 
 Settings → Modules follows the same selector. Enable/disable, permissions,
@@ -85,8 +92,9 @@ config, remove, export, sidecar restart and log, and git update/checkpoint use
 management does not silently apply to the hub.
 
 A local folder gets a fresh repository on install when it is not already a
-checkout. URL installs clone the repository and keep their origin. Installing an update
-preserves the module's `data/` directory and existing permission grants.
+checkout. URL installs clone the repository and keep their origin. A same-source
+update preserves runtime and host data. A different source starts with fresh
+settings, no previous grants and no access to the previous data.
 
 ## Develop
 
@@ -98,8 +106,9 @@ orqella module dev .
 ```
 
 `module new` initializes a repository and commits the scaffold when git is
-available. The AI Build and Edit flows also work on a git workspace: a
-successful edit is committed before it is validated and installed.
+available. Managed builds create new IDs only. Edits check the original digest
+under the install lock and commit against the installed history. Neither an
+edit nor a checkpoint changes the last installed upstream digest.
 
 ## Update
 
@@ -107,14 +116,18 @@ successful edit is committed before it is validated and installed.
 orqella module update weather
 ```
 
-An update is a fast-forward pull from `origin`. The daemon refuses to update a
-checkout with uncommitted changes; commit first. The module data directory is
-not tracked. The updated tree must also pass the publisher-signature check;
+Git updates fast-forward an isolated copy from `origin`. Local edits and
+commits require review; committing alone does not make a customization safe
+to overwrite. The updated tree must also pass the publisher-signature check;
 unsigned updates require `--allow-unsigned` or the dashboard confirmation.
 
 Modules installed from the module index are checked out at the index's pinned
-commit and use `index:<id>` as their source. Update them from **Settings →
-General → Install module**, not with `module update`.
+commit or verified archive and use `index:<id>` as their source (a custom
+index also records its URL). **Settings → General → Install module** offers
+**Update** only for a newer compatible version from the same source.
+**Switch source** and **Customized — compare** require individual review.
+Fleet skips these changes. An installation with no recorded baseline is
+treated as customized until reviewed.
 
 Settings → Modules shows the selected machine's installed modules and the
 selected module's remote, branch, short commit, and dirty state.
@@ -122,6 +135,54 @@ It exposes **Update from git** and **Checkpoint**. The daemon routes are:
 
 - `POST /api/v1/modules/{id}/update`
 - `POST /api/v1/modules/{id}/checkpoint` with `{ "message": "..." }`
+
+## Review, uninstall and recovery
+
+Use **Settings → Modules → History & recovery** on the selected machine.
+Disable keeps everything installed. **Uninstall and keep data** removes the
+active checkout, settings and grants. It moves `data/` and host storage
+(`module-data/<id>.json`) into a private `retained-modules/<id>/<snapshot>/`
+under the daemon data directory. A source switch also separates both stores.
+Reinstalling or restoring code never automatically attaches retained data.
+**Restore data** requires confirming both sources, including when they match.
+It retains any current data separately first. **Delete data** permanently
+deletes one retained copy, never the active stores.
+
+Five previous code versions per module are kept under
+`backups/modules/<id>/<snapshot>/`. These include Git history. Each change
+stages and validates the new checkout before stopping the sidecar; failed
+data moves or state writes undo the directory swaps. A sidecar startup
+failure after publication needs attention; check its log. **Restore code**
+does not undo data migrations. Export is code only. Use `orqella backup create`
+before updating if you need a full backup including live module data.
+
+With the daemon running, use `--preview` on `module install` or `module update`
+and pass the returned `confirmation` to `--confirm` on the same command. Use
+the exact snapshot IDs and sources listed on the target machine:
+
+```bash
+orqella module update weather --preview
+orqella module update weather --confirm "$DIGEST"
+orqella module history
+orqella module restore weather "$SNAPSHOT"                     # preview
+orqella module restore weather "$SNAPSHOT" --confirm "$DIGEST"
+orqella module restore-data weather "$SAVED" --source "$FROM" --target-source "$TO"
+orqella module delete-data weather "$SAVED" --source "$FROM"  # permanent
+```
+
+The privileged `POST /api/v1/modules/lifecycle` (also under
+`/api/v1/nodes/{node}/modules/lifecycle`) accepts a JSON `action`:
+
+- `install` with the install fields above, `update` with `id` and optional
+  `allow_unsigned`, or `restore` with `id` and `snapshot`: first send
+  `preview: true`, then repeat without preview with `confirmation` from
+  `plan.confirmation`. The daemon recomputes the plan under lock and rejects
+  stale confirmations. The response includes `module` and `sidecar_error`.
+- `remove` with `id` retains data, as does `DELETE /api/v1/modules/{id}`.
+- `history` returns `code` and `retained` arrays with `id`, `snapshot`,
+  `source`, `version` and `at`.
+- `restore_data` takes `id`, `snapshot`, `source` and the installed
+  `target_source`. `delete_data` takes `id`, `snapshot` and `source`.
 
 ## Checkpoint
 

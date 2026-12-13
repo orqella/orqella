@@ -175,7 +175,7 @@ clients never receive that token.
 | `orqella_module_control` | `enable`, `disable`, `restart`, or `checkpoint` a module. |
 | `orqella_module_configure` | Save declared module settings after schema validation. |
 | `orqella_build_start` | Start the configured headless agent on a build or edit job; returns a job handle. |
-| `orqella_dashboard_edit` | Create/rename a dashboard or show/hide a card on one. Raw layout editing stays in the UI. |
+| `orqella_dashboard_edit` | Create/rename a dashboard or show/hide a card on one. The gateway reads the current document and sends its revision with the edit. On conflict, inspect `orqella_dashboards` again before retrying. Raw layout editing stays in the UI. |
 | `orqella_shell_update` | Check the shell release repository or install the newest compatible signed bundle with `confirm: true`. |
 
 ### Admin profile

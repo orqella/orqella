@@ -30,8 +30,9 @@ use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tower::{ServiceExt, make::Shared};
 
 mod build;
-mod dashboards;
+pub(crate) mod dashboards;
 mod downloads;
+mod history;
 mod mcp;
 mod module_pages;
 mod modules;
@@ -195,6 +196,9 @@ pub async fn serve(
 
 pub fn router(state: Arc<AppState>) -> Router {
     let mut router = Router::new()
+        .merge(modules::lifecycle_routes())
+        .merge(dashboards::product_routes())
+        .merge(history::routes())
         .route("/", get(shell::shell))
         .route("/__orqella/bootstrap", post(shell::bootstrap))
         .route("/__orqella/session", get(shell::session_status))
@@ -672,31 +676,14 @@ async fn host_and_csrf(
             return (StatusCode::FORBIDDEN, "origin is not allowed").into_response();
         }
     }
-    // Peer handlers authenticate with their own bearer token. Everything else
-    // under /api requires either this browser's session cookie or the private
-    // CLI admin token. X-Orqella is only CSRF protection.
-    let auth = api_auth_level(&state, request.headers());
-    if path.starts_with("/api/")
-        && !path.starts_with("/api/v1/peer/")
-        && !pairing_public_path(path)
-        && auth == AuthLevel::None
-    {
-        return (
-            StatusCode::UNAUTHORIZED,
-            "a local Orqella session is required",
-        )
-            .into_response();
+    // Peer routes and the two pairing exchanges authenticate independently.
+    // Every other API route, including reads, requires full access.
+    // X-Orqella is only CSRF protection.
+    let (auth, initiator) = request_auth(&state, request.headers());
+    if auth == AuthLevel::None && privileged_api_path(path) {
+        return (StatusCode::UNAUTHORIZED, "an Orqella session is required").into_response();
     }
-    if auth != AuthLevel::Privileged && privileged_api_path(&method, path) {
-        let message = if request.headers().contains_key("tailscale-user-login") {
-            "this Tailscale session is read-only; ask the hub owner to allow this login in [tailnet] browser_users"
-        } else {
-            "run `orqella open` to mint a privileged local session"
-        };
-        return (StatusCode::FORBIDDEN, message).into_response();
-    }
-    // Remote module documents attach the peer token and must only be reachable
-    // from the shell's privileged session. Module scripts are CORS requests
+    // Module documents require a session. Module scripts are CORS requests
     // from an opaque sandboxed origin and cannot present the shell cookie, so
     // static assets (and the token/capability-checked WebSocket and media
     // routes) are exempt. Local /p app surfaces are allowed only on their
@@ -706,7 +693,7 @@ async fn host_and_csrf(
     let local_app_path =
         path.starts_with("/p/") || (path.starts_with("/n/") && path.split('/').nth(3) == Some("p"));
     if auth != AuthLevel::Privileged
-        && (remote_module_requires_privileged_session(path) || (local_app_path && !app_host))
+        && (module_document_path(path) || (local_app_path && !app_host))
     {
         return (
             StatusCode::UNAUTHORIZED,
@@ -714,7 +701,28 @@ async fn host_and_csrf(
         )
             .into_response();
     }
-    next.run(request).await
+    // An asset may resolve to HTML through percent encoding or a symlink.
+    // Check its resolved type too, without blocking opaque-frame JS/CSS.
+    let anonymous_asset =
+        auth == AuthLevel::None && module_sandbox_path(path) && !path.starts_with("/assets/");
+    let initiator = if path.starts_with("/api/v1/peer/") {
+        Some("Peer")
+    } else {
+        initiator
+    };
+    let response = crate::state::AUDIT_INITIATOR
+        .scope(initiator, next.run(request))
+        .await;
+    if anonymous_asset
+        && response
+            .headers()
+            .get(header::CONTENT_TYPE)
+            .and_then(|value| value.to_str().ok())
+            .is_some_and(|mime| mime.starts_with("text/html"))
+    {
+        return (StatusCode::UNAUTHORIZED, "an Orqella session is required").into_response();
+    }
+    response
 }
 
 /// Authorize a peer API request from the tailnet fleet. Pair-token requests
@@ -803,136 +811,56 @@ async fn fleet_peer_auth(
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum AuthLevel {
     None,
-    ReadOnly,
     Privileged,
 }
 
 pub(super) fn api_auth_level(state: &AppState, headers: &HeaderMap) -> AuthLevel {
+    request_auth(state, headers).0
+}
+
+fn request_auth(state: &AppState, headers: &HeaderMap) -> (AuthLevel, Option<&'static str>) {
     let bootstrap = headers
         .get("x-orqella-bootstrap")
         .and_then(|value| value.to_str().ok())
         .unwrap_or_default();
-    if constant_time_eq(bootstrap.as_bytes(), state.bootstrap_token.as_bytes()) {
-        return AuthLevel::Privileged;
+    if !bootstrap.is_empty()
+        && constant_time_eq(bootstrap.as_bytes(), state.bootstrap_token.as_bytes())
+    {
+        return (AuthLevel::Privileged, Some("Local client"));
     }
     let admin = headers
         .get("x-orqella-admin-token")
         .and_then(|value| value.to_str().ok())
         .unwrap_or_default();
-    if constant_time_eq(admin.as_bytes(), state.admin_token.as_bytes()) {
-        return AuthLevel::Privileged;
+    if !admin.is_empty() && constant_time_eq(admin.as_bytes(), state.admin_token.as_bytes()) {
+        return (AuthLevel::Privileged, Some("Admin client"));
     }
     let Some(cookie) = headers
         .get(header::COOKIE)
         .and_then(|value| value.to_str().ok())
     else {
-        return AuthLevel::None;
+        return (AuthLevel::None, None);
     };
     for part in cookie.split(';') {
         let Some(token) = part.trim().strip_prefix("orqella_session=") else {
             continue;
         };
-        return match state.session_privileged(token) {
-            Some(true) => AuthLevel::Privileged,
-            Some(false) => AuthLevel::ReadOnly,
-            None => AuthLevel::None,
+        return if state.session_valid(token) {
+            (AuthLevel::Privileged, Some("Dashboard session"))
+        } else {
+            (AuthLevel::None, None)
         };
     }
-    AuthLevel::None
+    (AuthLevel::None, None)
 }
 
-fn pairing_public_path(path: &str) -> bool {
-    matches!(
-        path,
-        "/api/v1/pairing/claim" | "/api/v1/pairing/native/start"
-    )
-}
-
-fn privileged_api_path(method: &Method, path: &str) -> bool {
-    if method == Method::GET
-        && (path == "/api/v1/fs/dirs"
-            || path == "/api/v1/mcp/tools"
-            || path == "/api/v1/pairing"
-            || (path.starts_with("/api/v1/nodes/") && path.ends_with("/fs/dirs")))
-    {
-        return true;
-    }
-    if method == Method::POST {
-        if matches!(
+fn privileged_api_path(path: &str) -> bool {
+    path.starts_with("/api/")
+        && !path.starts_with("/api/v1/peer/")
+        && !matches!(
             path,
-            "/api/v1/modules/install"
-                | "/api/v1/modules/import"
-                | "/api/v1/build"
-                | "/api/v1/config/agent"
-                | "/api/v1/setup/opencode"
-                | "/api/v1/config/audit"
-                | "/api/v1/config/theme/agent"
-                | "/api/v1/update/apply"
-                | "/api/v1/shell/check"
-                | "/api/v1/shell/apply"
-                | "/api/v1/pairing/start"
-                | "/api/v1/pairing/connect"
-                | "/api/v1/pairing/revoke"
-                | "/api/v1/pairing/revoke-all"
-                | "/api/v1/tailnet/enable"
-                | "/api/v1/tailnet/disable"
-                | "/api/v1/trusted-keys"
-        ) {
-            return true;
-        }
-        if path.starts_with("/api/v1/update/apply/")
-            || path.starts_with("/api/v1/shell/apply/")
-            || path.starts_with("/api/v1/peers/")
-            || path.starts_with("/api/v1/mcp/module-tools/")
-            || (path.starts_with("/api/v1/nodes/")
-                && (path.ends_with("/build") || path.ends_with("/modules/install")))
-        {
-            return true;
-        }
-        if let Some(rest) = path.strip_prefix("/api/v1/modules/") {
-            return rest.ends_with("/permissions")
-                || rest.ends_with("/config")
-                || rest.ends_with("/update")
-                || rest.ends_with("/checkpoint")
-                || rest.ends_with("/sidecar/restart")
-                || rest.ends_with("/enable")
-                || rest.ends_with("/disable")
-                || rest.ends_with("/rpc");
-        }
-        if path.starts_with("/api/v1/nodes/") && path.contains("/modules/") {
-            return path.ends_with("/rpc")
-                || path.ends_with("/enable")
-                || path.ends_with("/disable")
-                || path.ends_with("/permissions")
-                || path.ends_with("/config")
-                || path.ends_with("/update")
-                || path.ends_with("/checkpoint")
-                || path.ends_with("/sidecar/restart");
-        }
-    }
-    if method == Method::DELETE && path.starts_with("/api/v1/modules/") {
-        return true;
-    }
-    if method == Method::DELETE && path.starts_with("/api/v1/nodes/") && path.contains("/modules/")
-    {
-        return true;
-    }
-    if method == Method::GET && path == "/api/v1/modules" {
-        return false;
-    }
-    if method == Method::GET && path.starts_with("/api/v1/nodes/") && path.ends_with("/modules") {
-        return false;
-    }
-    if method == Method::GET
-        && (path.starts_with("/api/v1/modules")
-            || path.starts_with("/api/v1/audit")
-            || path.starts_with("/api/v1/config")
-            || path.starts_with("/api/v1/build")
-            || (path.starts_with("/api/v1/nodes/") && path.contains("/modules")))
-    {
-        return true;
-    }
-    false
+            "/api/v1/pairing/claim" | "/api/v1/pairing/native/start"
+        )
 }
 
 fn request_is_https(headers: &HeaderMap) -> bool {
@@ -1109,20 +1037,23 @@ fn module_sandbox_path(path: &str) -> bool {
     parts.next() == Some("m")
 }
 
-/// Remote module *documents* need the shell's privileged session. Their static
+/// Module *documents* need the shell's privileged session. Their static
 /// assets do not: an ES module is fetched with CORS from an opaque sandboxed
 /// origin and therefore drops the SameSite shell cookie. The peer token is
 /// still attached server-side by the remote module route.
-fn remote_module_requires_privileged_session(path: &str) -> bool {
-    let parts = path.split('/').collect::<Vec<_>>();
-    if parts.get(1) != Some(&"n") || parts.get(3) != Some(&"m") {
+fn module_document_path(path: &str) -> bool {
+    let path = match path.strip_prefix("/n/") {
+        Some(rest) => rest.split_once('/').map_or("", |(_, path)| path),
+        None => path.trim_start_matches('/'),
+    };
+    let Some(module) = path.strip_prefix("m/") else {
         return false;
-    }
-    match parts.len() {
-        5 => true,
-        6 => matches!(parts[5], "" | "overview" | "settings"),
-        _ => false,
-    }
+    };
+    let asset = module.split_once('/').map_or("", |(_, path)| path);
+    matches!(asset, "" | "overview" | "settings")
+        || (!asset.starts_with("media/")
+            && !asset.starts_with("ws/")
+            && asset.to_ascii_lowercase().ends_with(".html"))
 }
 
 /// Module WebSocket routes are reached from the shell, from the sandboxed
@@ -1522,13 +1453,12 @@ fn storage_path(paths: &Paths, id: &str) -> std::path::PathBuf {
 
 fn read_module_storage(paths: &Paths, id: &str) -> Result<serde_json::Map<String, Value>> {
     let path = storage_path(paths, id);
-    if !path.exists() {
+    if !path.try_exists()? {
         return Ok(serde_json::Map::new());
     }
     let _ = util::restrict_file(&path);
     let raw = std::fs::read_to_string(&path)?;
-    let value: Value = serde_json::from_str(&raw)?;
-    Ok(value.as_object().cloned().unwrap_or_default())
+    Ok(serde_json::from_str(&raw)?)
 }
 
 fn write_module_storage(

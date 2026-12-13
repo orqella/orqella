@@ -1,8 +1,16 @@
 # Orqella documentation
 
+**New here?** [Install and open Orqella](../README.md#quick-start) on the
+computer that will run your apps. [Start with System](https://orqella.io/getting-started/)
+or [connect to an existing hub](../README.md#remote-machines-and-tailscale).
+For everyday use, see the [dashboard guides](https://orqella.io/docs/).
+
+## Platform and developer references
+
 - [Public scope](PUBLIC_SCOPE.md) — what is in this repository and what is not.
 - [Architecture](ARCHITECTURE.md) — daemon boundaries and transports.
 - [Shell bundles](SHELL.md) — dashboard shell packaging, versioning, and updates.
+- [Recovery](RECOVERY.md) — update confirmation, restore recovery and support bundles.
 - [Module specification](MODULE_SPEC.md) — module package and surfaces.
 - [Module author guide](MODULE_AGENT.md) — build a module with an AI agent.
 - [Agent skill](../skills/orqella/SKILL.md) — installable Orqella guide for

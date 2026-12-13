@@ -79,6 +79,7 @@ function harness({ hash = "", websocket = true } = {}) {
     URL,
     console,
     setTimeout: (callback) => callback(),
+    clearTimeout() {},
     CustomEvent: FakeCustomEvent,
   });
   vm.runInContext(source, context);
@@ -215,17 +216,21 @@ test("context updates refresh the theme stylesheet in place with a cache bust", 
   };
   const oldLink = {
     href: "http://orqella.localhost:9477/assets/theme.css",
+    dataset: {},
+    isConnected: true,
     parentNode: oldParent,
     cloneNode() {
-      return { href: "", onload: null, remove() {} };
+      return { href: "", dataset: {}, onload: null, remove() {} };
     },
     remove() {
       h.removed.push(this);
     },
   };
   h.documents.push(oldLink);
-  h.dispatch({ type: "orqella:init", context: {} });
-  h.dispatch({ type: "orqella:context", context: { theme: "signal" } });
+  h.dispatch({ type: "orqella:init", context: { theme: "dark", theme_id: "nocturne" } });
+  h.dispatch({ type: "orqella:context", context: { theme: "dark", theme_id: "nocturne" } });
+  assert.equal(h.prepended.length, 0);
+  h.dispatch({ type: "orqella:context", context: { theme: "dark", theme_id: "signal" } });
   assert.equal(h.appended.length, 0);
   assert.equal(h.prepended.length, 1);
   assert.equal(h.prepended[0].ref, oldLink);

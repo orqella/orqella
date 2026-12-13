@@ -87,7 +87,12 @@ fn reject_tracked_runtime_files(root: &Path) -> Result<()> {
     if !root.join(".git").exists() {
         return Ok(());
     }
-    for name in [
+    // Inspect every excluded root against the same index in a single Git
+    // process. NUL termination keeps unusual filenames from being quoted.
+    let args = [
+        "ls-files",
+        "-z",
+        "--",
         "data",
         ".venv",
         "node_modules",
@@ -97,13 +102,13 @@ fn reject_tracked_runtime_files(root: &Path) -> Result<()> {
         ".config",
         ".cache",
         ".local",
-    ] {
-        let tracked = crate::modules::git::run(root, &["ls-files", "--", name])?;
-        if !tracked.trim().is_empty() {
-            bail!(
-                "module tracks files under runtime path {name}; move executable code out of ignored runtime directories"
-            );
-        }
+    ];
+    let tracked = crate::modules::git::run(root, &args)?;
+    if !tracked.is_empty() {
+        let name = tracked.split(['/', '\0']).next().unwrap_or_default();
+        bail!(
+            "module tracks files under runtime path {name}; move executable code out of ignored runtime directories"
+        );
     }
     Ok(())
 }
@@ -324,6 +329,13 @@ mod tests {
         }];
         assert!(verify_tree(root.path(), &trusted, false, false).is_err());
         assert!(verify_tree(root.path(), &[], true, false).is_err());
+        git(&["rm", "--cached", "data/evil.py"]);
+        verify_tree(root.path(), &trusted, false, false).unwrap();
+        std::fs::create_dir(root.path().join(".local")).unwrap();
+        std::fs::write(root.path().join(".local/other file"), "tracked").unwrap();
+        git(&["add", "-f", ".local/other file"]);
+        let error = verify_tree(root.path(), &trusted, false, false).unwrap_err();
+        assert!(error.to_string().contains("runtime path .local"));
     }
 
     #[test]

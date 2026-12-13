@@ -64,9 +64,8 @@ pub struct ServerConfig {
     pub dashboard: bool,
     #[serde(default = "default_canonical_host")]
     pub canonical_host: String,
-    /// Explicitly allow binding to a non-loopback address. Remote exposure
-    /// still has no authentication and is intended only behind a trusted
-    /// private network or tunnel.
+    /// Explicitly allow binding to a non-loopback address. This does not
+    /// enable TLS or grant a browser session.
     #[serde(default)]
     pub allow_remote: bool,
     /// Optional external shell directory (development / hotfix use). When set
@@ -154,7 +153,7 @@ impl AgentConfig {
     }
 
     /// Resolve the configured conversation viewer, falling back to the
-    /// OpenCode module page for the OpenCode preset.
+    /// optional Agent Harness module for built-in presets.
     pub fn resolved_viewer(&self) -> Option<AgentViewerConfig> {
         if !self.viewer.is_empty() {
             let mut viewer = self.viewer.clone();
@@ -278,7 +277,7 @@ pub fn agent_presets() -> Vec<serde_json::Value> {
             "name": "OpenCode",
             "command": "opencode",
             "args": ["run", "--auto", "--format", "json"],
-            "hint": "Default. Uses OpenCode's configured providers."
+            "hint": "Uses OpenCode's configured providers."
         }),
         serde_json::json!({
             "id": "codex",
@@ -507,14 +506,12 @@ pub struct TailnetConfig {
     #[serde(default = "default_true")]
     pub auto_serve: bool,
     /// Allow a browser arriving through Tailscale Serve to exchange a verified
-    /// tailnet identity for a privileged Orqella session. The hub owner's own
-    /// Tailscale login is always allowed while this is on. Set it to false to
-    /// disable privileged Tailscale sessions entirely.
+    /// tailnet identity for a privileged Orqella session. Set it to false to
+    /// disable the Serve browser exchange entirely.
     #[serde(default = "default_true")]
     pub browser_control: bool,
-    /// Login-name allowlist for additional browser-control users. The hub
-    /// owner does not need to list their own login. Empty denies every other
-    /// tailnet user. Display names are not authorization identities.
+    /// Empty accepts verified logins allowed by the Serve ACL. A nonempty
+    /// list restricts every login, including the hub owner's.
     #[serde(default)]
     pub browser_users: Vec<String>,
     /// Discover every Orqella hub on the tailnet and authorize peer API
@@ -822,6 +819,11 @@ impl Config {
     pub fn load_or_create(paths: &Paths) -> Result<Self> {
         if !paths.config_file.exists() {
             let mut config = Self::default();
+            // Only new installations start without a Build agent. Keep the
+            // historical defaults for existing (including partial) TOML files.
+            config.agent.preset.clear();
+            config.agent.command.clear();
+            config.agent.args.clear();
             config.ensure_secrets();
             config.save(paths)?;
             return Ok(config);
@@ -850,9 +852,9 @@ impl Config {
     pub fn save(&self, paths: &Paths) -> Result<()> {
         paths.ensure()?;
         let raw = toml::to_string_pretty(self).context("could not serialize config")?;
-        crate::util::write_atomic(&paths.config_file, raw.as_bytes())?;
-        crate::util::restrict_file(&paths.config_file)?;
-        Ok(())
+        // The staged file is private before publication. Do not fail after
+        // rename: callers only publish the new in-memory snapshot on success.
+        crate::util::write_atomic(&paths.config_file, raw.as_bytes())
     }
 
     fn ensure_secrets(&mut self) -> bool {
@@ -1349,6 +1351,34 @@ mod coverage_tests {
             modules_dir: root.join("data/modules"),
             workshop_dir: root.join("data/workshop"),
             logs_dir: root.join("data/logs"),
+        }
+    }
+
+    #[test]
+    fn new_hubs_do_not_select_an_agent_or_enable_direct() {
+        let root = tempfile::tempdir().unwrap();
+        let paths = paths(root.path());
+        let mut config = Config::load_or_create(&paths).unwrap();
+        assert!(!config.onboarding.completed);
+        config.onboarding.completed = true;
+        config.save(&paths).unwrap();
+        let mut config = Config::load_or_create(&paths).unwrap();
+        assert!(config.agent.command.is_empty());
+        assert!(config.agent.args.is_empty());
+        assert!(!config.tailnet.enabled);
+
+        config.agent = AgentConfig::default();
+        config.tailnet.enabled = true;
+        config.save(&paths).unwrap();
+        let upgraded = Config::load_or_create(&paths).unwrap();
+        assert_eq!(upgraded.agent.command, config.agent.command);
+        assert!(upgraded.tailnet.enabled);
+
+        for existing in ["theme = 'nocturne'", "[agent]\ntimeout_secs = 60"] {
+            std::fs::write(&paths.config_file, existing).unwrap();
+            let agent = Config::load_or_create(&paths).unwrap().agent;
+            assert_eq!(agent.command, "opencode");
+            assert_eq!(agent.args, AgentConfig::default().args);
         }
     }
 

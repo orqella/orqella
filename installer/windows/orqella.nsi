@@ -3,10 +3,8 @@
 ; Installs the daemon/CLI and, when DESKTOP_SETUP is provided, the latest
 ; Orqella Desktop NSIS installer. Per-user only: no administrator prompt.
 ;
-; The Agent Harness workspace is part of the default component set. OpenCode is
-; preselected when no supported coding agent is on PATH. Unattended installs
-; can override both with ORQELLA_NO_AGENT_HARNESS and ORQELLA_OPENCODE
-; (skip, install, 1, or 0).
+; AI and remote access are optional first-launch choices. Automation can
+; explicitly request OpenCode with ORQELLA_OPENCODE=install (or 1/yes/true).
 ;
 ; Build with:
 ;   makensis /DVERSION=0.4.0 /DDAEMON_EXE=...\orqella.exe \
@@ -17,8 +15,6 @@
 Unicode true
 !include "MUI2.nsh"
 !include "LogicLib.nsh"
-!include "Sections.nsh"
-!include "FileFunc.nsh"
 !include "StrFunc.nsh"
 !include "WinMessages.nsh"
 
@@ -63,6 +59,8 @@ BrandingText "${PRODUCT_NAME}"
   !define MUI_UNICON "${ICON}"
 !endif
 !define MUI_ABORTWARNING
+Var FirstStart
+!define MUI_FINISHPAGE_TEXT "$FirstStart$\r$\n$\r$\nOn first launch, you can set up AI tools and Tailscale remote access or skip both."
 !define MUI_FINISHPAGE_RUN "$INSTDIR\bin\orqella.exe"
 !define MUI_FINISHPAGE_RUN_PARAMETERS "open"
 !define MUI_FINISHPAGE_RUN_TEXT "Open the Orqella dashboard"
@@ -78,6 +76,7 @@ BrandingText "${PRODUCT_NAME}"
 
 Section "Orqella daemon and CLI" SEC_DAEMON
   SectionIn RO
+  StrCpy $FirstStart "Open Orqella Dashboard from Start or run 'orqella open' in a new terminal."
   ; A running daemon locks orqella.exe on Windows. Stop it before replacing
   ; the binary; this setup starts the new one again below.
   nsExec::Exec 'taskkill /IM orqella.exe /F'
@@ -128,49 +127,36 @@ Section "Orqella Desktop app" SEC_DESKTOP
   RMDir "$TEMP\orqella-desktop"
   ${If} $2 == 0
     WriteRegDWORD HKCU "${APP_KEY}" "BundledDesktop" 1
+    StrCpy $FirstStart "Launch Orqella Desktop from Start or run 'orqella open' in a new terminal."
   ${Else}
     MessageBox MB_ICONEXCLAMATION "The Orqella Desktop installer returned exit code $2. You can install it later from https://orqella.io/#download."
   ${EndIf}
 SectionEnd
 !endif
 
-; OpenCode is optional and unchecked by default, so an existing Claude Code,
-; Codex, Gemini, or OpenCode install is never replaced without a choice.
-Section /o "OpenCode (free coding agent)" SEC_OPENCODE
-  nsExec::ExecToLog '"$INSTDIR\bin\orqella.exe" setup --install-opencode --no-agent-harness'
-  Pop $0
-  ${If} $0 != 0
-    DetailPrint "OpenCode setup returned exit code $0. Run `orqella setup --install-opencode` later."
-  ${EndIf}
-SectionEnd
-
-Section "Agent Harness workspace" SEC_AGENT
-  ; This installs the first-party Agent Harness module from the curated module
-  ; index, grants its declared access, and points it at an existing coding
-  ; agent. It runs before the daemon starts so the first workspace is ready.
-  nsExec::ExecToLog '"$INSTDIR\bin\orqella.exe" setup'
-  Pop $0
-  ${If} $0 != 0
-    DetailPrint "Agent workspace setup returned exit code $0. Run `orqella setup` later."
-  ${EndIf}
-SectionEnd
-
-; Hidden by the leading dash: it always runs after the selected setup sections.
 Section "-Start Orqella"
+  ; Legacy automation only. Never infer consent from the machine's PATH.
+  ReadEnvStr $3 "ORQELLA_OPENCODE"
+  ${If} $3 == "install"
+  ${OrIf} $3 == "1"
+  ${OrIf} $3 == "yes"
+  ${OrIf} $3 == "true"
+    ReadEnvStr $4 "ORQELLA_INSTALLER"
+    System::Call 'kernel32::SetEnvironmentVariableW(w "ORQELLA_INSTALLER", w "1")'
+    nsExec::ExecToLog '"$INSTDIR\bin\orqella.exe" setup --install-opencode --no-agent-harness'
+    Pop $0
+    ${If} $4 == ""
+      System::Call 'kernel32::SetEnvironmentVariableW(w "ORQELLA_INSTALLER", p 0)'
+    ${Else}
+      System::Call 'kernel32::SetEnvironmentVariableW(w "ORQELLA_INSTALLER", w r4)'
+    ${EndIf}
+    ${If} $0 != 0
+      DetailPrint "OpenCode setup returned exit code $0. Run `orqella setup --install-opencode --no-agent-harness` later."
+    ${EndIf}
+  ${EndIf}
+
   ExecWait '"$INSTDIR\bin\orqella.exe" service install'
   ExecShell "open" '"$INSTDIR\bin\orqella.exe"' "serve" SW_HIDE
-SectionEnd
-
-; Orqella needs Tailscale for remote access but cannot install it without a
-; separate admin prompt. Check at the end and tell the user what is missing.
-Section "-Check Tailscale"
-  nsExec::ExecToStack '"$INSTDIR\bin\orqella.exe" tailnet check --require'
-  Pop $0
-  Pop $1
-  ${If} $0 != 0
-    IfSilent +2
-    MessageBox MB_ICONINFORMATION "Orqella is installed and running locally.$\r$\n$\r$\nTo use it from other devices, install Tailscale from https://tailscale.com/download, sign in, enable HTTPS certificates for your tailnet, then turn on Direct over Tailscale in Settings -> General."
-  ${EndIf}
 SectionEnd
 
 !insertmacro MUI_FUNCTION_DESCRIPTION_BEGIN
@@ -178,67 +164,10 @@ SectionEnd
   !ifdef DESKTOP_SETUP
     !insertmacro MUI_DESCRIPTION_TEXT ${SEC_DESKTOP} "The native Orqella Desktop app."
   !endif
-  !insertmacro MUI_DESCRIPTION_TEXT ${SEC_OPENCODE} "Install OpenCode and select a free default model. Skip this if you already use OpenCode, Claude Code, Codex, or Gemini."
-  !insertmacro MUI_DESCRIPTION_TEXT ${SEC_AGENT} "The Agent Harness workspace for OpenCode, Claude Code, Codex, Gemini, and custom agents. Recommended."
 !insertmacro MUI_FUNCTION_DESCRIPTION_END
 
 Function .onInit
   SetShellVarContext current
-
-  ; Preselect OpenCode only when none of the supported coding agents is on
-  ; PATH. An existing harness stays the user's choice and the section remains
-  ; unchecked but available.
-  StrCpy $1 0
-  nsExec::Exec 'cmd /c where opencode >NUL 2>NUL'
-  Pop $0
-  ${If} $0 == 0
-    StrCpy $1 1
-  ${EndIf}
-  nsExec::Exec 'cmd /c where claude >NUL 2>NUL'
-  Pop $0
-  ${If} $0 == 0
-    StrCpy $1 1
-  ${EndIf}
-  nsExec::Exec 'cmd /c where codex >NUL 2>NUL'
-  Pop $0
-  ${If} $0 == 0
-    StrCpy $1 1
-  ${EndIf}
-  nsExec::Exec 'cmd /c where gemini >NUL 2>NUL'
-  Pop $0
-  ${If} $0 == 0
-    StrCpy $1 1
-  ${EndIf}
-  ${If} $1 == 0
-    SectionGetFlags ${SEC_OPENCODE} $2
-    IntOp $2 $2 | ${SF_SELECTED}
-    SectionSetFlags ${SEC_OPENCODE} $2
-  ${EndIf}
-
-  ; Unattended installs can override both default choices.
-  ReadEnvStr $3 "ORQELLA_NO_AGENT_HARNESS"
-  ${If} $3 != ""
-    SectionSetFlags ${SEC_AGENT} 0
-    SectionSetFlags ${SEC_OPENCODE} 0
-  ${EndIf}
-  ReadEnvStr $3 "ORQELLA_OPENCODE"
-  ${If} $3 == "skip"
-    SectionSetFlags ${SEC_OPENCODE} 0
-  ${ElseIf} $3 == "0"
-    SectionSetFlags ${SEC_OPENCODE} 0
-  ${ElseIf} $3 == "no"
-    SectionSetFlags ${SEC_OPENCODE} 0
-  ${ElseIf} $3 == "false"
-    SectionSetFlags ${SEC_OPENCODE} 0
-  ${ElseIf} $3 == "install"
-    SectionSetFlags ${SEC_OPENCODE} ${SF_SELECTED}
-  ${ElseIf} $3 == "1"
-    SectionSetFlags ${SEC_OPENCODE} ${SF_SELECTED}
-  ${ElseIf} $3 == "yes"
-    SectionSetFlags ${SEC_OPENCODE} ${SF_SELECTED}
-  ${ElseIf} $3 == "true"
-    SectionSetFlags ${SEC_OPENCODE} ${SF_SELECTED}
-  ${EndIf}
 FunctionEnd
 
 Function un.onInit

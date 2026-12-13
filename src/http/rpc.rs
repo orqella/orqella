@@ -137,26 +137,27 @@ pub(super) async fn rpc(
             permission("modules.read")?;
             module_inventory(&state).await
         }
-        "storage.get" => {
+        "storage.get" | "storage.set" => {
             permission("storage")?;
-            let storage = read_module_storage(&state.paths, &module.manifest.id)?;
-            let key = params
-                .get("key")
-                .and_then(Value::as_str)
-                .unwrap_or("default");
-            Ok(storage.get(key).cloned().unwrap_or(Value::Null))
-        }
-        "storage.set" => {
-            permission("storage")?;
-            let key = params
-                .get("key")
-                .and_then(Value::as_str)
-                .unwrap_or("default");
-            let value = params.get("value").cloned().unwrap_or(Value::Null);
-            let mut storage = read_module_storage(&state.paths, &module.manifest.id)?;
-            storage.insert(key.to_string(), value.clone());
-            write_module_storage(&state.paths, &module.manifest.id, &storage)?;
-            Ok(value)
+            let write = method == "storage.set";
+            tokio::task::spawn_blocking(move || {
+                let id = &module.manifest.id;
+                let key = params
+                    .get("key")
+                    .and_then(Value::as_str)
+                    .unwrap_or("default");
+                // Share the lifecycle lock for the entire read/modify/write.
+                let _guard = state.modules.storage_guard(&module)?;
+                let mut storage = read_module_storage(&state.paths, id)?;
+                if !write {
+                    return Ok(storage.remove(key).unwrap_or(Value::Null));
+                }
+                let value = params.get("value").cloned().unwrap_or(Value::Null);
+                storage.insert(key.to_string(), value.clone());
+                write_module_storage(&state.paths, id, &storage)?;
+                Ok(value)
+            })
+            .await?
         }
         "backend.request" => {
             permission("backend")?;

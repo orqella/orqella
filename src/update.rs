@@ -8,7 +8,7 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 use url::Url;
 
@@ -94,7 +94,7 @@ struct ResolvedRelease {
 
 enum RestartMode {
     Service,
-    Spawned,
+    Spawned(Child),
     Manual,
 }
 
@@ -212,7 +212,7 @@ fn latest_release(releases: Vec<GithubRelease>) -> Result<ReleaseCandidate> {
         let Some(version) = tag_version(&release.tag_name) else {
             continue;
         };
-        if !version.pre.is_empty() {
+        if !version.pre.is_empty() || !version.build.is_empty() {
             continue;
         }
         let candidate = ReleaseCandidate {
@@ -229,7 +229,7 @@ fn latest_release(releases: Vec<GithubRelease>) -> Result<ReleaseCandidate> {
             best = Some(candidate);
         }
     }
-    best.context("no published daemon release was found (expected a v<version> tag)")
+    best.context("no stable daemon release was found (expected a v<version> tag)")
 }
 
 fn platform() -> Result<(&'static str, &'static str)> {
@@ -397,11 +397,17 @@ fn applied_update(paths: &Paths) -> Option<AppliedUpdate> {
     serde_json::from_str(&raw).ok()
 }
 
-fn record_applied(paths: &Paths, update: &ResolvedRelease) -> Result<()> {
+fn record_applied(paths: &Paths, state: &Value) -> Result<()> {
     let value = AppliedUpdate {
-        version: update.release.version.to_string(),
-        tag: update.release.tag.clone(),
-        asset: update.asset.name.clone(),
+        version: state["version"]
+            .as_str()
+            .context("missing update version")?
+            .into(),
+        tag: state["tag"].as_str().context("missing update tag")?.into(),
+        asset: state["asset"]
+            .as_str()
+            .context("missing update asset")?
+            .into(),
         applied_at: crate::util::now_iso(),
     };
     let raw = serde_json::to_vec_pretty(&value)?;
@@ -428,6 +434,16 @@ fn enforce_forward_update(paths: &Paths, version: &Version) -> Result<()> {
 }
 
 pub fn check(config: &Config, paths: &Paths) -> Result<Value> {
+    if let Some(pending) = confirm_pending(config, paths)? {
+        return Ok(json!({
+            "ok": true,
+            "current": pending["previous_version"],
+            "latest": pending["version"],
+            "available": false,
+            "status": "pending_restart",
+            "message": "Restart the manually managed daemon to finish updating.",
+        }));
+    }
     let repository = normalize_repository(&config.update.repository)?;
     let client = github_client()?;
     let release = latest_release(fetch_releases(&client, &repository)?)?;
@@ -658,11 +674,15 @@ fn current_exe_path() -> Result<PathBuf> {
     Ok(exe.canonicalize().unwrap_or(exe))
 }
 
-fn install_binary(new_binary: &Path, target: &Path) -> Result<()> {
+fn install_binary(new_binary: &Path, target: &Path) -> Result<PathBuf> {
     let parent = target
         .parent()
         .with_context(|| format!("{} has no parent directory", target.display()))?;
-    let temporary = parent.join(format!(".orqella-update-{}", uuid::Uuid::new_v4()));
+    let staging = tempfile::Builder::new()
+        .prefix(".orqella-update-")
+        .tempdir_in(parent)?;
+    let temporary = staging.path().join("new");
+    let backup = target.with_file_name(format!(".orqella-previous-{}", uuid::Uuid::new_v4()));
     std::fs::copy(new_binary, &temporary)
         .with_context(|| format!("could not stage {}", temporary.display()))?;
     #[cfg(unix)]
@@ -670,34 +690,53 @@ fn install_binary(new_binary: &Path, target: &Path) -> Result<()> {
         use std::os::unix::fs::PermissionsExt;
         std::fs::set_permissions(&temporary, std::fs::Permissions::from_mode(0o755))?;
     }
-    if let Ok(file) = std::fs::File::open(&temporary) {
-        let _ = file.sync_all();
-    }
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(&temporary)?
+        .sync_all()?;
 
     #[cfg(windows)]
     {
-        let backup = target.with_file_name(format!(
-            "{}.old-{}",
-            target
-                .file_name()
-                .and_then(|name| name.to_str())
-                .unwrap_or("orqella.exe"),
-            uuid::Uuid::new_v4()
-        ));
         std::fs::rename(target, &backup).with_context(|| {
             format!("could not move the running binary to {}", backup.display())
         })?;
         if let Err(error) = std::fs::rename(&temporary, target) {
-            let _ = std::fs::rename(&backup, target);
+            std::fs::rename(&backup, target).with_context(|| {
+                format!(
+                    "install failed ({error}); previous executable retained at {}",
+                    backup.display()
+                )
+            })?;
             return Err(error).with_context(|| format!("could not install {}", target.display()));
         }
-        let _ = std::fs::remove_file(&backup);
     }
     #[cfg(not(windows))]
     {
-        std::fs::rename(&temporary, target)
-            .with_context(|| format!("could not install {}", target.display()))?;
+        // Keep the old inode reachable without ever removing the live path.
+        if std::fs::hard_link(target, &backup).is_err() {
+            std::fs::copy(target, &backup)?;
+            std::fs::File::open(&backup)?.sync_all()?;
+        }
+        if let Err(error) = std::fs::rename(&temporary, target) {
+            let _ = std::fs::remove_file(&backup);
+            return Err(error).with_context(|| format!("could not install {}", target.display()));
+        }
     }
+    Ok(backup)
+}
+
+fn restore_binary(target: &Path, backup: &Path) -> Result<()> {
+    #[cfg(windows)]
+    let failed = target.with_file_name(format!(".orqella-failed-{}", uuid::Uuid::new_v4()));
+    #[cfg(windows)]
+    std::fs::rename(target, &failed)?;
+    if let Err(error) = std::fs::rename(backup, target) {
+        #[cfg(windows)]
+        let _ = std::fs::rename(&failed, target);
+        return Err(error).with_context(|| format!("could not restore {}", backup.display()));
+    }
+    #[cfg(windows)]
+    let _ = std::fs::remove_file(failed);
     Ok(())
 }
 
@@ -761,21 +800,52 @@ fn stop_process(pid: u32) {
     }
 }
 
-fn daemon_responds(config: &Config) -> bool {
-    let url = format!("{}healthz", config.loopback_origin());
+fn health_client() -> Result<reqwest::blocking::Client> {
     reqwest::blocking::Client::builder()
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
         .timeout(Duration::from_secs(2))
         .build()
-        .ok()
-        .is_some_and(|client| {
-            client
-                .get(&url)
-                .send()
-                .is_ok_and(|response| response.status().is_success())
-        })
+        .context("could not create the health-check client")
 }
 
-fn spawn_daemon(paths: &Paths, executable: &Path) -> Result<()> {
+#[derive(Deserialize)]
+struct Health {
+    ok: bool,
+    name: String,
+    version: String,
+}
+
+fn matches_health(body: impl Read, expected: &str) -> bool {
+    let mut bytes = Vec::new();
+    body.take(MAX_METADATA_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .is_ok()
+        && (bytes.len() as u64) <= MAX_METADATA_BYTES
+        && bytes.iter().find(|b| !b.is_ascii_whitespace()) == Some(&b'{')
+        && serde_json::from_slice::<Health>(&bytes)
+            .is_ok_and(|health| health.ok && health.name == "Orqella" && health.version == expected)
+}
+
+fn healthy(response: reqwest::blocking::Response, expected: &str) -> bool {
+    response.status().is_success() && matches_health(response, expected)
+}
+
+// A concurrent fork can briefly inherit the staged executable's write handle
+// until exec closes it. Retry only a busy spawn, never a started process.
+fn spawn_installed(command: &mut Command) -> std::io::Result<Child> {
+    for delay_ms in [5, 10, 20, 40, 80, 160, 320] {
+        match command.spawn() {
+            Err(error) if error.kind() == std::io::ErrorKind::ExecutableFileBusy => {
+                std::thread::sleep(Duration::from_millis(delay_ms));
+            }
+            result => return result,
+        }
+    }
+    command.spawn()
+}
+
+fn spawn_daemon(paths: &Paths, executable: &Path) -> Result<Child> {
     let log_path = paths.logs_dir.join("daemon.log");
     let log = std::fs::OpenOptions::new()
         .create(true)
@@ -800,10 +870,7 @@ fn spawn_daemon(paths: &Paths, executable: &Path) -> Result<()> {
         use std::os::windows::process::CommandExt;
         command.creation_flags(0x00000008 | 0x00000200);
     }
-    command
-        .spawn()
-        .context("could not start the updated daemon")?;
-    Ok(())
+    spawn_installed(&mut command).context("could not start the daemon")
 }
 
 fn restart_daemon(
@@ -815,46 +882,47 @@ fn restart_daemon(
     if restart_service()? {
         return Ok(RestartMode::Service);
     }
+    let client = health_client()?;
+    let url = format!("{}healthz", config.loopback_origin());
     if let Some(pid) = parent_pid {
+        if pid <= 1 || pid > i32::MAX as u32 {
+            bail!("invalid daemon process id");
+        }
         stop_process(pid);
         let deadline = Instant::now() + Duration::from_secs(5);
-        while daemon_responds(config) && Instant::now() < deadline {
+        while client.get(&url).send().is_ok() {
+            if Instant::now() >= deadline {
+                bail!("the old daemon did not stop; restart it manually and retry");
+            }
             std::thread::sleep(Duration::from_millis(200));
         }
-        if daemon_responds(config) {
-            bail!("the old daemon did not stop; restart it manually and retry");
+    } else if let Ok(response) = client.get(&url).send() {
+        if !healthy(response, env!("CARGO_PKG_VERSION")) {
+            bail!("unexpected daemon identity, health or version at {url}");
         }
-        spawn_daemon(paths, executable)?;
-        return Ok(RestartMode::Spawned);
-    }
-    if daemon_responds(config) {
         return Ok(RestartMode::Manual);
     }
-    spawn_daemon(paths, executable)?;
-    Ok(RestartMode::Spawned)
+    Ok(RestartMode::Spawned(spawn_daemon(paths, executable)?))
 }
 
-fn wait_for_health(config: &Config, expected: &Version) -> Result<()> {
+fn wait_for_health(config: &Config, expected: &str, mode: &mut RestartMode) -> Result<()> {
     let url = format!("{}healthz", config.loopback_origin());
-    let client = reqwest::blocking::Client::builder()
-        .timeout(Duration::from_secs(2))
-        .build()
-        .context("could not create the health-check client")?;
-    let expected = expected.to_string();
+    let client = health_client()?;
     let deadline = Instant::now() + HEALTH_TIMEOUT;
     while Instant::now() < deadline {
-        if let Ok(response) = client.get(&url).send()
-            && response.status().is_success()
+        if let RestartMode::Spawned(child) = mode
+            && let Some(status) = child.try_wait()?
         {
-            let value: Value = response.json().unwrap_or_default();
-            let version = value.get("version").and_then(Value::as_str);
-            if version.is_none_or(|version| version == expected) {
-                return Ok(());
-            }
+            bail!("the daemon exited during startup ({status})");
+        }
+        if let Ok(response) = client.get(&url).send()
+            && healthy(response, expected)
+        {
+            return Ok(());
         }
         std::thread::sleep(Duration::from_millis(500));
     }
-    bail!("the updated daemon did not become healthy at {url}")
+    bail!("Orqella {expected} did not become healthy at {url}")
 }
 
 pub fn status(paths: &Paths) -> Value {
@@ -891,6 +959,9 @@ pub fn in_progress(paths: &Paths) -> bool {
 }
 
 pub fn mark_failed(paths: &Paths, error: &str) {
+    if status(paths)["status"] == "pending_restart" {
+        return;
+    }
     write_status(
         paths,
         &status_value("failed", "failed", &format!("{error}\n")),
@@ -923,13 +994,143 @@ fn log_line(paths: &Paths, value: &Value, line: &str) -> Value {
     value
 }
 
+fn update_lock(paths: &Paths) -> Result<std::fs::File> {
+    let lock = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(paths.data_dir.join("update.lock"))?;
+    lock.try_lock().context("another updater is running")?;
+    Ok(lock)
+}
+
+fn refresh_skill(executable: &Path, dir: &Path) -> Result<()> {
+    let result = spawn_installed(
+        Command::new(executable)
+            .args(["skill", "--install", "--dir"])
+            .arg(dir)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null()),
+    )
+    .with_context(|| format!("could not launch {}", executable.display()))?
+    .wait()?;
+    if !result.success() {
+        bail!("skill installer exited with {result}");
+    }
+    Ok(())
+}
+
+fn finish_update(
+    paths: &Paths,
+    state: &mut Value,
+    executable: &Path,
+    backup: &Path,
+    installed_skills: &[PathBuf],
+) -> Result<()> {
+    record_applied(paths, state)?;
+    // This process still embeds the previous skill. Only run the confirmed
+    // executable, and don't invalidate a healthy update on a read-only home.
+    // Don't opt users into agent integrations during a core update.
+    for dir in installed_skills {
+        let message = match refresh_skill(executable, dir) {
+            Ok(()) => "Refreshed the Orqella agent skill.".to_owned(),
+            Err(error) => format!("Could not refresh the Orqella agent skill: {error:#}"),
+        };
+        *state = log_line(paths, state, &message);
+    }
+    state["status"] = json!("succeeded");
+    state["phase"] = json!("complete");
+    state["updated_at"] = json!(crate::util::now_iso());
+    *state = log_line(
+        paths,
+        state,
+        &format!(
+            "Updated to Orqella {}.",
+            state["version"].as_str().unwrap_or_default()
+        ),
+    );
+    if let Err(error) = std::fs::remove_file(backup) {
+        *state = log_line(
+            paths,
+            state,
+            &format!("Could not remove {}: {error}", backup.display()),
+        );
+    } else {
+        state["previous_binary"] = Value::Null;
+        write_status(paths, state);
+    }
+    Ok(())
+}
+
+/// `update check` and `update apply` can finish a manual restart offline.
+/// Never accept an old daemon's check or delete an arbitrary path from disk.
+fn confirm_pending(config: &Config, paths: &Paths) -> Result<Option<Value>> {
+    if status(paths)["status"] != "pending_restart" {
+        return Ok(None);
+    }
+    let _lock = update_lock(paths)?;
+    let mut state = status(paths);
+    if state["status"] != "pending_restart" {
+        return Ok(None);
+    }
+    let expected = state["version"]
+        .as_str()
+        .context("missing pending version")?;
+    let executable = current_exe_path()?;
+    if expected != env!("CARGO_PKG_VERSION") || state["executable"] != json!(executable) {
+        return Ok(Some(state));
+    }
+    let url = format!("{}healthz", config.loopback_origin());
+    if !health_client()?
+        .get(url)
+        .send()
+        .is_ok_and(|response| healthy(response, expected))
+    {
+        return Ok(Some(state));
+    }
+    let backup = PathBuf::from(
+        state["previous_binary"]
+            .as_str()
+            .context("missing previous executable")?,
+    );
+    if backup.parent() != executable.parent()
+        || !backup
+            .file_name()
+            .and_then(|name| name.to_str())
+            .and_then(|name| name.strip_prefix(".orqella-previous-"))
+            .is_some_and(|id| uuid::Uuid::parse_str(id).is_ok())
+    {
+        bail!("invalid previous executable path");
+    }
+    finish_update(
+        paths,
+        &mut state,
+        &executable,
+        &backup,
+        &crate::skill::installed_dirs(),
+    )?;
+    Ok(None)
+}
+
 pub fn apply(config: &Config, paths: &Paths, parent_pid: Option<u32>) -> Result<()> {
+    if status(paths)["status"] == "pending_restart" {
+        if confirm_pending(config, paths)?.is_some() {
+            eprintln!(
+                "Update pending: restart the manual daemon and run `orqella update apply` again."
+            );
+        }
+        return Ok(());
+    }
+    let _lock = update_lock(paths)?;
     let mut state = status_value("running", "checking", "");
     write_status(paths, &state);
 
     let result = apply_inner(config, paths, parent_pid, &mut state);
     match result {
         Ok(()) => {
+            if state["status"] != "running" {
+                return Ok(());
+            }
             state["status"] = json!("succeeded");
             state["phase"] = json!("complete");
             state["updated_at"] = json!(crate::util::now_iso());
@@ -1021,43 +1222,86 @@ fn apply_inner(
 
     *state = log_line(paths, state, "Installing the new binary…");
     let executable = current_exe_path()?;
-    install_binary(&extracted, &executable)?;
-
-    // Keep the bundled agent skill current for existing installs. This is a
-    // best-effort refresh: a read-only home must not fail the update.
-    if let Ok(results) = crate::skill::install_default()
-        && results.iter().any(|(_, changed)| *changed)
-    {
-        *state = log_line(paths, state, "Refreshed the Orqella agent skill.");
-    }
+    let backup = install_binary(&extracted, &executable)?;
+    state["previous_binary"] = json!(backup);
+    state["previous_version"] = json!(env!("CARGO_PKG_VERSION"));
+    state["executable"] = json!(executable);
 
     *state = log_line(paths, state, "Restarting the daemon…");
-    match restart_daemon(config, paths, &executable, parent_pid)? {
-        RestartMode::Service => {
-            *state = log_line(paths, state, "Restarted the per-user service.");
-        }
-        RestartMode::Spawned => {
-            *state = log_line(paths, state, "Started the updated daemon.");
-        }
-        RestartMode::Manual => {
-            bail!(
-                "the new binary is installed, but no managed service was found; restart the running daemon to use it"
-            );
-        }
+    activate_binary(
+        &executable,
+        &backup,
+        || {
+            let mut mode = restart_daemon(config, paths, &executable, parent_pid)?;
+            if matches!(mode, RestartMode::Manual) {
+                let message = "Update pending: restart the manual daemon, then run `orqella update apply` to confirm.";
+                state["status"] = json!("pending_restart");
+                state["phase"] = json!("manual_restart");
+                state["updated_at"] = json!(crate::util::now_iso());
+                *state = log_line(paths, state, message);
+                if status(paths)["previous_binary"] != state["previous_binary"]
+                    || status(paths)["status"] != "pending_restart"
+                {
+                    bail!("could not save the pending restart");
+                }
+                eprintln!("{message}\nPrevious binary: {}", backup.display());
+                return Ok(());
+            }
+            *state = log_line(paths, state, "Waiting for the updated daemon…");
+            if let Err(error) =
+                wait_for_health(config, &resolved.release.version.to_string(), &mut mode)
+            {
+                if let RestartMode::Spawned(mut child) = mode {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                }
+                return Err(error);
+            }
+            Ok(())
+        },
+        || {
+            // Never re-signal the old PID. It may already have exited.
+            let mut mode = restart_daemon(config, paths, &executable, None)?;
+            wait_for_health(config, env!("CARGO_PKG_VERSION"), &mut mode)
+        },
+    )?;
+    if state["status"] == "pending_restart" {
+        return Ok(());
     }
-
-    *state = log_line(paths, state, "Waiting for the updated daemon…");
-    wait_for_health(config, &resolved.release.version)?;
-    record_applied(paths, &resolved)?;
-    *state = log_line(
+    finish_update(
         paths,
         state,
-        &format!("Updated to Orqella {}.", resolved.release.version),
-    );
+        &executable,
+        &backup,
+        &crate::skill::installed_dirs(),
+    )
+}
+
+fn activate_binary(
+    executable: &Path,
+    backup: &Path,
+    launch: impl FnOnce() -> Result<()>,
+    recover: impl FnOnce() -> Result<()>,
+) -> Result<()> {
+    if let Err(error) = launch() {
+        restore_binary(executable, backup).with_context(|| {
+            format!(
+                "update failed ({error:#}); rollback failed; previous binary: {}",
+                backup.display()
+            )
+        })?;
+        recover().with_context(|| format!(
+            "update failed ({error:#}); previous binary restored, but could not confirm its restart"
+        ))?;
+        bail!("update failed ({error:#}); restored the previous binary and daemon");
+    }
     Ok(())
 }
 
 pub fn spawn(config: &Config, paths: &Paths, parent_pid: u32) -> Result<()> {
+    if status(paths)["status"] == "pending_restart" {
+        bail!("restart the manual daemon and run `orqella update apply` to confirm");
+    }
     let _ = normalize_repository(&config.update.repository)?;
     write_status(paths, &status_value("queued", "starting", ""));
     let exe = std::env::current_exe().context("could not locate the orqella binary")?;
@@ -1262,6 +1506,7 @@ mod coverage_tests {
             release("v0.4.0", false, false),
             release("desktop-v9.9.9", false, false),
             release("v0.5.0-rc.1", false, false),
+            release("v0.6.0+build", false, false),
             release("v8.0.0", true, false),
             release("v7.0.0", false, true),
             release("v0.3.1", false, false),
@@ -1269,6 +1514,22 @@ mod coverage_tests {
         let latest = latest_release(releases).unwrap();
         assert_eq!(latest.version, Version::new(0, 4, 0));
         assert_eq!(latest.tag, "v0.4.0");
+    }
+
+    #[test]
+    fn stable_selection_agrees_with_installer_and_website_fixtures() {
+        let cases: Vec<Value> =
+            serde_json::from_str(include_str!("../tests/fixtures/stable-releases.json")).unwrap();
+        for case in cases {
+            let releases = serde_json::from_value(case["releases"].clone()).unwrap();
+            let selected = latest_release(releases).ok().map(|r| r.tag);
+            assert_eq!(
+                selected.as_deref(),
+                case["daemon"].as_str(),
+                "{}",
+                case["name"]
+            );
+        }
     }
 
     #[test]
@@ -1440,8 +1701,119 @@ bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb  *orqella-9.9.9
         std::fs::write(&target, b"old binary").unwrap();
         let new_binary = root.path().join("new");
         std::fs::write(&new_binary, b"new binary").unwrap();
-        install_binary(&new_binary, &target).unwrap();
+        let backup = install_binary(&new_binary, &target).unwrap();
+        assert_eq!(std::fs::read(backup).unwrap(), b"old binary");
         assert_eq!(std::fs::read(target).unwrap(), b"new binary");
+    }
+
+    #[test]
+    fn health_requires_identity_boolean_success_and_exact_version() {
+        for body in [
+            "OK",
+            "{}",
+            r#"[true,"Orqella","1.2.3"]"#,
+            r#"{"name":"Orqella","ok":true}"#,
+            r#"{"name":"Orqella","ok":false,"version":"1.2.3"}"#,
+            r#"{"name":"Orqella","ok":"true","version":"1.2.3"}"#,
+            r#"{"name":"Orqella","ok":true,"version":"1.2.2"}"#,
+            r#"{"name":"Other","ok":true,"version":"1.2.3"}"#,
+            r#"{"ok":true,"version":"1.2.3"}"#,
+        ] {
+            assert!(!matches_health(body.as_bytes(), "1.2.3"), "{body}");
+        }
+        assert!(matches_health(
+            &br#"{"name":"Orqella","ok":true,"version":"1.2.3","dashboard":false}"#[..],
+            "1.2.3"
+        ));
+    }
+
+    #[test]
+    fn failed_launch_and_failed_health_restore_binary_before_restarting() {
+        let root = tempfile::tempdir().unwrap();
+        let target = root.path().join("orqella");
+        let new_binary = root.path().join("new");
+        std::fs::write(&target, "old").unwrap();
+        std::fs::write(&new_binary, "invalid binary").unwrap();
+        for failed_launch in [true, false] {
+            let backup = install_binary(&new_binary, &target).unwrap();
+            let result = activate_binary(
+                &target,
+                &backup,
+                || {
+                    if failed_launch {
+                        Command::new(&target).status().context("launch failed")?;
+                    }
+                    bail!("wrong version")
+                },
+                || {
+                    assert_eq!(std::fs::read(&target)?, b"old");
+                    Ok(())
+                },
+            );
+            assert!(
+                result
+                    .unwrap_err()
+                    .to_string()
+                    .contains("restored the previous")
+            );
+            assert!(!backup.exists());
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn confirmation_runs_new_skill_and_only_then_releases_backup() {
+        let root = tempfile::tempdir().unwrap();
+        let paths = paths(root.path());
+        paths.ensure().unwrap();
+        let target = root.path().join("orqella");
+        let new_binary = root.path().join("new");
+        std::fs::write(&target, "old").unwrap();
+        std::fs::write(
+            &new_binary,
+            "#!/bin/sh\n[ \"$*\" = 'skill --install --dir existing' ] || exit 1\necho new-skill > \"$0.skill\"\n",
+        )
+        .unwrap();
+        let backup = install_binary(&new_binary, &target).unwrap();
+        let mut state = json!({"status":"pending_restart", "version":"9.8.7", "tag":"v9.8.7", "asset":"test", "previous_binary":backup});
+        write_status(&paths, &state);
+        apply(&Config::default(), &paths, None).unwrap();
+        assert_eq!(status(&paths)["status"], "pending_restart");
+        assert!(applied_update(&paths).is_none());
+        assert!(backup.exists());
+        // Reproduce the inherited writable descriptor from a parallel fork.
+        #[cfg(target_os = "linux")]
+        let writer = {
+            let handle = std::fs::OpenOptions::new()
+                .write(true)
+                .open(&target)
+                .unwrap();
+            assert_eq!(
+                Command::new(&target).spawn().unwrap_err().kind(),
+                std::io::ErrorKind::ExecutableFileBusy
+            );
+            std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(30));
+                drop(handle);
+            })
+        };
+        finish_update(
+            &paths,
+            &mut state,
+            &target,
+            &backup,
+            &[PathBuf::from("existing")],
+        )
+        .unwrap();
+        #[cfg(target_os = "linux")]
+        writer.join().unwrap();
+        assert_eq!(
+            std::fs::read_to_string(target.with_extension("skill"))
+                .unwrap_or_else(|error| panic!("{error}; update log: {}", state["log"])),
+            "new-skill\n"
+        );
+        assert!(!backup.exists());
+        assert_eq!(applied_update(&paths).unwrap().version, "9.8.7");
     }
 
     #[test]

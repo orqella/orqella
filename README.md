@@ -7,8 +7,7 @@
 <h1 align="center">Orqella</h1>
 
 <p align="center">
-  <strong>Build with your agent. Reach it anywhere.</strong><br>
-  A local-first app platform with encrypted peer-to-peer access.
+  <strong>Run apps on your computer. Use them from one dashboard.</strong>
 </p>
 
 <p align="center">
@@ -19,21 +18,42 @@
   <a href="docs/">Documentation</a>
 </p>
 
-Orqella by itself is a blank slate. When installed locally with no modules, it
-can't do much. The two ideas that matter most:
+Orqella turns a computer you already own into a **hub** for small apps called
+**modules**. Install a module once on the hub. Open its full page or put a
+live card on a dashboard alongside cards from other apps.
 
-- **Your agent can build the app.** A module is a self-contained package with a
-  frontend and an optional sidecar that runs on your device. Ask your configured
-  agent for a page, and Orqella validates and installs the module. The Agent
-  Harness module also gives ACP agents such as Claude Code, Codex, Gemini CLI,
-  and OpenCode one workspace for sessions, approvals, plans, and diffs.
-- **Reach is peer-to-peer.** Orqella rides the Tailscale tailnet you already
-  use. Tailscale supplies identity, ACLs, NAT traversal, DERP, and the browser
-  WASM client; Orqella supplies the local app platform. This works from a
-  browser, a mobile app, a desktop app, or another Orqella instance. It does not
-  require router port forwarding, a separate account, or an Orqella relay.
+For example, install **System** on your desktop to see what’s using its CPU
+and memory. Add **Terminal** to run commands on that same machine. With
+remote access enabled, you can check the desktop from your phone while a
+long job runs. The computer does the work and needs to stay on.
 
-## Screenshots
+You can start with one computer, without an account, a coding agent or
+Tailscale. Already have a hub? [Connect from another device](#remote-machines-and-tailscale).
+
+## Quick start
+
+1. [Install Orqella](#install) on the computer that will run your apps.
+2. Launch **Orqella Desktop** (choose **Use Local Service** if asked) or run
+   `orqella open` there to open an authorized browser tab.
+3. Choose **Find System** on the welcome screen, then **Install**. Review the
+   changes and permissions. Open **Dashboard** to see live CPU and memory use.
+   The card works with `node.metrics`; you can leave `agent` and `backend` off.
+   Later, find more apps in **Settings → General → Install module**.
+
+Choose **Continue to Home** to skip setup. You can change these choices later:
+
+| I want to… | Where to go |
+| --- | --- |
+| See several apps together | **Dashboard → Edit** to add, move or resize cards. |
+| Connect a phone or another computer | **Use another device** at first launch or **Settings → General → Direct over Tailscale**. [Check access first](#remote-machines-and-tailscale). |
+| Describe an app and have AI build it | **Build your own apps** or **Settings → Agents**. Choose a coding agent, then open **Build**. |
+| Work with coding agents interactively | Find **Agent Harness** in the catalog. This optional workspace has its own agent choice for new conversations. |
+
+[First-run guide](https://orqella.io/getting-started/) · [Documentation](https://orqella.io/docs/) · [Troubleshooting](https://orqella.io/docs/#/troubleshooting)
+
+## Example dashboard
+
+Shown with optional modules installed. You choose which apps to add.
 
 <p align="center">
   <a href="docs/screenshots/dashboard.png"><img src="docs/screenshots/dashboard.png" alt="Orqella dashboard with Agent Harness, System, and Voice Assistant cards" width="900"></a>
@@ -50,28 +70,25 @@ can't do much. The two ideas that matter most:
 
 ## Install
 
-On Linux and macOS, one command installs the daemon, CLI, desktop app, and
-per-user service:
+**Linux x86-64 and macOS:** install the local service (daemon), `orqella`
+command and desktop app for your user:
 
 ```bash
 curl -fsSL https://orqella.io/install.sh | sh
 ```
 
-The installer verifies the published SHA-256 checksums, does not use `sudo`,
-and does not need Rust, Git, or a source checkout. It also installs the Agent
-Harness workspace, connects any OpenCode, Claude Code, Codex, or Gemini CLI
-already on the machine, installs the Orqella agent skill for coding agents, and
-offers to install OpenCode with a free default model when no coding agent is
-found. Skip the module with `--no-agent-harness`; decline OpenCode with
-`--no-opencode`.
+The script verifies SHA-256 checksums. It needs neither `sudo` nor a build toolchain.
 
-On Windows, download the Orqella setup from <https://orqella.io/#download>; it
-installs the daemon, CLI, desktop app, and startup entry together. The
-components page includes the Agent Harness workspace and an optional OpenCode
-install.
+**Windows:** download [Orqella Setup](https://orqella.io/#download) and run it.
 
-Open <http://orqella.localhost:9477/> after the installer finishes. To review
-the resolved versions and URLs first, add `--dry-run`:
+Both installers start the service at login. By default, neither installs
+modules, configures AI tools or sets up Tailscale. [Open your first app](#quick-start)
+after installation. If a local browser shows a locked screen, run `orqella open`
+on the hub again. Typing the bare address cannot start a session.
+
+### Preview or install manually
+
+To review the resolved versions and URLs before installing, add `--dry-run`:
 
 ```bash
 curl -fsSL https://orqella.io/install.sh | sh -s -- --dry-run
@@ -83,22 +100,33 @@ contains the `orqella` binary, README, license, changelog, and an SBOM. Verify
 the archive against `SHA256SUMS.txt`, extract it, then run:
 
 ```bash
-./orqella setup
 ./orqella serve
 ```
 
-`setup` installs Agent Harness, connects a coding agent, and installs the
-Orqella agent skill for local agents. It restarts the managed service
-automatically; stop a manual `serve` first. At the end it checks whether
-Tailscale is installed and connected, and prints the install or sign-in step
-when remote access is not ready.
+Leave `serve` running and run `./orqella open` in another terminal.
 
-The one-command installer runs the same check as its final step. To repeat it
-later without the daemon:
+To run the service at login instead, stop the foreground process and run:
 
 ```bash
-orqella tailnet check
+./orqella service install
+./orqella open
 ```
+
+### Optional coding agents
+
+Select an installed OpenCode, Claude Code, Codex CLI or Gemini CLI on the hub.
+Detection checks for an executable, not a working login. If you don't have one,
+**Install OpenCode** downloads it, starts its local service and tries to select
+a free model. Check your provider settings before starting a job. Agents can
+edit files without prompting and may send data to a provider or incur charges.
+
+For automation, `orqella setup` installs Agent Harness with its first-party
+permissions, installs the Orqella skill, connects an available agent and
+checks Tailscale readiness. It restarts a managed service; stop a manual
+`serve` first. Use `orqella setup --status --json` for detection only,
+`orqella setup --no-grant` to review permissions yourself or
+`orqella setup --install-opencode` to include OpenCode. To install only
+OpenCode, use `orqella setup --install-opencode --no-agent-harness`.
 
 `orqella mcp` serves the same daemon to MCP clients over stdio. The default
 profile is read-only; `--profile dev` adds module install/control/configure,
@@ -108,12 +136,7 @@ true` to serve the same gateway over Streamable HTTP at `/mcp`, using a
 dedicated bearer token. See [`docs/MCP.md`](docs/MCP.md) for client
 configuration, the tool surface, and the module contract.
 
-To install the per-user service from a manual archive:
-
-```bash
-./orqella service install
-./orqella open
-```
+### Updates
 
 Installed releases update from GitHub:
 
@@ -123,7 +146,7 @@ orqella update apply
 ```
 
 The updater selects the archive for the current platform, verifies its SHA-256
-checksum, replaces the binary, refreshes the Orqella agent skill, and restarts
+checksum, replaces the binary, refreshes existing Orqella skill copies, and restarts
 the service. It does not require a git checkout or Rust.
 
 The release archives include Linux, macOS (Intel and Apple Silicon), and Windows
@@ -144,10 +167,11 @@ cargo build --release
 ./target/release/orqella serve
 ```
 
-Open **http://orqella.localhost:9477/**.
+In a second terminal in the same checkout, run:
 
-If you prefer the numeric loopback address, **http://127.0.0.1:9477/** serves
-the same dashboard.
+```bash
+./target/release/orqella open
+```
 
 ### Install as a user service
 
@@ -159,15 +183,6 @@ orqella open
 
 This installs the per-user service (systemd on Linux, a LaunchAgent on macOS, or
 a startup entry on Windows) and starts Orqella at login.
-
-To install or repair the default Agent Harness workspace by hand, stop the
-daemon and run:
-
-```bash
-orqella setup                    # install the module and connect an existing agent
-orqella setup --install-opencode # install OpenCode and select a free model
-orqella setup --status --json    # inspect detection without changing anything
-```
 
 Platform installers that build, install, register the service, and start it are
 also available for development:
@@ -181,12 +196,13 @@ also available for development:
 .\install-windows.ps1
 ```
 
-The installers run the same agent workspace setup as the prebuilt installer.
-Use `--no-agent-harness`, `--opencode`, and `--no-opencode` (or the Windows
-switches `-NoAgentHarness`, `-InstallOpenCode`, and `-NoOpenCode`) to control
-the agent setup.
+The source installers also leave [coding agents](#optional-coding-agents)
+and remote access for first launch.
 
-On macOS, Chrome, Firefox, and the desktop client need no extra setup. Safari does not resolve `*.localhost` through the system resolver; if you want the canonical `orqella.localhost` URL and full app surfaces in Safari, run `orqella hosts install` once. The dashboard also works directly at `http://127.0.0.1:9477/`.
+On macOS, Chrome, Firefox, and the desktop client need no extra setup. For
+Safari, `orqella open` uses the numeric loopback address when host entries
+are missing. Run `orqella hosts install` once for the canonical
+`orqella.localhost` URL and full app surfaces in Safari.
 
 ### Configuration
 
@@ -203,7 +219,7 @@ under one directory.
 
 ## Modules
 
-First-party modules for **System**, **OpenCode**, **VM Lab**, **Voice
+First-party modules for **System**, **Agent Harness**, **VM Lab**, **Voice
 Assistant**, **Terminal**, and **Home Assistant** are published under the
 [orqella organization](https://github.com/orqella) as they pass review. Install
 curated modules from **Settings → General → Install module**, which reads
@@ -230,27 +246,33 @@ permission on the daemon, not in the browser.
 
 ## Remote machines and Tailscale
 
-Orqella is local-first. When you want to reach another machine, enable **Direct
-over Tailscale** on the hub. Orqella publishes itself through a dedicated
-Tailscale Serve HTTPS port and the rest of your devices use the normal Tailscale
-client, MagicDNS, and ACLs. No Orqella account, relay, or tunnel service is
-involved.
+We recommend **Direct over Tailscale** for access from another device.
+The hub shares its dashboard over your private Tailscale network (tailnet)
+without router port forwarding.
 
-On the hub, [install Tailscale](https://tailscale.com/download), enable HTTPS
-certificates for the tailnet, install Orqella, and turn on Direct over Tailscale
-in Settings → General. The browser client and mobile
-apps connect to the hub's Serve URL. A browser can also join the tailnet as an
-ephemeral WASM node without installing Tailscale on that computer.
+By default, **any verified Tailscale login allowed to reach the Serve port
+gets full access**. On a shared tailnet, restrict the ACL or set
+`browser_users = ["you@example.com"]` under `[tailnet]` in `config.toml`.
+A nonempty list applies to everyone, including the hub owner. Set `browser_control = false`
+to disable Serve login. Paired native clients and fleet peer access use
+separate authorization. See [Security](docs/SECURITY.md#tailscale-browser-access).
 
-See [TAILSCALE_VALIDATION.md](TAILSCALE_VALIDATION.md) for the live acceptance
-record and [TAILSCALE_NATIVE_PIVOT_PLAN.md](TAILSCALE_NATIVE_PIVOT_PLAN.md) for
-the architecture.
+1. On the hub, [install Tailscale](https://tailscale.com/download), sign in
+   and enable HTTPS certificates for your tailnet.
+2. Choose **Enable Direct** in **Settings → General → Direct over Tailscale**.
+   Wait for the dashboard to show its HTTPS address. If it doesn't, check
+   `orqella tailnet check` and choose **Retry setup**.
+3. On your other device, sign in to the same tailnet and select the hub
+   in Orqella Mobile, open the HTTPS address or use [Connect](https://orqella.io/connect/).
 
 ## Desktop client
 
 The native desktop client lives in [`client/`](client/). It loads the same
 Orqella dashboard in a Tauri window, adds native app windows, notifications, and
-updates, and pairs hubs over Tailscale Direct.
+updates, and connects to hubs over Tailscale Direct. Desktop automatically
+authenticates to the local daemon running under your account. To reconnect
+after a session expires, open Desktop **Settings** (`Ctrl+,` or `Cmd+,` on
+macOS) and select **Use Local Service** or the saved hub.
 
 Desktop bundles are published from `desktop-v*` tags on
 [GitHub Releases](https://github.com/orqella/orqella/releases?q=desktop-v).

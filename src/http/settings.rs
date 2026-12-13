@@ -197,7 +197,13 @@ pub(super) async fn set_agent(
         "agent.set",
         json!({ "preset": preset, "command": body.command }),
     );
-    Json(json!({ "ok": true, "agent": body })).into_response()
+    let config = state.config();
+    Json(json!({
+        "ok": true,
+        "agent": config.config_summary()["agent"],
+        "agent_available": crate::setup::find_binary(&config.agent.command).is_some(),
+    }))
+    .into_response()
 }
 
 pub(super) async fn set_audit(

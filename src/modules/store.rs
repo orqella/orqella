@@ -1,12 +1,13 @@
 use crate::config::Paths;
 use crate::modules::git;
 use crate::modules::manifest::{ConfigFieldType, Manifest, ManifestSummary};
+use crate::modules::{SidecarManager, signing::digest_tree};
 use crate::util;
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, RwLock};
+use std::sync::{Arc, Mutex, MutexGuard, RwLock, Weak};
 use std::time::{Duration, Instant};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -53,6 +54,82 @@ pub struct PersistedState {
     pub version: u32,
     #[serde(default)]
     pub modules: HashMap<String, ModuleState>,
+    /// Last installed distribution, not HEAD. Checkpoints and agent edits
+    /// must never advance this baseline. Legacy installations have none.
+    #[serde(default)]
+    upstream: HashMap<String, String>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct ChangePlan {
+    pub id: String,
+    pub action: &'static str,
+    pub source: String,
+    pub version: String,
+    pub previous_source: Option<String>,
+    pub previous_version: Option<String>,
+    pub customized: bool,
+    pub source_changed: bool,
+    pub added_permissions: Vec<String>,
+    pub removed_permissions: Vec<String>,
+    pub changed_files: Vec<String>,
+    pub pending_permissions: Vec<String>,
+    pub rollback: Option<String>,
+    pub digest: String,
+    pub confirmation: String,
+}
+
+pub struct PreparedChange {
+    staging: tempfile::TempDir,
+    manifest: Manifest,
+    source: String,
+    restricted: bool,
+    mode: ChangeMode,
+}
+
+enum ChangeMode {
+    Distribution,
+    IndexUpdate(String),
+    Create,
+    Edit(String),
+    Git(String),
+    Restore(Snapshot),
+}
+
+impl PreparedChange {
+    pub(crate) fn for_index_update(mut self, installed_at: String) -> Self {
+        self.mode = ChangeMode::IndexUpdate(installed_at);
+        self
+    }
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct Snapshot {
+    pub id: String,
+    pub snapshot: String,
+    pub at: String,
+    pub source: String,
+    pub version: String,
+    pub digest: String,
+    #[serde(default)]
+    upstream: Option<String>,
+}
+
+#[derive(Serialize)]
+pub struct History {
+    pub code: Vec<Snapshot>,
+    pub retained: Vec<Snapshot>,
+}
+
+const CODE_HISTORY: &str = "backups/modules";
+const RETAINED: &str = "retained-modules";
+const MAX_CODE_VERSIONS: usize = 5;
+
+pub(super) fn safe_source(source: &str) -> String {
+    match source.strip_prefix("git:") {
+        Some(url) => format!("git:{}", crate::config::redact_url_userinfo(url)),
+        None => source.to_owned(),
+    }
 }
 
 fn state_version() -> u32 {
@@ -155,7 +232,7 @@ impl ModuleView {
             pending_permissions: module.state.pending_permissions.clone(),
             config_schema: module.manifest.config.clone(),
             config: module.state.config.clone(),
-            source: module.state.source.clone(),
+            source: safe_source(&module.state.source),
             installed_at: module.state.installed_at.clone(),
             backend_sandbox_effective: crate::modules::sidecar::effective_sandbox_for_manifest(
                 &module.manifest,
@@ -170,6 +247,10 @@ struct CachedGitStatus {
     status: git::RepoStatus,
 }
 
+// Concurrent readers share one probe per checkout. Invalidating drops the
+// map's slot, so an in-flight probe cannot repopulate it after replacement.
+type GitSlot = Arc<Mutex<Option<CachedGitStatus>>>;
+
 pub struct ModuleStore {
     paths: Paths,
     modules: RwLock<BTreeMap<String, InstalledModule>>,
@@ -179,11 +260,12 @@ pub struct ModuleStore {
     /// Git status is relatively expensive (several subprocesses per module).
     /// List views may reuse a very short-lived snapshot; mutations invalidate
     /// it explicitly.
-    git_cache: Mutex<HashMap<String, CachedGitStatus>>,
-    /// Serializes install/update/remove/permission mutations. Reads remain
-    /// lock-free beyond the module map lock, but mutations must not race on a
-    /// checkout or on the shared backup directory.
+    git_cache: Mutex<HashMap<String, GitSlot>>,
+    /// Serializes mutations of checkouts and the shared backup directory.
+    /// Inventory reads do not take this lock.
     operation_lock: Mutex<()>,
+    storage_locks: [Mutex<()>; 64],
+    sidecars: RwLock<Weak<SidecarManager>>,
 }
 
 impl ModuleStore {
@@ -216,6 +298,8 @@ impl ModuleStore {
             trusted_keys: RwLock::new(Vec::new()),
             git_cache: Mutex::new(HashMap::new()),
             operation_lock: Mutex::new(()),
+            storage_locks: std::array::from_fn(|_| Mutex::new(())),
+            sidecars: RwLock::default(),
         };
         store.scan()?;
         store.migrate_sources()?;
@@ -224,6 +308,32 @@ impl ModuleStore {
 
     pub fn set_trusted_keys(&self, keys: Vec<crate::config::TrustedKey>) {
         *self.trusted_keys.write().expect("trusted keys lock") = keys;
+    }
+
+    pub fn attach_sidecars(&self, sidecars: &Arc<SidecarManager>) {
+        *self.sidecars.write().expect("sidecar manager lock") = Arc::downgrade(sidecars);
+    }
+
+    fn lock_storage(&self, id: &str) -> MutexGuard<'_, ()> {
+        use sha2::{Digest, Sha256};
+        let slot = usize::from(Sha256::digest(id.as_bytes())[0]) % self.storage_locks.len();
+        self.storage_locks[slot]
+            .lock()
+            .expect("module storage lock")
+    }
+
+    pub fn storage_guard(&self, module: &InstalledModule) -> Result<MutexGuard<'_, ()>> {
+        let id = &module.manifest.id;
+        let guard = self.lock_storage(id);
+        let live = self.get(id).context("module removed")?;
+        if live.state.installed_at != module.state.installed_at
+            || live.state.source != module.state.source
+            || !live.state.enabled
+            || !live.grants("storage")
+        {
+            bail!("module changed; reopen it before accessing storage");
+        }
+        Ok(guard)
     }
 
     fn verify_tree(&self, root: &Path, allow_unsigned: bool) -> Result<()> {
@@ -240,6 +350,7 @@ impl ModuleStore {
 
     fn scan(&self) -> Result<()> {
         let mut modules = BTreeMap::new();
+        let mut git_available = None;
         if !self.paths.modules_dir.exists() {
             std::fs::create_dir_all(&self.paths.modules_dir)?;
         }
@@ -256,24 +367,21 @@ impl ModuleStore {
                     continue;
                 }
             };
-            match git::ensure_repo(
-                &root,
-                &format!(
-                    "Import {} {} into its module repository",
-                    manifest.name, manifest.version
-                ),
-            ) {
-                Ok(true) => tracing::info!(module = %manifest.id, "initialized module repository"),
-                Ok(false) => {}
-                Err(error) if crate::util::git_available() => {
-                    tracing::warn!(module = %manifest.id, %error, "module is not a git checkout")
-                }
-                Err(_) => {
-                    // Archive index installs deliberately work without Git.
-                    tracing::debug!(
-                        module = %manifest.id,
-                        "module has no git checkout; Git is not installed"
-                    )
+            if *git_available.get_or_insert_with(util::git_available) {
+                match git::init_checkout(
+                    &root,
+                    &format!(
+                        "Import {} {} into its module repository",
+                        manifest.name, manifest.version
+                    ),
+                ) {
+                    Ok(true) => {
+                        tracing::info!(module = %manifest.id, "initialized module repository")
+                    }
+                    Ok(false) => {}
+                    Err(error) => {
+                        tracing::warn!(module = %manifest.id, %error, "module is not a git checkout")
+                    }
                 }
             }
             let mut state = self
@@ -313,7 +421,8 @@ impl ModuleStore {
                 },
             );
         }
-        *self.modules.write().expect("module lock") = modules;
+        let mut live = self.modules.write().expect("module lock");
+        *live = modules;
         self.git_cache.lock().expect("git cache lock").clear();
         Ok(())
     }
@@ -326,14 +435,9 @@ impl ModuleStore {
             for module in modules.values_mut() {
                 let source = if module.state.source == "builtin" {
                     Some(format!("local:{}", module.root.display()))
-                } else if let Some(path) = module.state.source.strip_prefix("local:") {
-                    if Path::new(path).exists() {
-                        None
-                    } else {
-                        // The original authoring folder moved or was removed.
-                        Some(format!("local:{}", module.root.display()))
-                    }
                 } else {
+                    // The original authoring directory may be temporary.
+                    // Its disappearance must not change the recorded origin.
                     None
                 };
                 let Some(source) = source else {
@@ -354,32 +458,26 @@ impl ModuleStore {
 
     fn save_state(&self) -> Result<()> {
         let state = self.state.read().expect("state lock").clone();
+        self.persist(&state)
+    }
+
+    fn persist(&self, state: &PersistedState) -> Result<()> {
         let raw = serde_json::to_vec_pretty(&state)?;
-        util::write_atomic(&self.paths.state_file, &raw)?;
+        if let Err(error) = util::write_atomic(&self.paths.state_file, &raw)
+            && std::fs::read(&self.paths.state_file).ok().as_ref() != Some(&raw)
+        {
+            return Err(error);
+        }
         Ok(())
     }
 
-    fn git_status(&self, module: &InstalledModule) -> git::RepoStatus {
-        const TTL: Duration = Duration::from_secs(2);
-        let now = Instant::now();
-        if let Some(cached) = self
-            .git_cache
+    fn git_slot(&self, id: &str) -> GitSlot {
+        self.git_cache
             .lock()
             .expect("git cache lock")
-            .get(&module.manifest.id)
-            .filter(|cached| now.duration_since(cached.at) < TTL)
-        {
-            return cached.status.clone();
-        }
-        let status = git::status(&module.root);
-        self.git_cache.lock().expect("git cache lock").insert(
-            module.manifest.id.clone(),
-            CachedGitStatus {
-                at: now,
-                status: status.clone(),
-            },
-        );
-        status
+            .entry(id.to_owned())
+            .or_default()
+            .clone()
     }
 
     fn invalidate_git(&self, id: &str) {
@@ -387,19 +485,42 @@ impl ModuleStore {
     }
 
     fn view(&self, module: &InstalledModule) -> ModuleView {
-        ModuleView::from_module(module, self.git_status(module))
+        Self::cached_view(module, self.git_slot(&module.manifest.id))
+    }
+
+    fn cached_view(module: &InstalledModule, slot: GitSlot) -> ModuleView {
+        const TTL: Duration = Duration::from_secs(2);
+        let mut cached = slot.lock().expect("git status lock");
+        let now = Instant::now();
+        let status = if let Some(entry) = cached.as_ref().filter(|c| now.duration_since(c.at) < TTL)
+        {
+            entry.status.clone()
+        } else {
+            let status = git::inventory_status(&module.root);
+            *cached = Some(CachedGitStatus {
+                at: now,
+                status: status.clone(),
+            });
+            status
+        };
+        drop(cached);
+        ModuleView::from_module(module, status)
     }
 
     pub fn list(&self) -> Vec<ModuleView> {
-        // Do not hold the module map lock while running git status.
+        // Snapshot the slots with their modules, then release both map locks
+        // before running Git or waiting for another reader's probe.
         let modules = self
             .modules
             .read()
             .expect("module lock")
             .values()
-            .cloned()
+            .map(|module| (module.clone(), self.git_slot(&module.manifest.id)))
             .collect::<Vec<_>>();
-        modules.iter().map(|module| self.view(module)).collect()
+        modules
+            .into_iter()
+            .map(|(module, slot)| Self::cached_view(&module, slot))
+            .collect()
     }
 
     pub fn summaries(&self) -> Vec<ManifestSummary> {
@@ -441,58 +562,57 @@ impl ModuleStore {
 
     pub fn set_enabled(&self, id: &str, enabled: bool) -> Result<()> {
         let _operation = self.operation_lock.lock().expect("module operation lock");
-        {
-            let mut modules = self.modules.write().expect("module lock");
-            let module = modules.get_mut(id).context("module not found")?;
-            module.state.enabled = enabled;
-        }
-        {
-            let mut state = self.state.write().expect("state lock");
-            if let Some(record) = state.modules.get_mut(id) {
-                record.enabled = enabled;
-            }
-        }
-        self.save_state()
+        let mut module = self.get(id).context("module not found")?;
+        module.state.enabled = enabled;
+        self.save_module(module)
     }
 
-    pub fn remove(&self, id: &str) -> Result<()> {
-        let _operation = self.operation_lock.lock().expect("module operation lock");
-        if self.get(id).is_none() {
-            bail!("module not found");
-        }
-        let root = self.paths.module_dir(id);
-        if root.exists() {
-            std::fs::remove_dir_all(&root)?;
-        }
-        self.modules.write().expect("module lock").remove(id);
-        self.state.write().expect("state lock").modules.remove(id);
-        self.invalidate_git(id);
-        self.save_state()
+    fn save_module(&self, module: InstalledModule) -> Result<()> {
+        let id = module.manifest.id.clone();
+        let mut candidate = self.state.read().expect("state lock").clone();
+        candidate.modules.insert(id.clone(), module.state.clone());
+        self.persist(&candidate)?;
+        *self.state.write().expect("state lock") = candidate;
+        self.modules
+            .write()
+            .expect("module lock")
+            .insert(id, module);
+        Ok(())
     }
 
     pub fn install_from_path(&self, source: &Path) -> Result<ModuleView> {
-        self.install_from_path_inner(
+        self.apply(self.prepare_local(source)?, None)
+    }
+
+    pub fn prepare_local(&self, source: &Path) -> Result<PreparedChange> {
+        self.stage(
             source,
-            true,
             false,
-            Some(format!("local:{}", source.display())),
+            format!("local:{}", source.canonicalize()?.display()),
         )
     }
 
     pub fn install_from_path_restricted(&self, source: &Path) -> Result<ModuleView> {
-        self.install_from_path_inner(
-            source,
-            false,
-            false,
-            Some(format!("local:{}", source.display())),
-        )
+        let mut change = self.stage(source, false, format!("package:{}", digest_tree(source)?))?;
+        change.restricted = true;
+        change.mode = ChangeMode::Create;
+        self.apply(change, None)
     }
 
-    /// Install an edited workspace while preserving the installed checkout's
-    /// git history and origin. Used by the AI edit flow so a later update can
-    /// still fast-forward from the published module repository.
-    pub fn install_from_path_preserving_git(&self, source: &Path) -> Result<ModuleView> {
-        self.install_from_path_inner(source, true, true, None)
+    pub fn install_new_from_path(&self, source: &Path) -> Result<ModuleView> {
+        let mut change = self.prepare_local(source)?;
+        change.mode = ChangeMode::Create;
+        self.apply(change, None)
+    }
+
+    pub fn install_edit_if_unchanged(
+        &self,
+        source: &Path,
+        expected_digest: &str,
+    ) -> Result<ModuleView> {
+        let mut change = self.prepare_local(source)?;
+        change.mode = ChangeMode::Edit(expected_digest.to_owned());
+        self.apply(change, None)
     }
 
     pub fn install_from_source(&self, source: &str, branch: Option<&str>) -> Result<ModuleView> {
@@ -506,6 +626,15 @@ impl ModuleStore {
         branch: Option<&str>,
         allow_unsigned: bool,
     ) -> Result<ModuleView> {
+        self.apply(self.prepare_remote(source, branch, allow_unsigned)?, None)
+    }
+
+    pub fn prepare_remote(
+        &self,
+        source: &str,
+        branch: Option<&str>,
+        allow_unsigned: bool,
+    ) -> Result<PreparedChange> {
         let source = source.trim();
         if !git::is_remote(source) {
             bail!("module source must be a git URL");
@@ -518,7 +647,7 @@ impl ModuleStore {
             Some(branch) => format!("git:{source}#{branch}"),
             None => format!("git:{source}"),
         };
-        self.install_from_path_inner(&checkout, true, true, Some(label))
+        self.stage(&checkout, true, safe_source(&label))
     }
 
     /// Install a tree prepared from the module index after checking the
@@ -532,6 +661,28 @@ impl ModuleStore {
         expected_version: &str,
         expected_digest: &str,
     ) -> Result<ModuleView> {
+        self.apply(
+            self.prepare_index_tree(
+                source,
+                include_git,
+                expected_id,
+                expected_version,
+                expected_digest,
+                &format!("index:{expected_id}"),
+            )?,
+            None,
+        )
+    }
+
+    pub fn prepare_index_tree(
+        &self,
+        source: &Path,
+        include_git: bool,
+        expected_id: &str,
+        expected_version: &str,
+        expected_digest: &str,
+        label: &str,
+    ) -> Result<PreparedChange> {
         let root = find_module_root(source)?;
         let manifest = Manifest::load(&root)?;
         if manifest.id != expected_id {
@@ -553,96 +704,48 @@ impl ModuleStore {
         if !actual.eq_ignore_ascii_case(expected_digest) {
             bail!("module contents do not match the module index digest");
         }
-        self.install_from_path_inner(
-            &root,
-            true,
-            include_git,
-            Some(format!("index:{expected_id}")),
-        )
+        let change = self.stage(&root, include_git, label.into())?;
+        if change.manifest.id != expected_id
+            || change.manifest.version != expected_version
+            || !digest_tree(change.staging.path())?.eq_ignore_ascii_case(expected_digest)
+        {
+            bail!("staged module does not match the module index");
+        }
+        Ok(change)
     }
 
-    fn install_from_path_inner(
-        &self,
-        source: &Path,
-        auto_grant: bool,
-        include_git: bool,
-        source_label: Option<String>,
-    ) -> Result<ModuleView> {
-        let _operation = self.operation_lock.lock().expect("module operation lock");
+    fn stage(&self, source: &Path, include_git: bool, label: String) -> Result<PreparedChange> {
         let root = find_module_root(source)?;
-        let manifest = Manifest::load(&root)?;
-        manifest.validate(&root)?;
-        let destination = self.paths.module_dir(&manifest.id);
-        let previous = self.get(&manifest.id);
-        let backup = self.paths.data_dir.join("backups/modules").join(format!(
-            "{}.{}",
-            manifest.id,
-            chrono::Utc::now().timestamp()
-        ));
-        if destination.exists() {
-            if let Some(parent) = backup.parent() {
-                std::fs::create_dir_all(parent)?;
-            }
-            if backup.exists() {
-                std::fs::remove_dir_all(&backup)?;
-            }
-            std::fs::rename(&destination, &backup)?;
+        let staging = tempfile::tempdir_in(&self.paths.data_dir)?;
+        if staging
+            .path()
+            .canonicalize()?
+            .starts_with(root.canonicalize()?)
+        {
+            bail!("module source contains the staging directory");
         }
-        if let Err(error) = copy_module_tree(&root, &destination, include_git) {
-            restore_backup(&destination, &backup);
-            return Err(error);
+        copy_module_tree(&root, staging.path(), include_git)?;
+        let manifest = Manifest::load(staging.path())?;
+        manifest.validate(staging.path())?;
+        if digest_tree(&root)? != digest_tree(staging.path())? {
+            bail!("module changed during staging or contains unsupported files");
         }
-        let installed = match Manifest::load(&destination).and_then(|manifest| {
-            manifest.validate(&destination)?;
-            Ok(manifest)
-        }) {
-            Ok(manifest) => manifest,
-            Err(error) => {
-                restore_backup(&destination, &backup);
-                return Err(error);
-            }
-        };
-        if crate::util::git_available() {
-            if let Err(error) = git::ensure_repo(
-                &destination,
-                &format!("Install {} {}", installed.name, installed.version),
-            ) {
-                restore_backup(&destination, &backup);
-                return Err(error).context("could not store the module as a git repository");
-            }
-        } else {
-            // Git is optional for an archive-backed index install (and for a
-            // local folder). Without it the module still runs; updates,
-            // checkpoints, and repository state are unavailable until Git is
-            // installed. Only git URL installs require the binary, and those
-            // fail earlier in the clone step.
-            let _ = git::ensure_gitignore(&destination);
-        }
-        let backup_data = backup.join("data");
-        match std::fs::symlink_metadata(&backup_data) {
-            Ok(metadata) if metadata.file_type().is_symlink() => {
-                restore_backup(&destination, &backup);
-                bail!("previous module data directory is a symlink; refusing to preserve it");
-            }
-            Ok(metadata) if metadata.is_dir() => {
-                let data = destination.join("data");
-                if data.exists() {
-                    std::fs::remove_dir_all(&data)?;
-                }
-                std::fs::rename(&backup_data, &data)
-                    .context("could not preserve module data during install")?;
-            }
-            Ok(_) => {}
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            Err(error) => return Err(error.into()),
-        }
-        let source_changed = match (&source_label, &previous) {
-            (Some(next), Some(previous)) => {
-                !previous.state.source.is_empty() && previous.state.source != *next
-            }
-            _ => false,
-        };
-        let (mut granted_permissions, mut pending_permissions) = if let Some(previous) = &previous {
+        Ok(PreparedChange {
+            staging,
+            manifest,
+            source: label,
+            restricted: false,
+            mode: ChangeMode::Distribution,
+        })
+    }
+
+    fn next_state(
+        change: &PreparedChange,
+        previous: Option<&InstalledModule>,
+        source_changed: bool,
+    ) -> ModuleState {
+        let installed = &change.manifest;
+        let (mut granted_permissions, mut pending_permissions) = if let Some(previous) = previous {
             if source_changed {
                 // A different source replacing an existing module is a new
                 // trust decision. Never carry a previous backend/agent grant
@@ -659,7 +762,7 @@ impl ModuleStore {
                     .collect();
                 (granted, pending)
             }
-        } else if auto_grant {
+        } else if !change.restricted && !matches!(change.mode, ChangeMode::Restore(_)) {
             let granted: Vec<String> = installed
                 .permissions
                 .iter()
@@ -676,8 +779,9 @@ impl ModuleStore {
         } else {
             (Vec::new(), installed.permissions.clone())
         };
-        if let Some(previous) = &previous
-            && backend_policy_changed(&previous.manifest, &installed)
+        if let Some(previous) = previous
+            && installed.permissions.iter().any(|p| p == "backend")
+            && backend_policy_changed(&previous.manifest, installed)
         {
             // Sandbox policy is a security control, not ordinary metadata.
             // A source update that relaxes it must go back through the
@@ -691,45 +795,351 @@ impl ModuleStore {
             }
         }
         let previous_config = previous
-            .as_ref()
+            .filter(|_| !source_changed)
             .map(|module| module.state.config.clone())
             .unwrap_or_default();
-        let state = ModuleState {
+        ModuleState {
             enabled: previous
                 .as_ref()
                 .map(|module| module.state.enabled)
                 .unwrap_or(true),
             granted_permissions,
             pending_permissions,
-            config: merge_config(previous_config, &installed),
-            source: source_label
-                .or_else(|| previous.as_ref().map(|module| module.state.source.clone()))
-                .unwrap_or_else(|| format!("local:{}", source.display())),
+            config: merge_config(previous_config, installed),
+            source: change.source.clone(),
             installed_at: util::now_iso(),
-            policy_fingerprint: backend_policy_fingerprint(&installed),
-        };
+            policy_fingerprint: backend_policy_fingerprint(installed),
+        }
+    }
+
+    pub fn customized(&self, module: &InstalledModule) -> Result<bool> {
+        let digest = digest_tree(&module.root)?;
+        // A different (or unknown) distribution already requires review.
+        // Otherwise check the live worktree, never the inventory's TTL cache.
+        Ok(self.distribution_changed(&module.manifest.id, &digest) || {
+            let status = git::worktree_status(&module.root);
+            status.dirty || status.ahead > 0
+        })
+    }
+
+    pub(super) fn change_action(
+        installed: bool,
+        switching: bool,
+        customized: bool,
+    ) -> &'static str {
+        if !installed {
+            "install"
+        } else if switching {
+            "switch_source"
+        } else if customized {
+            "customized"
+        } else {
+            "update"
+        }
+    }
+
+    fn is_customized(&self, id: &str, digest: &str, status: &git::RepoStatus) -> bool {
+        status.dirty || status.ahead > 0 || self.distribution_changed(id, digest)
+    }
+
+    fn distribution_changed(&self, id: &str, digest: &str) -> bool {
+        self.state
+            .read()
+            .expect("state lock")
+            .upstream
+            .get(id)
+            .map(String::as_str)
+            != Some(digest)
+    }
+
+    pub fn preview(&self, change: &PreparedChange) -> Result<ChangePlan> {
+        let _op = self.operation_lock.lock().expect("module operation lock");
+        self.plan(change, self.get(&change.manifest.id).as_ref())
+    }
+
+    fn plan(
+        &self,
+        change: &PreparedChange,
+        previous: Option<&InstalledModule>,
+    ) -> Result<ChangePlan> {
+        use sha2::{Digest, Sha256};
+        let id = &change.manifest.id;
+        let root = self.paths.module_dir(id);
+        if previous.is_none() && exists(&root)? {
+            bail!("module directory already exists; inspect it before installing");
+        }
+        if let Some(old) = previous
+            && (old.root != root || !exists(&root)?)
         {
-            let mut modules = self.modules.write().expect("module lock");
-            modules.insert(
-                installed.id.clone(),
-                InstalledModule {
-                    manifest: installed.clone(),
-                    root: destination,
-                    state: state.clone(),
-                },
+            bail!("module directory changed; reload before continuing");
+        }
+        let rollback = previous.map(|m| digest_tree(&m.root)).transpose()?;
+        let git = previous.map(|m| git::status(&m.root)).unwrap_or_default();
+        let customized = rollback
+            .as_deref()
+            .is_some_and(|digest| self.is_customized(id, digest, &git));
+        let previous_source = previous.map(|m| safe_source(&m.state.source));
+        let source_changed = previous_source
+            .as_ref()
+            .is_some_and(|s| s != &change.source);
+        match &change.mode {
+            ChangeMode::IndexUpdate(installed_at)
+                if previous.map(|m| &m.state.installed_at) != Some(installed_at) =>
+            {
+                bail!("module changed while preparing the update; review it again")
+            }
+            ChangeMode::Create if previous.is_some() => {
+                bail!("module `{id}` already exists; choose a new ID")
+            }
+            ChangeMode::Edit(expected) if rollback.as_ref() != Some(expected) => bail!(
+                "module `{id}` changed or was removed during the edit; compare the retained workshop"
+            ),
+            ChangeMode::Git(head) if source_changed || git.commit.as_ref() != Some(head) => {
+                bail!("module changed while preparing the update; review it again")
+            }
+            _ => {}
+        }
+        let old = previous
+            .map(|m| m.manifest.permissions.as_slice())
+            .unwrap_or_default();
+        let new = &change.manifest.permissions;
+        let mut plan = ChangePlan {
+            id: id.clone(),
+            action: Self::change_action(previous.is_some(), source_changed, customized),
+            source: change.source.clone(),
+            previous_source,
+            version: change.manifest.version.clone(),
+            previous_version: previous.map(|m| m.manifest.version.clone()),
+            customized,
+            source_changed,
+            added_permissions: new.iter().filter(|p| !old.contains(p)).cloned().collect(),
+            removed_permissions: old.iter().filter(|p| !new.contains(p)).cloned().collect(),
+            changed_files: if customized || source_changed {
+                let mut files = Vec::new();
+                compare_files(&root, change.staging.path(), Path::new(""), &mut files)?;
+                files
+            } else {
+                Vec::new()
+            },
+            pending_permissions: Self::next_state(change, previous, source_changed)
+                .pending_permissions,
+            rollback,
+            digest: digest_tree(change.staging.path())?,
+            confirmation: String::new(),
+        };
+        let restore = match &change.mode {
+            ChangeMode::Restore(record) => Some(&record.snapshot),
+            _ => None,
+        };
+        let input = serde_json::to_vec(&(&plan, previous.map(|m| &m.state), git.commit, restore))?;
+        plan.confirmation = hex::encode(Sha256::digest(input));
+        Ok(plan)
+    }
+
+    fn quiesced(
+        &self,
+        id: &str,
+        operation: impl FnOnce(&mut BTreeMap<String, InstalledModule>) -> Result<()>,
+    ) -> Result<()> {
+        let sidecars = self
+            .sidecars
+            .read()
+            .expect("sidecar manager lock")
+            .upgrade();
+        // RPC storage also takes these locks in this order. Do not expose
+        // the old manifest to the supervisor or new requests mid-swap.
+        let _storage = self.lock_storage(id);
+        let mut modules = self.modules.write().expect("module lock");
+        let was_running = sidecars
+            .as_ref()
+            .is_some_and(|manager| manager.is_running(id));
+        let _startup = sidecars
+            .as_ref()
+            .map(|manager| manager.quiesce(id))
+            .transpose()?;
+        let result = operation(&mut modules);
+        if result.is_ok()
+            && let Some(manager) = &sidecars
+        {
+            manager.published(
+                id,
+                modules
+                    .get(id)
+                    .map(|module| module.state.installed_at.clone()),
             );
         }
+        if result.is_err()
+            && was_running
+            && let Some(manager) = sidecars
+            && let Some(module) = modules.get(id).cloned()
+            && module.state.enabled
+            && module.grants("backend")
+            && let Ok(runtime) = tokio::runtime::Handle::try_current()
         {
-            let mut persisted = self.state.write().expect("state lock");
-            persisted
-                .modules
-                .insert(installed.id.clone(), state.clone());
+            runtime.spawn(async move {
+                if let Err(error) = manager.start(&module).await {
+                    manager.record_failure(&module.manifest.id, error.to_string());
+                }
+            });
         }
-        self.save_state()?;
-        self.invalidate_git(&installed.id);
-        self.get(&installed.id)
-            .map(|module| self.view(&module))
-            .context("module disappeared after install")
+        result
+    }
+
+    pub fn apply(
+        &self,
+        mut change: PreparedChange,
+        confirmation: Option<&str>,
+    ) -> Result<ModuleView> {
+        let _op = self.operation_lock.lock().expect("module operation lock");
+        let id = change.manifest.id.clone();
+        let previous = self.get(&id);
+        let destination = self.paths.module_dir(&id);
+        let staged = change.staging.path();
+        let editing = matches!(change.mode, ChangeMode::Edit(_));
+        if editing {
+            let old = previous.as_ref().context("module removed during edit")?;
+            change.source = safe_source(&old.state.source);
+            // The workshop's .git is untrusted and may be stale. Carry over
+            // the current repository, including checkpoints made mid-job.
+            let repo = old.root.join(".git");
+            if exists(&repo)? {
+                let target = staged.join(".git");
+                std::fs::create_dir(&target)?;
+                copy_module_tree_inner(&repo, &target, true, &old.root)?;
+            }
+        }
+        if util::git_available() {
+            git::init_checkout(
+                staged,
+                &format!("Install {} {}", id, change.manifest.version),
+            )?;
+            if editing {
+                git::commit_all(staged, "Orqella agent module edit")?;
+            }
+        }
+        let plan = self.plan(&change, previous.as_ref())?;
+        if let Some(token) = confirmation {
+            if token != plan.confirmation {
+                bail!("change plan expired; compare the current versions again");
+            }
+        } else if matches!(
+            change.mode,
+            ChangeMode::Distribution | ChangeMode::IndexUpdate(_)
+        ) && change.source.starts_with("index:")
+            && let Some(old) = &previous
+            && super::index::version_cmp(&change.manifest.version, &old.manifest.version)
+                != std::cmp::Ordering::Greater
+        {
+            bail!("no newer index release; preview and confirm to reinstall or downgrade");
+        } else if !editing
+            && (plan.customized
+                || plan.source_changed
+                || matches!(change.mode, ChangeMode::Restore(_)))
+        {
+            bail!(
+                "{}: review the change plan before replacing `{id}`",
+                if plan.source_changed {
+                    "switch source"
+                } else {
+                    "customized module"
+                }
+            );
+        }
+        let state = Self::next_state(&change, previous.as_ref(), plan.source_changed);
+        let mut candidate = self.state.read().expect("state lock").clone();
+        candidate.modules.insert(id.clone(), state.clone());
+        match &change.mode {
+            ChangeMode::Edit(_) => {}
+            ChangeMode::Restore(record) => {
+                candidate.upstream.remove(&id);
+                if let Some(digest) = &record.upstream {
+                    candidate.upstream.insert(id.clone(), digest.clone());
+                }
+            }
+            _ => {
+                candidate.upstream.insert(id.clone(), plan.digest.clone());
+            }
+        }
+        let installed = InstalledModule {
+            root: destination.clone(),
+            manifest: change.manifest.clone(),
+            state,
+        };
+        self.quiesced(&id, |modules| {
+            // Recheck after stopping: the sidecar or an outside editor could
+            // have touched the live checkout while building the candidate.
+            if self.plan(&change, previous.as_ref())?.confirmation != plan.confirmation {
+                bail!("module changed before publication; review it again");
+            }
+            Moves::run(|moves| {
+                let mut preserve = None;
+                if let Some(old) = &previous {
+                    let record = self.snapshot(
+                        old,
+                        plan.rollback.clone().context("missing rollback digest")?,
+                    );
+                    let backup = self
+                        .new_snapshot(moves, CODE_HISTORY, &record)?
+                        .join("code");
+                    moves.rename(&destination, &backup)?;
+                    let data = backup.join("data");
+                    if plan.source_changed {
+                        self.retain_data(moves, &record, &data)?;
+                    } else if exists(&data)? {
+                        if !data.is_dir() {
+                            bail!("invalid module data directory");
+                        }
+                        preserve = Some(data);
+                    }
+                } else if exists(&self.storage_path(&id))? {
+                    // Pre-retention uninstalls could leave KV data behind.
+                    let mut orphan = self.snapshot(&installed, String::new());
+                    orphan.source = "unknown (legacy storage)".into();
+                    orphan.version.clear();
+                    self.retain_data(moves, &orphan, &destination.join("data"))?;
+                }
+                moves.rename(staged, &destination)?;
+                if let Some(data) = preserve {
+                    moves.rename(&data, &destination.join("data"))?;
+                }
+                self.persist(&candidate)
+            })?;
+            *self.state.write().expect("state lock") = candidate;
+            modules.insert(id.clone(), installed.clone());
+            self.invalidate_git(&id);
+            Ok(())
+        })?;
+        if let Err(error) = self.prune(&id) {
+            tracing::warn!(%id, %error, "code history cleanup failed");
+        }
+        Ok(self.view(&installed))
+    }
+
+    pub fn remove(&self, id: &str) -> Result<()> {
+        let _op = self.operation_lock.lock().expect("module operation lock");
+        let module = self.get(id).context("module not found")?;
+        let mut candidate = self.state.read().expect("state lock").clone();
+        candidate.modules.remove(id);
+        candidate.upstream.remove(id);
+        self.quiesced(id, |modules| {
+            let record = self.snapshot(&module, digest_tree(&module.root)?);
+            Moves::run(|moves| {
+                let code = self
+                    .new_snapshot(moves, CODE_HISTORY, &record)?
+                    .join("code");
+                moves.rename(&module.root, &code)?;
+                self.retain_data(moves, &record, &code.join("data"))?;
+                self.persist(&candidate)
+            })?;
+            *self.state.write().expect("state lock") = candidate;
+            modules.remove(id);
+            self.invalidate_git(id);
+            Ok(())
+        })?;
+        if let Err(error) = self.prune(id) {
+            tracing::warn!(%id, %error, "code history cleanup failed");
+        }
+        Ok(())
     }
 
     /// Reload manifests and git metadata after files changed on disk.
@@ -759,128 +1169,79 @@ impl ModuleStore {
         id: &str,
         allow_unsigned: bool,
     ) -> Result<ModuleView> {
-        let _operation = self.operation_lock.lock().expect("module operation lock");
-        let module = self.get(id).context("module not found")?;
-        let previous_manifest = module.manifest.clone();
-        let status = git::status(&module.root);
-        if status.dirty {
-            bail!("module has uncommitted changes; commit them before updating");
-        }
-        if status.upstream.is_none() {
-            bail!("module repository has no upstream branch; set an origin and upstream first");
-        }
-        let previous = status.commit.clone();
-        git::fetch(&module.root)?;
-        let target = git::upstream_commit(&module.root)?;
-        let staging = self
-            .paths
-            .data_dir
-            .join("module-staging")
-            .join(format!("{id}-{}", std::process::id()));
-        git::staging_worktree(&module.root, &staging, &target)?;
-        let verified = self.verify_tree(&staging, allow_unsigned);
-        git::remove_staging_worktree(&module.root, &staging);
-        let reloaded = verified.and_then(|_| {
-            git::fast_forward(&module.root, &target).and_then(|_| {
-                self.scan().and_then(|_| {
-                    let module = self.get(id).context("module disappeared after update")?;
-                    if backend_policy_changed(&previous_manifest, &module.manifest) {
-                        self.revoke_permission(id, "backend")?;
-                    }
-                    Ok(self.view(&self.get(id).context("module disappeared after update")?))
-                })
-            })
-        });
-        match reloaded {
-            Ok(module) => Ok(module),
-            Err(error) => {
-                if let Some(previous) = previous {
-                    git::run(&module.root, &["reset", "--hard", &previous]).context(
-                        "module update failed and the previous commit could not be restored",
-                    )?;
-                    self.scan().context(
-                        "module update failed and the rolled-back tree could not be reloaded",
-                    )?;
-                }
-                Err(error).context("update was rolled back to the previous commit")
-            }
-        }
+        self.apply(self.prepare_git(id, allow_unsigned)?, None)
     }
 
-    fn revoke_permission(&self, id: &str, permission: &str) -> Result<()> {
-        {
-            let mut modules = self.modules.write().expect("module lock");
-            let Some(module) = modules.get_mut(id) else {
-                return Ok(());
-            };
-            module
-                .state
-                .granted_permissions
-                .retain(|granted| granted != permission);
-            if !module
-                .state
-                .pending_permissions
-                .iter()
-                .any(|pending| pending == permission)
-            {
-                module
-                    .state
-                    .pending_permissions
-                    .push(permission.to_string());
-            }
+    pub fn prepare_git(&self, id: &str, allow_unsigned: bool) -> Result<PreparedChange> {
+        let module = self.get(id).context("module not found")?;
+        if !module.state.source.starts_with("git:") {
+            bail!("not a Git-managed module; install from the intended source instead");
         }
+        let status = git::status(&module.root);
+        let customized = self.is_customized(id, &digest_tree(&module.root)?, &status);
+        let origin = status.repository.context("missing module origin")?;
+        let label = safe_source(&format!("git:{origin}"));
+        let source = safe_source(&module.state.source);
+        let branch = status.branch.as_deref().context("missing module branch")?;
+        if status
+            .upstream
+            .as_deref()
+            .and_then(|s| s.strip_prefix("origin/"))
+            != Some(branch)
+            || (source != label && source != format!("{label}#{branch}"))
         {
-            let mut state = self.state.write().expect("state lock");
-            if let Some(record) = state.modules.get_mut(id) {
-                record
-                    .granted_permissions
-                    .retain(|granted| granted != permission);
-                if !record
-                    .pending_permissions
-                    .iter()
-                    .any(|pending| pending == permission)
-                {
-                    record.pending_permissions.push(permission.to_string());
-                }
-            }
+            bail!("module origin or upstream changed; review a source switch instead");
         }
-        self.save_state()
+        if customized {
+            // A clean upstream clone makes a comparison possible even when
+            // the local checkout has diverged. Only an explicit, current
+            // confirmation can replace those edits.
+            let mut change = self.prepare_remote(&origin, Some(branch), allow_unsigned)?;
+            if change.manifest.id != id {
+                bail!("upstream changed the module ID");
+            }
+            change.source = source;
+            change.mode = ChangeMode::Git(status.commit.context("missing module HEAD")?);
+            return Ok(change);
+        }
+        // Fetch and fast-forward an independent copy. Even .git and the
+        // working tree are unchanged if validation or the subsequent swap fails.
+        let mut change = self.stage(&module.root, true, source)?;
+        let staged = change.staging.path();
+        git::fetch(staged)?;
+        let target = git::upstream_commit(staged)?;
+        git::fast_forward(staged, &target)?;
+        if git::run(staged, &["rev-parse", "HEAD"])? != target {
+            bail!("module has local commits; cannot fast-forward");
+        }
+        self.verify_tree(staged, allow_unsigned)?;
+        change.manifest = Manifest::load(staged)?;
+        change.manifest.validate(staged)?;
+        if change.manifest.id != id || staged.join("data").try_exists()? {
+            bail!("updated tree changed the module ID or includes runtime data");
+        }
+        change.mode = ChangeMode::Git(status.commit.context("missing module HEAD")?);
+        Ok(change)
     }
 
     pub fn set_permissions(&self, id: &str, permissions: Vec<String>) -> Result<ModuleView> {
         let _operation = self.operation_lock.lock().expect("module operation lock");
-        let module = self.get(id).context("module not found")?;
+        let mut module = self.get(id).context("module not found")?;
         for permission in &permissions {
             if !module.manifest.permissions.contains(permission) {
                 bail!("module does not declare permission {permission}");
             }
         }
-        {
-            let mut modules = self.modules.write().expect("module lock");
-            let module = modules.get_mut(id).context("module not found")?;
-            module.state.granted_permissions = permissions.clone();
-            module.state.policy_fingerprint = backend_policy_fingerprint(&module.manifest);
-            module.state.pending_permissions = module
-                .manifest
-                .permissions
-                .iter()
-                .filter(|permission| !permissions.contains(permission))
-                .cloned()
-                .collect();
-        }
-        let pending = self
-            .get(id)
-            .map(|module| module.state.pending_permissions)
-            .unwrap_or_default();
-        {
-            let mut state = self.state.write().expect("state lock");
-            if let Some(record) = state.modules.get_mut(id) {
-                record.granted_permissions = permissions;
-                record.pending_permissions = pending;
-            }
-        }
-        self.save_state()?;
-        let module = self.get(id).context("module not found")?;
+        module.state.granted_permissions = permissions.clone();
+        module.state.policy_fingerprint = backend_policy_fingerprint(&module.manifest);
+        module.state.pending_permissions = module
+            .manifest
+            .permissions
+            .iter()
+            .filter(|permission| !permissions.contains(permission))
+            .cloned()
+            .collect();
+        self.save_module(module.clone())?;
         Ok(self.view(&module))
     }
 }
@@ -936,12 +1297,273 @@ fn backend_policy_changed(previous: &Manifest, next: &Manifest) -> bool {
         || previous.mcp != next.mcp
 }
 
-fn restore_backup(destination: &Path, backup: &Path) {
-    if destination.exists() {
-        let _ = std::fs::remove_dir_all(destination);
+/// Renames are undone in strict reverse order, including data transfers.
+/// Never recursively delete a checkout on an error path: it may contain the
+/// only copy of the user's data. Stop if a rollback move itself fails.
+#[derive(Default)]
+struct Moves {
+    done: Vec<(PathBuf, PathBuf)>,
+    created: Vec<PathBuf>,
+}
+
+impl Moves {
+    fn run(f: impl FnOnce(&mut Self) -> Result<()>) -> Result<()> {
+        let mut moves = Self::default();
+        if let Err(error) = f(&mut moves) {
+            for (from, to) in moves.done.iter().rev() {
+                std::fs::rename(to, from).with_context(|| {
+                    format!(
+                        "{error:#}; rollback failed: recover {} to {}",
+                        to.display(),
+                        from.display()
+                    )
+                })?;
+            }
+            for path in moves.created {
+                let _ = std::fs::remove_file(path.join("snapshot.json"));
+                let _ = std::fs::remove_dir(path);
+            }
+            return Err(error);
+        }
+        Ok(())
     }
-    if backup.exists() {
-        let _ = std::fs::rename(backup, destination);
+
+    fn rename(&mut self, from: &Path, to: &Path) -> Result<()> {
+        if exists(to)? {
+            bail!("refusing to overwrite {}", to.display());
+        }
+        std::fs::rename(from, to)
+            .with_context(|| format!("moving {} to {}", from.display(), to.display()))?;
+        self.done.push((from.into(), to.into()));
+        Ok(())
+    }
+}
+
+fn exists(path: &Path) -> Result<bool> {
+    match std::fs::symlink_metadata(path) {
+        Ok(metadata) if metadata.is_symlink() => bail!("refusing symlink {}", path.display()),
+        Ok(_) => Ok(true),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(error.into()),
+    }
+}
+
+impl ModuleStore {
+    fn storage_path(&self, id: &str) -> PathBuf {
+        self.paths
+            .data_dir
+            .join("module-data")
+            .join(format!("{id}.json"))
+    }
+
+    fn snapshot_path(&self, area: &str, id: &str, snapshot: &str) -> Result<PathBuf> {
+        util::validate_module_id(id)?;
+        if snapshot.len() != 32 || !snapshot.bytes().all(|b| b.is_ascii_hexdigit()) {
+            bail!("invalid snapshot ID");
+        }
+        let mut path = self.paths.data_dir.clone();
+        for component in area.split('/').chain([id, snapshot]) {
+            path.push(component);
+            exists(&path)?;
+        }
+        Ok(path)
+    }
+
+    fn snapshot(&self, module: &InstalledModule, digest: String) -> Snapshot {
+        let id = &module.manifest.id;
+        Snapshot {
+            id: id.clone(),
+            snapshot: uuid::Uuid::new_v4().simple().to_string(),
+            at: util::now_iso(),
+            source: safe_source(&module.state.source),
+            version: module.manifest.version.clone(),
+            digest,
+            upstream: self
+                .state
+                .read()
+                .expect("state lock")
+                .upstream
+                .get(id)
+                .cloned(),
+        }
+    }
+
+    fn new_snapshot(&self, moves: &mut Moves, area: &str, record: &Snapshot) -> Result<PathBuf> {
+        let path = self.snapshot_path(area, &record.id, &record.snapshot)?;
+        std::fs::create_dir_all(path.parent().expect("snapshot parent"))?;
+        std::fs::create_dir(&path)?;
+        moves.created.push(path.clone());
+        util::restrict_dir(&path)?;
+        util::write_atomic(&path.join("snapshot.json"), &serde_json::to_vec(record)?)?;
+        Ok(path)
+    }
+
+    fn read_snapshot(&self, area: &str, id: &str, snapshot: &str) -> Result<(PathBuf, Snapshot)> {
+        let path = self.snapshot_path(area, id, snapshot)?;
+        let file = util::open_read_no_follow(&path.join("snapshot.json"))?;
+        let record: Snapshot = serde_json::from_reader(file)?;
+        if record.id != id || record.snapshot != snapshot {
+            bail!("snapshot identity mismatch");
+        }
+        Ok((path, record))
+    }
+
+    fn snapshots(&self, area: &str, filter: Option<&str>) -> Result<Vec<Snapshot>> {
+        let mut records = vec![];
+        let root = self.paths.data_dir.join(area);
+        if !exists(&root)? {
+            return Ok(records);
+        }
+        for dir in std::fs::read_dir(root)? {
+            let dir = dir?;
+            let id = dir.file_name().to_string_lossy().into_owned();
+            if !dir.file_type()?.is_dir()
+                || filter.is_some_and(|s| s != id)
+                || util::validate_module_id(&id).is_err()
+            {
+                continue;
+            }
+            for entry in std::fs::read_dir(dir.path())? {
+                let entry = entry?;
+                if !entry.file_type()?.is_dir() {
+                    continue;
+                }
+                let key = entry.file_name().to_string_lossy().into_owned();
+                if let Ok((path, record)) = self.read_snapshot(area, &id, &key)
+                    && (if area == CODE_HISTORY {
+                        path.join("code").is_dir()
+                    } else {
+                        path.join("data").is_dir() || path.join("storage.json").is_file()
+                    })
+                {
+                    records.push(record);
+                }
+            }
+        }
+        records.sort_by(|a, b| b.at.cmp(&a.at).then_with(|| b.snapshot.cmp(&a.snapshot)));
+        Ok(records)
+    }
+
+    pub fn history(&self) -> Result<History> {
+        let _op = self.operation_lock.lock().expect("module operation lock");
+        Ok(History {
+            code: self.snapshots(CODE_HISTORY, None)?,
+            retained: self.snapshots(RETAINED, None)?,
+        })
+    }
+
+    fn prune(&self, id: &str) -> Result<()> {
+        for record in self
+            .snapshots(CODE_HISTORY, Some(id))?
+            .iter()
+            .skip(MAX_CODE_VERSIONS)
+        {
+            let path = self.snapshot_path(CODE_HISTORY, id, &record.snapshot)?;
+            if exists(&path.join("code"))? && !exists(&path.join("code/data"))? {
+                std::fs::remove_dir_all(path)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn retain_data(&self, moves: &mut Moves, record: &Snapshot, data: &Path) -> Result<()> {
+        let storage = self.storage_path(&record.id);
+        exists(storage.parent().expect("storage parent"))?;
+        let runtime = exists(data)?;
+        let host = exists(&storage)?;
+        if !runtime && !host {
+            return Ok(());
+        }
+        if (runtime && !data.is_dir()) || (host && !storage.is_file()) {
+            bail!("unexpected module data type");
+        }
+        let path = self.new_snapshot(moves, RETAINED, record)?;
+        if runtime {
+            moves.rename(data, &path.join("data"))?;
+        }
+        if host {
+            moves.rename(&storage, &path.join("storage.json"))?;
+        }
+        Ok(())
+    }
+
+    pub fn prepare_restore(&self, id: &str, snapshot: &str) -> Result<PreparedChange> {
+        let (path, record) = self.read_snapshot(CODE_HISTORY, id, snapshot)?;
+        let root = path.join("code");
+        if !exists(&root)? || exists(&root.join("data"))? {
+            bail!("invalid code snapshot");
+        }
+        let mut change = self.stage(&root, true, record.source.clone())?;
+        if change.manifest.id != id || digest_tree(change.staging.path())? != record.digest {
+            bail!("saved code does not match the rollback point");
+        }
+        change.mode = ChangeMode::Restore(record);
+        Ok(change)
+    }
+
+    pub fn delete_data(&self, id: &str, snapshot: &str, source: &str) -> Result<()> {
+        let _op = self.operation_lock.lock().expect("module operation lock");
+        let (path, record) = self.read_snapshot(RETAINED, id, snapshot)?;
+        if record.source != source {
+            bail!("confirm the retained data source");
+        }
+        // Only retained data is eligible, never an installed module or code snapshot.
+        if exists(&path.join("data"))? {
+            std::fs::remove_dir_all(path.join("data"))?;
+        }
+        if exists(&path.join("storage.json"))? {
+            std::fs::remove_file(path.join("storage.json"))?;
+        }
+        std::fs::remove_file(path.join("snapshot.json"))?;
+        std::fs::remove_dir(path)?;
+        Ok(())
+    }
+
+    pub fn restore_data(
+        &self,
+        id: &str,
+        snapshot: &str,
+        source: &str,
+        target_source: &str,
+    ) -> Result<ModuleView> {
+        let _op = self.operation_lock.lock().expect("module operation lock");
+        let (path, record) = self.read_snapshot(RETAINED, id, snapshot)?;
+        let module = self
+            .get(id)
+            .context("install the module before restoring data")?;
+        if record.source != source
+            || safe_source(&module.state.source) != target_source
+            || source.is_empty()
+            || target_source.is_empty()
+        {
+            bail!("confirm both the retained source and the current module source");
+        }
+        let data = path.join("data");
+        let storage = path.join("storage.json");
+        let runtime = exists(&data)?;
+        let host = exists(&storage)?;
+        if (!runtime && !host) || (runtime && !data.is_dir()) || (host && !storage.is_file()) {
+            bail!("missing or invalid retained data");
+        }
+        let current = self.snapshot(&module, digest_tree(&module.root)?);
+        self.quiesced(id, |_| {
+            Moves::run(|moves| {
+                let live = module.root.join("data");
+                self.retain_data(moves, &current, &live)?;
+                if runtime {
+                    moves.rename(&data, &live)?;
+                }
+                if host {
+                    let dest = self.storage_path(id);
+                    std::fs::create_dir_all(dest.parent().expect("storage parent"))?;
+                    moves.rename(&storage, &dest)?;
+                }
+                Ok(())
+            })
+        })?;
+        let _ = std::fs::remove_file(path.join("snapshot.json"));
+        let _ = std::fs::remove_dir(path);
+        Ok(self.view(&module))
     }
 }
 
@@ -983,7 +1605,7 @@ impl ModuleStore {
         values: BTreeMap<String, serde_json::Value>,
     ) -> Result<ModuleView> {
         let _operation = self.operation_lock.lock().expect("module operation lock");
-        let module = self.get(id).context("module not found")?;
+        let mut module = self.get(id).context("module not found")?;
         let mut next = module.state.config.clone();
         for field in &module.manifest.config.fields {
             let Some(value) = values.get(&field.key) else {
@@ -1002,19 +1624,8 @@ impl ModuleStore {
         }) {
             bail!("unknown config field");
         }
-        {
-            let mut modules = self.modules.write().expect("module lock");
-            let module = modules.get_mut(id).context("module not found")?;
-            module.state.config = next.clone();
-        }
-        {
-            let mut state = self.state.write().expect("state lock");
-            if let Some(record) = state.modules.get_mut(id) {
-                record.config = next.clone();
-            }
-        }
-        self.save_state()?;
-        let module = self.get(id).context("module not found")?;
+        module.state.config = next;
+        self.save_module(module.clone())?;
         Ok(self.view(&module))
     }
 }
@@ -1100,11 +1711,67 @@ fn find_module_root(source: &Path) -> Result<PathBuf> {
     bail!("no module.toml found in {}", source.display())
 }
 
-fn copy_module_tree(src: &Path, dst: &Path, include_git: bool) -> Result<()> {
-    if dst.exists() {
-        std::fs::remove_dir_all(dst)?;
+/// Compare only package paths; never traverse runtime data, Git or symlinks.
+/// Keep the preview bounded, including when switching unrelated repositories.
+fn compare_files(old: &Path, new: &Path, relative: &Path, out: &mut Vec<String>) -> Result<()> {
+    let mut names = std::collections::BTreeSet::new();
+    for root in [old, new] {
+        let dir = root.join(relative);
+        if dir.is_dir() {
+            for entry in std::fs::read_dir(dir)? {
+                let name = entry?.file_name();
+                if name != ".git" && !excluded_path(relative.as_os_str().is_empty(), &name) {
+                    names.insert(name);
+                }
+            }
+        }
     }
-    std::fs::create_dir_all(dst)?;
+    for name in names {
+        if out.len() >= 12 {
+            if out.len() == 12 {
+                out.push("…".into());
+            }
+            break;
+        }
+        let rel = relative.join(name);
+        let left = old.join(&rel);
+        let right = new.join(&rel);
+        let kind = if !exists(&left)? {
+            "+"
+        } else if !exists(&right)? {
+            "−"
+        } else if left.is_dir() && right.is_dir() {
+            compare_files(old, new, &rel, out)?;
+            continue;
+        } else if left.is_file()
+            && right.is_file()
+            && std::fs::read(&left)? == std::fs::read(&right)?
+            && std::fs::metadata(&left)?.permissions() == std::fs::metadata(&right)?.permissions()
+        {
+            continue;
+        } else {
+            "~"
+        };
+        out.push(format!("{kind} {}", rel.display()));
+    }
+    Ok(())
+}
+
+fn excluded_path(at_root: bool, name: &std::ffi::OsStr) -> bool {
+    let name = name.to_string_lossy();
+    (at_root
+        && (name.eq_ignore_ascii_case("data")
+            || matches!(
+                name.as_ref(),
+                "sidecar.log" | ".config" | ".cache" | ".local"
+            )))
+        || matches!(
+            name.as_ref(),
+            "target" | "node_modules" | ".venv" | "__pycache__"
+        )
+}
+
+fn copy_module_tree(src: &Path, dst: &Path, include_git: bool) -> Result<()> {
     copy_module_tree_inner(src, dst, include_git, src)
 }
 
@@ -1117,16 +1784,7 @@ fn copy_module_tree_inner(src: &Path, dst: &Path, include_git: bool, root: &Path
             if !include_git {
                 continue;
             }
-        } else if (at_root
-            && matches!(
-                name.to_string_lossy().as_ref(),
-                "data" | "sidecar.log" | ".config" | ".cache" | ".local"
-            ))
-            || matches!(
-                name.to_string_lossy().as_ref(),
-                "target" | "node_modules" | ".venv" | "__pycache__"
-            )
-        {
+        } else if excluded_path(at_root, &name) {
             continue;
         }
         let target = dst.join(name);
@@ -1674,6 +2332,269 @@ options = [
 "#,
         )
         .unwrap();
+    }
+
+    #[tokio::test]
+    async fn inventory_refreshes_after_expiry_and_detaches_inflight_slots_on_mutation() {
+        let home = tempfile::tempdir().unwrap();
+        let paths = Paths::from_root(home.path()).unwrap();
+        let store = ModuleStore::load(paths.clone()).await.unwrap();
+        let src = tempfile::tempdir().unwrap();
+        write_config_source(src.path());
+        let id = "test.config";
+        let original = store.install_from_path(src.path()).unwrap();
+        let module = store.get(id).unwrap();
+        let slot = store.git_slot(id);
+        assert!(!original.git.dirty);
+        assert!(!store.customized(&module).unwrap());
+
+        // A staged change with the original working tree still has the
+        // distribution digest. The catalog must not reuse a clean list view.
+        let page = module.root.join("ui/index.html");
+        std::fs::write(&page, "changed").unwrap();
+        git::run(&module.root, &["add", "ui/index.html"]).unwrap();
+        std::fs::write(&page, "page").unwrap();
+        assert!(store.customized(&module).unwrap());
+        slot.lock().unwrap().as_mut().unwrap().at -= Duration::from_secs(3);
+        assert!(store.list()[0].git.dirty);
+
+        std::fs::write(&page, "changed").unwrap();
+        let checkpoint = store.checkpoint(id, "new page").unwrap();
+        assert_ne!(checkpoint.git.commit, original.git.commit);
+        assert!(!checkpoint.git.dirty);
+        assert!(!Arc::ptr_eq(&slot, &store.git_slot(id)));
+        assert_eq!(store.list()[0].git.commit, checkpoint.git.commit);
+        std::fs::write(&page, "another edit").unwrap();
+        store.rescan().unwrap();
+        assert!(store.list()[0].git.dirty);
+    }
+
+    #[tokio::test]
+    async fn committed_edits_keep_origin_and_cannot_be_overwritten_by_catalog_or_stale_jobs() {
+        let paths = temp_paths();
+        paths.ensure().unwrap();
+        let store = ModuleStore::load(paths.clone()).await.unwrap();
+        let src = tempfile::tempdir().unwrap();
+        write_config_source(src.path());
+        let id = "test.config";
+        let base = digest_tree(src.path()).unwrap();
+        store
+            .install_from_index_tree(src.path(), false, id, "0.1.0", &base)
+            .unwrap();
+        let root = paths.module_dir(id);
+        let head = git::run(&root, &["rev-parse", "HEAD"]).unwrap();
+        assert!(store.install_new_from_path(src.path()).is_err());
+        std::fs::write(src.path().join("ui/index.html"), "private edit").unwrap();
+        let view = store.install_edit_if_unchanged(src.path(), &base).unwrap();
+        assert_eq!(view.source, "index:test.config");
+        assert!(!view.git.dirty);
+        assert_eq!(git::run(&root, &["rev-parse", "HEAD^"]).unwrap(), head);
+        drop(store);
+        let store = ModuleStore::load(paths).await.unwrap();
+        assert!(store.customized(&store.get(id).unwrap()).unwrap());
+        write_config_source(src.path());
+        assert!(
+            store
+                .install_from_index_tree(src.path(), false, id, "0.1.0", &base)
+                .is_err()
+        );
+        assert!(store.install_edit_if_unchanged(src.path(), &base).is_err());
+        assert_eq!(
+            std::fs::read_to_string(root.join("ui/index.html")).unwrap(),
+            "private edit"
+        );
+        store.remove(id).unwrap();
+        assert!(store.install_edit_if_unchanged(src.path(), &base).is_err());
+        assert!(store.get(id).is_none());
+    }
+
+    #[tokio::test]
+    async fn switching_source_requires_fresh_review_and_separates_both_stores() {
+        let paths = temp_paths();
+        paths.ensure().unwrap();
+        let store = ModuleStore::load(paths.clone()).await.unwrap();
+        let src = tempfile::tempdir().unwrap();
+        write_config_source(src.path());
+        let spec = src.path().join("module.toml");
+        let contents = std::fs::read_to_string(&spec)
+            .unwrap()
+            .replace("schema = 1", "schema = 1\npermissions = [\"storage\"]");
+        std::fs::write(spec, contents).unwrap();
+        let old = store.install_from_path(src.path()).unwrap();
+        let id = "test.config";
+        let root = paths.module_dir(id);
+        let data = crate::modules::ensure_module_data_dir(&root)
+            .unwrap()
+            .join("secret");
+        let kv = store.storage_path(id);
+        std::fs::create_dir_all(kv.parent().unwrap()).unwrap();
+        std::fs::write(&kv, r#"{"value":"host"}"#).unwrap();
+        std::fs::write(&data, "runtime").unwrap();
+        let digest = digest_tree(src.path()).unwrap();
+        let prepare = || {
+            store
+                .prepare_index_tree(src.path(), false, id, "0.1.0", &digest, "index:test.config")
+                .unwrap()
+        };
+        let before = store.preview(&prepare()).unwrap();
+        assert_eq!(before.action, "switch_source");
+        assert!(store.apply(prepare(), None).is_err());
+        std::fs::write(root.join("ui/index.html"), "custom").unwrap();
+        assert!(store.apply(prepare(), Some(&before.confirmation)).is_err());
+        let after = store.preview(&prepare()).unwrap();
+        assert!(after.customized);
+        let new = store.apply(prepare(), Some(&after.confirmation)).unwrap();
+        assert!(new.granted_permissions.is_empty());
+        assert_eq!(new.pending_permissions, ["storage"]);
+        assert!(!data.exists() && !kv.exists());
+        let saved = store.history().unwrap().retained.remove(0);
+        let key = &saved.snapshot;
+        assert!(
+            store
+                .restore_data(id, key, &old.source, &old.source)
+                .is_err()
+        );
+        assert!(
+            store
+                .restore_data(id, key, &new.source, &new.source)
+                .is_err()
+        );
+        store
+            .restore_data(id, key, &old.source, &new.source)
+            .unwrap();
+        assert_eq!(std::fs::read_to_string(&data).unwrap(), "runtime");
+        assert_eq!(std::fs::read_to_string(&kv).unwrap(), r#"{"value":"host"}"#);
+        store.remove(id).unwrap();
+        assert!(!kv.exists() && !root.exists());
+        let history = store.history().unwrap();
+        let removed = history
+            .code
+            .iter()
+            .find(|entry| entry.source == new.source)
+            .unwrap();
+        let restore = store.prepare_restore(id, &removed.snapshot).unwrap();
+        let plan = store.preview(&restore).unwrap();
+        store.apply(restore, Some(&plan.confirmation)).unwrap();
+        assert!(root.join("ui/index.html").is_file());
+        assert!(!data.exists() && !kv.exists());
+        let key = &history.retained[0].snapshot;
+        assert!(store.delete_data(id, key, &old.source).is_err());
+        store.delete_data(id, key, &new.source).unwrap();
+        assert!(!store.snapshot_path(RETAINED, id, key).unwrap().exists());
+        assert!(store.history().unwrap().retained.is_empty());
+        assert!(root.join("module.toml").is_file());
+    }
+
+    #[tokio::test]
+    async fn legacy_storage_is_quarantined_and_restoring_it_preserves_current_data() {
+        let paths = temp_paths();
+        paths.ensure().unwrap();
+        let store = ModuleStore::load(paths.clone()).await.unwrap();
+        let src = tempfile::tempdir().unwrap();
+        write_config_source(src.path());
+        let id = "test.config";
+        let kv = store.storage_path(id);
+        std::fs::create_dir_all(kv.parent().unwrap()).unwrap();
+        std::fs::write(&kv, r#"{"key":"legacy"}"#).unwrap();
+        let installed = store.install_from_path(src.path()).unwrap();
+        assert!(!kv.exists());
+        let orphan = store.history().unwrap().retained.remove(0);
+        assert_ne!(orphan.source, installed.source);
+
+        let data = crate::modules::ensure_module_data_dir(&paths.module_dir(id)).unwrap();
+        std::fs::write(data.join("sentinel"), "new runtime").unwrap();
+        std::fs::write(&kv, r#"{"key":"new host"}"#).unwrap();
+        store
+            .restore_data(id, &orphan.snapshot, &orphan.source, &installed.source)
+            .unwrap();
+        assert_eq!(std::fs::read_to_string(&kv).unwrap(), r#"{"key":"legacy"}"#);
+        assert!(!data.exists());
+        let retained = store.history().unwrap().retained;
+        assert_eq!(retained.len(), 1);
+        let saved = &retained[0];
+        assert_eq!(saved.source, installed.source);
+        store
+            .restore_data(id, &saved.snapshot, &saved.source, &installed.source)
+            .unwrap();
+        assert_eq!(
+            std::fs::read_to_string(data.join("sentinel")).unwrap(),
+            "new runtime"
+        );
+        assert_eq!(
+            std::fs::read_to_string(kv).unwrap(),
+            r#"{"key":"new host"}"#
+        );
+    }
+
+    #[tokio::test]
+    async fn failed_state_write_rolls_back_code_runtime_host_storage_and_memory() {
+        let paths = temp_paths();
+        paths.ensure().unwrap();
+        let store = ModuleStore::load(paths.clone()).await.unwrap();
+        let src = tempfile::tempdir().unwrap();
+        write_config_source(src.path());
+        store.install_from_path(src.path()).unwrap();
+        let id = "test.config";
+        let root = paths.module_dir(id);
+        let data = crate::modules::ensure_module_data_dir(&root)
+            .unwrap()
+            .join("test");
+        let kv = store.storage_path(id);
+        std::fs::create_dir_all(kv.parent().unwrap()).unwrap();
+        std::fs::write(&kv, "host").unwrap();
+        std::fs::write(&data, "runtime").unwrap();
+        let spec = src.path().join("module.toml");
+        std::fs::write(
+            &spec,
+            std::fs::read_to_string(&spec)
+                .unwrap()
+                .replace("0.1.0", "0.2.0"),
+        )
+        .unwrap();
+        std::fs::remove_file(&paths.state_file).unwrap();
+        std::fs::create_dir(&paths.state_file).unwrap();
+        assert!(store.install_from_path(src.path()).is_err());
+        assert!(store.remove(id).is_err());
+        assert!(store.set_enabled(id, false).is_err());
+        assert!(store.get(id).unwrap().state.enabled);
+        assert_eq!(store.get(id).unwrap().manifest.version, "0.1.0");
+        assert_eq!(Manifest::load(&root).unwrap().version, "0.1.0");
+        assert_eq!(std::fs::read_to_string(data).unwrap(), "runtime");
+        assert_eq!(std::fs::read_to_string(kv).unwrap(), "host");
+        let history = store.history().unwrap();
+        assert!(history.code.is_empty() && history.retained.is_empty());
+    }
+
+    #[tokio::test]
+    async fn code_history_is_bounded_and_never_prunes_retained_data() {
+        let paths = temp_paths();
+        paths.ensure().unwrap();
+        let store = ModuleStore::load(paths.clone()).await.unwrap();
+        let src = tempfile::tempdir().unwrap();
+        write_config_source(src.path());
+        let id = "test.config";
+        store.install_from_path(src.path()).unwrap();
+        let root = paths.module_dir(id);
+        let data = crate::modules::ensure_module_data_dir(&root)
+            .unwrap()
+            .join("sentinel");
+        std::fs::write(data, "runtime").unwrap();
+        store.remove(id).unwrap();
+        for n in 0..MAX_CODE_VERSIONS + 3 {
+            std::fs::write(src.path().join("ui/index.html"), n.to_string()).unwrap();
+            store.install_from_path(src.path()).unwrap();
+        }
+        let history = store.history().unwrap();
+        assert_eq!(history.code.len(), MAX_CODE_VERSIONS);
+        assert_eq!(history.retained.len(), 1);
+        let retained = store
+            .snapshot_path(RETAINED, id, &history.retained[0].snapshot)
+            .unwrap();
+        assert_eq!(
+            std::fs::read_to_string(retained.join("data/sentinel")).unwrap(),
+            "runtime"
+        );
+        assert!(store.prepare_restore(id, "../").is_err());
     }
 
     #[tokio::test]

@@ -18,6 +18,13 @@ by `/m/<id>/ws/...`; the SDK adds it automatically, but modules that create
 sockets in a Worker must append it as `__orqella_ws`. Use the other fields for
 non-CSS visual decisions.
 
+Use `ready` for one-time setup. `const unsubscribe = window.orqella.onContext(fn)`
+listens for subsequent context deliveries, including the initial one if
+registered before `ready` fires. Call `unsubscribe?.()` to stop listening.
+The SDK reloads the theme stylesheet when `theme_id` changes. Listen for
+`orqella:theme-loaded` on `document` to refresh canvas or terminal colors
+after the new CSS loads.
+
 ## `module.info`
 
 No permission. Returns the module ID, name, version, and node scope.

@@ -43,6 +43,8 @@ struct DashboardDocument {
     /// Dashboard id -> profile (`desktop` or `mobile`) -> layout document.
     #[serde(default)]
     layouts: BTreeMap<String, BTreeMap<String, Value>>,
+    #[serde(default, rename = "layoutRevisions")]
+    layout_revisions: BTreeMap<String, BTreeMap<String, u64>>,
     #[serde(default, rename = "layoutsInitialized")]
     layouts_initialized: bool,
     /// Ecosystem launcher pins keyed by `node-id\0module-id`, with a
@@ -51,6 +53,8 @@ struct DashboardDocument {
     /// it out of the dashboard payload.
     #[serde(default)]
     pins: BTreeMap<String, u64>,
+    #[serde(default)]
+    recent: Vec<Destination>,
 }
 
 impl Default for DashboardDocument {
@@ -60,27 +64,136 @@ impl Default for DashboardDocument {
             revision: 0,
             dashboards: Vec::new(),
             layouts: BTreeMap::new(),
+            layout_revisions: BTreeMap::new(),
             layouts_initialized: false,
             pins: BTreeMap::new(),
+            recent: Vec::new(),
         }
     }
 }
 
 #[derive(Deserialize)]
 pub(super) struct DashboardUpdate {
-    #[serde(default)]
+    revision: Option<u64>,
     dashboards: Vec<SharedDashboard>,
 }
 
 #[derive(Deserialize)]
 pub(super) struct LayoutUpdate {
+    revision: Option<u64>,
     layout: Value,
 }
 
 #[derive(Deserialize)]
 pub(super) struct PinsUpdate {
+    changes: Option<BTreeMap<String, Option<u64>>>,
+}
+
+fn upgrade_required() -> Response {
+    (
+        StatusCode::PRECONDITION_REQUIRED,
+        Json(json!({
+            "error": "Update the Orqella shell before editing shared dashboards or pins."
+        })),
+    )
+        .into_response()
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone)]
+#[serde(deny_unknown_fields)]
+struct Destination {
+    kind: String,
+    id: String,
+    node: String,
     #[serde(default)]
-    pins: BTreeMap<String, u64>,
+    at: i64,
+}
+
+impl Destination {
+    fn valid(&self) -> bool {
+        let identifier = |value: &str| {
+            !value.is_empty()
+                && value.len() <= 128
+                && value
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b))
+        };
+        identifier(&self.node)
+            && identifier(&self.id)
+            && match self.kind.as_str() {
+                "module" => util::validate_module_id(&self.id).is_ok(),
+                "dashboard" => self.id.len() <= MAX_ID_LEN,
+                "build" => uuid::Uuid::parse_str(&self.id).is_ok(),
+                _ => false,
+            }
+    }
+}
+
+pub(crate) fn validate_store(bytes: &[u8]) -> Result<()> {
+    let document: DashboardDocument = serde_json::from_slice(bytes)?;
+    normalize(document.dashboards).map_err(anyhow::Error::msg)?;
+    normalize_pins(document.pins).map_err(anyhow::Error::msg)?;
+    for profiles in document.layouts.values() {
+        for (profile, layout) in profiles {
+            validate_layout(profile, layout).map_err(anyhow::Error::msg)?;
+        }
+    }
+    if document.recent.len() > 20 || !document.recent.iter().all(Destination::valid) {
+        bail!("invalid recent destinations");
+    }
+    Ok(())
+}
+
+pub(super) fn product_routes() -> Router<Arc<AppState>> {
+    Router::new().route(
+        "/api/v1/recents",
+        get(recents).post(record_recent).delete(clear_recent),
+    )
+}
+
+async fn recents(State(state): State<Arc<AppState>>) -> Response {
+    let _guard = state.dashboards_lock.lock().await;
+    match read_document(&state) {
+        Ok(doc) => Json(json!({"recent": doc.unwrap_or_default().recent})).into_response(),
+        Err(error) => (StatusCode::INTERNAL_SERVER_ERROR, error.to_string()).into_response(),
+    }
+}
+
+async fn clear_recent(State(state): State<Arc<AppState>>) -> Response {
+    save_recent(&state, None).await
+}
+
+async fn record_recent(
+    State(state): State<Arc<AppState>>,
+    Json(mut item): Json<Destination>,
+) -> Response {
+    if !item.valid() {
+        return (StatusCode::BAD_REQUEST, "invalid destination").into_response();
+    }
+    item.at = chrono::Utc::now().timestamp_millis();
+    save_recent(&state, Some(item)).await
+}
+
+async fn save_recent(state: &AppState, item: Option<Destination>) -> Response {
+    let _guard = state.dashboards_lock.lock().await;
+    let mut doc = match read_document(state) {
+        Ok(doc) => doc.unwrap_or_else(|| default_document(state)),
+        Err(error) => {
+            return (StatusCode::INTERNAL_SERVER_ERROR, error.to_string()).into_response();
+        }
+    };
+    if let Some(item) = item {
+        doc.recent
+            .retain(|d| d.kind != item.kind || d.id != item.id || d.node != item.node);
+        doc.recent.insert(0, item);
+        doc.recent.truncate(20);
+    } else {
+        doc.recent.clear();
+    }
+    if let Err(error) = write_document(state, &doc) {
+        return (StatusCode::INTERNAL_SERVER_ERROR, error).into_response();
+    }
+    Json(json!({"recent": doc.recent})).into_response()
 }
 
 fn document_version() -> u32 {
@@ -135,6 +248,7 @@ fn document_json(document: &DashboardDocument, initialized: bool) -> Value {
         "initialized": initialized,
         "dashboards": document.dashboards,
         "layouts": layouts,
+        "layoutRevisions": document.layout_revisions,
         "layoutsInitialized": document.layouts_initialized,
     })
 }
@@ -305,8 +419,8 @@ fn normalize_pins(
 pub(super) async fn list_pins(State(state): State<Arc<AppState>>) -> Response {
     let _guard = state.dashboards_lock.lock().await;
     match read_document(&state) {
-        Ok(Some(document)) => Json(json!({ "pins": document.pins })).into_response(),
-        Ok(None) => Json(json!({ "pins": {} })).into_response(),
+        Ok(Some(document)) => Json(json!({ "pins": document.pins, "patch": true })).into_response(),
+        Ok(None) => Json(json!({ "pins": {}, "patch": true })).into_response(),
         Err(error) => (StatusCode::INTERNAL_SERVER_ERROR, format!("{error:#}")).into_response(),
     }
 }
@@ -315,9 +429,8 @@ pub(super) async fn save_pins(
     State(state): State<Arc<AppState>>,
     Json(body): Json<PinsUpdate>,
 ) -> Response {
-    let pins = match normalize_pins(body.pins) {
-        Ok(pins) => pins,
-        Err(error) => return (StatusCode::BAD_REQUEST, error).into_response(),
+    let Some(changes) = body.changes else {
+        return upgrade_required();
     };
     let _guard = state.dashboards_lock.lock().await;
     let mut document = match read_document(&state) {
@@ -327,7 +440,17 @@ pub(super) async fn save_pins(
             return (StatusCode::INTERNAL_SERVER_ERROR, format!("{error:#}")).into_response();
         }
     };
-    document.pins = pins;
+    for (key, value) in changes {
+        if let Some(at) = value {
+            document.pins.insert(key, at);
+        } else {
+            document.pins.remove(&key);
+        }
+    }
+    document.pins = match normalize_pins(document.pins) {
+        Ok(pins) => pins,
+        Err(error) => return (StatusCode::BAD_REQUEST, error).into_response(),
+    };
     document.version = document_version();
     // Pin updates are not dashboard changes; leave the shared revision alone
     // so dashboard clients do not refetch on every favorite toggle.
@@ -369,11 +492,29 @@ pub(super) async fn save_dashboards(
             return (StatusCode::INTERNAL_SERVER_ERROR, format!("{error:#}")).into_response();
         }
     };
+    let Some(revision) = body.revision else {
+        return upgrade_required();
+    };
+    if revision != document.revision {
+        return (
+            StatusCode::CONFLICT,
+            Json(json!({
+                "error": "Dashboards changed on another device. Refresh and merge your edits."
+            })),
+        )
+            .into_response();
+    }
     let keep: HashSet<&str> = dashboards
         .iter()
         .map(|dashboard| dashboard.id.as_str())
         .collect();
     document.layouts.retain(|id, _| keep.contains(id.as_str()));
+    document
+        .layout_revisions
+        .retain(|id, _| keep.contains(id.as_str()));
+    document
+        .recent
+        .retain(|item| item.kind != "dashboard" || keep.contains(item.id.as_str()));
     document.version = document_version();
     document.dashboards = dashboards;
     document.revision = document.revision.saturating_add(1);
@@ -417,6 +558,29 @@ pub(super) async fn save_layout(
     {
         return (StatusCode::NOT_FOUND, "dashboard not found").into_response();
     }
+    let Some(revision) = body.revision else {
+        return upgrade_required();
+    };
+    let current = document
+        .layout_revisions
+        .entry(id.clone())
+        .or_default()
+        .entry(profile.clone())
+        .or_default();
+    if revision != *current {
+        // A lost response or a last-chance pagehide send may retry a saved write.
+        if document.layouts.get(&id).and_then(|p| p.get(&profile)) == Some(&body.layout) {
+            return Json(document_json(&document, true)).into_response();
+        }
+        return (
+            StatusCode::CONFLICT,
+            Json(json!({
+                "error": "This layout changed on another device. Review your pending layout."
+            })),
+        )
+            .into_response();
+    }
+    *current = document.revision.saturating_add(1);
     document
         .layouts
         .entry(id.clone())

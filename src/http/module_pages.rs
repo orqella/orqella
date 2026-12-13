@@ -195,32 +195,9 @@ pub(super) async fn serve_module_file(
 pub(super) async fn node_modules(
     State(state): State<Arc<AppState>>,
     Path(node): Path<String>,
-    headers: HeaderMap,
 ) -> Response {
-    let auth = api_auth_level(&state, &headers);
-    let privileged = auth == AuthLevel::Privileged;
-    let authenticated = matches!(auth, AuthLevel::Privileged | AuthLevel::ReadOnly);
     if node == "local" {
-        let modules = state
-            .modules
-            .list()
-            .into_iter()
-            .map(|module| {
-                let mut value = serde_json::to_value(&module).unwrap_or_else(|_| json!({}));
-                value["sidecar"] = serde_json::to_value(state.sidecars.status(&module.manifest.id))
-                    .unwrap_or(Value::Null);
-                if authenticated {
-                    value["ws_token"] = json!(state.ws_token(&module.manifest.id));
-                }
-                if !privileged && let Some(object) = value.as_object_mut() {
-                    object.remove("config");
-                    object.remove("source");
-                    object.remove("git");
-                }
-                value
-            })
-            .collect::<Vec<_>>();
-        return Json(modules).into_response();
+        return modules::list_modules(State(state)).await;
     }
     let peer = match peer_by_id(&state, &node).await {
         Ok(peer) => peer,
@@ -233,14 +210,9 @@ pub(super) async fn node_modules(
         Ok(mut value) => {
             if let Some(modules) = value.as_array_mut() {
                 for module in modules {
-                    if authenticated && let Some(id) = module.get("id").and_then(Value::as_str) {
+                    if let Some(id) = module.get("id").and_then(Value::as_str) {
                         let scope = format!("{node}:{id}");
                         module["ws_token"] = json!(state.ws_token(&scope));
-                    }
-                    if !privileged && let Some(object) = module.as_object_mut() {
-                        object.remove("config");
-                        object.remove("source");
-                        object.remove("git");
                     }
                 }
             }
@@ -374,18 +346,7 @@ pub(super) async fn peer_modules(
     if !peer_authorized(&state, &headers) {
         return (StatusCode::UNAUTHORIZED, "invalid peer token").into_response();
     }
-    let modules = state
-        .modules
-        .list()
-        .into_iter()
-        .map(|module| {
-            let mut value = serde_json::to_value(&module).unwrap_or_else(|_| json!({}));
-            value["sidecar"] = serde_json::to_value(state.sidecars.status(&module.manifest.id))
-                .unwrap_or(Value::Null);
-            value
-        })
-        .collect::<Vec<_>>();
-    Json(modules).into_response()
+    modules::module_inventory(state, modules::InventoryAudience::Peer).await
 }
 
 pub(super) async fn peer_module_rpc(

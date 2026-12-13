@@ -2,7 +2,7 @@
 //!
 //! The shell is compiled into the daemon as a pinned fallback. A machine may
 //! additionally install a signed, versioned shell bundle under
-//! `<data>/shell/bundles/<version>/`, or point at a development directory with
+//! `<data>/shell/bundles/`, or point at a development directory with
 //! `ORQELLA_WEB_DIR` / `[server] web_dir`. The daemon always serves the shell
 //! from its own origin; this module only chooses which bytes back the routes.
 //!
@@ -12,22 +12,22 @@ use crate::config::{Config, Paths};
 use crate::modules::signing;
 use anyhow::{Context, Result, bail};
 use axum::http::header;
+use bytes::Bytes;
 use minisign_verify::{PublicKey, Signature};
 use rust_embed::RustEmbed;
 use semver::Version;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
-use std::collections::HashMap;
-use std::io::Write as _;
-use std::path::{Component, Path, PathBuf};
-use std::sync::Arc;
+use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-/// The daemon's HTTP API major. A shell bundle declares the range it supports.
-pub const API_VERSION: &str = "1";
-/// Oldest API major a shell bundle may target.
-pub const API_MIN: &str = "1";
+/// HTTP contract; 1.1 requires revision-aware writes and verified sessions.
+pub const API_VERSION: &str = "1.1";
+/// Oldest API supported by the embedded shell.
+pub const API_MIN: &str = "1.1";
 /// Oldest API major this daemon still serves.
 pub const API_FLOOR: &str = "1";
 /// Module frame postMessage protocol major.
@@ -54,7 +54,7 @@ pub const ENV_WEB_DIR: &str = "ORQELLA_WEB_DIR";
 #[exclude = ".gitignore"]
 struct WebAssets;
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ShellManifest {
     pub schema: u32,
     pub version: String,
@@ -69,11 +69,12 @@ pub struct ShellManifest {
 }
 
 fn default_api_min() -> String {
-    API_MIN.into()
+    "1".into()
 }
 
 fn default_api_max() -> String {
-    API_VERSION.into()
+    // A manifest with no range predates conditional writes.
+    "1".into()
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -158,20 +159,32 @@ pub fn parse_version(value: &str) -> Option<Version> {
     Version::parse(value.trim().trim_start_matches('v')).ok()
 }
 
-/// Resolve the shell that should back the HTTP routes right now.
-///
-/// This is intentionally cheap enough to call per request: it reads a small
-/// pointer file and a manifest so a CLI-installed bundle is picked up without a
-/// daemon restart.
+/// Check the same document and file list for status and for unversioned
+/// (module-facing) assets. Only a document request needs to capture the bytes.
 pub fn resolve(paths: &Paths, config: &Config) -> ShellStatus {
-    let embedded = embedded_status();
-    if let Some(status) = dev_status(paths, config) {
-        return status;
-    }
-    if let Some(status) = bundle_status(paths, &embedded) {
-        return status;
-    }
-    embedded
+    external(paths, config, |status, _| Ok(status)).unwrap_or_else(embedded_status)
+}
+
+fn external<T>(
+    paths: &Paths,
+    config: &Config,
+    load: impl Fn(ShellStatus, &str) -> Result<T>,
+) -> Option<T> {
+    let try_source = |status: ShellStatus| {
+        if !status.compatible {
+            return None;
+        }
+        match checked_document(&status).and_then(|index| load(status, &index)) {
+            Ok(value) => Some(value),
+            Err(error) => {
+                tracing::warn!(%error, "ignoring incomplete shell");
+                None
+            }
+        }
+    };
+    dev_status(paths, config)
+        .and_then(try_source)
+        .or_else(|| bundle_status(paths).and_then(try_source))
 }
 
 fn dev_dir(paths: &Paths, config: &Config) -> Option<PathBuf> {
@@ -189,7 +202,11 @@ fn dev_dir(paths: &Paths, config: &Config) -> Option<PathBuf> {
 
 fn dev_status(paths: &Paths, config: &Config) -> Option<ShellStatus> {
     let dir = dev_dir(paths, config)?;
-    let manifest = read_manifest(&dir).ok();
+    let manifest = if dir.join("manifest.json").exists() {
+        Some(read_manifest(&dir).ok()?)
+    } else {
+        None
+    };
     let (version, api_min, api_max, tree) = match manifest {
         Some(manifest) => (
             manifest.version,
@@ -212,9 +229,10 @@ fn dev_status(paths: &Paths, config: &Config) -> Option<ShellStatus> {
     })
 }
 
-fn bundle_status(paths: &Paths, embedded: &ShellStatus) -> Option<ShellStatus> {
-    let version = current_bundle_version(paths)?;
-    let root = paths.shell_dir().join("bundles").join(&version);
+fn bundle_status(paths: &Paths) -> Option<ShellStatus> {
+    let pointer = current_pointer(paths)?;
+    let root = paths.shell_dir().join("bundles").join(pointer.directory());
+    let version = pointer.version;
     let manifest = read_manifest(&root).ok()?;
     if manifest.version != version {
         tracing::warn!(
@@ -222,10 +240,6 @@ fn bundle_status(paths: &Paths, embedded: &ShellStatus) -> Option<ShellStatus> {
             actual = %manifest.version,
             "shell bundle pointer does not match its manifest"
         );
-        return None;
-    }
-    if !root.join("web").join("index.html").is_file() {
-        tracing::warn!(%version, "shell bundle is missing web/index.html");
         return None;
     }
     if !api_compatible(&manifest.api_min, &manifest.api_max) {
@@ -244,8 +258,8 @@ fn bundle_status(paths: &Paths, embedded: &ShellStatus) -> Option<ShellStatus> {
         source: ShellSource::Bundle,
         api_min: manifest.api_min,
         api_max: manifest.api_max,
-        tree_sha256: Some(manifest.tree_sha256).filter(|value| !value.is_empty()),
-        bundled_version: embedded.bundled_version.clone(),
+        tree_sha256: Some(manifest.tree_sha256),
+        bundled_version: embedded_version().into(),
         path: Some(root.clone()),
         root: Some(root.join("web")),
     })
@@ -274,55 +288,275 @@ fn read_manifest(root: &Path) -> Result<ShellManifest> {
 #[derive(Debug, Deserialize, Serialize)]
 struct CurrentPointer {
     version: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    generation: Option<uuid::Uuid>,
+}
+
+impl CurrentPointer {
+    fn directory(&self) -> String {
+        match self.generation {
+            Some(id) => format!("{}~{id}", self.version),
+            None => self.version.clone(),
+        }
+    }
+}
+
+fn current_pointer(paths: &Paths) -> Option<CurrentPointer> {
+    let raw = std::fs::read_to_string(paths.shell_dir().join("current.json")).ok()?;
+    let pointer: CurrentPointer = serde_json::from_str(&raw).ok()?;
+    parse_version(&pointer.version)?;
+    Some(pointer)
 }
 
 pub fn current_bundle_version(paths: &Paths) -> Option<String> {
-    let raw = std::fs::read_to_string(paths.shell_dir().join("current.json")).ok()?;
-    let pointer: CurrentPointer = serde_json::from_str(&raw).ok()?;
-    (!pointer.version.trim().is_empty()).then_some(pointer.version)
+    Some(current_pointer(paths)?.version)
 }
 
 fn safe_asset_path(path: &str) -> bool {
-    if path.is_empty() || path.ends_with('/') {
-        return false;
-    }
-    let mut components = 0;
-    for component in Path::new(path).components() {
-        match component {
-            Component::Normal(part) => {
-                let part = part.to_string_lossy();
-                if part.eq_ignore_ascii_case("tests") || part == "manifest.json" || part == "sdk.js"
-                {
-                    return false;
-                }
-                components += 1;
-            }
-            Component::CurDir => {}
-            _ => return false,
-        }
-    }
-    components > 0
+    // Only canonical URL paths. In particular never expose a checkout's
+    // dotfiles or paths excluded from the signed tree by signing::digest_tree.
+    let first = path.split('/').next().unwrap_or_default();
+    !path.contains(['\\', ':', '%', '\0'])
+        && !first.eq_ignore_ascii_case("data")
+        && path.split('/').all(|part| {
+            !part.is_empty()
+                && !part.starts_with('.')
+                && !matches!(
+                    part.to_ascii_lowercase().as_str(),
+                    "tests"
+                        | "manifest.json"
+                        | "sdk.js"
+                        | "_shell"
+                        | "target"
+                        | "node_modules"
+                        | "__pycache__"
+                        | "sidecar.log"
+                        | "orqella_signature.json"
+                )
+        })
 }
 
-/// Read a shell asset. External bundles win when present and safe; otherwise
-/// the pinned embedded copy is used.
-pub fn read_asset(paths: &Paths, config: &Config, path: &str) -> Option<Vec<u8>> {
+fn asset_file(root: &Path, path: &str) -> Option<PathBuf> {
     if !safe_asset_path(path) {
         return None;
     }
-    let status = resolve(paths, config);
-    if let Some(root) = status.root.as_ref()
-        && let Some(joined) = crate::util::safe_join(root, path)
-        && let Ok(bytes) = std::fs::read(&joined)
-    {
-        return Some(bytes);
+    let file = crate::util::safe_join(root, path)?;
+    file.is_file().then_some(file)
+}
+
+fn asset_bytes(root: Option<&Path>, path: &str) -> Option<Vec<u8>> {
+    match root {
+        Some(root) => std::fs::read(asset_file(root, path)?).ok(),
+        None if safe_asset_path(path) => WebAssets::get(path).map(|asset| asset.data.into_owned()),
+        None => None,
     }
-    WebAssets::get(path).map(|asset| asset.data.into_owned())
+}
+
+fn read_document(root: Option<&Path>) -> Result<String> {
+    let bytes = asset_bytes(root, "index.html").context("missing shell index.html")?;
+    let index = String::from_utf8(bytes).context("invalid shell index.html")?;
+    if index.trim().is_empty() {
+        bail!("empty shell index.html");
+    }
+    Ok(index)
+}
+
+// Health checks and unversioned module assets must not hash a whole release
+// per request. Recheck on activation or when an index dependency changes.
+#[derive(PartialEq)]
+struct VerifiedTree {
+    root: PathBuf,
+    digest: String,
+    stamps: BTreeMap<String, (u64, std::time::SystemTime)>,
+}
+
+fn checked_document(status: &ShellStatus) -> Result<String> {
+    static VERIFIED: Mutex<Option<VerifiedTree>> = Mutex::new(None);
+    let root = status.root.as_deref().context("missing web directory")?;
+    let index = read_document(Some(root))?;
+    let mut stamps = BTreeMap::new();
+    let mut dependencies = dependencies(&index);
+    dependencies.insert("index.html".into(), true);
+    let mut size = 0;
+    for (path, required) in dependencies {
+        let Some(file) = asset_file(root, &path) else {
+            if required {
+                bail!("missing shell asset {path}");
+            }
+            continue;
+        };
+        let metadata = file.metadata()?;
+        size += metadata.len();
+        if size > MAX_PAGE_BYTES as u64 {
+            bail!("shell page assets exceed the size limit");
+        }
+        stamps.insert(path, (metadata.len(), metadata.modified()?));
+    }
+    if status.source == ShellSource::Bundle {
+        let tree = VerifiedTree {
+            root: root.to_owned(),
+            digest: status
+                .tree_sha256
+                .clone()
+                .context("missing shell tree digest")?,
+            stamps,
+        };
+        if VERIFIED.lock().unwrap().as_ref() != Some(&tree) {
+            verify_tree(root, &tree.digest)?;
+            *VERIFIED.lock().unwrap() = Some(tree);
+        }
+    }
+    Ok(index)
+}
+
+// Schema 1 uses literal root-relative /assets/ URLs. Share the exact same
+// scanner for validation and rewriting; keep queries and fragments verbatim.
+fn references(index: &str) -> impl Iterator<Item = (usize, &str)> {
+    index
+        .match_indices("assets/")
+        .filter_map(|(offset, prefix)| {
+            let before = &index[..offset];
+            let before = before
+                .strip_suffix("./")
+                .or_else(|| before.strip_suffix('/'))
+                .unwrap_or(before);
+            if !before.trim_end().ends_with(['"', '\'', '=', '(', ',']) {
+                return None;
+            }
+            let start = offset + prefix.len();
+            let path = index[start..]
+                .split(['"', '\'', '?', '#', ')', '>', ',', ' ', '\t', '\r', '\n'])
+                .next()?;
+            Some((start, path))
+        })
+}
+
+// A CLI update can replace current.json, prune old installs, or even repair
+// the same version while a browser is still fetching scripts. Only hand out
+// URLs for bytes we already hold. Bound history, including development edits.
+struct PageAssets {
+    home: PathBuf,
+    id: String,
+    files: BTreeMap<String, Bytes>,
+    embedded_html: Option<String>,
+}
+
+static PAGES: Mutex<VecDeque<PageAssets>> = Mutex::new(VecDeque::new());
+const MAX_PAGE_BYTES: usize = 32 * 1024 * 1024;
+
+fn dependencies(index: &str) -> BTreeMap<String, bool> {
+    let mut files: BTreeMap<_, _> = references(index)
+        .map(|(_, path)| (path.to_owned(), true))
+        .collect();
+    // Pin only public built-ins. Theme selection and private overrides still
+    // go through the HTTP handler's per-request session check.
+    if files.contains_key("theme.css") {
+        for spec in crate::theme::THEMES {
+            files
+                .entry(crate::theme::asset_path(spec.id))
+                .or_insert(false);
+        }
+    }
+    files
+}
+
+fn capture(root: Option<&Path>, index: &str) -> Result<BTreeMap<String, Bytes>> {
+    let mut files = BTreeMap::new();
+    let mut size = index.len();
+    for (path, required) in dependencies(index) {
+        let Some(bytes) = asset_bytes(root, &path) else {
+            if required {
+                bail!("missing shell asset {path}");
+            }
+            continue;
+        };
+        size += bytes.len();
+        if size > MAX_PAGE_BYTES {
+            bail!("shell page assets exceed the size limit");
+        }
+        files.insert(path, Bytes::from(bytes));
+    }
+    Ok(files)
+}
+
+fn pin_page(paths: &Paths, status: ShellStatus, index: &str) -> Result<String> {
+    let files = capture(status.root.as_deref(), index)?;
+    let mut hasher = Sha256::new();
+    hasher.update((index.len() as u64).to_le_bytes());
+    hasher.update(index.as_bytes());
+    for (path, bytes) in &files {
+        hasher.update((path.len() as u64).to_le_bytes());
+        hasher.update(path.as_bytes());
+        hasher.update((bytes.len() as u64).to_le_bytes());
+        hasher.update(bytes);
+    }
+    let id = hex::encode(hasher.finalize());
+    let mut html = String::with_capacity(index.len());
+    let mut last = 0;
+    for (start, _) in references(index) {
+        html.push_str(&index[last..start]);
+        html.push_str("_shell/");
+        html.push_str(&id);
+        html.push('/');
+        last = start;
+    }
+    html.push_str(&index[last..]);
+    let mut pages = PAGES.lock().unwrap();
+    pages.retain(|page| page.home != paths.data_dir || page.id != id);
+    pages.push_front(PageAssets {
+        home: paths.data_dir.clone(),
+        id,
+        files,
+        embedded_html: (status.source == ShellSource::Embedded && !cfg!(debug_assertions))
+            .then(|| html.clone()),
+    });
+    pages.truncate(8);
+    Ok(html)
+}
+
+/// Only a known page digest and an exact captured filename can return bytes.
+/// Share the buffer with HTTP responses rather than copying under PAGES.
+pub(crate) fn pinned_asset(paths: &Paths, path: &str) -> Option<Bytes> {
+    let (id, name) = path.strip_prefix("_shell/")?.split_once('/')?;
+    let pages = PAGES.lock().unwrap();
+    let page = pages
+        .iter()
+        .find(|page| page.home == paths.data_dir && page.id == id)?;
+    page.files.get(name).cloned()
+}
+
+pub fn read_asset(paths: &Paths, config: &Config, path: &str) -> Option<Vec<u8>> {
+    if path.starts_with("_shell/") {
+        return pinned_asset(paths, path).map(|bytes| bytes.to_vec());
+    }
+    if path == "index.html" {
+        return read_index(paths, config).map(String::into_bytes);
+    }
+    asset_bytes(resolve(paths, config).root.as_deref(), path)
 }
 
 pub fn read_index(paths: &Paths, config: &Config) -> Option<String> {
-    let bytes = read_asset(paths, config, "index.html")?;
-    Some(String::from_utf8_lossy(&bytes).to_string())
+    external(paths, config, |status, index| {
+        pin_page(paths, status, index)
+    })
+    .or_else(|| {
+        // Only the compiled-in release tree is immutable. Keep its rewritten
+        // document in the same bounded history as the bytes it references.
+        // Debug builds read web/ from disk and must still see live edits.
+        if !cfg!(debug_assertions) {
+            let mut pages = PAGES.lock().unwrap();
+            if let Some(pos) = pages
+                .iter()
+                .position(|page| page.home == paths.data_dir && page.embedded_html.is_some())
+            {
+                let page = pages.remove(pos)?;
+                pages.push_front(page);
+                return pages.front()?.embedded_html.clone();
+            }
+        }
+        let index = read_document(None).ok()?;
+        pin_page(paths, embedded_status(), &index).ok()
+    })
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -347,38 +581,42 @@ pub fn read_update_status(paths: &Paths) -> ShellUpdateStatus {
 fn write_update_status(paths: &Paths, status: &ShellUpdateStatus) -> Result<()> {
     std::fs::create_dir_all(paths.shell_dir())?;
     let path = paths.shell_dir().join("update-status.json");
-    write_atomic(&path, serde_json::to_vec_pretty(status)?.as_slice())
-}
-
-fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
-    let parent = path.parent().context("path has no parent")?;
-    std::fs::create_dir_all(parent)?;
-    let temp = parent.join(format!(
-        ".{}.tmp-{}",
-        path.file_name()
-            .map(|name| name.to_string_lossy().to_string())
-            .unwrap_or_else(|| "write".into()),
-        std::process::id()
-    ));
-    {
-        let mut file = std::fs::File::create(&temp)?;
-        file.write_all(bytes)?;
-        file.sync_all()?;
-    }
-    std::fs::rename(&temp, path)?;
-    Ok(())
+    crate::util::write_atomic(&path, &serde_json::to_vec_pretty(status)?)
 }
 
 /// Install a bundle from a `.tar.gz` produced by `orqella-shell`'s release
 /// script. The archive expands to `manifest.json` and `web/`.
 pub fn install_archive_bytes(paths: &Paths, bytes: &[u8]) -> Result<ShellManifest> {
+    install_archive(paths, bytes, None)
+}
+
+fn install_archive(
+    paths: &Paths,
+    bytes: &[u8],
+    signed: Option<&ShellManifest>,
+) -> Result<ShellManifest> {
     if bytes.len() > 64 * 1024 * 1024 {
         bail!("shell archive is too large");
     }
     let extracted =
         crate::modules::index::extract_tar_gz(bytes).context("could not extract shell archive")?;
     let root = find_bundle_root(extracted.path())?;
+    if let Some(expected) = signed
+        && &read_manifest(&root)? != expected
+    {
+        bail!("shell archive manifest does not match the signed release");
+    }
     install_bundle_dir(paths, &root)
+}
+
+fn verify_tree(web: &Path, digest: &str) -> Result<()> {
+    if digest.is_empty() {
+        bail!("shell manifest is missing tree_sha256");
+    }
+    if !signing::digest_tree(web)?.eq_ignore_ascii_case(digest.trim()) {
+        bail!("shell contents do not match the signed tree digest");
+    }
+    Ok(())
 }
 
 /// Install a bundle directory laid out as `manifest.json` + `web/`.
@@ -398,42 +636,42 @@ pub fn install_bundle_dir(paths: &Paths, source: &Path) -> Result<ShellManifest>
             API_VERSION
         );
     }
-    let actual = signing::digest_tree(&web)?;
-    if manifest.tree_sha256.is_empty() {
-        bail!("shell manifest is missing tree_sha256");
-    }
-    if !actual.eq_ignore_ascii_case(manifest.tree_sha256.trim()) {
-        bail!("shell contents do not match the signed tree digest");
-    }
-
-    std::fs::create_dir_all(paths.shell_dir().join("bundles"))?;
-    let target = paths.shell_dir().join("bundles").join(&manifest.version);
-    let staging = paths.shell_dir().join("bundles").join(format!(
-        ".staging-{}-{}",
-        manifest.version,
-        std::process::id()
-    ));
-    if staging.exists() {
-        std::fs::remove_dir_all(&staging)?;
-    }
-    std::fs::create_dir_all(&staging)?;
-    copy_tree(&web, &staging.join("web"))?;
+    let bundles = paths.shell_dir().join("bundles");
+    std::fs::create_dir_all(&bundles)?;
+    let staging = tempfile::tempdir_in(&bundles)?;
+    let staged_web = staging.path().join("web");
+    copy_tree(&web, &staged_web)?;
+    // Validate what is about to be published, not a possibly changing source.
+    verify_tree(&staged_web, &manifest.tree_sha256)?;
+    let index = read_document(Some(&staged_web))?;
+    capture(Some(&staged_web), &index)?;
     std::fs::write(
-        staging.join("manifest.json"),
+        staging.path().join("manifest.json"),
         serde_json::to_vec_pretty(&manifest)?,
     )?;
-    if target.exists() {
-        std::fs::remove_dir_all(&target)?;
-    }
-    std::fs::rename(&staging, &target)?;
-    write_atomic(
+
+    // Serialize publication and pruning across CLI and daemon installers.
+    // Never overwrite a live tree, even for a same-version repair.
+    let lock = std::fs::File::options()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(paths.shell_dir().join("install.lock"))?;
+    lock.lock()?;
+    let pointer = CurrentPointer {
+        version: manifest.version.clone(),
+        generation: bundles
+            .join(&manifest.version)
+            .exists()
+            .then(uuid::Uuid::new_v4),
+    };
+    let target = bundles.join(pointer.directory());
+    std::fs::rename(staging.path(), &target)?;
+    crate::util::write_atomic(
         &paths.shell_dir().join("current.json"),
-        serde_json::to_vec(&CurrentPointer {
-            version: manifest.version.clone(),
-        })?
-        .as_slice(),
+        &serde_json::to_vec(&pointer)?,
     )?;
-    prune_bundles(paths, &manifest.version);
+    prune_bundles(&bundles, &target);
     Ok(manifest)
 }
 
@@ -458,7 +696,7 @@ fn copy_tree(source: &Path, destination: &Path) -> Result<()> {
     for entry in std::fs::read_dir(source)? {
         let entry = entry?;
         let name = entry.file_name();
-        if name == ".git" || name == "tests" {
+        if name == ".git" {
             continue;
         }
         let from = entry.path();
@@ -473,23 +711,30 @@ fn copy_tree(source: &Path, destination: &Path) -> Result<()> {
     Ok(())
 }
 
-fn prune_bundles(paths: &Paths, keep: &str) {
-    let Ok(entries) = std::fs::read_dir(paths.shell_dir().join("bundles")) else {
+fn prune_bundles(bundles: &Path, keep: &Path) {
+    let Ok(entries) = std::fs::read_dir(bundles) else {
         return;
     };
-    let mut versions: Vec<Version> = entries
-        .filter_map(|entry| entry.ok())
-        .filter_map(|entry| entry.file_name().to_str().and_then(parse_version))
+    let mut previous: Vec<_> = entries
+        .flatten()
+        .filter_map(|entry| {
+            let path = entry.path();
+            if path == keep || !entry.file_type().ok()?.is_dir() {
+                return None;
+            }
+            let manifest = read_manifest(&path).ok()?;
+            let name = entry.file_name();
+            let name = name.to_str()?;
+            if name != manifest.version {
+                let id = name.strip_prefix(&manifest.version)?.strip_prefix('~')?;
+                id.parse::<uuid::Uuid>().ok()?;
+            }
+            Some((entry.metadata().ok()?.modified().ok()?, path))
+        })
         .collect();
-    versions.sort();
-    versions.reverse();
-    let keep = parse_version(keep);
-    for version in versions.into_iter().skip(3) {
-        if Some(&version) == keep.as_ref() {
-            continue;
-        }
-        let _ =
-            std::fs::remove_dir_all(paths.shell_dir().join("bundles").join(version.to_string()));
+    previous.sort_unstable_by_key(|entry| std::cmp::Reverse(entry.0));
+    for (_, path) in previous.into_iter().skip(2) {
+        let _ = std::fs::remove_dir_all(path);
     }
 }
 
@@ -808,7 +1053,10 @@ pub async fn apply_remote(
     paths: &Paths,
 ) -> Result<ShellManifest> {
     let releases = fetch_releases(client, config).await?;
-    let Candidate { release, .. } = newest_compatible(client, config, &releases)
+    let Candidate {
+        release,
+        manifest: signed,
+    } = newest_compatible(client, config, &releases)
         .await?
         .context("the shell release index has no compatible signed shell-v* release")?;
 
@@ -835,7 +1083,7 @@ pub async fn apply_remote(
         bail!("shell archive checksum did not match the release");
     }
 
-    let manifest = install_archive_bytes(paths, &archive)?;
+    let manifest = install_archive(paths, &archive, Some(&signed))?;
     let update = ShellUpdateStatus {
         checked_at: Some(chrono::Utc::now().to_rfc3339()),
         latest: Some(manifest.version.clone()),
@@ -939,7 +1187,7 @@ mod tests {
         let newer_manifest =
             r#"{"schema":1,"version":"0.2.0","api_min":"2","api_max":"3","tree_sha256":"x"}"#;
         let older_manifest =
-            r#"{"schema":1,"version":"0.1.0","api_min":"1","api_max":"1","tree_sha256":"y"}"#;
+            r#"{"schema":1,"version":"0.1.0","api_min":"1","api_max":"1.1","tree_sha256":"y"}"#;
         let base = serve(vec![
             ("/m2", newer_manifest.to_string()),
             (
@@ -1035,9 +1283,10 @@ mod tests {
 
     #[test]
     fn api_ranges_cover_the_current_major() {
-        assert!(api_compatible("1", "1"));
+        assert!(!api_compatible("1", "1"));
+        assert!(api_compatible("1.1", "1.1"));
         assert!(api_compatible("1", "2"));
-        assert!(api_compatible("0", "1"));
+        assert!(!api_compatible("0", "1"));
         assert!(!api_compatible("2", "3"));
         assert!(!api_compatible("0", "0"));
     }
@@ -1109,6 +1358,152 @@ mod tests {
         builder.into_inner().unwrap().finish().unwrap()
     }
 
+    fn bundle(version: &str, script: &str, index: &str) -> tempfile::TempDir {
+        let dir = tempfile::tempdir().unwrap();
+        let web = dir.path().join("web");
+        std::fs::create_dir_all(web.join("js")).unwrap();
+        std::fs::write(web.join("index.html"), index).unwrap();
+        std::fs::write(web.join("js/main.js"), script).unwrap();
+        std::fs::write(web.join("theme.css"), format!("/* {script} */")).unwrap();
+        let manifest = json!({
+            "schema": BUNDLE_SCHEMA, "version": version,
+            "api_min": API_MIN, "api_max": API_VERSION,
+            "tree_sha256": signing::digest_tree(&web).unwrap()
+        });
+        std::fs::write(dir.path().join("manifest.json"), manifest.to_string()).unwrap();
+        dir
+    }
+
+    const PAGE: &str =
+        r#"<link href='/assets/theme.css'><script src="/assets/js/main.js?v=7#ok"></script>"#;
+
+    fn script_path(html: &str) -> &str {
+        html.split_once("src=\"/assets/")
+            .unwrap()
+            .1
+            .split_once('?')
+            .unwrap()
+            .0
+    }
+
+    #[tokio::test]
+    async fn http_document_pins_scripts_and_theme_across_activation_and_reinstall() {
+        use axum::body::{Body, to_bytes};
+        use axum::http::{Request, StatusCode};
+        use tower::ServiceExt;
+
+        let home = tempfile::tempdir().unwrap();
+        let paths = test_paths(home.path());
+        paths.ensure().unwrap();
+        std::fs::write(paths.config_dir.join("theme.css"), "private override").unwrap();
+        let mut config = Config::default();
+        config.tailnet.enabled = false;
+        let state = crate::state::AppState::new(paths.clone(), config)
+            .await
+            .unwrap();
+        let router = crate::http::router(state);
+        let get = |uri: &str| {
+            let request = Request::builder()
+                .uri(uri.split('#').next().unwrap())
+                .header(header::HOST, "orqella.localhost:9477")
+                .body(Body::empty())
+                .unwrap();
+            let response = router.clone().oneshot(request);
+            async move {
+                let response = response.await.unwrap();
+                assert_eq!(response.status(), StatusCode::OK);
+                let bytes = to_bytes(response.into_body(), MAX_PAGE_BYTES)
+                    .await
+                    .unwrap();
+                String::from_utf8(bytes.to_vec()).unwrap()
+            }
+        };
+        let install = |version, script| {
+            install_bundle_dir(&paths, bundle(version, script, PAGE).path()).unwrap();
+        };
+        let embedded = get("/").await;
+        let embedded_app = embedded
+            .split('"')
+            .find(|s| s.contains("/app.js?"))
+            .unwrap();
+        assert!(embedded_app.starts_with("/assets/_shell/"));
+        install("1.0.0", "first");
+        assert_eq!(
+            get(embedded_app).await.as_bytes(),
+            asset_bytes(None, "app.js").unwrap()
+        );
+        let first = get("/").await;
+        let script = first.split('"').nth(1).unwrap();
+        let theme = first.split('\'').nth(1).unwrap();
+        assert!(script.ends_with("/js/main.js?v=7#ok"));
+        install("2.0.0", "second");
+        let second = get("/").await;
+        install("2.0.0", "reinstalled");
+        let third = get("/").await;
+        assert_eq!(get(script).await, "first");
+        assert_eq!(get(theme).await, "/* first */");
+        assert_eq!(get(second.split('"').nth(1).unwrap()).await, "second");
+        assert_eq!(get(third.split('"').nth(1).unwrap()).await, "reinstalled");
+    }
+
+    #[test]
+    fn incomplete_install_keeps_the_previous_pointer_and_broken_install_falls_back_as_a_unit() {
+        let home = tempfile::tempdir().unwrap();
+        let paths = test_paths(home.path());
+        let config = Config::default();
+        let embedded = read_index(&paths, &config).unwrap();
+        let valid = bundle("1.0.0", "good", PAGE);
+        install_bundle_dir(&paths, valid.path()).unwrap();
+        let old = resolve(&paths, &config).root.unwrap();
+        for bad in [
+            "<link href='/assets/styles.css?cache=1'>",
+            "<script src=assets/app.js></script>",
+            "<img src='./assets/logo.png'>",
+            "<script src='/assets/tests/x.js'></script>",
+            "<script src='/assets/../app.js'></script>",
+            "<script src='/assets/sdk.js'></script>",
+        ] {
+            let html = format!("{PAGE}{bad}");
+            let invalid = bundle("1.0.0", "bad", &html);
+            assert!(install_bundle_dir(&paths, invalid.path()).is_err());
+            assert_eq!(resolve(&paths, &config).root.as_ref(), Some(&old));
+        }
+        assert!(read_asset(&paths, &config, "styles.css").is_none());
+        assert!(read_asset(&paths, &config, "_shell/unknown/app.js").is_none());
+        let html = read_index(&paths, &config).unwrap();
+        let pinned = script_path(&html);
+        std::fs::write(old.join("js/main.js"), "damaged").unwrap();
+        assert_eq!(resolve(&paths, &config).source, ShellSource::Embedded);
+        std::fs::remove_file(old.join("theme.css")).unwrap();
+        assert_eq!(resolve(&paths, &config).source, ShellSource::Embedded);
+        assert!(read_asset(&paths, &config, "js/main.js").is_none());
+        assert_eq!(read_asset(&paths, &config, pinned).unwrap(), b"good");
+        assert_eq!(read_index(&paths, &config).unwrap(), embedded);
+        install_bundle_dir(&paths, valid.path()).unwrap();
+        assert_eq!(resolve(&paths, &config).source, ShellSource::Bundle);
+        assert_ne!(resolve(&paths, &config).root.unwrap(), old);
+    }
+
+    #[test]
+    fn development_edits_appear_on_reload_and_incomplete_edits_use_the_next_source() {
+        let home = tempfile::tempdir().unwrap();
+        let paths = test_paths(home.path());
+        let installed = bundle("1.0.0", "installed", PAGE);
+        install_bundle_dir(&paths, installed.path()).unwrap();
+        let dev = bundle("1.0.0", "dev", PAGE);
+        let web = dev.path().join("web");
+        let mut config = Config::default();
+        config.server.web_dir = Some(web.display().to_string());
+        let load = || script_path(&read_index(&paths, &config).unwrap()).to_owned();
+        let first = load();
+        std::fs::write(web.join("js/main.js"), "edited").unwrap();
+        assert_eq!(read_asset(&paths, &config, &first).unwrap(), b"dev");
+        assert_eq!(read_asset(&paths, &config, &load()).unwrap(), b"edited");
+        std::fs::remove_file(web.join("js/main.js")).unwrap();
+        assert_eq!(resolve(&paths, &config).source, ShellSource::Bundle);
+        assert_eq!(read_asset(&paths, &config, &load()).unwrap(), b"installed");
+    }
+
     #[test]
     fn an_installed_bundle_is_selected_and_served_from_disk() {
         let root = tempfile::tempdir().unwrap();
@@ -1123,7 +1518,7 @@ mod tests {
             schema: BUNDLE_SCHEMA,
             version: "2.0.0".into(),
             api_min: "1".into(),
-            api_max: "1".into(),
+            api_max: API_VERSION.into(),
             built_at: "2026-01-01T00:00:00Z".into(),
             tree_sha256: digest,
         };
@@ -1135,6 +1530,10 @@ mod tests {
             ("web/index.html", b"<html>new shell</html>"),
             ("web/js/app.js", b"console.log('new')"),
         ]);
+        let mut other = manifest.clone();
+        other.tree_sha256 = "00".repeat(32);
+        assert!(install_archive(&paths, &archive, Some(&other)).is_err());
+        assert!(current_bundle_version(&paths).is_none());
         let installed = install_archive_bytes(&paths, &archive).unwrap();
         assert_eq!(installed.version, "2.0.0");
 
@@ -1200,7 +1599,7 @@ mod tests {
             schema: BUNDLE_SCHEMA,
             version: "1.0.0".into(),
             api_min: "1".into(),
-            api_max: "1".into(),
+            api_max: API_VERSION.into(),
             built_at: "2026-01-01T00:00:00Z".into(),
             tree_sha256: digest,
         };

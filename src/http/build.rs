@@ -7,6 +7,26 @@ pub(super) struct BuildRequest {
     module_id: Option<String>,
 }
 
+fn build_viewer(state: &AppState) -> Result<AgentViewerConfig> {
+    let viewer = state
+        .config()
+        .agent
+        .resolved_viewer()
+        .context("no conversation viewer is configured")?;
+    if viewer.kind == "module"
+        && !state
+            .modules
+            .get(&viewer.module)
+            .is_some_and(|m| m.state.enabled && m.manifest.entry.is_some())
+    {
+        bail!(
+            "Install or enable {} to open conversations, or change the viewer in Settings → Agents.",
+            viewer.module
+        );
+    }
+    Ok(viewer)
+}
+
 pub(super) async fn start_build(
     State(state): State<Arc<AppState>>,
     Json(body): Json<BuildRequest>,
@@ -34,9 +54,11 @@ pub(super) async fn start_build(
             } else {
                 "build.start"
             };
-            // Wait briefly for the harness to expose its conversation id, so
-            // the shell can open the session where the work is happening.
-            let job = if job.session_id.is_none()
+            // Without a viewer (e.g. a new hub without Agent Harness) there
+            // is nothing to open. Return the job immediately for tracking.
+            let viewer = build_viewer(&state).ok();
+            let job = if viewer.is_some()
+                && job.session_id.is_none()
                 && matches!(job.status.as_str(), "queued" | "running")
             {
                 state
@@ -51,13 +73,11 @@ pub(super) async fn start_build(
                 action,
                 json!({
                     "job": job.id,
-                    "prompt": job.prompt,
                     "module": job.module_id,
                     "session": job.session_id,
                 }),
             );
             let session = job.session_id.clone();
-            let viewer = state.config().agent.resolved_viewer();
             let mut response = json!({ "ok": true, "job": job });
             if let Some(viewer) = viewer {
                 if let Ok(value) = serde_json::to_value(&viewer) {
@@ -89,6 +109,21 @@ pub(super) async fn list_builds(State(state): State<Arc<AppState>>) -> Response 
             .list()
             .into_iter()
             .filter(|job| job.kind == "module" || job.kind == "edit")
+            .map(|job| {
+                let mut item = json!(job);
+                if !job.installed && matches!(job.status.as_str(), "failed" | "interrupted") {
+                    // Resolve on the owning machine, not the viewing hub. The
+                    // target may have been removed since the job finished.
+                    item["installed_path"] = json!(
+                        job.module_id
+                            .as_deref()
+                            .and_then(|id| state.modules.get(id))
+                            .map(|module| module.root)
+                    );
+                    item["can_recover"] = json!(job.kind == "module" || job.base_digest.is_some());
+                }
+                item
+            })
             .collect::<Vec<_>>(),
     )
     .into_response()
@@ -150,7 +185,7 @@ pub(super) async fn recover_build(
         Ok(job) => {
             state.audit(
                 "build.recover",
-                json!({ "job": job.id, "module": job.module_id }),
+                json!({ "job": job.id, "module": job.module_id, "status": job.status }),
             );
             Json(json!({ "ok": true, "job": job })).into_response()
         }
@@ -182,8 +217,9 @@ pub(super) async fn open_build_session(
         )
             .into_response();
     };
-    let Some(viewer) = state.config().agent.resolved_viewer() else {
-        return (StatusCode::CONFLICT, "no conversation viewer is configured").into_response();
+    let viewer = match build_viewer(&state) {
+        Ok(viewer) => viewer,
+        Err(error) => return (StatusCode::CONFLICT, error.to_string()).into_response(),
     };
     match conversation_open_payload(
         &state,

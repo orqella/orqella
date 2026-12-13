@@ -55,12 +55,16 @@ fn agent_does_not_inherit_the_daemon_environment() {
 #[test]
 fn browser_session_copy_is_tailscale_native_and_reports_the_denial() {
     let shell = include_str!("../web/app.js");
+    let session = include_str!("../web/js/session.js");
     let api = include_str!("../web/js/api.js");
-    assert!(!shell.contains("sign in with Link"));
-    assert!(!api.contains("sign in with Link"));
-    assert!(!shell.contains("Orqella Link"));
-    assert!(shell.contains("browser_control_disabled"));
-    assert!(shell.contains("identity_not_allowed"));
+    for source in [shell, session, api] {
+        assert!(!source.contains("sign in with Link"));
+        assert!(!source.contains("Orqella Link"));
+    }
+    assert!(include_str!("../web/index.html").contains("/assets/js/session.js"));
+    assert!(shell.contains("window.OrqellaSession("));
+    assert!(session.contains("browser_control_disabled"));
+    assert!(session.contains("identity_not_allowed"));
     assert!(api.contains("__orqellaSessionError"));
 }
 

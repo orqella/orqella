@@ -3,6 +3,29 @@
 All notable changes to the open-source Orqella core, dashboard, browser client,
 and desktop client are recorded here.
 
+## 0.18.0 — 2026-12-13
+
+- Default installers now set up only Orqella and startup at login. New hubs
+  start without a Build agent. Choose a coding agent, review Agent Harness in
+  the catalog, or enable Direct over Tailscale at first launch or in Settings.
+  Existing configurations are preserved. Updates refresh only installed skills.
+- `orqella setup --install-opencode --no-agent-harness` now sets up only
+  OpenCode, without provisioning skills or checking Tailscale.
+- Shell 0.2.0 adds hub search, machine-specific pins, recent apps, dashboard
+  recipes and change history. Dashboard edits check for concurrent changes
+  and keep unsaved work available for recovery.
+- Preview module changes before applying them. Recover prior code, retained
+  module data and interrupted builds from the dashboard.
+- Faster startup and machine switching, fewer repeated inventory checks and
+  better caching of verified shell assets. Hidden dashboards release their frames.
+- Improved backup restore, update rollback and session checks. HTTP API 1.1
+  and module protocol 1 remain supported.
+
+## Desktop 0.4.6 — 2026-12-13
+
+- Clarify how to use a local service or connect to another hub, and update
+  manual pairing instructions. Tighten gateway isolation for app surfaces.
+
 ## 0.17.4 — 2026-12-13
 
 - Remote app proxies forward the raw percent-encoded path too, so an encoded

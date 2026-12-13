@@ -10,6 +10,252 @@ const PEER_MODULE_MANAGE_TIMEOUT_SECS: u64 = 300;
 /// Remote exports stream a signed module package.
 const PEER_MODULE_EXPORT_TIMEOUT_SECS: u64 = 120;
 
+pub(super) fn lifecycle_routes() -> Router<Arc<AppState>> {
+    Router::new()
+        .route("/api/v1/modules/lifecycle", post(local_lifecycle))
+        .route(
+            "/api/v1/nodes/{node}/modules/lifecycle",
+            post(node_lifecycle),
+        )
+        .route("/api/v1/peer/modules/lifecycle", post(peer_lifecycle))
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn lifecycle_requires_privilege_and_confirms_the_exact_staged_tree() {
+    use axum::body::to_bytes;
+    let home = tempfile::tempdir().unwrap();
+    let paths = Paths::from_root(home.path()).unwrap();
+    let state = AppState::new(paths, Config::default()).await.unwrap();
+    let app = super::router(Arc::clone(&state));
+    let call = |path: &'static str, authorized: bool, body: Value| {
+        let mut request = Request::builder()
+            .method(Method::POST)
+            .uri(path)
+            .header(header::HOST, "127.0.0.1:9477")
+            .header(header::CONTENT_TYPE, "application/json")
+            .header("X-Orqella", "1");
+        if authorized {
+            request = request.header("X-Orqella-Admin-Token", &state.admin_token);
+        }
+        app.clone()
+            .oneshot(request.body(Body::from(body.to_string())).unwrap())
+    };
+    let local = "/api/v1/modules/lifecycle";
+    let selected = "/api/v1/nodes/local/modules/lifecycle";
+    for path in [local, selected, "/api/v1/peer/modules/lifecycle"] {
+        let response = call(path, false, json!({"action":"history"}))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+    }
+    let source = home.path().join("source");
+    std::fs::create_dir(&source).unwrap();
+    std::fs::write(
+        source.join("module.toml"),
+        "schema=1\nid='demo'\nname='Demo'\nversion='1.0.0'\napi_version='1'\nentry='page.html'\n",
+    )
+    .unwrap();
+    let page = source.join("page.html");
+    std::fs::write(&page, "first").unwrap();
+    let request = json!({"action":"install", "path": source, "preview": true});
+    let response = call(selected, true, request).await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert!(state.modules.get("demo").is_none());
+    let preview: Value =
+        serde_json::from_slice(&to_bytes(response.into_body(), 65536).await.unwrap()).unwrap();
+    let request =
+        json!({"action":"install", "path": source, "confirmation":preview["plan"]["confirmation"]});
+    std::fs::write(&page, "unreviewed").unwrap();
+    assert_eq!(
+        call(local, true, request.clone()).await.unwrap().status(),
+        StatusCode::BAD_REQUEST
+    );
+    assert!(state.modules.get("demo").is_none());
+    std::fs::write(&page, "first").unwrap();
+    assert_eq!(
+        call(local, true, request).await.unwrap().status(),
+        StatusCode::OK
+    );
+    assert!(state.modules.get("demo").is_some());
+}
+
+#[derive(Default, Deserialize, Serialize)]
+#[serde(default, deny_unknown_fields)]
+struct Lifecycle {
+    action: String,
+    id: String,
+    snapshot: String,
+    source: String,
+    target_source: String,
+    preview: bool,
+    confirmation: String,
+    path: String,
+    url: String,
+    branch: String,
+    allow_unsigned: bool,
+    index_id: String,
+    index_version: String,
+}
+
+async fn local_lifecycle(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(body): Json<Lifecycle>,
+) -> Response {
+    node_lifecycle(State(state), Path("local".to_owned()), headers, Json(body)).await
+}
+
+async fn node_lifecycle(
+    State(state): State<Arc<AppState>>,
+    Path(node): Path<String>,
+    headers: HeaderMap,
+    Json(body): Json<Lifecycle>,
+) -> Response {
+    if api_auth_level(&state, &headers) != AuthLevel::Privileged {
+        return (StatusCode::FORBIDDEN, "privileged session required").into_response();
+    }
+    if node != "local" {
+        return forward_peer_module(
+            &state,
+            &node,
+            "lifecycle",
+            Method::POST,
+            "",
+            Some(json!(body)),
+        )
+        .await;
+    }
+    lifecycle(&state, body).await
+}
+
+async fn peer_lifecycle(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(body): Json<Lifecycle>,
+) -> Response {
+    if !peer_authorized(&state, &headers) {
+        return (StatusCode::UNAUTHORIZED, "invalid peer token").into_response();
+    }
+    lifecycle(&state, body).await
+}
+
+async fn lifecycle(state: &Arc<AppState>, body: Lifecycle) -> Response {
+    match run_lifecycle(state, body, false).await {
+        Ok(response) => response,
+        Err(error) => (StatusCode::BAD_REQUEST, format!("{error:#}")).into_response(),
+    }
+}
+
+async fn run_lifecycle(
+    state: &Arc<AppState>,
+    body: Lifecycle,
+    legacy_update: bool,
+) -> Result<Response> {
+    use crate::modules::{index, manifest::host_platform};
+    let store = Arc::clone(&state.modules);
+    store.attach_sidecars(&state.sidecars);
+    let id = body.id.clone();
+    let event = format!("module.{}", body.action);
+    let change = match body.action.as_str() {
+        "history" => {
+            let history = tokio::task::spawn_blocking(move || store.history()).await??;
+            return Ok(Json(history).into_response());
+        }
+        "delete_data" | "restore_data" if body.preview => {
+            bail!("data operations require an explicit request")
+        }
+        "delete_data" => {
+            tokio::task::spawn_blocking(move || {
+                store.delete_data(&body.id, &body.snapshot, &body.source)
+            })
+            .await??;
+            state.audit(&event, json!({ "module": id }));
+            return Ok(Json(json!({"ok":true})).into_response());
+        }
+        "restore_data" => {
+            let result = tokio::task::spawn_blocking(move || {
+                store.restore_data(&id, &body.snapshot, &body.source, &body.target_source)
+            })
+            .await?;
+            return Ok(finish_install(state, result, &event, None).await);
+        }
+        "remove" if !body.preview => {
+            return Ok(remove_module(State(Arc::clone(state)), Path(id)).await);
+        }
+        "restore" => {
+            let modules = Arc::clone(&store);
+            tokio::task::spawn_blocking(move || modules.prepare_restore(&id, &body.snapshot))
+                .await??
+        }
+        "install" | "update" => {
+            let mut index_id = body.index_id.trim().to_owned();
+            let mut index_base = None;
+            if body.action == "update" {
+                let current = store.get(&id).context("module not installed")?;
+                if current.state.source.starts_with("index:") {
+                    index_id = id.clone();
+                    index_base = Some(current.state.installed_at);
+                } else {
+                    index_id.clear();
+                }
+            }
+            if !index_id.is_empty() {
+                let url = state.config().modules.index_url.clone();
+                let index = index::fetch(&state.index_client, &url).await?;
+                let pin = body.index_version.trim();
+                let target = index.resolve(
+                    &index_id,
+                    (!pin.is_empty()).then_some(pin),
+                    &host_platform(),
+                    index::MODULE_API_VERSION,
+                )?;
+                let candidate =
+                    index::prepare(&state.index_client, Arc::clone(&store), target).await?;
+                match index_base {
+                    Some(base) => candidate.for_index_update(base),
+                    None => candidate,
+                }
+            } else {
+                let modules = Arc::clone(&store);
+                tokio::task::spawn_blocking(move || {
+                    if body.action == "update" {
+                        modules.prepare_git(&id, body.allow_unsigned)
+                    } else if !body.url.trim().is_empty() {
+                        let branch = body.branch.trim();
+                        modules.prepare_remote(
+                            body.url.trim(),
+                            (!branch.is_empty()).then_some(branch),
+                            body.allow_unsigned,
+                        )
+                    } else if !body.path.trim().is_empty() {
+                        modules.prepare_local(std::path::Path::new(body.path.trim()))
+                    } else {
+                        bail!("a module path, URL or index ID is required")
+                    }
+                })
+                .await??
+            }
+        }
+        _ => bail!("unknown module lifecycle action"),
+    };
+    if body.preview {
+        let plan = tokio::task::spawn_blocking(move || store.preview(&change)).await??;
+        return Ok(Json(json!({"plan": plan})).into_response());
+    }
+    if !legacy_update && body.confirmation.is_empty() {
+        bail!("preview the change and confirm the plan first");
+    }
+    let result = tokio::task::spawn_blocking(move || {
+        store.apply(
+            change,
+            (!legacy_update).then_some(body.confirmation.as_str()),
+        )
+    })
+    .await?;
+    Ok(finish_install(state, result, &event, None).await)
+}
+
 pub(super) async fn sync_module(
     State(state): State<Arc<AppState>>,
     Path((peer_id, module_id)): Path<(String, String)>,
@@ -110,33 +356,45 @@ pub(super) async fn sync_module(
     }
 }
 
-pub(super) async fn list_modules(
-    State(state): State<Arc<AppState>>,
-    headers: HeaderMap,
+pub(super) async fn list_modules(State(state): State<Arc<AppState>>) -> Response {
+    module_inventory(state, InventoryAudience::Local).await
+}
+
+pub(super) enum InventoryAudience {
+    Local,
+    Peer,
+}
+
+#[derive(Serialize)]
+struct InventoryEntry {
+    #[serde(flatten)]
+    module: crate::modules::store::ModuleView,
+    sidecar: crate::modules::sidecar::SidecarStatus,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    ws_token: Option<String>,
+}
+
+pub(super) async fn module_inventory(
+    state: Arc<AppState>,
+    audience: InventoryAudience,
 ) -> Response {
-    let auth = api_auth_level(&state, &headers);
-    let privileged = auth == AuthLevel::Privileged;
-    let authenticated = matches!(auth, AuthLevel::Privileged | AuthLevel::ReadOnly);
-    let modules = state
-        .modules
-        .list()
+    // A cold list can wait on Git for every checkout. Keep that work off
+    // the executor threads handling other API, asset and WebSocket traffic.
+    let store = Arc::clone(&state.modules);
+    let Ok(views) = tokio::task::spawn_blocking(move || store.list()).await else {
+        return (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "module inventory unavailable",
+        )
+            .into_response();
+    };
+    let modules = views
         .into_iter()
-        .map(|module| {
-            let mut value = serde_json::to_value(&module).unwrap_or_else(|_| json!({}));
-            value["sidecar"] = serde_json::to_value(state.sidecars.status(&module.manifest.id))
-                .unwrap_or(Value::Null);
-            // The browser shell needs this module-scoped token to open the
-            // module WebSocket through its broker. A read-only shell can
-            // already load the module UI, so the token grants no extra access.
-            if authenticated {
-                value["ws_token"] = json!(state.ws_token(&module.manifest.id));
-            }
-            if !privileged && let Some(object) = value.as_object_mut() {
-                object.remove("config");
-                object.remove("source");
-                object.remove("git");
-            }
-            value
+        .map(|module| InventoryEntry {
+            sidecar: state.sidecars.status(&module.manifest.id),
+            ws_token: matches!(audience, InventoryAudience::Local)
+                .then(|| state.ws_token(&module.manifest.id)),
+            module,
         })
         .collect::<Vec<_>>();
     Json(modules).into_response()
@@ -188,7 +446,7 @@ pub(super) async fn remove_module(
     State(state): State<Arc<AppState>>,
     Path(id): Path<String>,
 ) -> Response {
-    state.sidecars.stop(&id);
+    state.modules.attach_sidecars(&state.sidecars);
     let modules = Arc::clone(&state.modules);
     let remove_id = id.clone();
     let result = tokio::task::spawn_blocking(move || modules.remove(&remove_id)).await;
@@ -196,7 +454,7 @@ pub(super) async fn remove_module(
         Ok(Ok(())) => {
             state.invalidate_ws_token(&id);
             state.audit("module.remove", json!({ "module": id }));
-            Json(json!({ "ok": true })).into_response()
+            Json(json!({ "ok": true, "kept_data": true })).into_response()
         }
         Ok(Err(error)) => (StatusCode::BAD_REQUEST, error.to_string()).into_response(),
         Err(error) => (
@@ -438,6 +696,7 @@ pub(super) async fn peer_import_module(
 }
 
 pub(super) async fn import_module(State(state): State<Arc<AppState>>, body: Bytes) -> Response {
+    state.modules.attach_sidecars(&state.sidecars);
     let modules = Arc::clone(&state.modules);
     let trusted = state.config().trusted_module_keys.clone();
     let result = tokio::task::spawn_blocking(move || {
@@ -459,7 +718,6 @@ pub(super) async fn import_module(State(state): State<Arc<AppState>>, body: Byte
     match installed {
         Ok(module) => {
             state.invalidate_ws_token(&module.manifest.id);
-            state.sidecars.stop(&module.manifest.id);
             if module.manifest.backend == BackendKind::Sidecar
                 && let Some(installed) = state.modules.get(&module.manifest.id)
                 && installed.state.enabled
@@ -500,13 +758,24 @@ pub(super) struct InstallModule {
 pub(super) async fn get_module_index(State(state): State<Arc<AppState>>) -> Response {
     let config = state.config();
     match crate::modules::index::fetch(&state.index_client, &config.modules.index_url).await {
-        Ok(index) => Json(index.catalog(
-            &state.modules,
-            &crate::modules::manifest::host_platform(),
-            crate::modules::index::MODULE_API_VERSION,
-            &config.modules.index_url,
-        ))
-        .into_response(),
+        Ok(index) => {
+            // Customization checks hash the installed trees and run Git.
+            match tokio::task::spawn_blocking(move || {
+                index.catalog(
+                    &state.modules,
+                    &crate::modules::manifest::host_platform(),
+                    crate::modules::index::MODULE_API_VERSION,
+                    &config.modules.index_url,
+                )
+            })
+            .await
+            {
+                Ok(catalog) => Json(catalog).into_response(),
+                Err(error) => {
+                    (StatusCode::INTERNAL_SERVER_ERROR, error.to_string()).into_response()
+                }
+            }
+        }
         Err(error) => (
             StatusCode::BAD_GATEWAY,
             format!("module index unavailable: {error:#}"),
@@ -1080,6 +1349,7 @@ pub(super) async fn install_module(
     State(state): State<Arc<AppState>>,
     Json(body): Json<InstallModule>,
 ) -> Response {
+    state.modules.attach_sidecars(&state.sidecars);
     let url = body.url.trim().to_string();
     let branch = body.branch.trim().to_string();
     let path = body.path.trim().to_string();
@@ -1172,7 +1442,6 @@ async fn finish_install(
     match installed {
         Ok(module) => {
             state.invalidate_ws_token(&module.manifest.id);
-            state.sidecars.stop(&module.manifest.id);
             let mut sidecar_error = None;
             if module.manifest.backend == BackendKind::Sidecar
                 && let Some(installed) = state.modules.get(&module.manifest.id)
@@ -1180,10 +1449,14 @@ async fn finish_install(
                 && installed.grants("backend")
                 && let Err(error) = state.sidecars.start(&installed).await
             {
+                state
+                    .sidecars
+                    .record_failure(&module.manifest.id, error.to_string());
                 sidecar_error = Some(format!("{error:#}"));
             }
             let mut payload = json!({
                 "module": module.manifest.id,
+                "version": module.manifest.version,
                 "source": module.source,
                 "sidecar_error": sidecar_error,
             });
@@ -1256,57 +1529,17 @@ pub(super) async fn update_module_git(
     Path(id): Path<String>,
     body: Option<Json<UpdateModuleGit>>,
 ) -> Response {
-    let allow_unsigned = body.is_some_and(|Json(body)| body.allow_unsigned);
-    let was_running = state.sidecars.is_running(&id);
-    if was_running {
-        // Stop the old sidecar before changing files. A watcher-backed
-        // sidecar must not load an unverified tree during the pull.
-        state.sidecars.stop(&id);
-    }
-    let modules = Arc::clone(&state.modules);
-    let update_id = id.clone();
-    let result = tokio::task::spawn_blocking(move || {
-        modules.update_from_git_with_options(&update_id, allow_unsigned)
-    })
-    .await;
-    let updated = match result {
-        Ok(result) => result,
-        Err(error) => {
-            return (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                format!("module update worker failed: {error}"),
-            )
-                .into_response();
-        }
+    let request = Lifecycle {
+        action: "update".into(),
+        id,
+        allow_unsigned: body.is_some_and(|Json(body)| body.allow_unsigned),
+        ..Lifecycle::default()
     };
-    match updated {
-        Ok(module) => {
-            state.invalidate_ws_token(&id);
-            if was_running
-                && let Some(installed) = state.modules.get(&id)
-                && installed.state.enabled
-                && installed.grants("backend")
-                && let Err(error) = state.sidecars.start(&installed).await
-            {
-                return (
-                    StatusCode::BAD_GATEWAY,
-                    format!("module updated, but its sidecar failed to restart: {error:#}"),
-                )
-                    .into_response();
-            }
-            state.audit("module.update", json!({ "module": id }));
-            Json(json!({ "ok": true, "module": module })).into_response()
-        }
-        Err(error) => {
-            if was_running
-                && let Some(installed) = state.modules.get(&id)
-                && installed.state.enabled
-                && installed.grants("backend")
-            {
-                let _ = state.sidecars.start(&installed).await;
-            }
-            (StatusCode::BAD_REQUEST, format!("{error:#}")).into_response()
-        }
+    // Old clients can still fast-forward clean, same-source installations.
+    // The store refuses any change that needs an explicit review.
+    match run_lifecycle(&state, request, true).await {
+        Ok(response) => response,
+        Err(error) => (StatusCode::BAD_REQUEST, format!("{error:#}")).into_response(),
     }
 }
 

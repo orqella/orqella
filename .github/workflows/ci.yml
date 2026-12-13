@@ -68,6 +68,8 @@ jobs:
         run: |
           set -euo pipefail
           sh -n install.sh
+          sh tests/installer-stable.sh
+          bash tests/installer-core.sh
           ./install.sh --dry-run --version 0.0.0 --no-desktop --no-service \
             --install-dir "$RUNNER_TEMP/orqella" | grep -q 'Daemon:   0.0.0'
           sudo apt-get update

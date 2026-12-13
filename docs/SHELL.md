@@ -8,13 +8,66 @@ There are three ways the daemon can serve it:
 
 | Source | When | Signed |
 | --- | --- | --- |
-| `directory` | `ORQELLA_WEB_DIR` or `[server] web_dir` points at a directory with `index.html` | no — development/hotfix only |
-| `bundle` | `<data>/shell/current.json` names a compatible installed bundle | yes, for remote installs |
+| `directory` | `ORQELLA_WEB_DIR` or `[server] web_dir` points at a complete development tree | no — development/hotfix only |
+| `bundle` | `<data>/shell/current.json` names a complete, compatible installed bundle | yes, for remote installs |
 | `embedded` | fallback; the `web/` submodule pinned at build time | part of the signed daemon binary |
 
-`GET /api/v1/info` reports the active source and version. A bundle whose
-declared API range does not cover the daemon is ignored and the embedded shell
-is served, with a warning in the log and in Settings → General → Shell.
+`GET /api/v1/info` reports the current source and version. The daemon tries
+these sources in order for each new document. A missing asset or incompatible
+API range disqualifies the **whole** source. If the shell cannot boot, run
+`orqella shell status` and `orqella shell update` on the hub. Remove a broken
+development override before trying a replacement bundle.
+
+## Dashboard API 1.1
+
+This shell requires HTTP API `1.1`. Routes remain under `/api/v1`, and the
+module manifest, SDK and broker protocols remain at `1`. The daemon skips
+bundles targeting only `1`. A previously open tab may still read after
+authorization, but must reload before it can safely edit dashboards or pins.
+
+Use a privileged session and `X-Orqella: 1` for writes. The serving hub owns
+the shared document, regardless of the machine selected for module actions.
+
+First launch is hub-wide. `GET /api/v1/info` reports `onboarding.completed`.
+`POST /api/v1/onboarding/complete` only dismisses the welcome screen. A new
+hub has an empty `config.agent.command` and Direct disabled. During setup,
+built-in `config.agent_presets` may include `detected` and a resolved launch
+command. Detection checks executable files, not credentials. Only explicit
+choices write `/config/agent`, `/setup/opencode` or `/tailnet/enable` under
+`/api/v1`. Check `serve_configured`, `running` and `error` before reporting
+remote access ready. Module installs still use the catalog review flow.
+
+| Endpoint | Contract |
+| --- | --- |
+| `GET /api/v1/dashboards` | Returns `dashboards`, `revision`, `layouts` and `layoutRevisions`. A fresh hub seeds a deletable Dashboard. |
+| `PUT /api/v1/dashboards` | Send `{revision, dashboards}` based on the document read. Omitting an ID removes it and its layouts. |
+| `PUT /api/v1/dashboards/{id}/layout/{profile}` | Send `{revision, layout}` using `layoutRevisions[id][profile]` (zero if absent). Profiles are `desktop` and `mobile`. A saved profile advances the document revision. |
+| `GET /api/v1/ecosystem/pins` | Returns `pins` and `patch: true`. Home and Search share these favorites. |
+| `PUT /api/v1/ecosystem/pins` | Send only `changes`, e.g. `{"changes":{"local\u0000system":1740000000000}}`. Use `null` to unpin. Keys are machine ID, NUL, module ID. |
+
+Missing revisions or a legacy pin replacement return **428**. A stale
+revision returns **409**. Read again and merge from the original base before
+retrying. Never just replace the revision on a stale list. Identical layout
+retries are acknowledged. The shell queues local changes, preserves a copy
+on conflicting edits and pauses a deletion if another device changed the
+dashboard. Pending work is scoped to the hub on clients that reuse an origin.
+
+**Search** (Ctrl/⌘ K) resolves destinations from current inventories and
+build records. `POST /api/v1/recents` accepts `{kind, node, id}` for a
+`module`, `dashboard` or `build`. `GET` returns the latest 20 distinct
+destinations with hub timestamps in milliseconds. `DELETE` clears them
+for everyone on this hub. These records share `dashboards.json` but don't
+advance the dashboard revision. No prompt, app path or private URL is saved.
+
+`GET /api/v1/history` projects up to 200 recent local changes from the hub's
+available audit, build, module, backup and update records. Unrecorded actors
+remain unknown. Recovery actions use the [module lifecycle](MODULE_REPOS.md)
+on the selected machine; the history endpoint itself is read-only.
+
+Recipes use `orqella.dashboard-recipe` version `1`. They contain anonymous
+machine slots with module IDs and release versions, plus layout profiles.
+Import maps slots to machines and creates a new dashboard. It doesn't install
+code, transfer data or change grants.
 
 ## Bundle layout
 
@@ -22,7 +75,7 @@ is served, with a warning in the log and in Settings → General → Shell.
 <data>/shell/
 ├── current.json
 ├── update-status.json
-└── bundles/<version>/
+└── bundles/<version>[~<generation>]/
     ├── manifest.json
     └── web/
         ├── index.html
@@ -42,8 +95,8 @@ is served, with a warning in the log and in Settings → General → Shell.
 {
   "schema": 1,
   "version": "0.2.0",
-  "api_min": "1",
-  "api_max": "1",
+  "api_min": "1.1",
+  "api_max": "1.1",
   "built_at": "2026-01-01T00:00:00Z",
   "tree_sha256": "<sha256 of web/>"
 }
@@ -52,8 +105,43 @@ is served, with a warning in the log and in Settings → General → Shell.
 `tree_sha256` uses the same deterministic algorithm as module packages
 (`orqella::modules::signing::digest_tree`). The release script in the shell
 repository produces it; the daemon recomputes it before activating a bundle.
-`web/tests/` is never served, and `sdk.js` and the module-origin bridge are
-daemon-owned even if a bundle contains copies.
+The daemon verifies the staged copy before switching `current.json`. A
+reinstall can publish a new directory with a unique `generation` in the
+pointer, even at the same version. Existing version-only pointers still work.
+An invalid install leaves the previous pointer and files intact.
+
+## Page consistency
+
+Use literal root-relative URLs such as `src="/assets/js/store.js?v=1"` and
+`href="/assets/styles.css"` in `index.html`. Each referenced path, including
+the base `theme.css` when linked, must be a readable file in that same `web/`
+tree. Queries and fragments are preserved. Do not rely on unlisted imports
+or dynamically constructed URLs for boot assets. The index, referenced files
+and built-in theme styles together are limited to 32 MiB. Tests, dotfiles,
+the manifest and `sdk.js` are not shell assets. The SDK and module-origin
+bridge remain daemon-owned.
+
+For each page load the daemon resolves the source and rewrites asset URLs to
+`/assets/_shell/<digest>/…`. A release build can reuse its immutable embedded
+snapshot after checking for external sources. A running page still gets its own
+scripts and styles if an update, repair or development edit happens between requests.
+Reload to pick up changes. The daemon retains the last eight distinct page
+snapshots in memory. An expired or unknown URL returns 404; reload after a
+restart or eviction. Unversioned `/assets/…` requests (for example from
+modules) use the currently selected source, with no per-file fallback.
+Theme selection and private CSS overrides are applied at request time;
+private CSS is never part of the public snapshot.
+
+The digest covers the index and each captured filename and its bytes. Browsers
+can reuse pinned static assets across launches for up to a year (`private`,
+`immutable`, `Vary: Origin`). Editing an asset changes the snapshot URL even
+if its version string stays the same. The shell document and ordinary mutable
+asset URLs require revalidation; `theme.css` (including its pinned URL) and
+session responses use `no-store`. Snapshot reuse never authenticates a client.
+
+A development directory points directly at the files, without a `web/`
+wrapper. It needs no manifest; if present, `manifest.json` must be valid
+and compatible. Edits do not require re-signing or restarting the daemon.
 
 ## CLI
 
@@ -65,9 +153,8 @@ orqella shell install ./bundle-dir   # install a local directory
 orqella shell install ./bundle.tar.gz
 ```
 
-A CLI install writes the pointer atomically. The running daemon resolves the
-active shell per request, so the next page load uses the new bundle without a
-restart.
+A CLI install writes the pointer atomically. The next page load uses the new
+bundle without a restart, unless a development directory takes precedence.
 
 ## HTTP and fleet
 
@@ -109,7 +196,7 @@ overrides the built-in key.
 privileged shell origin and should be enabled deliberately.
 
 The updater selects the newest release whose manifest covers this daemon's API
-range. A newer release that targets a different API major is skipped in favour
+range. A newer release that targets a different API range is skipped in favour
 of an older compatible one; a release whose signature does not verify aborts
 the update instead of silently downgrading. Active checks and the apply path
 use the same signature requirement, so a bundle that cannot be installed is
@@ -127,8 +214,9 @@ The shell runs with the privileged session cookie and can install modules,
 grant `backend`, and drive sidecars as the user. Treat shell bytes as trusted
 code:
 
-- Remote bundles require a minisign signature over the manifest; the manifest
-  pins the tree digest and the archive checksum. The official public key is
+- Remote bundles require a minisign signature over the manifest. The daemon
+  checks the archive checksum separately, matches the archive manifest to
+  the signed manifest and verifies its tree digest. The official public key is
   compiled into the daemon, so users do not configure it.
 - The secret key stays offline, like `[update] public_key`.
 - The bundle directory is daemon-owned under the data directory. Do not point

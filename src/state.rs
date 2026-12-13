@@ -15,10 +15,9 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
-#[derive(Clone, Copy, Debug)]
-struct SessionRecord {
-    expires: Instant,
-    privileged: bool,
+tokio::task_local! {
+    // Only a verified request category. No login, address or token.
+    pub(crate) static AUDIT_INITIATOR: Option<&'static str>;
 }
 
 pub struct AppState {
@@ -39,7 +38,7 @@ pub struct AppState {
     /// Last user-driven wake attempt per peer. Asset requests for an offline
     /// machine must not each send another magic packet.
     wake_attempts: Mutex<HashMap<String, Instant>>,
-    sessions: RwLock<HashMap<String, SessionRecord>>,
+    sessions: RwLock<HashMap<String, Instant>>,
     ws_tokens: RwLock<HashMap<String, String>>,
     audit_lock: Mutex<()>,
     pub update_lock: tokio::sync::Mutex<()>,
@@ -254,9 +253,10 @@ impl AppState {
 
     pub fn update_config(&self, change: impl FnOnce(&mut Config)) -> Result<()> {
         let mut guard = self.config.write().expect("config lock");
-        let config = Arc::make_mut(&mut *guard);
-        change(config);
-        config.save(&self.paths)?;
+        let mut candidate = (**guard).clone();
+        change(&mut candidate);
+        candidate.save(&self.paths)?;
+        *guard = Arc::new(candidate);
         Ok(())
     }
 
@@ -539,6 +539,7 @@ impl AppState {
         let record = json!({
             "at": util::now_iso(),
             "action": action,
+            "initiator": AUDIT_INITIATOR.try_with(|actor| *actor).ok().flatten(),
             "detail": detail,
         });
         let path = self.paths.data_dir.join("audit.jsonl");
@@ -556,14 +557,13 @@ impl AppState {
 }
 
 impl AppState {
-    /// Issue a browser session. Only a session minted through the local
-    /// bootstrap capability may change modules, run agent jobs, or change
-    /// daemon configuration; ordinary sessions are read-only.
-    pub fn issue_session(&self, privileged: bool) -> String {
+    /// Called only after local bootstrap, paired native or Serve verification.
+    /// Every session grants full shell access until its expiry or daemon exit.
+    pub(crate) fn issue_session(&self) -> String {
         let token = uuid::Uuid::new_v4().simple().to_string();
         let now = Instant::now();
         let mut sessions = self.sessions.write().expect("session lock");
-        sessions.retain(|_, record| record.expires > now);
+        sessions.retain(|_, expires| *expires > now);
         while sessions.len() >= 1024 {
             if let Some(key) = sessions.keys().next().cloned() {
                 sessions.remove(&key);
@@ -571,13 +571,7 @@ impl AppState {
                 break;
             }
         }
-        sessions.insert(
-            token.clone(),
-            SessionRecord {
-                expires: now + Duration::from_secs(24 * 60 * 60),
-                privileged,
-            },
-        );
+        sessions.insert(token.clone(), now + Duration::from_secs(24 * 60 * 60));
         token
     }
 
@@ -597,19 +591,13 @@ impl AppState {
     }
 
     pub fn session_valid(&self, token: &str) -> bool {
-        self.session_privileged(token).is_some()
-    }
-
-    /// Return `Some(true)` for a privileged session, `Some(false)` for a
-    /// read-only session, and `None` for an unknown/expired token.
-    pub fn session_privileged(&self, token: &str) -> Option<bool> {
-        if token.is_empty() {
-            return None;
-        }
-        let now = Instant::now();
-        let mut sessions = self.sessions.write().expect("session lock");
-        sessions.retain(|_, record| record.expires > now);
-        sessions.get(token).map(|record| record.privileged)
+        !token.is_empty()
+            && self
+                .sessions
+                .read()
+                .expect("session lock")
+                .get(token)
+                .is_some_and(|expires| *expires > Instant::now())
     }
 }
 
@@ -797,11 +785,17 @@ mod coverage_tests {
         config.audit.enabled = true;
         let state = AppState::new(paths.clone(), config).await.unwrap();
 
-        let session = state.issue_session(false);
+        let session = state.issue_session();
         assert!(state.session_valid(&session));
-        assert_eq!(state.session_privileged(&session), Some(false));
-        let privileged = state.issue_session(true);
-        assert_eq!(state.session_privileged(&privileged), Some(true));
+        state
+            .sessions
+            .write()
+            .unwrap()
+            .insert(session.clone(), Instant::now());
+        assert!(!state.session_valid(&session));
+        let next = state.issue_session();
+        assert!(state.session_valid(&next));
+        assert!(!state.sessions.read().unwrap().contains_key(&session));
         assert!(!state.session_valid(""));
         assert!(!state.session_valid("missing"));
         assert_eq!(state.ws_token("module"), state.ws_token("module"));

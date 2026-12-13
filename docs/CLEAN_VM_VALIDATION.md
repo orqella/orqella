@@ -107,14 +107,17 @@ In another terminal:
 
 ```bash
 curl -fsS http://orqella.localhost:9477/healthz
+./target/release/orqella open
 ```
 
-Expected: `{"ok":true,...}` and the dashboard opens at
-`http://orqella.localhost:9477/`.
+Expected: `{"ok":true,...}` and the welcome screen in the authorized tab.
+The bare address in a new browser profile should show the unlock instructions.
 
 Check:
 
 - The Ecosystem home page renders from the Orqella brand.
+- **Continue to Home** skips setup. Reload and check that Direct is off,
+  no module or agent was installed and Build offers **Choose agent**.
 - A fresh configuration shows a **Dashboard** tab with the installed overview cards.
 - Installing a module with an overview card adds it to that dashboard; hiding the card keeps it hidden, and deleting the dashboard does not recreate it.
 - Settings opens and shows a version.
@@ -143,6 +146,13 @@ curl -fsSL https://orqella.io/install.sh | sh
 On Windows, run `Orqella-Setup-<version>-windows-x86_64.exe`. Both install the
 daemon, CLI, desktop app, and per-user service. The source installers below are
 for development checkouts.
+
+Use a fresh user account for this check. Verify the installer never prompts
+for an agent or runs Tailscale, and creates no modules or agent skills. Open
+Desktop, choose **Use Local Service** if asked, then **Find System**. Install
+System, keep `node.metrics` and leave `agent` and `backend` unchecked. Confirm
+its **Dashboard** card shows live CPU and memory without any agent or remote
+setup. Relaunch Desktop and confirm that setup stays dismissed.
 
 ### Linux (source install)
 

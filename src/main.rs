@@ -40,7 +40,7 @@ enum Command {
         /// Do not stop or restart a running daemon.
         #[arg(long)]
         no_restart: bool,
-        /// Download and install OpenCode, including a free default model.
+        /// Install OpenCode and try a free model. With --no-agent-harness, set up only OpenCode.
         #[arg(long = "install-opencode", alias = "opencode")]
         install_opencode: bool,
         /// Print the current state without installing modules or changing config.
@@ -149,7 +149,15 @@ enum Command {
         command: Option<BackupCommand>,
     },
     /// Write a redacted support bundle for troubleshooting.
-    Support { output: Option<PathBuf> },
+    Support {
+        output: Option<PathBuf>,
+        /// Print the archive contents without writing a bundle.
+        #[arg(long)]
+        preview: bool,
+        /// Include source files, which may contain private instructions.
+        #[arg(long)]
+        include_source: bool,
+    },
 }
 
 #[derive(Subcommand)]
@@ -231,6 +239,16 @@ enum MachinesCommand {
     Remove { id: String },
 }
 
+#[derive(clap::Args)]
+struct ChangeReview {
+    /// Show source, customization, permissions and a confirmation digest without installing.
+    #[arg(long, conflicts_with = "confirm")]
+    preview: bool,
+    /// Apply the exact plan returned by --preview, including a source switch or replacement.
+    #[arg(long, value_name = "DIGEST")]
+    confirm: Option<String>,
+}
+
 #[derive(Subcommand)]
 enum ModuleCommand {
     /// Scaffold a new module.
@@ -249,6 +267,8 @@ enum ModuleCommand {
         /// Allow an unsigned git module. Local paths are always explicit trust.
         #[arg(long)]
         allow_unsigned: bool,
+        #[command(flatten)]
+        review: ChangeReview,
     },
     /// List installed modules.
     List,
@@ -256,17 +276,44 @@ enum ModuleCommand {
     Guide,
     /// Install a module into the running daemon and print its page URL.
     Dev { path: PathBuf },
-    /// Update an installed module from its git upstream.
+    /// Update from the module index or git upstream.
     Update {
         id: String,
         /// Allow an unsigned update.
         #[arg(long)]
         allow_unsigned: bool,
+        #[command(flatten)]
+        review: ChangeReview,
     },
     /// Commit the current module tree to its own git repository.
     Checkpoint { id: String, message: Option<String> },
-    /// Remove an installed module.
+    /// Remove an installed module, retaining its data for explicit recovery.
     Remove { id: String },
+    /// List code rollback points and retained data snapshots.
+    History,
+    /// Preview a code rollback, or apply it with --confirm DIGEST.
+    Restore {
+        id: String,
+        snapshot: String,
+        #[arg(long)]
+        confirm: Option<String>,
+    },
+    /// Restore retained data to the given installed source.
+    RestoreData {
+        id: String,
+        snapshot: String,
+        #[arg(long)]
+        source: String,
+        #[arg(long)]
+        target_source: String,
+    },
+    /// Permanently delete a retained data snapshot.
+    DeleteData {
+        id: String,
+        snapshot: String,
+        #[arg(long)]
+        source: String,
+    },
     /// Export a module package to a file.
     Export { id: String, output: PathBuf },
     /// Import a module package file.
@@ -343,6 +390,7 @@ async fn main() -> Result<()> {
         return Ok(());
     }
     let paths = Paths::discover()?;
+    backup::recover_interrupted_restore(&paths)?;
     if let Some(Command::Backup {
         command: Some(command),
     }) = &cli.command
@@ -406,14 +454,9 @@ async fn main() -> Result<()> {
                 );
                 loopback
             };
-            let url = if no_open {
-                origin
-            } else {
-                bootstrap_url(&paths, &origin)
-            };
-            println!("{url}");
+            println!("{origin}");
             if !no_open {
-                open_url(&url);
+                open_url(&bootstrap_url(&paths, &origin));
             }
         }
         Command::Setup {
@@ -506,9 +549,23 @@ async fn main() -> Result<()> {
         Command::Backup { .. } => {
             unreachable!("backup commands are handled before config loading")
         }
-        Command::Support { output } => {
+        Command::Support {
+            output,
+            preview,
+            include_source,
+        } => {
+            if preview {
+                for name in backup::support_preview(&paths, include_source)? {
+                    println!("{name}");
+                }
+                return Ok(());
+            }
             let destination = output.unwrap_or_else(|| default_archive_path("support"));
-            let written = backup::create_support_bundle(&paths, &config, &destination)?;
+            let written = if include_source {
+                backup::create_support_bundle_with_source(&paths, &config, &destination, true)?
+            } else {
+                backup::create_support_bundle(&paths, &config, &destination)?
+            };
             println!("support bundle written to {}", written.display());
         }
     }
@@ -890,7 +947,36 @@ fn absolute_local_path(path: impl AsRef<Path>) -> Result<PathBuf> {
         .with_context(|| format!("could not resolve module directory {}", absolute.display()))
 }
 
+async fn lifecycle_command(paths: &Paths, config: &Config, body: serde_json::Value) -> Result<()> {
+    let outcome = match body["action"].as_str() {
+        Some("restore_data") => "restored data for",
+        Some("restore") => "restored code for",
+        Some("update") => "updated",
+        _ => "installed",
+    };
+    let result = daemon_json(
+        paths,
+        config,
+        reqwest::Method::POST,
+        "/api/v1/modules/lifecycle",
+        Some(body),
+    )
+    .await?;
+    if result["plan"].is_object() {
+        println!("{}", serde_json::to_string_pretty(&result["plan"])?);
+    } else if let Some(id) = result["module"]["id"].as_str() {
+        println!("{outcome} {id}");
+        if let Some(error) = result["sidecar_error"].as_str() {
+            bail!("sidecar needs attention: {error}");
+        }
+    } else {
+        println!("{}", serde_json::to_string_pretty(&result)?);
+    }
+    Ok(())
+}
+
 async fn module_command(command: ModuleCommand, paths: Paths, config: Config) -> Result<()> {
+    use serde_json::json;
     match command {
         ModuleCommand::New { path, force } => scaffold_module(&path, force)?,
         ModuleCommand::Check { path } => check_module(&path)?,
@@ -898,9 +984,10 @@ async fn module_command(command: ModuleCommand, paths: Paths, config: Config) ->
             source,
             branch,
             allow_unsigned,
+            review,
         } => {
             let client = local_client();
-            let url = format!("{}/api/v1/modules/install", config.origin());
+            let url = format!("{}api/v1/modules/install", config.loopback_origin());
             let remote = modules::git::is_remote(&source);
             let local_path = if remote {
                 None
@@ -916,6 +1003,13 @@ async fn module_command(command: ModuleCommand, paths: Paths, config: Config) ->
                     "allow_unsigned": allow_unsigned
                 })
             };
+            if review.preview || review.confirm.is_some() {
+                let mut change = body;
+                change["action"] = json!("install");
+                change["preview"] = json!(review.preview);
+                change["confirmation"] = json!(review.confirm.unwrap_or_default());
+                return lifecycle_command(&paths, &config, change).await;
+            }
             let response = client
                 .post(url)
                 .header("X-Orqella", "1")
@@ -925,8 +1019,11 @@ async fn module_command(command: ModuleCommand, paths: Paths, config: Config) ->
                 .await;
             match response {
                 Ok(response) if response.status().is_success() => {
-                    let body: serde_json::Value = response.json().await.unwrap_or_default();
+                    let body: serde_json::Value = response.json().await?;
                     let module = &body["module"];
+                    if !module["id"].is_string() {
+                        bail!("daemon did not confirm module installation");
+                    }
                     println!(
                         "installed {} {} ({})",
                         module["name"].as_str().unwrap_or("module"),
@@ -934,7 +1031,7 @@ async fn module_command(command: ModuleCommand, paths: Paths, config: Config) ->
                         module["id"].as_str().unwrap_or("")
                     );
                     if let Some(error) = body["sidecar_error"].as_str() {
-                        eprintln!("setup warning: {error}");
+                        bail!("installed but sidecar needs attention: {error}");
                     }
                 }
                 Ok(response) => bail!(
@@ -942,6 +1039,7 @@ async fn module_command(command: ModuleCommand, paths: Paths, config: Config) ->
                     response.status(),
                     response.text().await.unwrap_or_default()
                 ),
+                Err(error) if !error.is_connect() => return Err(error.into()),
                 Err(_) => {
                     let store = modules::ModuleStore::load(paths).await?;
                     store.set_trusted_keys(config.trusted_module_keys.clone());
@@ -961,9 +1059,15 @@ async fn module_command(command: ModuleCommand, paths: Paths, config: Config) ->
                 }
             }
         }
-        ModuleCommand::Update { id, allow_unsigned } => {
+        ModuleCommand::Update { id, allow_unsigned, review } => {
+            if review.preview || review.confirm.is_some() {
+                return lifecycle_command(&paths, &config, json!({
+                    "action":"update", "id":id, "allow_unsigned":allow_unsigned,
+                    "preview":review.preview, "confirmation":review.confirm.unwrap_or_default()
+                })).await;
+            }
             let client = local_client();
-            let url = format!("{}/api/v1/modules/{}/update", config.origin(), id);
+            let url = format!("{}api/v1/modules/{}/update", config.loopback_origin(), id);
             match client
                 .post(url)
                 .header("X-Orqella", "1")
@@ -973,8 +1077,14 @@ async fn module_command(command: ModuleCommand, paths: Paths, config: Config) ->
                 .await
             {
                 Ok(response) if response.status().is_success() => {
-                    let body: serde_json::Value = response.json().await.unwrap_or_default();
+                    let body: serde_json::Value = response.json().await?;
                     let module = &body["module"];
+                    if module["id"] != id {
+                        bail!("daemon did not confirm update of {id}");
+                    }
+                    if let Some(error) = body["sidecar_error"].as_str() {
+                        bail!("updated {id} but sidecar needs attention: {error}");
+                    }
                     println!(
                         "updated {} {} ({})",
                         module["name"].as_str().unwrap_or("module"),
@@ -987,9 +1097,13 @@ async fn module_command(command: ModuleCommand, paths: Paths, config: Config) ->
                     response.status(),
                     response.text().await.unwrap_or_default()
                 ),
+                Err(error) if !error.is_connect() => return Err(error.into()),
                 Err(_) => {
                     let store = modules::ModuleStore::load(paths).await?;
                     store.set_trusted_keys(config.trusted_module_keys.clone());
+                    if store.get(&id).is_some_and(|m| m.state.source.starts_with("index:")) {
+                        bail!("start the daemon to update {id} from the module index");
+                    }
                     let updated = store.update_from_git_with_options(&id, allow_unsigned)?;
                     println!(
                         "updated {} {} ({}); start the daemon to use it",
@@ -1000,7 +1114,7 @@ async fn module_command(command: ModuleCommand, paths: Paths, config: Config) ->
         }
         ModuleCommand::Checkpoint { id, message } => {
             let client = local_client();
-            let url = format!("{}/api/v1/modules/{}/checkpoint", config.origin(), id);
+            let url = format!("{}api/v1/modules/{}/checkpoint", config.loopback_origin(), id);
             let payload = serde_json::json!({ "message": message.unwrap_or_default() });
             match client
                 .post(url)
@@ -1016,9 +1130,10 @@ async fn module_command(command: ModuleCommand, paths: Paths, config: Config) ->
                     response.status(),
                     response.text().await.unwrap_or_default()
                 ),
+                Err(error) if !error.is_connect() => return Err(error.into()),
                 Err(_) => {
                     let store = modules::ModuleStore::load(paths).await?;
-                    store.checkpoint(&id, "Checkpoint from orqella CLI")?;
+                    store.checkpoint(&id, payload["message"].as_str().filter(|s| !s.trim().is_empty()).unwrap_or("Checkpoint from orqella CLI"))?;
                     println!("checkpointed {id}; start the daemon to use it");
                 }
             }
@@ -1045,41 +1160,40 @@ async fn module_command(command: ModuleCommand, paths: Paths, config: Config) ->
         ModuleCommand::Dev { path } => {
             let manifest = modules::Manifest::load(&path)?;
             let path = absolute_local_path(path)?;
-            let client = local_client();
-            let url = format!("{}/api/v1/modules/install", config.origin());
-            let response = client
-                .post(url)
-                .header("X-Orqella", "1")
-                .header("X-Orqella-Admin-Token", admin_header(&paths))
-                .json(&serde_json::json!({ "path": path.display().to_string() }))
-                .send()
-                .await?;
-            if !response.status().is_success() {
-                bail!(
-                    "could not install module: {}",
-                    response.text().await.unwrap_or_default()
-                );
+            let result = daemon_json(&paths, &config, reqwest::Method::POST,
+                "/api/v1/modules/install", Some(json!({ "path": path }))).await?;
+            if result["module"]["id"] != manifest.id {
+                bail!("daemon did not confirm installation of {}", manifest.id);
             }
-            let page = format!("{}/m/{}/", config.origin(), manifest.id);
+            if let Some(error) = result["sidecar_error"].as_str() {
+                bail!("installed but sidecar needs attention: {error}");
+            }
+            let page = format!("{}/?module={}", config.origin().trim_end_matches('/'), manifest.id);
             println!("{page}");
-            open_url(&page);
+            open_url(&bootstrap_url(&paths, &page));
         }
+        ModuleCommand::History => lifecycle_command(&paths, &config, json!({"action":"history"})).await?,
+        ModuleCommand::Restore { id, snapshot, confirm } => lifecycle_command(&paths, &config, json!({
+            "action":"restore", "id":id, "snapshot":snapshot, "preview":confirm.is_none(),
+            "confirmation":confirm.unwrap_or_default()
+        })).await?,
+        ModuleCommand::RestoreData { id, snapshot, source, target_source } =>
+            lifecycle_command(&paths, &config, json!({
+                "action":"restore_data", "id":id, "snapshot":snapshot, "source":source, "target_source":target_source
+            })).await?,
+        ModuleCommand::DeleteData { id, snapshot, source } =>
+            lifecycle_command(&paths, &config, json!({
+                "action":"delete_data", "id":id, "snapshot":snapshot, "source":source
+            })).await?,
         ModuleCommand::Remove { id } => {
-            let client = local_client();
-            let url = format!("{}/api/v1/modules/{}", config.origin(), id);
-            let response = client
-                .delete(url)
-                .header("X-Orqella", "1")
-                .header("X-Orqella-Admin-Token", admin_header(&paths))
-                .send()
-                .await?;
-            if !response.status().is_success() {
-                bail!(
-                    "remove failed: {}",
-                    response.text().await.unwrap_or_default()
-                );
+            // Legacy DELETE could destroy data. Only ask a daemon with the
+            // lifecycle contract, and never retry a lost response as DELETE.
+            let result = daemon_json(&paths, &config, reqwest::Method::POST,
+                "/api/v1/modules/lifecycle", Some(json!({"action":"remove", "id":id}))).await?;
+            if result["kept_data"] != true {
+                bail!("daemon did not confirm data retention for {id}; check module history");
             }
-            println!("removed {id}");
+            println!("removed {id}; retained data is listed by `orqella module history`");
         }
         ModuleCommand::Export { id, output } => {
             let client = local_client();
@@ -1536,6 +1650,9 @@ async fn setup_command(
     for warning in &report.warnings {
         eprintln!("warning: {warning}");
     }
+    if options.install_opencode && !options.agent_harness && !options.status_only {
+        return Ok(());
+    }
     println!("==> Agent workspace");
     if report.agent_harness.installed {
         let access = if report.agent_harness.pending_permissions.is_empty() {
@@ -1612,15 +1729,10 @@ async fn setup_command(
         println!("No coding agent is installed. Install OpenCode with its free model:");
         println!("  orqella setup --install-opencode");
     }
-    // Installers print this section themselves as their final step, after the
-    // service and desktop app are ready. A direct `orqella setup` prints it
-    // here so the check always follows setup.
-    if std::env::var_os("ORQELLA_INSTALLER").is_none() {
-        println!();
-        println!("==> Remote access");
-        for line in orqella::setup::tailscale_lines(&report.tailscale) {
-            println!("    {line}");
-        }
+    println!();
+    println!("==> Remote access");
+    for line in orqella::setup::tailscale_lines(&report.tailscale) {
+        println!("    {line}");
     }
     Ok(())
 }
@@ -1767,7 +1879,7 @@ async fn doctor(paths: Paths, config: Config) -> Result<()> {
     );
     let skills = orqella::skill::installed_dirs();
     if skills.is_empty() {
-        println!("skill       not installed; run `orqella skill --install`");
+        println!("skill       not installed (optional)");
     } else {
         let paths = skills
             .iter()
@@ -1805,7 +1917,7 @@ async fn doctor(paths: Paths, config: Config) -> Result<()> {
                 report.agent_harness.version
             );
         } else {
-            println!("agent       not installed; run `orqella setup`");
+            println!("workspace   Agent Harness not installed (optional)");
         }
         let found = report
             .harnesses
@@ -1829,8 +1941,8 @@ async fn doctor(paths: Paths, config: Config) -> Result<()> {
             }
             println!("opencode    {detail}");
         }
-        if report.needs_opencode {
-            println!("hint        install OpenCode with `orqella setup --install-opencode`");
+        if config.agent.command.is_empty() {
+            println!("build       no agent selected (optional); choose one in Settings → Agents");
         }
     }
     Ok(())
@@ -1998,6 +2110,7 @@ fn existing_local_state(paths: &Paths) -> bool {
         &paths.modules_dir,
         &paths.config_dir.join("themes"),
         &paths.data_dir.join("module-data"),
+        &paths.data_dir.join("retained-modules"),
     ] {
         if std::fs::read_dir(dir).is_ok_and(|mut entries| entries.next().is_some()) {
             return true;

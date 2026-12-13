@@ -22,9 +22,26 @@
 
 ## Browser protections
 
+- Opening `/` returns the shell without granting access or setting a cookie.
+  A browser has either full shell access or none. Run `orqella open` on the
+  hub to exchange the local bootstrap capability, use a native client with
+  local proof or a paired activation code, or verify a Tailscale Serve login
+  as described below. The shell removes the credential fragment before the
+  exchange. Session cookies are HttpOnly, SameSite=Strict, last at most 24
+  hours and become invalid when the daemon restarts.
+- `/healthz` and `/__orqella/session` are public. Session status reports only
+  authorization and whether the request used this hub's Serve host. A locked
+  shell has no access to the hub API, including inventory, dashboard reads
+  and writes, and onboarding. Peer endpoints and pairing claims/native code
+  issuance use their own credentials. The CLI uses its private admin token.
+- Local and remote module page, overview and settings documents require
+  authorization. Static subresources are available to opaque sandbox frames
+  that cannot attach the shell cookie. WebSocket and media routes continue
+  to require their own scoped capabilities.
 - `Host` must be loopback (any `127.0.0.0/8` address or `::1`), the canonical
   host, or a configured app subdomain.
-- State-changing `/api/` requests require `X-Orqella: 1`.
+- State-changing shell `/api/` requests require `X-Orqella: 1` in addition
+  to authorization. This header alone never grants access.
 - Browser `Origin`, when present, must be loopback or the canonical/app host.
 - Module pages are sandboxed with an opaque origin.
 - The sidecar module token (`ORQELLA_MODULE_TOKEN`) stays in the daemon and is
@@ -88,11 +105,15 @@ discovery and fleet authorization; pair tokens keep working.
 Browser access is enabled by default while Direct over Tailscale is on
 (`[tailnet] browser_control = true`) and never binds a public TCP port. The
 daemon stays on loopback and publishes a dedicated Tailscale Serve HTTPS
-endpoint. Each request is attributed with `tailscale whois`, and a privileged
-session is issued only when the Serve login matches the whois login and is the
-hub owner or named in `browser_users`. Set `browser_control = false` to reject
-every privileged Tailscale session; an empty `browser_users` still denies
-other tailnet users.
+endpoint. The session exchange requires the published Serve host, a nonempty
+Serve login, and an authorized node whose `tailscale whois` login matches.
+Only the last forwarded IP address is used. With the default empty
+`browser_users`, **every verified login allowed by the Serve ACL gets full
+access**, including permission management and builds. On a shared tailnet,
+restrict the ACL or set `[tailnet] browser_users = ["name@example.com"]` to
+limit access to those exact logins (case-insensitive, including the owner).
+Set `browser_control = false` to disable browser login through Serve.
+These options do not restrict separately authorized peer requests.
 
 The browser gateway (served from the website at <https://orqella.io/connect/>,
 WASM built from `gateway-wasm/`) joins the tailnet as an ephemeral WASM node. It
@@ -287,10 +308,11 @@ Module installation preserves existing grants. If an update adds permissions, th
 - Bridge tokens are bearer credentials; there is no per-device token list or expiry UI yet.
 - No automatic secret store integration yet.
 - Remote WebSocket proxying is locally tested; each upstream still needs a live compatibility check.
-- LAN exposure/TLS is intentionally not enabled. `[server] allow_remote` is only an explicit opt-in guard; non-loopback binds still have no authentication.
-- The local control API requires either the browser's automatic session cookie
-  or the private admin token. A same-user process that can read the daemon data
-  directory or forge browser headers remains trusted; network-namespace/process
+- LAN exposure/TLS is intentionally not enabled. `[server] allow_remote` is
+  only an explicit opt-in guard. Keep the listener behind a trusted boundary:
+  forwarded identity headers must come from Serve.
+- A same-user process that can read the daemon data
+  directory remains trusted; network-namespace/process
   isolation for unsandboxed sidecars is still future work.
 - Full app mounts must configure a dedicated `host`; path-only app surfaces are
   rejected. The app origin is distinct from the shell origin.

@@ -14,15 +14,14 @@
 #   --install-dir <dir>          daemon install directory (default: ~/.local/bin)
 #   --no-desktop                 skip the desktop app
 #   --no-service                 do not install or restart the per-user service
-#   --no-agent-harness           skip the Agent Harness module
-#   --opencode                   install OpenCode (if needed) and select a free model
-#   --no-opencode                do not offer to install OpenCode
-#   --dry-run                    print the plan without downloading
+#   --opencode                   explicitly run OpenCode setup for automation
+#   --no-agent-harness, --no-opencode  deprecated (both skipped by default)
+#   --dry-run                    print the plan without downloading archives
 #   -h, --help                   show this help
 #
 # Environment equivalents:
 #   ORQELLA_VERSION, ORQELLA_DESKTOP_VERSION, ORQELLA_INSTALL_DIR,
-#   ORQELLA_NO_DESKTOP, ORQELLA_NO_SERVICE, ORQELLA_NO_AGENT_HARNESS, ORQELLA_OPENCODE (ask, install, or skip),
+#   ORQELLA_NO_DESKTOP, ORQELLA_NO_SERVICE, ORQELLA_OPENCODE (install or skip),
 #   ORQELLA_BASE_URL, ORQELLA_GITHUB_REPO
 #
 # Windows uses the combined installer from https://orqella.io/#download.
@@ -45,12 +44,7 @@ if [ -n "${ORQELLA_NO_SERVICE:-}" ]; then
 else
   INSTALL_SERVICE=yes
 fi
-if [ -n "${ORQELLA_NO_AGENT_HARNESS:-}" ]; then
-  INSTALL_AGENT_HARNESS=no
-else
-  INSTALL_AGENT_HARNESS=yes
-fi
-OPENCODE_MODE="${ORQELLA_OPENCODE:-ask}"
+OPENCODE_MODE="${ORQELLA_OPENCODE:-skip}"
 DRY_RUN=no
 
 say() { printf '==> %s\n' "$*"; }
@@ -68,16 +62,17 @@ Usage: install.sh [options]
   --install-dir <dir>          daemon install directory (default: ~/.local/bin)
   --no-desktop                 skip the desktop app
   --no-service                 do not install or restart the per-user service
-  --no-agent-harness           skip the Agent Harness module
-  --opencode                   install OpenCode (if needed) and select a free model
-  --no-opencode                do not offer to install OpenCode
-  --dry-run                    print the plan without downloading
+  --opencode                   explicitly run OpenCode setup for automation
+  --no-agent-harness           deprecated; Agent Harness is skipped
+  --no-opencode                deprecated; override ORQELLA_OPENCODE=install
+  --dry-run                    print the plan without downloading archives
   -h, --help                   show this help
 
 Environment: ORQELLA_VERSION, ORQELLA_DESKTOP_VERSION, ORQELLA_INSTALL_DIR,
-ORQELLA_NO_DESKTOP, ORQELLA_NO_SERVICE, ORQELLA_NO_AGENT_HARNESS,
-ORQELLA_OPENCODE (ask, install, or skip), ORQELLA_BASE_URL,
-ORQELLA_GITHUB_REPO.
+ORQELLA_NO_DESKTOP, ORQELLA_NO_SERVICE, ORQELLA_OPENCODE (install or skip;
+legacy ask means skip), ORQELLA_BASE_URL, ORQELLA_GITHUB_REPO.
+
+By default, choose optional AI tools and Tailscale remote access on first launch.
 
 Windows uses the combined installer from https://orqella.io/#download.
 EOF
@@ -121,7 +116,7 @@ while [ $# -gt 0 ]; do
       shift
       ;;
     --no-agent-harness)
-      INSTALL_AGENT_HARNESS=no
+      # Deprecated: the installer no longer installs the module.
       shift
       ;;
     --opencode)
@@ -147,10 +142,9 @@ while [ $# -gt 0 ]; do
 done
 
 case "$OPENCODE_MODE" in
-  ask|install|skip) ;;
-  1|yes|true) OPENCODE_MODE=install ;;
-  0|no|false) OPENCODE_MODE=skip ;;
-  *) die "ORQELLA_OPENCODE must be ask, install, or skip" ;;
+  install|1|yes|true) OPENCODE_MODE=install ;;
+  skip|ask|0|no|false) OPENCODE_MODE=skip ;;
+  *) die "ORQELLA_OPENCODE must be install or skip (legacy ask means skip)" ;;
 esac
 
 DAEMON_VERSION=${DAEMON_VERSION#v}
@@ -239,9 +233,44 @@ fetch_local() {
 
 valid_version() {
   case "$1" in
-    ''|*[!0-9A-Za-z.-]*) return 1 ;;
+    ''|*[!0-9A-Za-z.+-]*) return 1 ;;
     *) return 0 ;;
   esac
+}
+
+# Keep tag, draft and prerelease on the same JSON object. A redirect or a
+# list of tag names alone cannot distinguish a flagged prerelease.
+published_tags() {
+  if command -v jq >/dev/null 2>&1; then
+    jq -r 'arrays[] | objects | select((.draft // false) == false and (.prerelease // false) == false)
+      | .tag_name | strings | select(test("[^a-zA-Z0-9.+-]") | not)'
+  elif command -v python3 >/dev/null 2>&1; then
+    python3 -c '
+import json, re, sys
+releases = json.load(sys.stdin)
+for item in releases if isinstance(releases, list) else []:
+    if not isinstance(item, dict) or item.get("draft") or item.get("prerelease"):
+        continue
+    tag = item.get("tag_name")
+    if isinstance(tag, str) and re.fullmatch(r"[a-zA-Z0-9.+-]+", tag):
+        print(tag)'
+  else
+    warn "GitHub release discovery requires jq or python3; pass an explicit version"
+    return 1
+  fi
+}
+
+stable_versions() {
+  grep -E '^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$' \
+    | LC_ALL=C sort -t. -k1,1n -k2,2n -k3,3n | tail -1
+}
+
+manifest_version() {
+  version=$(printf '%s\n' "$versions" | sed -n "s/^${1}_version=//p" | sed -n '1p')
+  tag=$(printf '%s\n' "$versions" | sed -n "s/^${1}_tag=//p" | sed -n '1p')
+  if [ -z "$tag" ] || [ "$tag" = "${2}${version}" ]; then
+    printf '%s\n' "$version" | stable_versions
+  fi
 }
 
 resolve_versions() {
@@ -251,38 +280,27 @@ resolve_versions() {
   fi
 
   if [ -z "$DAEMON_VERSION" ]; then
-    DAEMON_VERSION=$(printf '%s\n' "$versions" | sed -n 's/^daemon_version=//p' | sed -n '1p')
+    DAEMON_VERSION=$(manifest_version daemon v)
   fi
   if [ "$INSTALL_DESKTOP" = yes ] && [ -z "$DESKTOP_VERSION" ]; then
-    DESKTOP_VERSION=$(printf '%s\n' "$versions" | sed -n 's/^desktop_version=//p' | sed -n '1p')
+    DESKTOP_VERSION=$(manifest_version desktop desktop-v)
   fi
 
+  if [ -z "$DAEMON_VERSION" ] || { [ "$INSTALL_DESKTOP" = yes ] && [ -z "$DESKTOP_VERSION" ]; }; then
+    tags=$(fetch_text "https://api.github.com/repos/$REPO/releases?per_page=100" 2>/dev/null | published_tags) || tags=
+  fi
   if [ -z "$DAEMON_VERSION" ]; then
-    latest=$(fetch_text "https://api.github.com/repos/$REPO/releases/latest" 2>/dev/null || true)
-    DAEMON_VERSION=$(printf '%s\n' "$latest" \
-      | sed -n 's/.*"tag_name": *"v\{0,1\}\([0-9][^"]*\)".*/\1/p' \
-      | sed -n '1p')
-  fi
-  if [ -z "$DAEMON_VERSION" ] && command -v curl >/dev/null 2>&1; then
-    final_url=$(curl -fsSIL -o /dev/null -w '%{url_effective}' \
-      "https://github.com/$REPO/releases/latest" 2>/dev/null || true)
-    DAEMON_VERSION=$(printf '%s\n' "$final_url" | sed -n 's#.*/tag/v\{0,1\}\([0-9][^/]*\)$#\1#p')
+    DAEMON_VERSION=$(printf '%s\n' "$tags" | sed -n 's/^v//p' | stable_versions)
   fi
 
   if [ "$INSTALL_DESKTOP" = yes ] && [ -z "$DESKTOP_VERSION" ]; then
-    releases=$(fetch_text "https://api.github.com/repos/$REPO/releases?per_page=100" 2>/dev/null || true)
-    DESKTOP_VERSION=$(printf '%s\n' "$releases" \
-      | grep -o '"tag_name": *"desktop-v[0-9][0-9A-Za-z.-]*"' 2>/dev/null \
-      | sed 's/.*desktop-v//;s/"$//' \
-      | grep -v -e '-' \
-      | sort -t. -k1,1n -k2,2n -k3,3n 2>/dev/null \
-      | tail -1)
+    DESKTOP_VERSION=$(printf '%s\n' "$tags" | sed -n 's/^desktop-v//p' | stable_versions)
   fi
 
-  valid_version "$DAEMON_VERSION" || die "could not determine the latest daemon release; pass --version <version>"
+  valid_version "$DAEMON_VERSION" || die "no stable daemon release found; pass --version <version>"
   if [ "$INSTALL_DESKTOP" = yes ]; then
     if ! valid_version "$DESKTOP_VERSION"; then
-      warn "could not determine a desktop release; continuing with the daemon only"
+      warn "no stable desktop release found; continuing with the daemon only"
       INSTALL_DESKTOP=no
     fi
   fi
@@ -320,15 +338,8 @@ print_plan() {
   else
     printf 'Desktop:  skipped\n'
   fi
-  if [ "$INSTALL_AGENT_HARNESS" = yes ]; then
-    printf 'Agents:   Agent Harness (use --no-agent-harness to skip)\n'
-    case "$OPENCODE_MODE" in
-      install) printf 'OpenCode: install with a free default model\n' ;;
-      skip) printf 'OpenCode: skipped\n' ;;
-      *) printf 'OpenCode: offer when no coding agent is found\n' ;;
-    esac
-  else
-    printf 'Agents:   skipped\n'
+  if [ "$OPENCODE_MODE" = install ]; then
+    printf 'OpenCode: run agent setup with --install-opencode --no-agent-harness\n'
   fi
   printf 'Install:  %s\n' "$INSTALL_DIR"
   if [ "$INSTALL_SERVICE" = yes ]; then
@@ -441,41 +452,15 @@ DAEMON_BIN="$INSTALL_DIR/orqella"
 [ -x "$DAEMON_BIN" ] || die "the daemon binary is missing at $DAEMON_BIN"
 installed_version=$("$DAEMON_BIN" --version 2>/dev/null | awk '{print $2; exit}' || true)
 
-# Install the agent workspace before the service starts so the module's
-# first-run default is seeded from the coding agents already on this machine.
-# Setup stops and restarts an existing managed service itself; --no-restart
-# keeps `--no-service` installs from touching it.
-setup_args=
-if [ "$INSTALL_AGENT_HARNESS" = no ]; then
-  setup_args="--no-agent-harness"
-fi
+# Explicit automation only. Do not infer consent to install the module.
 if [ "$OPENCODE_MODE" = install ]; then
-  setup_args="$setup_args --install-opencode"
-elif [ "$INSTALL_AGENT_HARNESS" = yes ] && [ "$OPENCODE_MODE" = ask ] \
-  && "$DAEMON_BIN" setup --needs-opencode >/dev/null 2>&1; then
-  answer=
-  prompted=no
-  if [ -r /dev/tty ] && [ -w /dev/tty ]; then
-    prompted=yes
-    printf '\nNo coding agent was detected.\n' >/dev/tty
-    printf 'Install OpenCode now and use its default free model? [Y/n] ' >/dev/tty
-    IFS= read -r answer </dev/tty || answer=
+  say "Setting up OpenCode"
+  set -- setup --install-opencode --no-agent-harness
+  if [ "$INSTALL_SERVICE" = no ]; then
+    set -- "$@" --no-restart
   fi
-  if [ "$prompted" = yes ]; then
-    case "$answer" in
-      ''|y|Y|yes|YES) setup_args="$setup_args --install-opencode" ;;
-    esac
-  fi
-fi
-if [ "$INSTALL_SERVICE" = no ]; then
-  setup_args="$setup_args --no-restart"
-fi
-
-if [ "$INSTALL_AGENT_HARNESS" = yes ] || [ "$OPENCODE_MODE" = install ]; then
-  say "Setting up the agent workspace"
-  # shellcheck disable=SC2086
-  if ! ORQELLA_INSTALLER=1 "$DAEMON_BIN" setup $setup_args; then
-    warn "agent workspace setup did not finish; run '$DAEMON_BIN setup' later"
+  if ! ORQELLA_INSTALLER=1 "$DAEMON_BIN" "$@"; then
+    warn "OpenCode setup did not finish; retry with '$DAEMON_BIN $*'"
   fi
 fi
 
@@ -529,16 +514,12 @@ fi
 
 printf '\n'
 printf 'Orqella %s is installed.\n' "${installed_version:-$DAEMON_VERSION}"
-printf '  dashboard  http://orqella.localhost:9477/\n'
 printf '  daemon     %s\n' "$DAEMON_BIN"
 if [ "$INSTALL_DESKTOP" = yes ]; then
   printf '  desktop    %s\n' "$desktop_display"
 fi
 if [ "$INSTALL_SERVICE" = yes ]; then
   printf '  service    %s\n' "$service_state"
-fi
-if [ "$INSTALL_AGENT_HARNESS" = yes ]; then
-  printf '  agents     Settings -> Agents in the dashboard\n'
 fi
 printf '\n'
 
@@ -557,25 +538,13 @@ if [ -n "$existing" ] && [ "$existing" != "$DAEMON_BIN" ]; then
   warn "remove it or put $INSTALL_DIR first so the new install is used."
 fi
 
-printf 'Useful commands:\n'
-printf '  %s doctor\n' "$DAEMON_BIN"
-printf '  %s open\n' "$DAEMON_BIN"
-printf '  %s uninstall\n' "$DAEMON_BIN"
-printf '\n'
-# Check the one dependency Orqella cannot install for the user. This runs even
-# when the agent workspace was skipped, and does not need the daemon. The
-# fallback keeps pinned releases without `tailnet check` useful.
-if "$DAEMON_BIN" tailnet check --help >/dev/null 2>&1; then
-  "$DAEMON_BIN" tailnet check || true
-elif command -v tailscale >/dev/null 2>&1; then
-  if tailscale status >/dev/null 2>&1; then
-    printf 'Tailscale       connected\n'
-  else
-    printf 'Tailscale       installed but not connected\n'
-    printf 'Start           Tailscale and sign in, then run "%s" tailnet enable\n' "$DAEMON_BIN"
-  fi
-else
-  printf 'Tailscale       not installed\n'
-  printf 'Install         https://tailscale.com/download\n'
-  printf 'Then            sign in and run "%s" tailnet enable\n' "$DAEMON_BIN"
+if [ "$service_state" = skipped ] || [ "$service_state" = "not installed" ]; then
+  printf 'If the daemon is not running, run "orqella serve" and leave that terminal open.\n'
+  printf 'Use a separate terminal for other commands.\n'
 fi
+if [ "$INSTALL_DESKTOP" = yes ]; then
+  printf 'Launch Orqella Desktop or run "orqella open" to open the dashboard.\n'
+else
+  printf 'Run "orqella open" to open the dashboard.\n'
+fi
+printf 'On first launch, you can set up AI tools and Tailscale remote access or skip both.\n'

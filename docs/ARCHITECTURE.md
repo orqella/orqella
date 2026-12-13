@@ -32,6 +32,16 @@ browser / native WebView
   one-time app handoff.
 - Remote full app: `http://<mount>.<node>.orqella.localhost:<port>`.
 
+`GET /` delivers a static locked shell; it never mints credentials. The shell
+checks `GET /__orqella/session` before booting. Local users run `orqella open`
+to exchange a fragment at `POST /__orqella/bootstrap`. Paired native clients
+can exchange a one-time code at `/__orqella/native-session`. The Serve path
+uses `/__orqella/tailnet-session` without a prior cookie. Only after session
+status confirms full authorization does the shell load `/api/v1/info`, shared
+state and module inventory. Expiry or a daemon restart requires fresh proof.
+The CLI, trusted local socket, pairing exchanges and peer requests keep
+their independent authentication paths. `/healthz` remains public.
+
 The top-level host rewrite maps an app host to `/p/<mount>/...` or `/n/<node>/p/<mount>/...` before Axum routing. This gives full apps a distinct browser origin instead of sharing the shell origin.
 
 ## Shell bundles
@@ -101,9 +111,11 @@ On the static public gateway, module frames share the gateway origin so the
 root service worker can proxy their assets, APIs, SSE, and WebSockets. The
 public page keeps no Tailscale node state, IPN, or auth key.
 
-The hub verifies Serve identity with `tailscale whois` and can exchange it for a
-privileged session when `[tailnet] browser_control` is on and the login is the
-hub owner or listed in `browser_users`. Native clients use isolated
+The hub checks the published Serve host and verifies the last forwarded IP
+with `tailscale whois`. An authorized node and matching nonempty Serve login
+are required. With `[tailnet] browser_control` on (the default), the Serve
+ACL grants verified users full access. A nonempty `browser_users` restricts
+this to the listed logins, with no owner exception. Native clients use isolated
 `*.orqella.localhost` app origins and the same tailnet transport. The public
 browser gateway loads forwarded apps on the gateway origin and maps their
 document, assets, APIs, navigations, and WebSockets to the hub app host.

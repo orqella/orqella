@@ -1,6 +1,13 @@
 # Build an Orqella module
 
-You are working inside an Orqella module staging directory. The user has described a dashboard page they want. Build it here.
+Build or edit the requested module in the current directory. Put `module.toml`
+at the root. For an edit, keep the module ID and preserve the published contract.
+
+In a managed Build or Edit job, the daemon supplies the request privately and
+owns validation, the Git checkpoint and installation. Do not commit, install,
+deploy, run a development install, or call an installation tool, even if another
+guide suggests it. Read and preserve project instructions such as `AGENTS.md`.
+Keep the request, conversation and job instructions out of the module.
 
 If the Orqella skill is available, load it before starting. It covers the CLI,
 the full manifest and host API contracts, themes, module repositories, and the
@@ -22,8 +29,7 @@ A module may instead provide `ui/overview.html` as an overview card, or both a p
 ## Rules
 
 - Keep all files inside this staging directory.
-- Do not read or write outside it, except that you may run `orqella module install .`
-  from this directory to install the finished module into the local daemon.
+- In a managed job, do not read or write outside this directory.
 - Do not add secrets.
 - Do not assume a specific user, hostname, port, or operating system.
 - Use the `window.orqella` SDK for host access. Do not try to read the dashboard's cookies.
@@ -44,7 +50,6 @@ A module may instead provide `ui/overview.html` as an overview card, or both a p
   `[[dependencies]]` with `id`, `optional`, and a short `reason`. Do not assume
   the dependency is installed; handle a missing optional dependency gracefully.
   Do not use dependencies as a source-code sharing mechanism.
-- The module is its own git repository. Commit a coherent initial state so the user can roll back.
 - Keep runtime data in `data/`; it is ignored. Do not commit caches, virtualenvs, model downloads, or logs.
 
 ## module.toml
@@ -307,13 +312,22 @@ Before finishing:
 3. Confirm every `orqella.call` method has a declared permission.
 4. Confirm the page has no hard-coded `/home/...` or machine-specific URLs.
 5. Confirm the page has a useful empty/error state.
-6. Commit the module in its own repository.
-7. Install the finished module with `orqella module install .` when the CLI is
-   available. This is explicitly allowed: the CLI resolves `.` against this
-   directory and writes the module into the daemon's own module store.
 
 ## Output
 
-When done, the daemon will validate and install the module. You may also run
-`orqella module install .` yourself to install the finished module. Do not stop
-at a plan: create the files.
+Create the files and report the checks you ran. In a managed job, stop here.
+
+## Standalone authoring only
+
+Outside a managed job, commit the source in its own repository and use
+`orqella module dev .` to install and open it for testing. Check the ID first:
+a manual install can replace an existing checkout. Before sharing older
+modules, inspect `TASK.md`, `AGENTS.md` and Git history for private work orders.
+These filenames can also contain legitimate project documentation.
+
+Managed jobs keep their request in workshop history, outside the source tree.
+New builds require an unused ID. Edits, including recovered edits, require the
+same installed source digest as the original snapshot. If the module was
+removed, changed or cannot be verified, compare the retained workshop with
+the latest source before starting a fresh edit. Copy out any work you want to
+keep before removing the session or clearing history.
