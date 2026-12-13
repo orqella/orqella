@@ -80,6 +80,16 @@ pub fn safe_rest(rest: &str) -> Option<String> {
     Some(clean.join("/"))
 }
 
+/// The raw, still-percent-encoded remainder after `/p/<mount>` (or
+/// `/n/<node>/p/<mount>`). Axum's `Path` extractor decodes `%2F` to `/`, which
+/// changes the upstream path for APIs that encode a file path in one segment.
+fn raw_proxy_rest(path: &str, mount: &str) -> Option<String> {
+    let marker = format!("/p/{mount}");
+    let index = path.find(&marker)?;
+    let rest = &path[index + marker.len()..];
+    Some(rest.strip_prefix('/').unwrap_or(rest).to_string())
+}
+
 const SESSION_COOKIE: &str = "orqella_session";
 
 /// Remove the dashboard session cookie from an upstream request while leaving
@@ -194,6 +204,11 @@ pub async fn handle(
     let Some(rest) = safe_rest(&rest) else {
         return (StatusCode::BAD_REQUEST, "invalid proxy path").into_response();
     };
+    // The wildcard capture percent-decodes its value, which turns an encoded
+    // slash (`%2F`) into a real path separator. ComfyUI's userdata API uses
+    // `workflows%2F<file>`, so forward the raw path instead and keep the
+    // decoded value only for validation.
+    let raw_rest = raw_proxy_rest(request.uri().path(), &mount).unwrap_or_else(|| rest.clone());
     let host_mode = true;
     let (mut parts, body) = request.into_parts();
     if parts.headers.contains_key(header::UPGRADE) {
@@ -208,14 +223,14 @@ pub async fn handle(
         strip_session_cookie(&mut headers);
         let uri = parts.uri.clone();
         return match WebSocketUpgrade::from_request_parts(&mut parts, &state).await {
-            Ok(ws) => proxy_websocket(ws, config, rest, headers, uri).await,
+            Ok(ws) => proxy_websocket(ws, config, raw_rest, headers, uri).await,
             Err(_) => (StatusCode::BAD_REQUEST, "invalid websocket upgrade").into_response(),
         };
     }
     proxy_http(
         state,
         config,
-        rest,
+        raw_rest,
         host_mode,
         Request::from_parts(parts, body),
     )
@@ -787,6 +802,22 @@ mod tests {
         assert_eq!(
             forwarded_origin(&config, None),
             Some("http://127.0.0.1:8188".to_string())
+        );
+    }
+
+    #[test]
+    fn raw_proxy_rest_preserves_encoded_slashes() {
+        assert_eq!(
+            raw_proxy_rest("/p/comfyui/api/userdata/workflows%2Ffile.json", "comfyui").as_deref(),
+            Some("api/userdata/workflows%2Ffile.json")
+        );
+        assert_eq!(
+            raw_proxy_rest("/n/laptop/p/comfyui/mobile/", "comfyui").as_deref(),
+            Some("mobile/")
+        );
+        assert_eq!(
+            raw_proxy_rest("/p/comfyui/", "comfyui").as_deref(),
+            Some("")
         );
     }
 

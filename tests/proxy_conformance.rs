@@ -120,6 +120,10 @@ async fn mock_path(OriginalUri(uri): OriginalUri) -> String {
     uri.path().to_string()
 }
 
+async fn mock_raw(OriginalUri(uri): OriginalUri) -> String {
+    uri.path().to_string()
+}
+
 async fn mock_sse() -> Response {
     let stream = futures_util::stream::iter(vec![
         Ok::<_, std::io::Error>(axum::body::Bytes::from_static(b"data: one\n\n")),
@@ -142,6 +146,7 @@ async fn start_mock() -> (SocketAddr, tokio::task::JoinHandle<()>) {
         .route("/origin-count", get(mock_origin_count))
         .route("/fetch-site", get(mock_fetch_site))
         .route("/path/{*rest}", get(mock_path))
+        .route("/raw/{*rest}", get(mock_raw))
         .route("/sse", get(mock_sse))
         .route("/ws", get(mock_ws));
     let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
@@ -275,6 +280,15 @@ async fn proxies_http_and_sse() {
         .unwrap();
     assert_eq!(trailing.status(), StatusCode::OK);
     assert_eq!(trailing.text().await.unwrap(), "/path/dir/");
+
+    let encoded = client
+        .get(format!("http://{temp}/p/mock/raw/a%2Fb"))
+        .header(header::HOST, "mock.orqella.localhost")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(encoded.status(), StatusCode::OK);
+    assert_eq!(encoded.text().await.unwrap(), "/raw/a%2Fb");
 
     let traversal = client
         .get(format!("http://{temp}/p/mock/%2e%2e/api/v1/audit"))

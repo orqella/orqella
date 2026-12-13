@@ -3,6 +3,13 @@
 All notable changes to the open-source Orqella core, dashboard, browser client,
 and desktop client are recorded here.
 
+## 0.17.3 — 2026-12-13
+
+- The proxy forwards the raw, percent-encoded path instead of the decoded
+  wildcard capture. APIs that encode a path inside one segment, such as
+  ComfyUI's `/api/userdata/workflows%2F<file>`, no longer 404 through an app
+  surface. Trailing slashes and `..` validation are unchanged.
+
 ## 0.17.2 — 2026-12-13
 
 - Proxy mounts with `rewrite_origin` also present `Sec-Fetch-Site: same-origin`
