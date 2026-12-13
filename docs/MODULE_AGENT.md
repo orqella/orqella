@@ -24,7 +24,7 @@ module.toml
 ui/index.html
 ```
 
-A module may instead provide `ui/overview.html` as an overview card, or both a page and a card. The page gets a navigation entry; the card can appear on any dashboard. The shell's home page is the built-in Ecosystem launcher, not a dashboard. The page may load local CSS and JavaScript from `ui/`. A sidecar backend is optional and should be used when the page needs real server-side work that the host APIs do not provide.
+A module may instead provide `ui/overview.html` as an overview card, or both a page and a card. The page gets a navigation entry; the card can appear on any dashboard. Home is the shell's built-in app launcher, not a dashboard. The page may load local CSS and JavaScript from `ui/`. A sidecar backend is optional and should be used when the page needs real server-side work that the host APIs do not provide.
 
 ## Rules
 

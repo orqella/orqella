@@ -164,7 +164,7 @@ clients never receive that token.
 | `orqella_module_log` | Bounded sidecar log tail. Logs may contain sensitive data. |
 | `orqella_catalog` | Curated module index with install/update state, permissions, and compatibility. |
 | `orqella_builds` | Build/edit jobs, status, module id, session id, workspace, and error. |
-| `orqella_dashboards` | Shared dashboards, card visibility, and layouts. The Ecosystem home page is not a dashboard. |
+| `orqella_dashboards` | Shared dashboards, card visibility, and layouts. The Home launcher is not a dashboard. |
 | `orqella_shell` | Active dashboard shell version, source, API range, bundled fallback, peer status, and last update check. |
 
 ### Dev profile

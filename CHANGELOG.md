@@ -3,6 +3,17 @@
 All notable changes to the open-source Orqella core, dashboard, browser client,
 and desktop client are recorded here.
 
+## 0.18.1 — 2026-12-13
+
+- Bundles [Shell 0.3.0](https://github.com/orqella/orqella-shell/releases/tag/shell-v0.3.0)
+  for new installations and offline fallback. Welcome and Home offer Feed,
+  Files and System through the catalog, with permission review before use.
+- Home replaces the Ecosystem launcher. Resume recent apps, dashboards and
+  builds across devices connected to the same hub. See pinned apps first,
+  filter by machine or switch to **By machine**. Expand **Offline machines**
+  to find cached apps and wake supported machines.
+- Restores the child process import needed for clean browser gateway builds.
+
 ## 0.18.0 — 2026-12-13
 
 - Default installers now set up only Orqella and startup at login. New hubs

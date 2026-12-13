@@ -38,9 +38,14 @@ Tailscale. Already have a hub? [Connect from another device](#remote-machines-an
 3. Choose **Find System** on the welcome screen, then **Install**. Review the
    changes and permissions. Open **Dashboard** to see live CPU and memory use.
    The card works with `node.metrics`; you can leave `agent` and `backend` off.
-   Later, find more apps in **Settings → General → Install module**.
+   Later, find more apps in **Home → Add app**.
 
-Choose **Continue to Home** to skip setup. You can change these choices later:
+Prefer **Feed** or **Files**? Choose either on the welcome screen, or select
+**Continue to Home** to skip setup. Home shows your recent apps, dashboards
+and builds across devices connected to this hub. Star an app to pin it on a
+specific machine, or choose **By machine** to group apps by computer.
+
+You can change these choices later:
 
 | I want to… | Where to go |
 | --- | --- |

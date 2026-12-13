@@ -115,7 +115,8 @@ The bare address in a new browser profile should show the unlock instructions.
 
 Check:
 
-- The Ecosystem home page renders from the Orqella brand.
+- The welcome screen and an empty **Home** both offer Feed, Files and System.
+  The Orqella logo and the **Home** navigation item open the same launcher.
 - **Continue to Home** skips setup. Reload and check that Direct is off,
   no module or agent was installed and Build offers **Choose agent**.
 - A fresh configuration shows a **Dashboard** tab with the installed overview cards.

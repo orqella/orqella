@@ -18,6 +18,14 @@ API range disqualifies the **whole** source. If the shell cannot boot, run
 `orqella shell status` and `orqella shell update` on the hub. Remove a broken
 development override before trying a replacement bundle.
 
+## Home
+
+Shell 0.3.0 calls the built-in launcher **Home**. Welcome and an empty Home
+link to Feed, Files and System in the catalog. Home shows up to three recent
+destinations from the hub. **Apps** lists pinned apps first and can filter by
+machine. **By machine** groups apps by computer. This preference is local to
+the device. Pins and recents remain shared through the existing APIs below.
+
 ## Dashboard API 1.1
 
 This shell requires HTTP API `1.1`. Routes remain under `/api/v1`, and the
