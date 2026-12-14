@@ -156,6 +156,44 @@ control plane or a relay service.
 
 The module page is served under `/m/<id>/`. The daemon injects a base URL and the SDK into HTML. The iframe is sandboxed without `allow-same-origin`; it posts requests to its parent. The shell validates the source frame, calls `/api/v1/modules/<id>/rpc`, and returns the result. The daemon checks the module's granted permissions.
 
+## Build workshops
+
+The selected machine owns the agent, job record, workshop and installation.
+The shell tracks jobs in Build and opens the configured conversation viewer
+on demand. Shared recents store the machine and job ID, never the prompt.
+The viewer owns agent activity and agent approvals. Module permission grants
+remain a separate operation after installation.
+
+These are additive HTTP API 1.1 routes under `/api/v1/nodes/{node}/build`.
+The hub forwards peer operations to the authenticated `/api/v1/peer/build`
+equivalents. They do not change module protocol 1.
+
+- `GET /workshop` reports workshop `protocol: 1`, agent preset, configuration,
+  executable availability and viewer availability. Probe the selected node:
+  the hub and target can upgrade independently.
+- `POST /workshop` with `action: "start"`, `prompt`, `review` (boolean),
+  optional `module_id` (edit) and optional `from_job` (repair or revision)
+  returns the queued job. A repair copies a retained workshop, preserving
+  the original target and edit base. An edit must still match the installed
+  source at the store's final locked check.
+- `GET /{id}/changes` compares an inactive, uninstalled workshop with current
+  source. It returns a digest, manifest summary, previous permissions and
+  changed files. Text previews are limited to 128 KiB per file, 512 KiB total
+  and 250 paths. Binary and omitted content still counts toward the digest.
+  History stores counts rather than source. Runtime data and Git history are
+  excluded from staging.
+- Review builds stop at `status: "review"`. `POST /workshop` with
+  `action: "apply"`, `id` and `digest` validates a fresh staged copy and
+  installs only if the digest still matches. A failed or interrupted review
+  job can return to review with `action: "validate"` and `id`. Bulk history
+  cleanup skips pending reviews; explicit deletion discards the workshop.
+
+The existing `/build` start route remains automatic. Older daemons can ignore
+unknown fields, so clients must never retry a review request on that route.
+Job `progress` includes the phase, agent, review choice, module name, issue code
+and optional change counts. An installed job can still fail during backend
+startup; use `installed` to distinguish it from a recoverable workshop.
+
 ## MCP gateway
 
 `orqella mcp` is a stdio MCP server, not another listener. It reads the private

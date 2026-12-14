@@ -15,6 +15,9 @@ use std::sync::{Arc, RwLock};
 use std::time::Duration;
 use tracing::warn;
 
+mod review;
+use review::{BuildProgress, compare, snapshot};
+
 /// Pass the prompt as the final argument by default, or substitute `{prompt}`
 /// when a custom harness expects a flag or a different argument position.
 fn prompt_args(agent: &AgentConfig, prompt: &str) -> Vec<String> {
@@ -59,6 +62,8 @@ pub struct BuildJob {
     /// copy rather than by the live agent process.
     #[serde(default, skip_serializing_if = "is_false")]
     pub recovered: bool,
+    #[serde(default)]
+    pub progress: BuildProgress,
 }
 
 fn is_false(value: &bool) -> bool {
@@ -125,7 +130,7 @@ impl BuildManager {
             jobs: Arc::new(RwLock::new(jobs)),
             processes: Arc::new(RwLock::new(HashMap::new())),
         };
-        manager.prune_jobs();
+        manager.prune_jobs(0, None);
         manager
     }
 
@@ -196,7 +201,9 @@ impl BuildManager {
             let mut jobs = self.jobs.write().expect("build jobs lock");
             let ids = jobs
                 .iter()
-                .filter(|(_, job)| is_build_job(job) && !is_active_job(job))
+                .filter(|(_, job)| {
+                    is_build_job(job) && !is_active_job(job) && job.status != "review"
+                })
                 .map(|(id, _)| id.clone())
                 .collect::<Vec<_>>();
             ids.iter()
@@ -216,17 +223,11 @@ impl BuildManager {
         {
             warn!(job = %job.id, %error, "could not delete agent job record");
         }
-        let workspace = Path::new(&job.workspace);
-        let jobs_root = self.paths.workshop_dir.join("jobs");
-        let is_workspace = std::fs::symlink_metadata(workspace)
-            .map(|metadata| metadata.file_type().is_dir())
-            .unwrap_or(false);
         // Only delete a directory the daemon created directly under jobs/.
         // A persisted or hand-edited job file must not widen this into an
         // arbitrary recursive delete.
-        if is_workspace
-            && workspace.parent() == Some(jobs_root.as_path())
-            && let Err(error) = std::fs::remove_dir_all(workspace)
+        if let Ok(workspace) = self.workshop(job)
+            && let Err(error) = std::fs::remove_dir_all(&workspace)
         {
             warn!(job = %job.id, %error, "could not delete agent workspace");
         }
@@ -239,6 +240,15 @@ impl BuildManager {
         self: &Arc<Self>,
         id: &str,
         modules: Arc<ModuleStore>,
+    ) -> Result<BuildJob> {
+        self.resume_build(id, modules, None).await
+    }
+
+    pub async fn resume_build(
+        self: &Arc<Self>,
+        id: &str,
+        modules: Arc<ModuleStore>,
+        approval: Option<String>,
     ) -> Result<BuildJob> {
         // Claim the job before yielding: another client cannot recover it
         // twice or clear its workshop while the installation is in progress.
@@ -254,6 +264,15 @@ impl BuildManager {
             if job.installed || job.status == "succeeded" {
                 anyhow::bail!("this build result was already installed");
             }
+            if job.status == "review" && approval.is_none() {
+                anyhow::bail!("review and approve this build before installing");
+            }
+            if approval.is_some() && (job.status != "review" || !job.progress.review) {
+                anyhow::bail!("this build is not awaiting review");
+            }
+            job.progress.issue.clear();
+            job.progress.changes = None;
+            job.progress.phase = "validate".into();
             job.status = "running".into();
             job.error = None;
             job.finished_at = None;
@@ -262,12 +281,21 @@ impl BuildManager {
         self.persist(&job);
         // A disconnected HTTP client must not cancel a sidecar restart.
         let manager = Arc::clone(self);
-        tokio::spawn(async move { manager.finish_build(&job, &modules, true).await }).await?
+        tokio::spawn(async move {
+            let recovered = approval.is_none() || job.recovered;
+            manager
+                .complete_build(&job, &modules, recovered, approval.as_deref())
+                .await
+        })
+        .await?
     }
 
     fn fail_job(&self, id: &str, error: &anyhow::Error) {
         self.update(id, |job| {
             job.status = "failed".into();
+            if job.progress.issue.is_empty() {
+                job.progress.issue.clone_from(&job.progress.phase);
+            }
             job.error = Some(format!("{error:#}"));
             job.finished_at = Some(util::now_iso());
         });
@@ -279,25 +307,35 @@ impl BuildManager {
         modules: &ModuleStore,
         recovered: bool,
     ) -> Result<BuildJob> {
-        if let Err(error) = self.install_result(job, modules, recovered).await {
-            self.fail_job(&job.id, &error);
-            return Err(error);
-        }
-        self.update(&job.id, |job| {
-            job.status = "succeeded".into();
-            job.error = None;
-            job.finished_at = Some(util::now_iso());
-        });
-        self.get(&job.id)
-            .context("build job disappeared after installation")
+        self.complete_build(job, modules, recovered, None).await
     }
 
-    async fn install_result(
+    async fn complete_build(
         &self,
         job: &BuildJob,
         modules: &ModuleStore,
         recovered: bool,
-    ) -> Result<()> {
+        approval: Option<&str>,
+    ) -> Result<BuildJob> {
+        self.update(&job.id, |j| j.progress.phase = "validate".into());
+        match self.install_result(job, modules, recovered, approval).await {
+            Err(error) => {
+                self.fail_job(&job.id, &error);
+                return Err(error);
+            }
+            Ok(installed) => self.update(&job.id, |job| {
+                job.status = if installed { "succeeded" } else { "review" }.into();
+                job.progress.phase.clone_from(&job.status);
+                job.recovered = recovered;
+                job.error = None;
+                job.finished_at = Some(util::now_iso());
+            }),
+        }
+        self.get(&job.id)
+            .context("build job disappeared after installation")
+    }
+
+    fn workshop(&self, job: &BuildJob) -> Result<PathBuf> {
         let workspace = Path::new(&job.workspace);
         if workspace.parent() != Some(self.paths.workshop_dir.join("jobs").as_path())
             || workspace.file_name() != Some(job.id.as_ref())
@@ -305,32 +343,113 @@ impl BuildManager {
         {
             anyhow::bail!("the workshop copy for this build session is missing");
         }
+        Ok(workspace.to_owned())
+    }
+
+    fn stage_workshop(&self, job: &BuildJob) -> Result<tempfile::TempDir> {
+        let workspace = self.workshop(job)?;
         // Pin the tree being validated. Never import agent-created Git history
         // (including legacy work orders) or modify the retained workshop.
         let stage = tempfile::tempdir_in(&self.paths.workshop_dir)?;
+        copy_editable_tree_inner(&workspace, stage.path(), &workspace)?;
+        Ok(stage)
+    }
+
+    pub fn changes(&self, id: &str, modules: &ModuleStore) -> Result<Value> {
+        let job = self
+            .get(id)
+            .filter(is_build_job)
+            .context("build job not found")?;
+        if is_active_job(&job) || job.installed || job.status == "succeeded" {
+            anyhow::bail!("only uninstalled, inactive workshops can be compared");
+        }
+        let stage = self.stage_workshop(&job)?;
+        let manifest = Manifest::load(stage.path()).ok();
+        let installed = job.module_id.as_deref().and_then(|id| modules.get(id));
+        let before = installed.as_ref().map(|m| m.root.as_path());
+        let files = snapshot(stage.path())?;
+        Ok(serde_json::json!({
+            "digest": review::fingerprint(&files)?,
+            "manifest": manifest.map(|m| m.summary()),
+            "comparison": compare(before, &files, true)?,
+            "previous_permissions": installed.map(|m| m.manifest.permissions.clone()).unwrap_or_default(),
+        }))
+    }
+
+    async fn install_result(
+        &self,
+        job: &BuildJob,
+        modules: &ModuleStore,
+        recovered: bool,
+        approval: Option<&str>,
+    ) -> Result<bool> {
+        let stage = self.stage_workshop(job)?;
         let source = stage.path();
-        copy_editable_tree_inner(workspace, source, workspace)?;
         let manifest =
             Manifest::load(source).context("the workshop copy does not contain a valid module")?;
-        manifest.validate(source)?;
         let id = &manifest.id;
         if job.kind == "edit" && job.module_id.as_ref() != Some(id) {
             anyhow::bail!(
                 "the workshop ID `{id}` does not match the original module; restore its ID before recovery"
             );
         }
-        self.update(&job.id, |job| job.module_id = Some(id.clone()));
         check_work_order(source, &job.prompt)?;
+        let files = snapshot(source)?;
+        if let Some(expected) = approval
+            && review::fingerprint(&files)? != expected
+        {
+            self.update(&job.id, |job| job.progress.issue = "review_changed".into());
+            anyhow::bail!(
+                "The workshop changed after review. Validate again to review the latest files."
+            );
+        }
+        self.update(&job.id, |job| {
+            job.module_id = Some(id.clone());
+            job.progress.name.clone_from(&manifest.name);
+        });
+        // Serialize managed installs before checking for conflicts so racing
+        // jobs report the same actionable issue as a stale review.
+        let reviewing = job.progress.review && approval.is_none();
+        let _installation = if reviewing {
+            None
+        } else {
+            Some(self.installation.lock().await)
+        };
+        let installed = modules.get(id);
+        let before = installed.as_ref().map(|m| m.root.as_path());
+        let edit_base = if job.kind == "edit" {
+            let Some(base) = job.base_digest.as_deref() else {
+                self.update(&job.id, |job| job.progress.issue = "source_changed".into());
+                anyhow::bail!(
+                    "this older edit has no base digest; compare the workshop with a fresh edit"
+                );
+            };
+            if before.map(digest_tree).transpose()?.as_deref() != Some(base) {
+                self.update(&job.id, |job| job.progress.issue = "source_changed".into());
+                anyhow::bail!(
+                    "module `{id}` changed or was removed during the edit; compare the retained workshop"
+                );
+            }
+            Some(base)
+        } else {
+            if installed.is_some() {
+                self.update(&job.id, |job| job.progress.issue = "id_taken".into());
+                anyhow::bail!("module `{id}` already exists; choose a new ID");
+            }
+            None
+        };
+        let summary = compare(before, &files, false)?;
+        self.update(&job.id, |job| job.progress.changes = Some(summary));
+        if reviewing {
+            return Ok(false);
+        }
+        self.update(&job.id, |job| job.progress.phase = "install".into());
 
         // The store owns Git history, quiesces the sidecar under the same
         // lock as the digest check, and restores service on rollback.
-        let _installation = self.installation.lock().await;
         modules.attach_sidecars(&self.sidecars);
         let was_running = job.kind == "edit" && self.sidecars.is_running(id);
-        if job.kind == "edit" {
-            let base = job.base_digest.as_deref().context(
-                "this older edit has no base digest; compare the workshop with a fresh edit",
-            )?;
+        if let Some(base) = edit_base {
             modules.install_edit_if_unchanged(source, base)
         } else {
             modules.install_new_from_path(source)
@@ -345,13 +464,14 @@ impl BuildManager {
             self.sidecars.record_failure(id, error.to_string());
             anyhow::bail!("Installed · needs attention: sidecar restart failed: {error:#}");
         }
-        Ok(())
+        Ok(true)
     }
 
     fn mark_installed(&self, id: &str, recovered: bool) {
         self.update(id, |job| {
             job.installed = true;
             job.recovered = recovered;
+            job.progress.phase = "backend".into();
         });
     }
 
@@ -377,18 +497,20 @@ impl BuildManager {
         Ok(())
     }
 
-    fn prune_jobs(&self) {
+    fn prune_jobs(&self, reserve: usize, keep: Option<&str>) {
         let mut jobs = self.jobs.write().expect("build jobs lock");
-        if jobs.len() < MAX_JOBS {
+        let remove = (jobs.len() + reserve).saturating_sub(MAX_JOBS);
+        if remove == 0 {
             return;
         }
         let mut finished = jobs
             .iter()
-            .filter(|(_, job)| !is_active_job(job))
+            .filter(|(_, job)| {
+                !is_active_job(job) && job.status != "review" && keep != Some(job.id.as_str())
+            })
             .map(|(id, job)| (job.started_at.clone(), id.clone()))
             .collect::<Vec<_>>();
         finished.sort();
-        let remove = jobs.len().saturating_sub(MAX_JOBS) + 1;
         for (_, id) in finished.into_iter().take(remove) {
             jobs.remove(&id);
             let _ = std::fs::remove_file(self.jobs_dir.join(format!("{id}.json")));
@@ -403,7 +525,7 @@ impl BuildManager {
     }
 
     pub fn start(self: &Arc<Self>, modules: Arc<ModuleStore>, prompt: String) -> Result<BuildJob> {
-        self.start_module(modules, None, prompt)
+        self.start_module(modules, None, prompt, false, None)
     }
 
     pub fn start_edit(
@@ -412,23 +534,58 @@ impl BuildManager {
         module_id: String,
         prompt: String,
     ) -> Result<BuildJob> {
-        self.start_module(modules, Some(module_id), prompt)
+        self.start_module(modules, Some(module_id), prompt, false, None)
     }
 
+    #[cfg(test)]
     fn prepare_module(
         &self,
         modules: &ModuleStore,
         module_id: Option<String>,
         prompt: String,
     ) -> Result<BuildJob> {
+        self.prepare_workshop(modules, module_id, prompt, false, None)
+    }
+
+    fn prepare_workshop(
+        &self,
+        modules: &ModuleStore,
+        module_id: Option<String>,
+        prompt: String,
+        review: bool,
+        from: Option<&str>,
+    ) -> Result<BuildJob> {
         if prompt.trim().is_empty() {
             anyhow::bail!("describe the module or modification you want");
         }
         self.check_can_start()?;
-        self.prune_jobs();
         let id = uuid::Uuid::new_v4().simple().to_string();
         let workspace = self.paths.workshop_dir.join("jobs").join(&id);
-        let base_digest = if let Some(module_id) = &module_id {
+        let base_digest = if let Some(previous) = from {
+            let original = self
+                .get(previous)
+                .filter(is_build_job)
+                .context("build job not found")?;
+            if original.installed
+                || !matches!(
+                    original.status.as_str(),
+                    "failed" | "interrupted" | "review"
+                )
+                || (original.kind == "edit") != module_id.is_some()
+                || (original.kind == "edit"
+                    && (original.module_id != module_id || original.base_digest.is_none()))
+            {
+                anyhow::bail!("cannot reuse this workshop for the selected target");
+            }
+            let source = self.workshop(&original)?;
+            if let Err(error) = copy_editable_tree(&source, &workspace)
+                .and_then(|_| check_work_order(&workspace, &original.prompt))
+            {
+                let _ = std::fs::remove_dir_all(&workspace);
+                return Err(error);
+            }
+            original.base_digest
+        } else if let Some(module_id) = &module_id {
             let installed = modules
                 .get(module_id)
                 .with_context(|| format!("module {module_id} is not installed"))?;
@@ -462,6 +619,12 @@ impl BuildManager {
                 "module"
             }
             .into(),
+            progress: BuildProgress {
+                phase: "queued".into(),
+                agent: self.agent_snapshot().effective_preset(),
+                review,
+                ..Default::default()
+            },
             module_id,
             base_digest,
             installed: false,
@@ -474,6 +637,8 @@ impl BuildManager {
         // The private history record is the work order. It is a sibling of
         // jobs/, never part of a checkout or an exported package.
         write_job(&self.jobs_dir.join(format!("{id}.json")), &job)?;
+        // A repair must not evict its own parent at the history limit.
+        self.prune_jobs(1, from);
         self.jobs
             .write()
             .expect("build jobs lock")
@@ -481,17 +646,22 @@ impl BuildManager {
         Ok(job)
     }
 
-    fn start_module(
+    pub fn start_module(
         self: &Arc<Self>,
         modules: Arc<ModuleStore>,
         module_id: Option<String>,
         prompt: String,
+        review: bool,
+        from: Option<&str>,
     ) -> Result<BuildJob> {
-        let job = self.prepare_module(&modules, module_id, prompt)?;
+        let job = self.prepare_workshop(&modules, module_id, prompt, review, from)?;
         let manager = Arc::clone(self);
         let task = job.clone();
         tokio::spawn(async move {
-            manager.update(&task.id, |job| job.status = "running".into());
+            manager.update(&task.id, |job| {
+                job.status = "running".into();
+                job.progress.phase = "agent".into();
+            });
             let prompt = module_prompt(task.module_id.as_deref(), &task.prompt);
             if let Err(error) = manager
                 .clone()
@@ -516,7 +686,7 @@ impl BuildManager {
             anyhow::bail!("describe the theme you want");
         }
         self.check_can_start()?;
-        self.prune_jobs();
+        self.prune_jobs(1, None);
         let id = uuid::Uuid::new_v4().simple().to_string();
         let workspace = self.paths.workshop_dir.join("jobs").join(&id);
         std::fs::create_dir_all(&workspace)?;
@@ -541,6 +711,7 @@ impl BuildManager {
             module_id: None,
             workspace: workspace.to_string_lossy().to_string(),
             kind: "theme".into(),
+            progress: Default::default(),
             started_at: util::now_iso(),
             finished_at: None,
             session_id: None,
@@ -570,7 +741,7 @@ impl BuildManager {
             anyhow::bail!("describe what the agent should do");
         }
         self.check_can_start()?;
-        self.prune_jobs();
+        self.prune_jobs(1, None);
         let root = std::path::PathBuf::from(shellexpand_home(&root));
         let root = root.canonicalize().context("agent root does not exist")?;
         if !root.is_dir() {
@@ -590,6 +761,7 @@ impl BuildManager {
             module_id: None,
             workspace: root.to_string_lossy().to_string(),
             kind: "agent".into(),
+            progress: Default::default(),
             started_at: util::now_iso(),
             finished_at: None,
             session_id: None,
@@ -878,6 +1050,20 @@ fn copy_editable_tree(src: &Path, dst: &Path) -> Result<()> {
     copy_editable_tree_inner(src, dst, src)
 }
 
+fn skip_editable(name: &std::ffi::OsStr, at_root: bool) -> bool {
+    let name = name.to_string_lossy();
+    (at_root
+        && (name.eq_ignore_ascii_case("data")
+            || matches!(
+                name.as_ref(),
+                ".config" | ".cache" | ".local" | "sidecar.log"
+            )))
+        || matches!(
+            name.as_ref(),
+            ".git" | "target" | "node_modules" | ".venv" | "__pycache__"
+        )
+}
+
 fn copy_editable_tree_inner(src: &Path, dst: &Path, root: &Path) -> Result<()> {
     let at_root = src == root;
     for entry in std::fs::read_dir(src)
@@ -885,18 +1071,7 @@ fn copy_editable_tree_inner(src: &Path, dst: &Path, root: &Path) -> Result<()> {
     {
         let entry = entry?;
         let name = entry.file_name();
-        let name_str = name.to_string_lossy();
-        if (at_root
-            && (name_str.eq_ignore_ascii_case("data")
-                || matches!(
-                    name_str.as_ref(),
-                    ".config" | ".cache" | ".local" | "sidecar.log"
-                )))
-            || matches!(
-                name_str.as_ref(),
-                ".git" | "target" | "node_modules" | ".venv" | "__pycache__"
-            )
-        {
+        if skip_editable(&name, at_root) {
             continue;
         }
         let target = dst.join(name);
@@ -1223,6 +1398,7 @@ mod tests {
     fn loads_persisted_jobs_and_marks_interrupted_work_interrupted() {
         let dir = tempfile::tempdir().expect("temp dir");
         let running = BuildJob {
+            progress: Default::default(),
             id: "running-job".into(),
             installed: false,
             base_digest: None,
@@ -1293,6 +1469,7 @@ mod tests {
         let dir = tempfile::tempdir().expect("temp dir");
         let job = BuildJob {
             id: "legacy-job".into(),
+            progress: Default::default(),
             installed: false,
             base_digest: None,
             prompt: "build it".into(),
@@ -1377,6 +1554,132 @@ entry = "ui/index.html"
             .unwrap_err();
         assert!(error.to_string().contains("Settings → Agents"));
         assert!(manager.jobs.read().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn review_pins_files_across_restart_and_recovery_and_keeps_history_private() {
+        let root = tempfile::tempdir().unwrap();
+        let paths = Paths::from_root(root.path()).unwrap();
+        let modules = Arc::new(ModuleStore::load(paths.clone()).await.unwrap());
+        let manager = test_manager(&paths);
+        let job = manager
+            .prepare_workshop(&modules, None, REQUEST.into(), true, None)
+            .unwrap();
+        let tree = Path::new(&job.workspace);
+        write_module(tree);
+        std::fs::create_dir(tree.join("data")).unwrap();
+        std::fs::write(tree.join("data/private"), "runtime state").unwrap();
+        let ready = manager.finish_build(&job, &modules, false).await.unwrap();
+        assert_eq!(ready.status, "review");
+        assert_eq!(manager.clear_finished_builds(), 0);
+        assert!(modules.get(TEST_ID).is_none());
+        let manager = test_manager(&paths);
+        assert!(
+            manager
+                .recover_build(&job.id, modules.clone())
+                .await
+                .is_err()
+        );
+        let review = manager.changes(&job.id, &modules).unwrap();
+        assert_eq!(review["comparison"]["added"], 2);
+        assert!(!review.to_string().contains("runtime state"));
+        assert!(
+            !serde_json::to_string(&manager.list())
+                .unwrap()
+                .contains("<html>")
+        );
+        std::fs::write(tree.join("ui/index.html"), "changed after review").unwrap();
+        assert!(
+            manager
+                .resume_build(
+                    &job.id,
+                    modules.clone(),
+                    Some(review["digest"].as_str().unwrap().into())
+                )
+                .await
+                .is_err()
+        );
+        assert!(modules.get(TEST_ID).is_none());
+        let ready = manager
+            .recover_build(&job.id, modules.clone())
+            .await
+            .unwrap();
+        assert_eq!(ready.status, "review");
+        let review = manager.changes(&job.id, &modules).unwrap();
+        let installed = manager
+            .resume_build(
+                &job.id,
+                modules.clone(),
+                Some(review["digest"].as_str().unwrap().into()),
+            )
+            .await
+            .unwrap();
+        assert!(installed.installed);
+        let edit = manager
+            .prepare_workshop(&modules, Some(TEST_ID.into()), REQUEST.into(), true, None)
+            .unwrap();
+        std::fs::write(
+            Path::new(&edit.workspace).join("ui/index.html"),
+            "proposed edit",
+        )
+        .unwrap();
+        manager.finish_build(&edit, &modules, false).await.unwrap();
+        let review = manager.changes(&edit.id, &modules).unwrap();
+        assert_eq!(review["comparison"]["modified"], 1);
+        assert_eq!(
+            review["comparison"]["files"][0]["before"],
+            "changed after review"
+        );
+        assert_eq!(review["comparison"]["files"][0]["after"], "proposed edit");
+        let page = paths.module_dir(TEST_ID).join("ui/index.html");
+        std::fs::write(&page, "concurrent change").unwrap();
+        assert!(
+            manager
+                .resume_build(
+                    &edit.id,
+                    modules.clone(),
+                    Some(review["digest"].as_str().unwrap().into())
+                )
+                .await
+                .is_err()
+        );
+        assert_eq!(std::fs::read_to_string(page).unwrap(), "concurrent change");
+        assert_eq!(
+            manager.get(&edit.id).unwrap().progress.issue,
+            "source_changed"
+        );
+    }
+
+    #[tokio::test]
+    async fn repair_copies_failed_workshop_without_changing_target_or_original() {
+        let root = tempfile::tempdir().unwrap();
+        let paths = Paths::from_root(root.path()).unwrap();
+        let modules = ModuleStore::load(paths.clone()).await.unwrap();
+        let manager = test_manager(&paths);
+        let job = manager
+            .prepare_module(&modules, None, REQUEST.into())
+            .unwrap();
+        let page = Path::new(&job.workspace).join("unfinished.html");
+        std::fs::write(&page, "partial work").unwrap();
+        assert!(manager.finish_build(&job, &modules, false).await.is_err());
+        assert!(
+            manager
+                .prepare_workshop(
+                    &modules,
+                    Some(TEST_ID.into()),
+                    REQUEST.into(),
+                    false,
+                    Some(&job.id)
+                )
+                .is_err()
+        );
+        let fix = manager
+            .prepare_workshop(&modules, None, "fix validation".into(), true, Some(&job.id))
+            .unwrap();
+        let copy = Path::new(&fix.workspace).join("unfinished.html");
+        assert_eq!(std::fs::read_to_string(&copy).unwrap(), "partial work");
+        std::fs::write(copy, "changed").unwrap();
+        assert_eq!(std::fs::read_to_string(page).unwrap(), "partial work");
     }
 
     #[tokio::test]
@@ -1725,6 +2028,7 @@ entry = "ui/index.html"
         std::fs::create_dir_all(&jobs_dir).unwrap();
 
         let job = |id: &str, status: &str, kind: &str| BuildJob {
+            progress: Default::default(),
             id: id.into(),
             installed: false,
             base_digest: None,

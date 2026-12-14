@@ -3,6 +3,33 @@ use super::*;
 use futures_util::StreamExt;
 use std::io::Read;
 
+// A peer may have prepended its SDK to a fragment with no document head.
+// Never splice another script into a literal "<head>" inside that SDK.
+fn inject_before_scripts(html: &str, inject: &str) -> String {
+    let prefix = html
+        .split_once("<script")
+        .map_or(html, |(prefix, _)| prefix);
+    let insert = prefix
+        .find("<head>")
+        .map_or(0, |head| head + "<head>".len());
+    format!("{}{inject}{}", &html[..insert], &html[insert..])
+}
+
+#[test]
+fn remote_sdk_precedes_peer_script_even_on_headless_fragments() {
+    let peer = "<base href=\"/m/card/\"><script>/* <head> */</script>";
+    for page in ["<p>Card</p>", "<html><head></head></html>"] {
+        let served = inject_before_scripts(page, peer);
+        let proxied = inject_before_scripts(&served, "<script>hub()</script>");
+        assert!(proxied.contains(&format!("<script>hub()</script>{peer}")));
+        assert_eq!(
+            proxied
+                .replace("<script>hub()</script>", "")
+                .replace(peer, ""),
+            page
+        );
+    }
+}
 const MAX_MODULE_ASSET_BYTES: u64 = 16 * 1024 * 1024;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -136,12 +163,7 @@ pub(super) async fn serve_module_file(
             format!("/m/{id}/{parent}/")
         };
         let inject = format!("<base href=\"{base}\"><script>{sdk}</script>");
-        let html = if let Some(head) = html.find("<head>") {
-            let insert = head + "<head>".len();
-            format!("{}{inject}{}", &html[..insert], &html[insert..])
-        } else {
-            format!("{inject}{html}")
-        };
+        let html = inject_before_scripts(&html, &inject);
         let frame_sources = module.manifest.ui.frame_sources();
         let mut headers = HeaderMap::new();
         headers.insert(
@@ -554,19 +576,13 @@ pub(super) async fn remote_module_file(
         let html = String::from_utf8_lossy(&bytes);
         let peer_base = format!("href=\"/m/{id}/");
         let local_base = format!("href=\"/n/{node}/m/{id}/");
-        let mut html = html.replace(&peer_base, &local_base);
+        let html = html.replace(&peer_base, &local_base);
         // Use this daemon's SDK for remote pages too. Besides keeping the
         // frame nonce contract consistent across a rolling upgrade, it avoids
         // trusting a peer's older (or modified) SDK for the local frame.
         let sdk = include_str!("../assets/sdk.js");
         let inject = format!("<script>{sdk}</script>");
-        html = if let Some(head) = html.find("<head>") {
-            let insert = head + "<head>".len();
-            format!("{}{inject}{}", &html[..insert], &html[insert..])
-        } else {
-            format!("{inject}{html}")
-        };
-        html.into_bytes()
+        inject_before_scripts(&html, &inject).into_bytes()
     } else {
         bytes.to_vec()
     };

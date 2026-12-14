@@ -1787,6 +1787,29 @@ async fn module_surfaces_and_missing_modules_return_expected_statuses() {
 #[tokio::test]
 async fn build_history_can_be_cleared_and_removed() {
     let harness = Harness::new().await;
+    let info = harness
+        .request(
+            Method::GET,
+            "/api/v1/nodes/local/build/workshop",
+            harness.admin_headers(),
+            None,
+        )
+        .await;
+    assert_eq!(body_json(info).await["protocol"], 1);
+    for path in [
+        "/api/v1/peer/build/workshop",
+        "/api/v1/peer/build/unknown/changes",
+    ] {
+        let mut headers = HeaderMap::new();
+        headers.insert(header::HOST, HeaderValue::from_static(HOST));
+        assert_eq!(
+            harness
+                .request(Method::GET, path, headers, None)
+                .await
+                .status(),
+            StatusCode::UNAUTHORIZED
+        );
+    }
     let response = harness
         .request(
             Method::DELETE,
@@ -1861,6 +1884,15 @@ async fn interrupted_build_results_can_be_recovered() {
     .unwrap();
 
     let harness = Harness::from_paths(root, paths).await;
+    let validate = harness
+        .json(
+            Method::POST,
+            "/api/v1/nodes/local/build/workshop",
+            json!({"action":"validate","id":"recover-me"}),
+        )
+        .await;
+    assert_eq!(validate.status(), StatusCode::CONFLICT);
+    assert!(harness.state.modules.get("test.http").is_none());
     let response = harness
         .request(
             Method::POST,

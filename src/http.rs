@@ -349,6 +349,14 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/api/v1/build/{id}/recover", post(build::recover_build))
         .route("/api/v1/build/{id}/open", get(build::open_build_session))
         .route(
+            "/api/v1/nodes/{node}/build/workshop",
+            get(build::node_workshop_info).post(build::node_workshop),
+        )
+        .route(
+            "/api/v1/nodes/{node}/build/{id}/changes",
+            get(build::node_changes),
+        )
+        .route(
             "/api/v1/nodes/{node}/build",
             get(build::node_list_builds)
                 .post(build::node_start_build)
@@ -486,6 +494,11 @@ pub fn router(state: Arc<AppState>) -> Router {
             post(build::peer_recover_build),
         )
         .route("/api/v1/peer/build/{id}/open", get(build::peer_open_build))
+        .route(
+            "/api/v1/peer/build/workshop",
+            get(build::peer_workshop_info).post(build::peer_workshop),
+        )
+        .route("/api/v1/peer/build/{id}/changes", get(build::peer_changes))
         .route(
             "/api/v1/peer/modules/{id}/rpc",
             post(module_pages::peer_module_rpc),

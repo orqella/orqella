@@ -3,6 +3,22 @@
 All notable changes to the open-source Orqella core, dashboard, browser client,
 and desktop client are recorded here.
 
+## 0.19.0 — 2026-12-14
+
+- Bundle [Shell 0.4.0](https://github.com/orqella/orqella-shell/releases/tag/shell-v0.4.0)
+  with one Build workspace for new modules and edits, separate drafts per
+  machine and target, searchable sessions and progress on desktop and mobile.
+- Choose **Review before install** to inspect files and permissions before
+  applying a build. Approval is tied to the reviewed source. Automatic
+  installation remains the default; sensitive permissions still need approval.
+- Fix a failed workshop with an agent on a separate copy, recover interrupted
+  work, and compare edits against the latest installed source. Update both
+  the hub and the target machine to use the new workshop features.
+- Open the result, add a card to a shared dashboard or continue editing.
+  Stay in Build by default or follow the conversation in the configured viewer.
+- Fix opening a remote module whose HTML omits an explicit document head.
+  HTTP API 1.1 and module protocol 1 remain compatible.
+
 ## Desktop 0.4.9 — 2026-12-14
 
 - Restore Terminal and other WebSocket connections when Desktop connects

@@ -7,6 +7,176 @@ pub(super) struct BuildRequest {
     module_id: Option<String>,
 }
 
+// A separate route is intentional. Older machines ignore unknown JSON fields
+// on /build, which would silently turn a review request into an auto-install.
+#[derive(Deserialize, Serialize)]
+#[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
+pub(super) enum WorkshopRequest {
+    Start {
+        prompt: String,
+        module_id: Option<String>,
+        from_job: Option<String>,
+        review: bool,
+    },
+    Apply {
+        id: String,
+        digest: String,
+    },
+    Validate {
+        id: String,
+    },
+}
+
+fn workshop_info(state: &AppState) -> Response {
+    let agent = state.config().agent.clone();
+    Json(json!({
+        "protocol": 1,
+        "agent": agent.effective_preset(),
+        "configured": !agent.command.trim().is_empty(),
+        "available": crate::setup::find_binary(&agent.command).is_some(),
+        "viewer": build_viewer(state).is_ok(),
+    }))
+    .into_response()
+}
+
+async fn workshop(state: Arc<AppState>, body: WorkshopRequest, remote: bool) -> Response {
+    match body {
+        WorkshopRequest::Start {
+            prompt,
+            module_id,
+            review,
+            from_job,
+        } => {
+            match state.builder.start_module(
+                state.modules.clone(),
+                module_id,
+                prompt,
+                review,
+                from_job.as_deref(),
+            ) {
+                Ok(job) => {
+                    let action = if job.kind == "edit" {
+                        "build.edit"
+                    } else {
+                        "build.start"
+                    };
+                    state.audit(action, json!({"job":job.id,"module":job.module_id,"review":review,"remote":remote}));
+                    Json(json!({"ok":true,"job":job})).into_response()
+                }
+                Err(e) => (StatusCode::BAD_REQUEST, format!("{e:#}")).into_response(),
+            }
+        }
+        WorkshopRequest::Validate { id } => {
+            // Keep review-only recovery on the capability-gated route, even
+            // if the peer is replaced between listing the job and resuming it.
+            if !state.builder.get(&id).is_some_and(|j| j.progress.review) {
+                return (StatusCode::CONFLICT, "this build does not require review")
+                    .into_response();
+            }
+            recover_build(State(state), Path(id)).await
+        }
+        WorkshopRequest::Apply { id, digest } => {
+            if util::validate_module_id(&id).is_err()
+                || digest.len() != 64
+                || !digest.bytes().all(|b| b.is_ascii_hexdigit())
+            {
+                return (StatusCode::BAD_REQUEST, "invalid job or review digest").into_response();
+            }
+            match state
+                .builder
+                .resume_build(&id, state.modules.clone(), Some(digest))
+                .await
+            {
+                Ok(job) => {
+                    state.audit(
+                        "build.apply",
+                        json!({"job":id,"module":job.module_id,"remote":remote}),
+                    );
+                    Json(json!({"ok":true,"job":job})).into_response()
+                }
+                Err(e) => (StatusCode::CONFLICT, format!("{e:#}")).into_response(),
+            }
+        }
+    }
+}
+
+async fn changes(state: Arc<AppState>, id: String) -> Response {
+    match tokio::task::spawn_blocking(move || state.builder.changes(&id, &state.modules)).await {
+        Ok(Ok(value)) => Json(value).into_response(),
+        Ok(Err(e)) => (StatusCode::CONFLICT, format!("{e:#}")).into_response(),
+        Err(_) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+    }
+}
+
+pub(super) async fn node_workshop_info(
+    State(state): State<Arc<AppState>>,
+    Path(node): Path<String>,
+) -> Response {
+    if node == "local" {
+        return workshop_info(&state);
+    }
+    forward_peer_build_request(&state, &node, Method::GET, "/workshop", None).await
+}
+
+pub(super) async fn node_workshop(
+    State(state): State<Arc<AppState>>,
+    Path(node): Path<String>,
+    Json(body): Json<WorkshopRequest>,
+) -> Response {
+    if node == "local" {
+        return workshop(state, body, false).await;
+    }
+    forward_peer_build_request(&state, &node, Method::POST, "/workshop", Some(body)).await
+}
+
+pub(super) async fn node_changes(
+    State(state): State<Arc<AppState>>,
+    Path((node, id)): Path<(String, String)>,
+) -> Response {
+    if util::validate_module_id(&id).is_err() {
+        return StatusCode::BAD_REQUEST.into_response();
+    }
+    if node == "local" {
+        return changes(state, id).await;
+    }
+    forward_peer_build_request(&state, &node, Method::GET, &format!("/{id}/changes"), None).await
+}
+
+pub(super) async fn peer_workshop_info(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+) -> Response {
+    if !peer_authorized(&state, &headers) {
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
+    workshop_info(&state)
+}
+
+pub(super) async fn peer_workshop(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(body): Json<WorkshopRequest>,
+) -> Response {
+    if !peer_authorized(&state, &headers) {
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
+    workshop(state, body, true).await
+}
+
+pub(super) async fn peer_changes(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+) -> Response {
+    if !peer_authorized(&state, &headers) {
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
+    if util::validate_module_id(&id).is_err() {
+        return StatusCode::BAD_REQUEST.into_response();
+    }
+    changes(state, id).await
+}
+
 fn build_viewer(state: &AppState) -> Result<AgentViewerConfig> {
     let viewer = state
         .config()
@@ -111,7 +281,9 @@ pub(super) async fn list_builds(State(state): State<Arc<AppState>>) -> Response 
             .filter(|job| job.kind == "module" || job.kind == "edit")
             .map(|job| {
                 let mut item = json!(job);
-                if !job.installed && matches!(job.status.as_str(), "failed" | "interrupted") {
+                if !job.installed
+                    && matches!(job.status.as_str(), "failed" | "interrupted" | "review")
+                {
                     // Resolve on the owning machine, not the viewing hub. The
                     // target may have been removed since the job finished.
                     item["installed_path"] = json!(
@@ -120,7 +292,10 @@ pub(super) async fn list_builds(State(state): State<Arc<AppState>>) -> Response 
                             .and_then(|id| state.modules.get(id))
                             .map(|module| module.root)
                     );
-                    item["can_recover"] = json!(job.kind == "module" || job.base_digest.is_some());
+                    item["can_recover"] = json!(
+                        job.status != "review"
+                            && (job.kind == "module" || job.base_digest.is_some())
+                    );
                 }
                 item
             })
@@ -262,6 +437,7 @@ async fn forward_peer_build_request(
     node: &str,
     method: Method,
     suffix: &str,
+    body: Option<WorkshopRequest>,
 ) -> Response {
     let peer = match build_peer(state, node).await {
         Ok(peer) => peer,
@@ -270,16 +446,18 @@ async fn forward_peer_build_request(
     let Some(url) = state.peer_url(&peer) else {
         return (StatusCode::BAD_GATEWAY, "peer has no reachable URL").into_response();
     };
-    let response = state
+    let mut request = state
         .client
         .request(
             method,
             format!("{}/api/v1/peer/build{}", url.trim_end_matches('/'), suffix),
         )
         .header("X-Orqella-Peer-Token", &peer.token)
-        .timeout(std::time::Duration::from_secs(15))
-        .send()
-        .await;
+        .timeout(std::time::Duration::from_secs(30));
+    if let Some(body) = body {
+        request = request.json(&body);
+    }
+    let response = request.send().await;
     let response = match response {
         Ok(response) => response,
         Err(error) => {
@@ -370,7 +548,7 @@ pub(super) async fn node_clear_builds(
     if node == "local" {
         return clear_builds(State(state)).await;
     }
-    forward_peer_build_request(&state, &node, Method::DELETE, "").await
+    forward_peer_build_request(&state, &node, Method::DELETE, "", None).await
 }
 
 pub(super) async fn node_remove_build(
@@ -383,7 +561,7 @@ pub(super) async fn node_remove_build(
     if node == "local" {
         return remove_build(State(state), Path(id)).await;
     }
-    forward_peer_build_request(&state, &node, Method::DELETE, &format!("/{id}")).await
+    forward_peer_build_request(&state, &node, Method::DELETE, &format!("/{id}"), None).await
 }
 
 pub(super) async fn node_recover_build(
@@ -396,7 +574,7 @@ pub(super) async fn node_recover_build(
     if node == "local" {
         return recover_build(State(state), Path(id)).await;
     }
-    forward_peer_build_request(&state, &node, Method::POST, &format!("/{id}/recover")).await
+    forward_peer_build_request(&state, &node, Method::POST, &format!("/{id}/recover"), None).await
 }
 
 pub(super) async fn node_start_build(

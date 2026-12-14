@@ -168,6 +168,7 @@ fn job_change(job: crate::agent::BuildJob) -> Option<Change> {
         "succeeded" => "Installed",
         "failed" => "Failed · not installed",
         "interrupted" => "Interrupted",
+        "review" => "Awaiting review · not installed",
         "running" => "Running",
         "queued" => "Queued",
         _ => return None,
