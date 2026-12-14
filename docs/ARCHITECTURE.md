@@ -200,6 +200,10 @@ requiring its Serve host, resolving the last forwarded address with
 `tailscale whois`, and checking that the source node is authorized and its
 login matches. Pair tokens remain for non-Tailscale and direct routes.
 
+For HTTPS peer routes the hub opens a certificate-verified `wss://` connection
+for module and app WebSockets. The hub's WebSocket client needs TLS support
+independently of its HTTP client, even when the dashboard connects over loopback.
+
 The tailnet manager refreshes status, fleet discovery, and peer routes
 periodically, and the resume watchdog refreshes it after a system suspend.
 Serve uses a dedicated HTTPS port (default 9443). The daemon never needs a

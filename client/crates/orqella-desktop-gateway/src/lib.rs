@@ -1651,7 +1651,7 @@ async fn bridge_websocket(
     }
     let (upstream, response) = tokio_tungstenite::connect_async(request)
         .await
-        .with_context(|| format!("connect upstream WebSocket {upstream_url}"))?;
+        .context("connect upstream WebSocket")?;
     debug!(status = ?response.status(), "gateway upstream WebSocket connected");
     let (mut client_tx, mut client_rx) = client.split();
     let (mut upstream_tx, mut upstream_rx) = upstream.split();
@@ -2440,6 +2440,33 @@ mod tests {
         );
         assert_eq!(upstream.ws_base(), "wss://desk.tailnet-name.ts.net:9443");
         assert_eq!(upstream.origin(), "https://desk.tailnet-name.ts.net:9443");
+    }
+
+    #[tokio::test]
+    async fn gateway_starts_tls_for_module_websockets_to_https_hubs() {
+        use tokio::io::AsyncReadExt;
+
+        let hub = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let gateway = Gateway::start(GatewayConfig {
+            upstream: Upstream::https("127.0.0.1", hub.local_addr().unwrap().port()),
+            ..GatewayConfig::local(0)
+        })
+        .await
+        .unwrap();
+        let url = format!("ws://{}/m/terminal/ws/terminal", gateway.local_addr);
+        let (_socket, _) = tokio_tungstenite::connect_async(url).await.unwrap();
+
+        // A wss:// URL alone does not prove the gateway sent a ClientHello.
+        let mut prefix = [0; 6];
+        tokio::time::timeout(Duration::from_secs(3), async {
+            let (mut stream, _) = hub.accept().await.unwrap();
+            stream.read_exact(&mut prefix).await.unwrap();
+        })
+        .await
+        .expect("expected a TLS handshake at the hub");
+        assert_eq!(prefix[0], 0x16, "expected a TLS handshake record");
+        assert_eq!(prefix[5], 0x01, "expected a ClientHello");
+        gateway.stop().await;
     }
 
     #[test]

@@ -383,6 +383,49 @@ fn test_paths_from(root: &std::path::Path) -> Paths {
 }
 
 #[tokio::test]
+async fn remote_module_websocket_starts_tls_for_https_peer() {
+    use tokio::io::AsyncReadExt;
+
+    let peer = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let temp = tempfile::tempdir().unwrap();
+    let paths = test_paths_from(temp.path());
+    paths.ensure().unwrap();
+    let mut config = Config::default();
+    config.peers.push(orqella::config::PeerConfig {
+        id: "node".into(),
+        machine_id: "node".into(),
+        name: "node".into(),
+        transport: orqella::config::PeerTransport::Tailnet,
+        url: Some(format!("https://{}", peer.local_addr().unwrap())),
+        token: String::new(),
+        priority: 100,
+        tailnet_node_id: String::new(),
+    });
+    let hub = AppState::new(paths, config).await.unwrap();
+    let token = hub.ws_token("node:terminal");
+    let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let task = tokio::spawn(async move {
+        axum::serve(listener, router(hub)).await.unwrap();
+    });
+
+    // The browser's 101 succeeds even if the outbound WSS client lacks TLS.
+    // Observe the first record at the peer without relying on a public CA.
+    let url = format!("ws://{address}/n/node/m/terminal/ws/terminal?__orqella_ws={token}");
+    let (_socket, _) = tokio_tungstenite::connect_async(url).await.unwrap();
+    let mut prefix = [0; 6];
+    tokio::time::timeout(Duration::from_secs(3), async {
+        let (mut stream, _) = peer.accept().await.unwrap();
+        stream.read_exact(&mut prefix).await.unwrap();
+    })
+    .await
+    .expect("expected a TLS handshake at the peer");
+    assert_eq!(prefix[0], 0x16, "expected a TLS handshake record");
+    assert_eq!(prefix[5], 0x01, "expected a ClientHello");
+    task.abort();
+}
+
+#[tokio::test]
 async fn proxies_remote_http_and_websocket_through_peer_api() {
     let (mock, mock_task) = start_mock().await;
     let node_temp = tempfile::tempdir().unwrap();

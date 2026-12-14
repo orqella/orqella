@@ -11,6 +11,8 @@
 - Rejects path-based `/p/` and `/n/<node>/p/` app surfaces on the shell
   listener.
 - Has no CONNECT or TRACE handling and no arbitrary URL proxy.
+- Uses certificate-verified `wss://` for WebSockets to HTTPS hubs, including
+  module connections from the loopback webview.
 - Strips hop-by-hop, forwarded, and proxy headers, including headers named by
   `Connection`.
 - Rewrites the upstream Host and app cookie domains. Origin/Referer are rewritten
