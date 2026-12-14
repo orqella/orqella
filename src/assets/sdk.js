@@ -101,6 +101,20 @@
     else parent.postMessage(request, "*");
   });
 
+  const externalUrl = (value) => {
+    let url;
+    try { url = new URL(String(value), location.href); } catch (_) { return ""; }
+    if (url.protocol !== "http:" && url.protocol !== "https:") return "";
+    if (url.username || url.password) return "";
+    return url.toString();
+  };
+
+  const openExternal = (value) => {
+    const url = externalUrl(value);
+    if (!url) return Promise.reject(new Error("invalid external URL"));
+    return window.orqella.call("external.open", { url });
+  };
+
   window.orqella = {
     get context() { return context; },
     call(method, params) {
@@ -109,6 +123,7 @@
       }
       return send(method, params);
     },
+    openExternal,
     hooks: {
       list() { return window.orqella.call("hooks.list", {}); },
       run(name, params) { return window.orqella.call("hooks.run", { name, params: params || {} }); },
@@ -127,6 +142,29 @@
       return () => contextListeners.delete(callback);
     },
   };
+
+  // A module frame is sandboxed, so a popup it opens inherits the sandbox and
+  // providers such as Google and YouTube refuse to render in it. Route
+  // noopener/noreferrer links through the shell, which opens a normal tab.
+  const interceptExternalLink = (event) => {
+    if (event.defaultPrevented || event.button !== 0) return;
+    const target = event.target;
+    if (!target || target.nodeType !== 1 || typeof target.closest !== "function") return;
+    const anchor = target.closest("a[href]");
+    if (!anchor || anchor.hasAttribute("download")) return;
+    if ((anchor.target || "").toLowerCase() !== "_blank") return;
+    const rel = (anchor.getAttribute("rel") || "").toLowerCase().split(/\s+/);
+    if (!rel.includes("noopener") && !rel.includes("noreferrer")) return;
+    const url = externalUrl(anchor.href);
+    if (!url) return;
+    event.preventDefault();
+    openExternal(url).catch(() => {
+      // Older shells do not implement external.open; keep the previous
+      // browser-managed popup behavior as a fallback.
+      try { window.open(url, "_blank", "noopener"); } catch (_) {}
+    });
+  };
+  document.addEventListener("click", interceptExternalLink, true);
 
   const finishInit = () => {
     if (initialized) return;

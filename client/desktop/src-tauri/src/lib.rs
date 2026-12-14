@@ -3146,6 +3146,16 @@ fn safe_external_url(value: &str) -> Option<String> {
     Some(url.to_string())
 }
 
+/// AppImage builds put their bundled libraries on `LD_LIBRARY_PATH`. Helpers
+/// such as `xdg-open` are shell scripts, so the host `/bin/sh` would load those
+/// libraries and can fail before the URL is handled. Run external helpers
+/// against the host libraries instead.
+#[cfg(target_os = "linux")]
+fn use_host_libraries(command: &mut std::process::Command) {
+    command.env_remove("LD_LIBRARY_PATH");
+    command.env_remove("LD_PRELOAD");
+}
+
 fn open_external(url: &str) {
     let Some(url) = safe_external_url(url) else {
         tracing::warn!("refusing to open a non-http(s) external URL");
@@ -3158,6 +3168,9 @@ fn open_external(url: &str) {
     let mut command = std::process::Command::new("xdg-open");
     #[cfg(not(target_os = "windows"))]
     command.arg(&url);
+
+    #[cfg(target_os = "linux")]
+    use_host_libraries(&mut command);
 
     // Windows: never route through cmd.exe. `cmd /C start` re-parses the URL
     // and treats `&`, `|`, and `^` as command separators.
@@ -3189,10 +3202,13 @@ fn open_external(url: &str) {
     }
 
     #[cfg(not(target_os = "windows"))]
-    let _ = command
+    if let Err(error) = command
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
-        .spawn();
+        .spawn()
+    {
+        tracing::warn!(%error, "could not open external URL");
+    }
 }
 
 fn handle_new_window<R: tauri::Runtime>(
@@ -3705,6 +3721,19 @@ mod tests {
         assert!(safe_external_url("javascript:alert(1)").is_none());
         assert!(safe_external_url("file:///tmp/x").is_none());
         assert!(safe_external_url("https://user:pass@example.com/").is_none());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn external_helpers_use_host_libraries() {
+        let mut command = std::process::Command::new("xdg-open");
+        use_host_libraries(&mut command);
+        let removals = command
+            .get_envs()
+            .map(|(key, value)| (key.to_string_lossy().into_owned(), value.is_none()))
+            .collect::<Vec<_>>();
+        assert!(removals.contains(&("LD_LIBRARY_PATH".to_string(), true)));
+        assert!(removals.contains(&("LD_PRELOAD".to_string(), true)));
     }
 
     #[test]

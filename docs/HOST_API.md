@@ -375,6 +375,25 @@ Returns `{ "ok": true }` when the desktop shell changed the window, and
 should fall back to `requestFullscreen()` / `webkitEnterFullscreen()` on the
 media element when `ok` is false.
 
+## `external.open`
+
+No permission. Asks the shell to open an HTTP(S) URL in a new browser tab:
+
+```json
+{ "url": "https://example.com/article" }
+```
+
+The URL must use `http:` or `https:` and must not contain credentials. The
+shell opens it with `noopener` from the trusted top-level page, so it is not
+subject to the module frame's sandbox. This is the supported way for a module
+to open an external link.
+
+The SDK exposes the same call as `window.orqella.openExternal(url)` and routes
+`target="_blank"` links that declare `rel="noopener"` or `rel="noreferrer"`
+through the shell automatically. Older shells do not implement the method;
+treat an `unknown module API method` error as unsupported and keep a direct
+`window.open(url, "_blank", "noopener")` fallback.
+
 ## `system.pick_directory`
 
 Requires `fs.pick`. Opens the trusted shell's folder picker and returns the

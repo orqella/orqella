@@ -565,6 +565,7 @@ Host APIs:
 | `module.open` | none | Open this module's own page at a root-relative path. |
 | `modules.open` | none | Open another installed module's page on a named machine (`{ module, node, node_name?, path, wake? }`); navigation only. `wake: true` uses the cancellable wake flow for an offline machine. |
 | `shell.fullscreen` | none | Desktop shell only: enter or leave native window fullscreen. |
+| `external.open` | none | Open an HTTP(S) URL in a new tab; the SDK routes `target="_blank"` links with `noopener`/`noreferrer` through it. |
 | `system.pick_directory` | `fs.pick` | Trusted-shell folder picker; returns the chosen path. |
 | `hooks.list` / `hooks.run` | none / hook-specific | Discover and run named hooks. |
 | `agent.start` / `agent.status` | `agent` | Lower-level background agent jobs. |

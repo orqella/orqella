@@ -192,6 +192,13 @@ cancellable wake flow before opening. Pass the displayed machine name as
 `node_name` for cards that may render from a peer; it is used only when `node`
 is unknown and the name is unique.
 
+### `external.open`
+
+Opens an HTTP(S) URL in a new browser tab from the trusted shell, outside the
+module frame's sandbox. Params: `{ url }`. The SDK exposes it as
+`window.orqella.openExternal(url)` and routes `target="_blank"` links that
+declare `rel="noopener"` or `rel="noreferrer"` through it automatically.
+
 ### `storage.get` / `storage.set`
 
 Params: `storage.get { key }`, `storage.set { key, value }`. The store is private to this module. Requires `storage`.
