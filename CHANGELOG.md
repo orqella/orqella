@@ -3,6 +3,21 @@
 All notable changes to the open-source Orqella core, dashboard, browser client,
 and desktop client are recorded here.
 
+## Desktop 0.4.9 — 2026-12-14
+
+- Restore Terminal and other WebSocket connections when Desktop connects
+  directly to an HTTPS hub. The gateway now verifies the hub's TLS certificate
+  and omits the upstream URL from WebSocket connection errors.
+
+## 0.18.3 — 2026-12-14
+
+- Fix Terminal repeatedly showing “Connection lost” after switching machines.
+  The hub now uses certificate-verified WebSockets for modules and apps on
+  HTTPS peers. Update the hub serving the dashboard to get this fix.
+- Bundle [Shell 0.3.2](https://github.com/orqella/orqella-shell/releases/tag/shell-v0.3.2)
+  so external links from Feed and other modules open in the system browser
+  on Desktop even when popups are blocked.
+
 ## Desktop 0.4.8 — 2026-12-13
 
 - Fix desktop-client external links in Linux AppImage builds by running
