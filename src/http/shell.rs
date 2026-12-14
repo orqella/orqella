@@ -105,6 +105,23 @@ mod tests {
         headers.insert(header::HOST, HeaderValue::from_static("orqella.localhost"));
         assert_eq!(request_port(&headers, 9477), 9477);
     }
+
+    #[tokio::test]
+    async fn selected_theme_is_served_without_a_session() {
+        let home = tempfile::tempdir().unwrap();
+        let paths = crate::config::Paths::from_root(home.path()).unwrap();
+        let config = crate::config::Config {
+            theme: "foundry".into(),
+            ..Default::default()
+        };
+        let state = crate::state::AppState::new(paths, config).await.unwrap();
+        let css = theme_css_for(&state, "", false);
+        assert!(
+            css.contains("Foundry"),
+            "expected the selected theme, got {}",
+            &css[..css.len().min(80)]
+        );
+    }
 }
 
 /// Exchange the URL fragment from `orqella open`. A plain document navigation
@@ -382,34 +399,37 @@ pub(super) async fn theme_css(State(state): State<Arc<AppState>>, headers: Heade
     theme_response(state, headers, "")
 }
 
-fn theme_response(state: Arc<AppState>, headers: HeaderMap, prefix: &str) -> Response {
+fn theme_css_for(state: &AppState, prefix: &str, private: bool) -> String {
     let config = state.config();
     let read =
         |path: &str| crate::shells::read_asset(&state.paths, &config, &format!("{prefix}{path}"));
-    if api_auth_level(&state, &headers) == AuthLevel::None {
-        return (
-            [
-                (header::CONTENT_TYPE, "text/css; charset=utf-8"),
-                (header::CACHE_CONTROL, "no-store"),
-            ],
-            read("theme.css").unwrap_or_default(),
-        )
-            .into_response();
+    let selected = config.theme.trim();
+    let mut css = if theme::is_known(selected) {
+        let path = theme::asset_path(theme::normalize(selected));
+        read(&path)
+            .or_else(|| read("theme.css"))
+            .map(|bytes| String::from_utf8_lossy(&bytes).to_string())
+            .unwrap_or_default()
+    } else {
+        theme::custom_css(&state.paths.config_dir, selected)
+            .or_else(|| read("theme.css").map(|bytes| String::from_utf8_lossy(&bytes).to_string()))
+            .unwrap_or_default()
+    };
+    // The user override is private to the authenticated shell. Sandboxed module
+    // frames still receive the selected theme, but not the personal override.
+    if private {
+        let custom = state.paths.config_dir.join("theme.css");
+        if let Ok(extra) = std::fs::read_to_string(custom) {
+            css.push_str("\n/* user theme */\n");
+            css.push_str(&extra);
+        }
     }
-    let mut css = theme::custom_css(&state.paths.config_dir, &config.theme)
-        .or_else(|| {
-            let selected = theme::normalize(&config.theme);
-            let path = theme::asset_path(selected);
-            read(&path)
-                .or_else(|| read("theme.css"))
-                .map(|bytes| String::from_utf8_lossy(&bytes).to_string())
-        })
-        .unwrap_or_default();
-    let custom = state.paths.config_dir.join("theme.css");
-    if let Ok(extra) = std::fs::read_to_string(custom) {
-        css.push_str("\n/* user theme */\n");
-        css.push_str(&extra);
-    }
+    css
+}
+
+fn theme_response(state: Arc<AppState>, headers: HeaderMap, prefix: &str) -> Response {
+    let private = api_auth_level(&state, &headers) == AuthLevel::Privileged;
+    let css = theme_css_for(&state, prefix, private);
     (
         [
             (header::CONTENT_TYPE, "text/css; charset=utf-8"),

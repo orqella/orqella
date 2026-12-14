@@ -3,15 +3,23 @@
 All notable changes to the open-source Orqella core, dashboard, browser client,
 and desktop client are recorded here.
 
-## Unreleased
+## Desktop 0.4.8 — 2026-12-13
 
 - Fix desktop-client external links in Linux AppImage builds by running
   `xdg-open` with the host library path instead of the AppImage's bundled
   libraries, and log helper spawn failures instead of discarding them.
+
+## 0.18.2 — 2026-12-13
+
 - Add `external.open` to the host API. The SDK now routes `target="_blank"`
   links with `rel="noopener"` or `rel="noreferrer"` through the trusted shell,
   so sandboxed module frames can open Google, YouTube, and other providers
   that refuse to render in a sandboxed popup.
+- Serve the selected dashboard theme to sandboxed module frames without a shell
+  session. Modules opened from `orqella open` now follow the selected theme
+  instead of falling back to Nocturne.
+- Bundle [Shell 0.3.1](https://github.com/orqella/orqella-shell/releases/tag/shell-v0.3.1)
+  with the `external.open` handler.
 
 ## Desktop 0.4.7 — 2026-12-13
 
