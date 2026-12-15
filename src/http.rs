@@ -221,6 +221,10 @@ pub fn router(state: Arc<AppState>) -> Router {
             put(dashboards::save_layout),
         )
         .route(
+            "/api/v1/dashboards/{id}/sync",
+            post(dashboards::sync_dashboard),
+        )
+        .route(
             "/api/v1/ecosystem/pins",
             get(dashboards::list_pins).put(dashboards::save_pins),
         )
@@ -417,6 +421,10 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route(
             "/api/v1/nodes/{node}/downloads/{id}/{filename}",
             get(downloads::node_download),
+        )
+        .route(
+            "/api/v1/peer/dashboards/sync",
+            post(dashboards::peer_sync_dashboard),
         )
         .route("/api/v1/peer/ping", get(peer_routes::peer_ping))
         .route("/api/v1/peer/info", get(peer_routes::peer_info))

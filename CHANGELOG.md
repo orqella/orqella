@@ -3,6 +3,17 @@
 All notable changes to the open-source Orqella core, dashboard, browser client,
 and desktop client are recorded here.
 
+## 0.20.0 — 2026-12-14
+
+- Add best-effort dashboard sync. Each dashboard in **Settings → Dashboards**
+  has a **Sync** button that pushes its card selection and desktop/mobile
+  layouts to every paired or discovered machine. Each machine includes only
+  modules it has installed; offline machines and older daemons are reported
+  without blocking the rest. Update the hub and target machines to use it.
+- Bundle [Shell 0.5.0](https://github.com/orqella/orqella-shell/releases/tag/shell-v0.5.0)
+  with the dashboard Sync action.
+- HTTP API 1.1 and module protocol 1 remain compatible.
+
 ## 0.19.0 — 2026-12-14
 
 - Bundle [Shell 0.4.0](https://github.com/orqella/orqella-shell/releases/tag/shell-v0.4.0)

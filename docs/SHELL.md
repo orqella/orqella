@@ -50,6 +50,7 @@ remote access ready. Module installs still use the catalog review flow.
 | `GET /api/v1/dashboards` | Returns `dashboards`, `revision`, `layouts` and `layoutRevisions`. A fresh hub seeds a deletable Dashboard. |
 | `PUT /api/v1/dashboards` | Send `{revision, dashboards}` based on the document read. Omitting an ID removes it and its layouts. |
 | `PUT /api/v1/dashboards/{id}/layout/{profile}` | Send `{revision, layout}` using `layoutRevisions[id][profile]` (zero if absent). Profiles are `desktop` and `mobile`. A saved profile advances the document revision. |
+| `POST /api/v1/dashboards/{id}/sync` | Best-effort push of one dashboard and both layout profiles to every paired or discovered machine. Returns `{local, peers}`; each peer result has `ok`, any `omitted` modules, and an `error` on failure. |
 | `GET /api/v1/ecosystem/pins` | Returns `pins` and `patch: true`. Home and Search share these favorites. |
 | `PUT /api/v1/ecosystem/pins` | Send only `changes`, e.g. `{"changes":{"local\u0000system":1740000000000}}`. Use `null` to unpin. Keys are machine ID, NUL, module ID. |
 
@@ -59,6 +60,15 @@ retrying. Never just replace the revision on a stale list. Identical layout
 retries are acknowledged. The shell queues local changes, preserves a copy
 on conflicting edits and pauses a deletion if another device changed the
 dashboard. Pending work is scoped to the hub on clients that reuse an origin.
+
+**Sync** best-effort pushes one dashboard to other machines through
+`POST /api/v1/peer/dashboards/sync`, authenticated like other peer routes.
+Remote card keys are normalized to module IDs so each machine applies the
+dashboard to its own local modules. A target omits modules it does not have
+from visibility and both layout profiles, replaces an existing dashboard with
+the same ID or name, preserves its other dashboards, and advances its own
+revision and layout revisions. Offline machines and older daemons that return
+404 are reported per machine without blocking the others.
 
 **Search** (Ctrl/⌘ K) resolves destinations from current inventories and
 build records. `POST /api/v1/recents` accepts `{kind, node, id}` for a

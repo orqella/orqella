@@ -1482,6 +1482,189 @@ async fn dashboard_layouts_require_a_known_dashboard() {
 }
 
 #[tokio::test]
+async fn dashboard_sync_fans_out_best_effort_and_omits_missing_peer_modules() {
+    let source = Harness::new().await;
+    let target = Harness::new().await;
+    for harness in [&source, &target] {
+        let module = tempfile::tempdir().unwrap();
+        write_module(module.path());
+        harness
+            .state
+            .modules
+            .install_from_path(module.path())
+            .unwrap();
+    }
+    let (target_address, target_task) = serve_harness(&target).await;
+    source
+        .state
+        .update_config(|config| {
+            config.peers = vec![
+                orqella::config::PeerConfig {
+                    id: "target-route".into(),
+                    machine_id: "target-machine".into(),
+                    name: "Target".into(),
+                    transport: orqella::config::PeerTransport::Direct,
+                    url: Some(format!("http://{target_address}")),
+                    token: "peer-secret".into(),
+                    priority: 100,
+                    tailnet_node_id: String::new(),
+                },
+                orqella::config::PeerConfig {
+                    id: "offline-route".into(),
+                    machine_id: "offline-machine".into(),
+                    name: "Offline".into(),
+                    transport: orqella::config::PeerTransport::Direct,
+                    url: Some("http://127.0.0.1:1".into()),
+                    token: "peer-secret".into(),
+                    priority: 100,
+                    tailnet_node_id: String::new(),
+                },
+            ];
+        })
+        .unwrap();
+
+    // Target already has its own dashboards; sync must preserve them.
+    let response = target
+        .json(
+            Method::PUT,
+            "/api/v1/dashboards",
+            json!({
+                "revision": 0,
+                "dashboards": [
+                    { "id": "dashboard-default", "name": "Dashboard", "visible": {} },
+                    { "id": "personal", "name": "Personal", "visible": {} }
+                ]
+            }),
+        )
+        .await;
+    assert_eq!(response.status(), StatusCode::OK);
+
+    let response = source
+        .json(
+            Method::PUT,
+            "/api/v1/dashboards",
+            json!({
+                "revision": 0,
+                "dashboards": [{
+                    "id": "ops",
+                    "name": "Ops",
+                    "visible": {
+                        "test.http": true,
+                        "missing.module": true,
+                        "peer:test.http": false
+                    }
+                }]
+            }),
+        )
+        .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let response = source
+        .json(
+            Method::PUT,
+            "/api/v1/dashboards/ops/layout/desktop",
+            json!({
+                "revision": 0,
+                "layout": {
+                    "columns": 4,
+                    "order": ["missing.module", "test.http"],
+                    "sizes": {
+                        "missing.module": { "width": 2, "height": 3 },
+                        "test.http": { "width": 4, "height": 2 }
+                    },
+                    "positions": {
+                        "missing.module": { "x": 0, "y": 0 },
+                        "test.http": { "x": 0, "y": 3 }
+                    }
+                }
+            }),
+        )
+        .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let response = source
+        .json(
+            Method::PUT,
+            "/api/v1/dashboards/ops/layout/mobile",
+            json!({
+                "revision": 0,
+                "layout": {
+                    "order": ["missing.module", "test.http"],
+                    "sizes": { "missing.module": { "height": 2 }, "test.http": { "height": 4 } }
+                }
+            }),
+        )
+        .await;
+    assert_eq!(response.status(), StatusCode::OK);
+
+    let response = source
+        .json(Method::POST, "/api/v1/dashboards/ops/sync", json!({}))
+        .await;
+    assert_eq!(
+        response.status(),
+        StatusCode::OK,
+        "{}",
+        body_text(response).await
+    );
+    let sync = body_json(response).await;
+    assert_eq!(sync["local"]["ok"], true);
+    let peers = sync["peers"].as_array().unwrap();
+    assert_eq!(peers.len(), 2);
+    let target_result = peers
+        .iter()
+        .find(|peer| peer["id"] == "target-machine")
+        .expect("target sync result");
+    assert_eq!(target_result["ok"], true, "{target_result}");
+    assert_eq!(target_result["omitted"], json!(["missing.module"]));
+    let offline_result = peers
+        .iter()
+        .find(|peer| peer["id"] == "offline-machine")
+        .expect("offline sync result");
+    assert_eq!(offline_result["ok"], false);
+    assert!(
+        offline_result["error"]
+            .as_str()
+            .is_some_and(|error| !error.is_empty())
+    );
+
+    let response = target
+        .request(
+            Method::GET,
+            "/api/v1/dashboards",
+            target.admin_headers(),
+            None,
+        )
+        .await;
+    let document = body_json(response).await;
+    let dashboards = document["dashboards"].as_array().unwrap();
+    assert_eq!(dashboards.len(), 3);
+    assert!(
+        dashboards
+            .iter()
+            .any(|dashboard| dashboard["id"] == "personal")
+    );
+    let ops = dashboards
+        .iter()
+        .find(|dashboard| dashboard["id"] == "ops")
+        .expect("synced dashboard");
+    assert_eq!(ops["name"], "Ops");
+    assert_eq!(ops["visible"], json!({ "test.http": true }));
+    assert_eq!(
+        document["layouts"]["ops"]["desktop"]["order"],
+        json!(["test.http"])
+    );
+    assert!(document["layouts"]["ops"]["desktop"]["sizes"]["missing.module"].is_null());
+    assert_eq!(
+        document["layouts"]["ops"]["desktop"]["sizes"]["test.http"]["height"],
+        2
+    );
+    assert_eq!(
+        document["layouts"]["ops"]["mobile"]["order"],
+        json!(["test.http"])
+    );
+    assert!(document["layouts"]["ops"]["mobile"]["sizes"]["missing.module"].is_null());
+    target_task.abort();
+}
+
+#[tokio::test]
 async fn shared_dashboards_round_trip_validate_layouts() {
     let harness = Harness::new().await;
     let response = harness
