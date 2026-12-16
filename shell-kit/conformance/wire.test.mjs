@@ -50,7 +50,12 @@ for (const implementation of ["wire", "kit"]) {
       if (window !== top) return;
       window.registered = [];
       window.OrqellaClient = Object.freeze({
-        version: location.search.includes("future") ? 2 : 1, client: "desktop",
+        get version() {
+          // Also exercise each host's own check if the bridge changes
+          // between daemon validation and the host's module entry point.
+          return location.search === "?future" || (location.search === "?late" && window.OrqellaShell) ? 2 : 1;
+        },
+        client: "desktop",
         requireIsolation: true, moduleOriginSuffix: ".modules.orqella.localhost",
         registerFrame({ frame, origin, kind }) {
           registered.push([kind, new URL(frame.src).origin === origin]);
@@ -58,9 +63,14 @@ for (const implementation of ["wire", "kit"]) {
         },
       });
     });
-    await page.goto(`${hub.origin}/?future`);
+    // The daemon stops the parser on an unsupported bridge, so there
+    // will be neither a load event nor a product-owned output element.
+    await page.goto(`${hub.origin}/?future#orqella_native=fixture`, { waitUntil: "commit" });
+    await page.getByRole("alert").filter({ hasText: "Update or restore the client" }).waitFor();
+    assert.ok(await page.evaluate(() => !window.OrqellaShell && !location.hash && !document.querySelector("output")));
+    await page.goto(`${hub.origin}/?late`);
     await page.locator("output", { hasText: "adapter" }).waitFor();
-    assert.equal(requests.some(path => path.startsWith("/api/")), false);
+    assert.equal(requests.some(path => path.startsWith("/api/") || path === "/__orqella/session"), false);
     await hub.unlock(page, "/?isolated");
     await page.locator("output", { hasText: "mounted" }).waitFor();
     const origins = new Set();

@@ -13,6 +13,11 @@ import { checkTraffic } from "./traffic.mjs";
 const binary = process.env.ORQELLA_TEST_DESKTOP;
 
 async function alternate(hub, desktop, base) {
+  await desktop.addInitScript(() => {
+    window.addEventListener("orqella:shell-ready", () => {
+      window.officialReady = window.OrqellaShell?.installation === "official";
+    }, { once: true });
+  });
   hub.shell("init", "alternate", "--id", "org.example.desktop", "--name", "Alternate");
   const spec = join(hub.home, "alternate/shell.json");
   const data = JSON.parse(await readFile(spec));
@@ -56,11 +61,11 @@ async function alternate(hub, desktop, base) {
   await desktop.getByText("Desktop settings unavailable.", { exact: true }).waitFor();
   await desktop.getByRole("link", { name: "Shells and recovery" }).click();
   await desktop.getByRole("link", { name: "Open official UI once" }).click();
-  await desktop.waitForFunction(() => window.OrqellaShell?.installation === "official" && !!document.querySelector("#themeStylesheet"));
+  await desktop.waitForFunction(() => window.officialReady);
   await desktop.goto(base);
   await sample.waitFor();
   await desktop.getByRole("link", { name: "Official UI" }).click();
-  await desktop.waitForFunction(() => window.OrqellaShell?.installation === "official" && !!document.querySelector("#themeStylesheet"));
+  await desktop.waitForFunction(() => window.officialReady);
   assert.equal(JSON.parse(hub.shell("list")).default, "embedded");
 }
 
