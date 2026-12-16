@@ -22,6 +22,42 @@ test(`${engine}: both packaged dashboards, module focus and embedded recovery`, 
   const browser = await browserType.launch({ executablePath: engine === "chromium" ? process.env.CHROMIUM_PATH : undefined });
   t.after(() => browser.close());
   t.diagnostic(`${engine} ${browser.version()}`);
+  await t.test("recovery: long product names stay operable across rotation and cancelled confirmation", async t => {
+    const fresh = await machine(t);
+    const name = "W".repeat(128);
+    fresh.shell("init", "wide", "--id", "org.example.wide", "--name", name);
+    fresh.shell("pack", "wide");
+    const archive = "wide/dist/orqella-shell-0.1.0.tar.gz";
+    const { digest } = JSON.parse(fresh.shell("install", archive));
+    fresh.shell("install", archive, "--approve", digest);
+    const registry = () => JSON.parse(fresh.shell("list"));
+    const before = registry();
+    const page = await browser.newPage({ viewport: { width: 320, height: 640 }, reducedMotion: "reduce" });
+    t.after(() => page.close());
+    page.setDefaultTimeout(8000);
+    await fresh.unlock(page, "/__orqella/recovery");
+    const card = page.getByRole("article", { name: `${name} 0.1.0`, exact: true });
+    const pin = card.getByRole("button", { name: "Pin version" });
+    await pin.waitFor();
+    await page.addStyleTag({ content: ":root { font-size: 200% }" });
+    for (const [width, height] of [[320, 640], [640, 320]]) {
+      await page.setViewportSize({ width, height });
+      assert.ok(await card.evaluate(el => document.documentElement.scrollWidth <= innerWidth &&
+        [...el.querySelectorAll("button, h2")].every(item => item.scrollWidth <= item.clientWidth + 1 &&
+          item.getBoundingClientRect().height >= 44)), "Heading and actions must fit without clipping");
+    }
+    page.once("dialog", dialog => dialog.dismiss());
+    await pin.press("Enter");
+    await card.locator("button:focus").waitFor();
+    assert.ok(await pin.evaluate(el => document.activeElement === el));
+    assert.equal(registry().revision, before.revision);
+    page.once("dialog", dialog => dialog.accept());
+    await page.keyboard.press("Enter");
+    await card.getByRole("button", { name: "Unpin" }).waitFor();
+    await card.locator("h2:focus").waitFor();
+    assert.ok(registry().products[0].pinned);
+    assert.equal(registry().default, before.default);
+  });
   await t.test("recovery: keyboard access after a delayed error and installation at double text size", async t => {
     const fresh = await machine(t);
     const page = await browser.newPage({ viewport: { width: 320, height: 640 }, reducedMotion: "reduce" });
@@ -139,7 +175,15 @@ test(`${engine}: both packaged dashboards, module focus and embedded recovery`, 
         assert.ok(await dialog.evaluate(el => {
           const message = getComputedStyle(el.querySelector("p"));
           const panel = getComputedStyle(el);
-          return message.color === panel.color && panel.color !== panel.backgroundColor &&
+          const luminance = color => {
+            const [r, g, b] = color.match(/[\d.]+/g).slice(0, 3).map(n => Number(n) / 255)
+              .map(c => c <= 0.04045 ? c / 12.92 : ((c + 0.055) / 1.055) ** 2.4);
+            return 0.2126 * r + 0.7152 * g + 0.0722 * b;
+          };
+          const text = luminance(message.color), background = luminance(panel.backgroundColor);
+          const contrast = (Math.max(text, background) + 0.05) / (Math.min(text, background) + 0.05);
+          return message.color === panel.color && contrast >= 4.5 &&
+            el.querySelector("p").id === el.getAttribute("aria-describedby") &&
             el.querySelector("button").getBoundingClientRect().height >= 44;
         }));
         await dialog.getByRole("button", { name: "Cancel" }).press("Enter");
