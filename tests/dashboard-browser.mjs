@@ -54,14 +54,30 @@ test(`${engine}: both packaged dashboards, module focus and embedded recovery`, 
         await page.keyboard.type("keep");
         assert.equal(await field.inputValue(), "keep");
         const dialog = page.getByRole("dialog", { name: "Open dashboard recovery?" });
+        // A product's global modal reset or muted text must not obscure a
+        // daemon prompt. Include dark OS colours and a narrow viewport.
+        await page.addStyleTag({ content: `
+          dialog, body > div:empty { display: none !important }
+          p { color: transparent !important }
+        ` });
+        await page.emulateMedia({ colorScheme: canonical ? "dark" : "light" });
         await page.keyboard.press("Control+Shift+Period");
+        await dialog.waitFor();
+        assert.ok(await dialog.evaluate(el => {
+          const message = getComputedStyle(el.querySelector("p"));
+          const panel = getComputedStyle(el);
+          return message.color === panel.color && panel.color !== panel.backgroundColor &&
+            el.querySelector("button").getBoundingClientRect().height >= 44;
+        }));
         await dialog.getByRole("button", { name: "Cancel" }).press("Enter");
         assert.equal(await frame.locator("input:focus").inputValue(), "keep");
         await page.keyboard.type(" editing");
         assert.equal(await field.inputValue(), "keep editing");
         await page.keyboard.press("Control+Shift+Period");
-        await dialog.getByRole("button", { name: "Open recovery" }).press("Enter");
+        await dialog.waitFor();
         await page.setViewportSize({ width: 320, height: 640 });
+        assert.ok(await dialog.evaluate(el => el.scrollWidth <= el.clientWidth && el.getBoundingClientRect().width <= innerWidth));
+        await dialog.getByRole("button", { name: "Open recovery" }).press("Enter");
         const escape = page.getByRole("link", { name: "Open official UI once" });
         await escape.waitFor();
         assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= document.documentElement.clientWidth));

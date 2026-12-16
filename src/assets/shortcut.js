@@ -31,17 +31,46 @@
     development: script.hasAttribute("data-development"),
     offerRecovery,
   }) });
+  // Recovery must stay usable even when a dashboard styles every paragraph,
+  // button or dialog. Keep both prompts in the browser's own colour scheme.
+  function recoveryDialog(label, message) {
+    const host = document.createElement("div");
+    const root = host.attachShadow({ mode: "open" });
+    const style = document.createElement("style");
+    style.textContent = `
+      :host { all: initial !important; display: contents !important }
+      dialog {
+        color-scheme: light dark; color: CanvasText; background: Canvas;
+        font: medium/1.5 system-ui; box-sizing: border-box; max-width: min(32em, 92vw);
+        max-height: 90vh; overflow: auto; overflow-wrap: anywhere;
+        padding: 1em; border: 2px solid; border-radius: .75em
+      }
+      p { margin: 0 0 .75em }
+      button, a {
+        display: inline-block; box-sizing: border-box; max-width: 100%; min-height: 44px;
+        font: inherit; padding: .5em; margin: .25em 0; cursor: pointer
+      }
+      :focus-visible { outline: 2px solid; outline-offset: 2px }
+    `;
+    const dialog = document.createElement("dialog");
+    dialog.setAttribute("aria-label", label);
+    dialog.setAttribute("aria-describedby", "message");
+    const text = document.createElement("p");
+    text.id = "message";
+    text.textContent = message;
+    dialog.append(text);
+    root.append(style, dialog);
+    (document.body || document.documentElement).append(host);
+    return dialog;
+  }
   let prompt;
   // A module can imitate the signal. Only a user action in this document
   // can leave the dashboard. Never accept a URL or text from the frame.
   function offerRecovery(frame, signal, cancelled) {
     if (prompt || signal.aborted || !frame.isConnected || !document.hasFocus() ||
         document.activeElement !== frame || !(frame instanceof HTMLIFrameElement)) return false;
-    const dialog = prompt = document.createElement("dialog");
-    dialog.setAttribute("aria-label", "Open dashboard recovery?");
-    dialog.style.cssText = "color-scheme:light dark;font:1rem/1.5 system-ui;max-width:min(30rem,85vw);padding:1.25rem;border-radius:.75rem";
-    const text = document.createElement("p");
-    text.textContent = "Open dashboard recovery? Leaving this page may lose unsaved work.";
+    const dialog = prompt = recoveryDialog("Open dashboard recovery?",
+      "Open dashboard recovery? Leaving this page may lose unsaved work.");
     const cancel = document.createElement("button");
     cancel.type = "button";
     cancel.autofocus = true;
@@ -54,7 +83,7 @@
       signal.removeEventListener("abort", dismiss);
       prompt = null;
       dialog.close();
-      dialog.remove();
+      dialog.getRootNode().host.remove();
       // Firefox finishes modal focus restoration after the click handler.
       // Return to the module only if nothing else has since taken focus.
       const previous = document.activeElement;
@@ -72,8 +101,7 @@
         location.assign(urlFor(recovery + destination));
       }
     };
-    dialog.append(text, cancel, " ", open);
-    document.body.append(dialog);
+    dialog.append(cancel, " ", open);
     signal.addEventListener("abort", dismiss, { once: true });
     dialog.showModal();
     return true;
@@ -107,22 +135,19 @@
     clearTimeout(timer);
     window.removeEventListener("error", failed, true);
     window.removeEventListener("orqella:shell-ready", finish);
-    dialog?.remove();
+    dialog?.getRootNode().host.remove();
   }
   function offer(failedScript = false) {
-    if (done || dialog?.open) return;
+    if (done || dialog) return;
     clearTimeout(timer);
-    dialog = document.createElement("dialog");
-    dialog.setAttribute("aria-label", "Dashboard recovery");
-    dialog.style.cssText = "color-scheme:light dark;font:1rem/1.5 system-ui;max-width:min(30rem,85vw);padding:1.25rem;border-radius:.75rem";
-    const text = document.createElement("p");
-    text.textContent = failedScript ? "A dashboard script failed to start." : "This dashboard is taking longer than expected to start.";
-    dialog.append(text);
+    dialog = recoveryDialog("Dashboard recovery", failedScript ? "A dashboard script failed to start."
+      : "This dashboard is taking longer than expected to start.");
     const wait = document.createElement("button");
     wait.textContent = "Keep waiting";
     wait.onclick = () => dialog.close();
     dialog.onclose = () => {
-      dialog.remove();
+      dialog.getRootNode().host.remove();
+      dialog = null;
       if (!done) timer = setTimeout(offer, 10000);
     };
     dialog.append(wait);
@@ -132,7 +157,6 @@
       link.href = urlFor(url + destination);
       dialog.append(" ", link);
     }
-    (document.body || document.documentElement).append(dialog);
     dialog.showModal();
   }
   function failed(event) {
