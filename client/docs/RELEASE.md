@@ -56,7 +56,8 @@ and [Windows installer pairing](../../docs/WINDOWS_SIGNING.md#review-the-desktop
 From the core checkout, run the **release** daemon and the Desktop executable
 extracted from the reviewed package. The debug daemon expects `web/` on disk.
 On a merged-`/usr` Linux host with Bubblewrap, D-Bus (including dbus-monitor), Sway, wtype, grim, jq,
-curl, Node.js, tar, Tesseract (English) and the Desktop runtime:
+curl, Node.js, tar, Tesseract (English), a C compiler, Wayland client
+headers and the Desktop runtime:
 
 ```bash
 bash tests/desktop-wayland.sh /path/to/orqella /path/to/orqella-desktop /path/to/orqella-shell-0.1.0.tar.gz
@@ -71,7 +72,9 @@ The compositor must report the same single Desktop window throughout a launch.
 The test covers module launches in Atlas and the embedded dashboard, opening
 without a login link, rejected and successful handoffs, HTTP and WebSocket
 login, rejection before Open, protocol selection, Back past a multi-step
-sign-in, close and recovery. It checks a download byte-for-byte and monitors
+sign-in, close and recovery. A virtual pointer clicks the native Back and
+Close app buttons. Ctrl+, opens Settings while an app is visible, and Escape
+returns to the dashboard. The test checks a download byte-for-byte and monitors
 the private session bus for app and child-frame notifications. It verifies separate
 storage after restarting Desktop with the same temporary profile and
 changed peer launch order. The fixture approves

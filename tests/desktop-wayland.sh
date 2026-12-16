@@ -122,9 +122,37 @@ for _ in {1..100}; do
   sleep .05
 done
 test -e app.ready
-# Keep a keyboard attached between gestures, including before GTK starts.
+# Keep a keyboard and pointer attached before GTK starts. Headless Sway
+# accepts cursor commands even with no pointer, but GTK then gets no events.
 wtype -s 95000 -k F12 &
-sleep .2
+cc -x c - -o pointer -lwayland-client <<'C'
+#include <wayland-client.h>
+#include <string.h>
+// Just create_virtual_pointer(null seat, new pointer); swaymsg drives it.
+static const struct wl_interface pointer = { "zwlr_virtual_pointer_v1", 1 };
+static const struct wl_interface *types[] = { &wl_seat_interface, &pointer };
+static const struct wl_message create = { "create_virtual_pointer", "?on", types };
+static const struct wl_interface manager = { "zwlr_virtual_pointer_manager_v1", 1, 1, &create };
+static void global(void *data, struct wl_registry *reg, uint32_t id, const char *name, uint32_t version) {
+  if (strcmp(name, manager.name)) return;
+  struct wl_proxy *proxy = wl_registry_bind(reg, id, &manager, 1);
+  wl_proxy_marshal_flags(proxy, 0, &pointer, 1, 0, NULL, NULL);
+}
+static void removed(void *data, struct wl_registry *reg, uint32_t id) {}
+int main(void) {
+  struct wl_display *display = wl_display_connect(NULL);
+  if (!display) return 1;
+  const struct wl_registry_listener listener = {global, removed};
+  wl_registry_add_listener(wl_display_get_registry(display), &listener, NULL);
+  while (wl_display_dispatch(display) >= 0) {}
+}
+C
+./pointer &
+for _ in {1..50}; do
+  if swaymsg -t get_seats | jq -e 'any(.[]; .capabilities % 4 == 3)' >/dev/null; then break; fi
+  sleep .05
+done
+swaymsg -t get_seats | jq -e 'any(.[]; .capabilities % 4 == 3)' >/dev/null
 # Older clients could share a WebView origin across profiles. Exercise
 # startup migration before allowing even the embedded shell to run there.
 profile="$HOME/.config/io.orqella.desktop/profile.json"
@@ -166,6 +194,18 @@ desktop_id() {
 }
 same_window() {
   test "$(desktop_id)" = "$main_id"
+}
+click_toolbar() {
+  local x y
+  grim screen.png
+  read -r x y < <(tesseract screen.png stdout --psm 11 tsv 2>/dev/null |
+    awk -v label="$1" '$1 == 5 && $8 < 100 && $12 == label {print int($7+$9/2), int($8+$10/2); exit}')
+  echo "Clicking $1"
+  swaymsg -q seat seat0 cursor set "$x" "$y"
+  sleep .25
+  swaymsg -q seat seat0 cursor press button1
+  sleep .1
+  swaymsg -q seat seat0 cursor release button1
 }
 # wtype assigns successive keycodes starting at 1. Reserve the first 51
 # using releases so WebKit gets the physical Period (KEY_DOT = 52).
@@ -346,7 +386,7 @@ keys -k F5
 plain_app
 expect "Socket login verified"
 same_window
-keys -M alt -k Left -m alt
+click_toolbar Back
 expect "Previous page"
 keys -M alt -k Left -m alt
 expect "Application closed"
@@ -361,10 +401,15 @@ wait "$client" || true
 client=$!
 expect "Isolated plain app"
 main_id=$(desktop_id)
+keys -M ctrl -k comma -m ctrl
+expect "Manage your connection"
+expect "Local daemon"
+same_window
+keys -k Escape
 plain_app
 expect "Socket login verified"
 same_window
-keys -M ctrl -k w -m ctrl
+click_toolbar Close
 expect "Application closed"
 expect "Verified peer order two one"
 same_window
