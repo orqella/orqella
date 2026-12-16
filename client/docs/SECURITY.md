@@ -130,6 +130,10 @@
   native proof and the same one-use confirmation. The hub checks the original
   pairing generation and node again. Browser access can remain disabled;
   a different pairing or stale confirmation cannot restore access.
+- Remember the sign-out in the private profile before showing the challenge.
+  If the challenge disappears, Desktop stays in Settings until a manual
+  connection. Selecting a destination immediately ends the previous connection
+  and cancels its pending retries, even if the new destination is unavailable.
 - Paired devices require an HTTPS tailnet URL. Plain HTTP is accepted only for
   loopback addresses used by tests and the local daemon.
 

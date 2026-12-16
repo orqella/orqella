@@ -311,6 +311,11 @@ Keep the pairing so a verified client can reconnect without a pairing code.
 Desktop retries while the paired hub remains selected, backing off to once
 per minute. Disconnect, switching hubs or quitting stops retries. Never
 automatically sign back in after revocation or a change of installation.
+**Stop on selection.** Selecting another Desktop hub cancels the previous
+connection and all its retries before checking the new hub. If verification
+fails, stay in Settings until the user selects a destination. Explicitly
+opened Settings stays open during background reconnect; an automatic
+startup waiting screen yields to the verified dashboard.
 Reopening the verified hub can discard unsaved WebView edits.
 Keep the discovered machine-to-node bindings locally across restarts, with
 display names for offline rows. Do not transfer them in backups or Sync.
@@ -427,6 +432,10 @@ confirmation to the withdrawn session's pairing generation. Recheck the
 source and issue a paired session even when browser control is off. Neither
 a browser exchange nor a new pairing can redeem that challenge. Revoking
 the original pairing ends the replacement session too.
+**Require manual Connect** if Desktop saw the sign-out and the challenge
+is gone. Remember only the signed-out state in the private profile, never
+the cookie or challenge. Restart in Settings and wait for explicit selection.
+Ordinary outages retain automatic reconnection.
 
 Keep the current and two previous releases per installation, plus pinned
 and known-good releases. A failed launch offers embedded recovery rather

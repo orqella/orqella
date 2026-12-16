@@ -228,6 +228,20 @@ wait "$client" || true
 client=$!
 expect "Verified peer order two one"
 echo "Desktop retained private peer app addresses after restart"
+kill "$client"
+wait "$client" || true
+# A remembered publisher sign-out takes precedence even with a working
+# same-user daemon. Only a deliberate connection may leave Settings.
+jq '.mode="signed_out" | .auto_connect=false | .last_target="first"' "$profile" >paused.json
+mv paused.json "$profile"
+/orqella-desktop >paused.log 2>&1 &
+client=$!
+expect "dashboard lost approval"
+if curl -fsS http://127.0.0.1:19479/healthz >/dev/null 2>&1; then exit 1; fi
+keys -k Tab -s 150 -k Return
+expect "Verified peer order two one"
+jq -e '.mode == "local" and .auto_connect' "$profile" >/dev/null
+echo "Desktop waited for deliberate selection after sign-out"
 CHECK
 then
   tail -12 "$tmp/session.log" >&2

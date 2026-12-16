@@ -501,10 +501,9 @@ struct AppState {
     gateway_origin: std::sync::Mutex<Option<String>>,
     /// Exact app origins registered with the running gateway.
     navigation_origins: std::sync::Mutex<orqella_desktop_gateway::AppOrigins>,
-    /// Whether the bundled local settings/onboarding page is showing in the
-    /// main window. The local page has privileged commands; the remote
-    /// dashboard does not.
-    settings_open: AtomicBool,
+    /// Explicit Settings stays open. The same page shown automatically
+    /// during a startup outage yields to the verified dashboard.
+    settings_requested: AtomicBool,
     /// Dashboard URL to return to when the settings page closes.
     settings_return_url: std::sync::Mutex<Option<String>>,
     /// Base URL of the bundled local pages, captured from the startup window.
@@ -517,6 +516,18 @@ struct AppState {
 }
 
 impl AppState {
+    fn select(&self, stay_in_settings: bool) -> u64 {
+        let session = self.session.fetch_add(1, Ordering::SeqCst) + 1;
+        self.settings_requested
+            .store(stay_in_settings, Ordering::SeqCst);
+        session
+    }
+
+    fn should_navigate(&self, session: u64) -> Result<bool> {
+        ensure_session_current(self, session)?;
+        Ok(!self.settings_requested.load(Ordering::SeqCst))
+    }
+
     fn new() -> Self {
         Self {
             mode: Mutex::new("starting".into()),
@@ -988,9 +999,9 @@ pub fn run() {
             let startup_args = std::env::args().collect::<Vec<_>>();
             handle_deep_links(app.handle(), &startup_args);
             let state = app.state::<Arc<AppState>>().inner().clone();
+            let session = state.session.load(Ordering::SeqCst);
             let handle = app.handle().clone();
             tauri::async_runtime::spawn(async move {
-                let settings_requested = state.settings_open.load(Ordering::SeqCst);
                 match load_profile(&handle) {
                     Ok(profile) => *state.profile.lock().await = profile,
                     Err(error) => {
@@ -1002,11 +1013,16 @@ pub fn run() {
                     }
                 }
                 let profile = state.profile.lock().await.clone();
+                if profile.mode == "signed_out" {
+                    *state.mode.lock().await = "signed_out".into();
+                    show_settings(&handle);
+                    return;
+                }
                 // A same-user daemon on this machine always wins: it is already
                 // the user's Tailscale node, so no separate Tailscale login or
                 // remote discovery is needed.
                 let mut connected =
-                    match connect_local_with_retry(&handle, state.clone(), !settings_requested)
+                    match connect_local_with_retry(&handle, state.clone(), session)
                         .await
                     {
                         Ok(_) => true,
@@ -1018,24 +1034,21 @@ pub fn run() {
                             false
                         }
                     };
+                if ensure_session_current(&state, session).is_err() {
+                    return;
+                }
                 if !connected
                     && profile.auto_connect
                     && profile.mode == "tailnet"
                     && let Some(target) = profile.last_target.clone()
                 {
-                    let session = state.session.load(Ordering::SeqCst);
-                    match connect_target(
-                        &handle,
-                        &state,
-                        &target,
-                        !settings_requested,
-                        session,
-                    )
+                    match connect_target(&handle, &state, &target, session)
                     .await
                     {
                         Ok(_) => connected = true,
                         Err(error) => {
                             tracing::warn!(error = %format!("{error:#}"), "could not restore Tailscale Direct session");
+                            let switch = state.switch.lock().await;
                             if ensure_session_current(&state, session).is_err() {
                                 return;
                             }
@@ -1046,6 +1059,7 @@ pub fn run() {
                                 } else {
                                     *state.mode.lock().await = "reconnecting".into();
                                     show_settings_for(&handle, &state);
+                                    drop(switch);
                                     retry_selected(&handle, &state, session, Some(&target), true).await;
                                     return;
                                 }
@@ -1054,11 +1068,11 @@ pub fn run() {
                     }
                 }
                 if !connected {
+                    let _switch = state.switch.lock().await;
+                    if ensure_session_current(&state, session).is_err() {
+                        return;
+                    }
                     *state.mode.lock().await = "disconnected".into();
-                }
-                if settings_requested {
-                    show_settings(&handle);
-                } else if !connected {
                     tracing::info!("no local daemon or saved hub; showing onboarding");
                     show_settings(&handle);
                 }
@@ -1508,14 +1522,18 @@ fn install_tray(app: &tauri::AppHandle) -> Result<()> {
 fn show_recovery(app: &tauri::AppHandle) {
     let app = app.clone();
     let state = app.state::<Arc<AppState>>().inner().clone();
+    let session = state.session.load(Ordering::SeqCst);
+    state.settings_requested.store(false, Ordering::SeqCst);
     tauri::async_runtime::spawn(async move {
+        let _switch = state.switch.lock().await;
         if let Some(window) = app.get_webview_window("main") {
             let _ = window.show();
             let _ = window.set_focus();
         }
-        if navigate_gateway(&app, &state, "__orqella/recovery")
+        if navigate_gateway(&app, &state, "__orqella/recovery", session)
             .await
             .is_err()
+            && ensure_session_current(&state, session).is_ok()
         {
             show_settings(&app);
         }
@@ -1529,6 +1547,7 @@ fn show_recovery(app: &tauri::AppHandle) {
 /// keeps the same security boundary as the old separate settings window.
 fn show_settings(app: &tauri::AppHandle) {
     let state = app.state::<Arc<AppState>>().inner().clone();
+    state.settings_requested.store(true, Ordering::SeqCst);
     show_settings_for(app, &state);
 }
 
@@ -1536,16 +1555,15 @@ fn show_settings_for(app: &tauri::AppHandle, state: &Arc<AppState>) {
     let Some(window) = app.get_webview_window("main") else {
         return;
     };
-    if state.settings_open.swap(true, Ordering::SeqCst) {
-        let showing = window
-            .url()
-            .ok()
-            .is_some_and(|url| url.path().ends_with("/settings.html"));
-        if showing {
-            let _ = window.show();
-            let _ = window.set_focus();
-            return;
-        }
+    let Some(page) = local_page_url(state, "settings.html") else {
+        tracing::warn!("local page base is unavailable");
+        state.settings_requested.store(false, Ordering::SeqCst);
+        return;
+    };
+    if window.url().is_ok_and(|current| current == page) {
+        let _ = window.show();
+        let _ = window.set_focus();
+        return;
     }
     if let Ok(current) = window.url()
         && current.scheme() != "tauri"
@@ -1557,15 +1575,9 @@ fn show_settings_for(app: &tauri::AppHandle, state: &Arc<AppState>) {
             .lock()
             .expect("settings return lock") = Some(current.to_string());
     }
-    let page = local_page_url(state, "settings.html");
-    let Some(page) = page else {
-        tracing::warn!("local page base is unavailable");
-        state.settings_open.store(false, Ordering::SeqCst);
-        return;
-    };
     if let Err(error) = window.navigate(page) {
         tracing::warn!(%error, "could not show settings page");
-        state.settings_open.store(false, Ordering::SeqCst);
+        state.settings_requested.store(false, Ordering::SeqCst);
     }
     let _ = window.show();
     let _ = window.set_focus();
@@ -1582,6 +1594,9 @@ async fn close_settings(
 }
 
 async fn close_settings_inner(app: &tauri::AppHandle, state: &Arc<AppState>) -> Result<()> {
+    let session = state.session.load(Ordering::SeqCst);
+    let _switch = state.switch.lock().await;
+    ensure_session_current(state, session)?;
     let Some(window) = app.get_webview_window("main") else {
         return Ok(());
     };
@@ -1594,18 +1609,17 @@ async fn close_settings_inner(app: &tauri::AppHandle, state: &Arc<AppState>) -> 
         && let Ok(url) = value.parse::<url::Url>()
         && desktop_navigation_allowed(state, &url)
     {
-        state.settings_open.store(false, Ordering::SeqCst);
+        state.settings_requested.store(false, Ordering::SeqCst);
         window.navigate(url)?;
         return Ok(());
     }
     if state.gateway.lock().await.is_some() {
-        state.settings_open.store(false, Ordering::SeqCst);
-        navigate_main(app, state).await?;
+        state.settings_requested.store(false, Ordering::SeqCst);
+        navigate_gateway(app, state, "", session).await?;
         return Ok(());
     }
     // No dashboard is available. Keep the local page visible; the close
     // control is hidden in this state.
-    state.settings_open.store(true, Ordering::SeqCst);
     Ok(())
 }
 
@@ -1715,7 +1729,13 @@ struct SavedHub {
 }
 
 impl SavedHub {
-    fn remote_session(&self, probe_cookie: String) -> orqella_desktop_gateway::RemoteSession {
+    fn remote_session(
+        &self,
+        probe_cookie: String,
+        app: &tauri::AppHandle,
+        state: &Arc<AppState>,
+        session: u64,
+    ) -> orqella_desktop_gateway::RemoteSession {
         use orqella_desktop_gateway::{NativeProof, RemoteSession};
         let paired_proof: Option<NativeProof> = if self.auth == HubAuth::Paired {
             let saved = self.clone();
@@ -1734,9 +1754,30 @@ impl SavedHub {
         } else {
             None
         };
+        let app = app.clone();
+        let state = Arc::downgrade(state);
+        let target = self.id.clone();
         RemoteSession {
             probe_cookie,
             paired_proof,
+            confirmation: Arc::new(move |required| {
+                let app = app.clone();
+                let state = state.clone();
+                let target = target.clone();
+                Box::pin(async move {
+                    let Some(state) = state.upgrade() else {
+                        return Ok(());
+                    };
+                    let mut profile = state.profile.lock().await;
+                    if ensure_session_current(&state, session).is_ok()
+                        && profile.last_target.as_ref() == Some(&target)
+                    {
+                        profile.set_confirmation(required);
+                        save_profile(&app, &profile)?;
+                    }
+                    Ok(())
+                })
+            }),
         }
     }
 
@@ -1836,6 +1877,11 @@ fn retire_duplicates<T: Copy + Ord>(values: impl Iterator<Item = T>, retired: &m
 }
 
 impl Profile {
+    fn set_confirmation(&mut self, required: bool) {
+        self.mode = if required { "signed_out" } else { "tailnet" }.into();
+        self.auto_connect = !required;
+    }
+
     fn require_loaded(&self) -> Result<()> {
         if self.unavailable {
             anyhow::bail!(
@@ -2121,7 +2167,8 @@ async fn connect_local(
     app: tauri::AppHandle,
     state: tauri::State<'_, Arc<AppState>>,
 ) -> Result<StatusPayload, String> {
-    connect_local_inner(&app, state.inner().clone(), true)
+    let session = leave_selection(&app, &state, false).await?;
+    connect_local_inner(&app, state.inner().clone(), session)
         .await
         .map_err(|error| error.to_string())
 }
@@ -2223,7 +2270,8 @@ async fn connect_tailnet_machine(
     state: tauri::State<'_, Arc<AppState>>,
     target_id: String,
 ) -> Result<StatusPayload, String> {
-    connect_tailnet_inner(&app, state.inner().clone(), target_id, true)
+    let session = leave_selection(&app, &state, false).await?;
+    connect_target(&app, &state, &target_id, session)
         .await
         .map_err(|error| error.to_string())
 }
@@ -2236,7 +2284,8 @@ async fn connect_tailnet_hub(
     node_id: String,
     name: Option<String>,
 ) -> Result<StatusPayload, String> {
-    connect_tailnet_hub_inner(&app, state.inner().clone(), url, node_id, name, true)
+    let session = leave_selection(&app, &state, false).await?;
+    connect_tailnet_hub_inner(&app, state.inner().clone(), url, node_id, name, session)
         .await
         .map_err(|error| error.to_string())
 }
@@ -2451,22 +2500,31 @@ async fn disconnect_session(
     app: tauri::AppHandle,
     state: tauri::State<'_, Arc<AppState>>,
 ) -> Result<StatusPayload, String> {
-    state.session.fetch_add(1, Ordering::SeqCst);
-    let _switch = state.switch.lock().await;
-    stop_gateway(&state).await;
-    *state.mode.lock().await = "disconnected".into();
-    {
-        let mut profile = state.profile.lock().await;
-        profile.mode = "disconnected".into();
-        profile.auto_connect = false;
-        if let Err(error) = save_profile(&app, &profile) {
-            tracing::warn!(%error, "could not save disconnected profile");
-        }
-    }
+    leave_selection(&app, &state, true).await?;
     Ok(StatusPayload {
         mode: "disconnected".into(),
         shell_url: None,
     })
+}
+
+/// Cancel probes before waiting for an in-flight gateway replacement. A
+/// failed switch leaves no previous target eligible for automatic startup.
+async fn leave_selection(
+    app: &tauri::AppHandle,
+    state: &Arc<AppState>,
+    stay_in_settings: bool,
+) -> Result<u64, String> {
+    let session = state.select(stay_in_settings);
+    let _switch = state.switch.lock().await;
+    ensure_session_current(state, session).map_err(|e| e.to_string())?;
+    stop_gateway(state).await;
+    *state.mode.lock().await = "disconnected".into();
+    let mut profile = state.profile.lock().await;
+    profile.require_loaded().map_err(|e| e.to_string())?;
+    profile.mode = "disconnected".into();
+    profile.auto_connect = false;
+    save_profile(app, &profile).map_err(|e| format!("could not save disconnected profile: {e}"))?;
+    Ok(session)
 }
 
 #[derive(Debug, Serialize)]
@@ -2703,7 +2761,7 @@ async fn probe_hub_with_bootstrap(base: &str, token: &str) -> Result<HubInfo> {
 async fn connect_local_with_retry(
     app: &tauri::AppHandle,
     state: Arc<AppState>,
-    navigate: bool,
+    session: u64,
 ) -> Result<StatusPayload> {
     let attempts = if local_bootstrap_token().is_some() {
         3
@@ -2712,9 +2770,10 @@ async fn connect_local_with_retry(
     };
     let mut last_error = None;
     for attempt in 0..attempts {
-        match connect_local_inner(app, state.clone(), navigate).await {
+        match connect_local_inner(app, state.clone(), session).await {
             Ok(payload) => return Ok(payload),
             Err(error) => {
+                ensure_session_current(&state, session)?;
                 last_error = Some(error);
                 if attempt + 1 < attempts {
                     tokio::time::sleep(Duration::from_secs(1)).await;
@@ -2728,9 +2787,9 @@ async fn connect_local_with_retry(
 async fn connect_local_inner(
     app: &tauri::AppHandle,
     state: Arc<AppState>,
-    navigate: bool,
+    session: u64,
 ) -> Result<StatusPayload> {
-    let session = state.session.load(Ordering::SeqCst);
+    ensure_session_current(&state, session)?;
     tracing::info!("connect_local_inner: starting local session");
     let hub = probe_local_hub().await?;
     let _switch = state.switch.lock().await;
@@ -2749,10 +2808,12 @@ async fn connect_local_inner(
             tracing::warn!(%error, "could not save local profile");
         }
     }
-    if navigate {
-        navigate_main(app, &state).await?;
+    if let Err(error) = navigate_gateway(app, &state, "", session).await {
+        stop_gateway(&state).await;
+        *state.mode.lock().await = "disconnected".into();
+        return Err(error);
     }
-    begin_health_monitor(app.clone(), state.clone(), "local".into(), None);
+    begin_health_monitor(app.clone(), state.clone(), "local".into(), None, session);
     Ok(StatusPayload {
         mode: "local".into(),
         shell_url: state
@@ -2764,21 +2825,10 @@ async fn connect_local_inner(
     })
 }
 
-async fn connect_tailnet_inner(
-    app: &tauri::AppHandle,
-    state: Arc<AppState>,
-    target_id: String,
-    navigate: bool,
-) -> Result<StatusPayload> {
-    let session = state.session.load(Ordering::SeqCst);
-    connect_target(app, &state, &target_id, navigate, session).await
-}
-
 async fn connect_target(
     app: &tauri::AppHandle,
     state: &Arc<AppState>,
     target_id: &str,
-    navigate: bool,
     session: u64,
 ) -> Result<StatusPayload> {
     let saved = {
@@ -2790,14 +2840,13 @@ async fn connect_target(
             .cloned()
             .context("saved machine is no longer available")?
     };
-    connect_saved_hub(app, state, saved, navigate, session).await
+    connect_saved_hub(app, state, saved, session).await
 }
 
 async fn connect_saved_hub(
     app: &tauri::AppHandle,
     state: &Arc<AppState>,
     mut saved: SavedHub,
-    navigate: bool,
     session: u64,
 ) -> Result<StatusPayload> {
     ensure_session_current(state, session)?;
@@ -2835,7 +2884,7 @@ async fn connect_saved_hub(
         &saved.id,
         &host,
         port,
-        Some(saved.remote_session(probe_cookie)),
+        Some(saved.remote_session(probe_cookie, app, state, session)),
         &hub_info,
     )
     .await?;
@@ -2849,7 +2898,6 @@ async fn connect_saved_hub(
         profile.mode = "tailnet".into();
         profile.last_target = Some(saved.id.clone());
         profile.last_target_name = Some(saved.name.clone());
-        profile.auto_connect = true;
         if let Some(hub) = profile.hubs.iter_mut().find(|hub| hub.id == saved.id) {
             hub.tailnet_url = saved.tailnet_url.clone();
             hub.last_connected_at = chrono_like_now();
@@ -2857,22 +2905,26 @@ async fn connect_saved_hub(
                 hub.tailnet_token = token;
             }
         }
+    }
+    if let Err(error) = navigate_gateway(app, state, "", session).await {
+        stop_gateway(state).await;
+        *state.mode.lock().await = "disconnected".into();
+        return Err(error);
+    }
+    {
+        let mut profile = state.profile.lock().await;
+        ensure_session_current(state, session)?;
+        profile.auto_connect = profile.mode != "signed_out";
         if let Err(error) = save_profile(app, &profile) {
             tracing::warn!(%error, "could not save tailnet profile");
         }
-    }
-    if navigate && let Err(error) = navigate_main(app, state).await {
-        if ensure_session_current(state, session).is_ok() {
-            stop_gateway(state).await;
-            *state.mode.lock().await = "disconnected".into();
-        }
-        return Err(error);
     }
     begin_health_monitor(
         app.clone(),
         state.clone(),
         "tailnet".into(),
         Some(saved.id.clone()),
+        session,
     );
     Ok(StatusPayload {
         mode: "tailnet".into(),
@@ -2893,9 +2945,8 @@ async fn connect_tailnet_hub_inner(
     url: String,
     node_id: String,
     name: Option<String>,
-    navigate: bool,
+    session: u64,
 ) -> Result<StatusPayload> {
-    let session = state.session.load(Ordering::SeqCst);
     let base = verified_hub(&current_peers().await, &url, Some(&node_id))?.url;
     let parsed = url::Url::parse(&base).context("invalid hub URL")?;
     let host = parsed
@@ -2911,6 +2962,7 @@ async fn connect_tailnet_hub_inner(
         .unwrap_or(fallback_name);
     let saved = {
         let mut profile = state.profile.lock().await;
+        ensure_session_current(&state, session)?;
         let existing = profile.hubs.iter().position(|hub| {
             hub.auth == HubAuth::Tailscale
                 && hub.tailnet_node_id == node_id
@@ -2950,7 +3002,7 @@ async fn connect_tailnet_hub_inner(
         }
         saved
     };
-    connect_saved_hub(app, &state, saved, navigate, session).await
+    connect_saved_hub(app, &state, saved, session).await
 }
 
 fn valid_dns_label(value: &str) -> bool {
@@ -3299,12 +3351,15 @@ fn local_bootstrap_token() -> Option<String> {
     (!token.is_empty()).then(|| token.to_string())
 }
 
-async fn navigate_main(app: &tauri::AppHandle, state: &Arc<AppState>) -> Result<()> {
-    navigate_gateway(app, state, "").await
-}
-
-async fn navigate_gateway(app: &tauri::AppHandle, state: &Arc<AppState>, path: &str) -> Result<()> {
-    let session = state.session.load(Ordering::SeqCst);
+async fn navigate_gateway(
+    app: &tauri::AppHandle,
+    state: &Arc<AppState>,
+    path: &str,
+    session: u64,
+) -> Result<()> {
+    if !state.should_navigate(session)? {
+        return Ok(());
+    }
     let mut url = state
         .gateway
         .lock()
@@ -3337,13 +3392,12 @@ async fn navigate_gateway(app: &tauri::AppHandle, state: &Arc<AppState>, path: &
             url.push_str(&code);
         }
     }
-    if state.session.load(Ordering::SeqCst) != session {
-        anyhow::bail!("connection changed during navigation");
+    if !state.should_navigate(session)? {
+        return Ok(());
     }
     let window = app
         .get_webview_window("main")
         .context("main webview window is missing")?;
-    state.settings_open.store(false, Ordering::SeqCst);
     *state
         .settings_return_url
         .lock()
@@ -3353,7 +3407,7 @@ async fn navigate_gateway(app: &tauri::AppHandle, state: &Arc<AppState>, path: &
 }
 
 async fn stop_gateway(state: &Arc<AppState>) {
-    // A reconnect while settings are open must run navigate_main again
+    // A reconnect while settings are open must run navigate_gateway again
     // to supply fresh proof, even if the gateway reuses its previous port.
     *state
         .settings_return_url
@@ -3414,12 +3468,14 @@ async fn retry_selected(
         if ensure_session_current(state, session).is_err() {
             return;
         }
-        let navigate = !state.settings_open.load(Ordering::SeqCst);
         let result = match target {
-            Some(id) => connect_target(app, state, id, navigate, session).await,
-            None => connect_local_inner(app, state.clone(), navigate).await,
+            Some(id) => connect_target(app, state, id, session).await,
+            None => connect_local_inner(app, state.clone(), session).await,
         };
         let Err(error) = result else { return };
+        if ensure_session_current(state, session).is_err() {
+            return;
+        }
         tracing::warn!(attempt, error = %format!("{error:#}"), "Orqella reconnect attempt failed");
         let Some(delay) = retry_delay(attempt, paired, &error) else {
             break;
@@ -3443,8 +3499,8 @@ fn begin_health_monitor(
     state: Arc<AppState>,
     mode: String,
     target: Option<String>,
+    session: u64,
 ) {
-    let session = state.session.fetch_add(1, Ordering::SeqCst) + 1;
     tokio::spawn(async move {
         let mut failures = 0u8;
         let mut interfaces = interface_signature();
@@ -3551,8 +3607,10 @@ fn begin_health_monitor(
                 }
                 // Never turn a publisher sign-out into a silent login when
                 // the connection goes away with the challenge still open.
-                if watch.is_some_and(|watch| watch.requires_confirmation()) {
-                    *state.mode.lock().await = "disconnected".into();
+                if let Some(watch) = watch
+                    && watch.requires_confirmation().await
+                {
+                    *state.mode.lock().await = "signed_out".into();
                     stop_auto_connect(&app, &state).await;
                     show_settings_for(&app, &state);
                     return;
@@ -4135,10 +4193,40 @@ mod tests {
         assert_eq!(retry_delay(2, false, &offline), None);
         let revoked = anyhow::Error::from(PairingRejected).context("request a native unlock code");
         assert_eq!(retry_delay(0, true, &revoked), None);
-        let state = AppState::default();
-        let selected = state.session.load(Ordering::SeqCst);
-        state.session.fetch_add(1, Ordering::SeqCst);
-        assert!(ensure_session_current(&state, selected).is_err());
+    }
+
+    #[test]
+    fn signed_out_profile_survives_restart_without_persisting_any_challenge() {
+        let mut profile = Profile {
+            last_target: Some("studio".into()),
+            ..Profile::default()
+        };
+        profile.set_confirmation(true);
+        let mut restored: Profile =
+            serde_json::from_slice(&serde_json::to_vec(&profile).unwrap()).unwrap();
+        assert_eq!(restored.mode, "signed_out");
+        assert!(!restored.auto_connect);
+        assert_eq!(restored.last_target.as_deref(), Some("studio"));
+        restored.set_confirmation(false);
+        assert_eq!(restored.mode, "tailnet");
+        assert!(restored.auto_connect);
+    }
+
+    #[test]
+    fn explicit_settings_and_switches_supersede_in_flight_startup_and_retry() {
+        let state = AppState::new();
+        let startup = state.session.load(Ordering::SeqCst);
+        assert!(state.should_navigate(startup).unwrap());
+        state.settings_requested.store(true, Ordering::SeqCst);
+        assert!(!state.should_navigate(startup).unwrap());
+        let first = state.select(false);
+        assert!(state.should_navigate(startup).is_err());
+        let next = state.select(false);
+        assert!(state.should_navigate(first).is_err());
+        assert!(state.should_navigate(next).unwrap());
+        let disconnected = state.select(true);
+        assert!(state.should_navigate(next).is_err());
+        assert!(!state.should_navigate(disconnected).unwrap());
     }
 
     #[tokio::test]

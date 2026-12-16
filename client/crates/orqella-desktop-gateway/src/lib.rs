@@ -162,11 +162,14 @@ pub type OriginStore = Arc<dyn Fn(String, Option<u16>) -> Reservation + Send + S
 /// gateway only invokes this for the daemon's explicit Reconnect exchange.
 type Proof = std::pin::Pin<Box<dyn Future<Output = Result<String>> + Send>>;
 pub type NativeProof = Arc<dyn Fn() -> Proof + Send + Sync>;
+type Saved = std::pin::Pin<Box<dyn Future<Output = Result<()>> + Send>>;
+pub type ConfirmationStore = Arc<dyn Fn(bool) -> Saved + Send + Sync>;
 
 #[derive(Clone)]
 pub struct RemoteSession {
     pub probe_cookie: String,
     pub paired_proof: Option<NativeProof>,
+    pub confirmation: ConfirmationStore,
 }
 
 /// Read-only view for synchronous WebView navigation callbacks. Includes
@@ -292,8 +295,22 @@ pub struct Gateway {
 pub struct SessionWatch {
     client: reqwest::Client,
     url: String,
-    current: Arc<RwLock<(String, bool)>>,
+    current: Arc<tokio::sync::Mutex<WatchedSession>>,
     paired_proof: Option<NativeProof>,
+    confirmation: ConfirmationStore,
+}
+
+struct WatchedSession {
+    cookie: String,
+    signed_out: bool,
+    persisted: bool,
+}
+
+#[derive(Deserialize)]
+struct SessionStatus {
+    privileged: bool,
+    tailnet: bool,
+    reconnect_required: bool,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -305,7 +322,7 @@ pub enum SessionHealth {
 }
 
 impl SessionWatch {
-    fn observe_exchange(&self, headers: &HeaderMap) {
+    async fn observe_exchange(&self, headers: &HeaderMap) {
         if let Some(cookie) = headers
             .get_all(SET_COOKIE)
             .iter()
@@ -316,22 +333,30 @@ impl SessionWatch {
                     .is_some_and(|v| !v.is_empty())
             })
         {
-            *self.current.write().expect("remote session") = (cookie.to_owned(), false);
+            let mut current = self.current.lock().await;
+            current.cookie = cookie.to_owned();
+            current.signed_out = false;
+            self.persist(&mut current).await;
         }
     }
 
-    pub fn requires_confirmation(&self) -> bool {
-        self.current.read().expect("remote session").1
+    // Serialize profile changes with cookie rotation. A delayed status for
+    // the signed-out document must never pause the replacement session.
+    async fn persist(&self, current: &mut WatchedSession) {
+        if current.persisted != current.signed_out {
+            match (self.confirmation)(current.signed_out).await {
+                Ok(()) => current.persisted = current.signed_out,
+                Err(error) => tracing::warn!(%error, "cannot save Desktop sign-in preference"),
+            }
+        }
+    }
+
+    pub async fn requires_confirmation(&self) -> bool {
+        self.current.lock().await.signed_out
     }
 
     pub async fn check(&self) -> SessionHealth {
-        #[derive(Deserialize)]
-        struct Status {
-            privileged: bool,
-            tailnet: bool,
-            reconnect_required: bool,
-        }
-        let cookie = self.current.read().expect("remote session").0.clone();
+        let cookie = self.current.lock().await.cookie.clone();
         let response = self
             .client
             .get(&self.url)
@@ -341,7 +366,7 @@ impl SessionWatch {
             .await;
         let result = match response {
             Ok(response) if response.status() == StatusCode::OK => {
-                match response.json::<Status>().await {
+                match response.json::<SessionStatus>().await {
                     Ok(status) if status.reconnect_required => SessionHealth::ReconnectRequired,
                     Ok(status) if status.privileged && status.tailnet => SessionHealth::Active,
                     _ => SessionHealth::Lost,
@@ -350,14 +375,19 @@ impl SessionWatch {
             Ok(response) if response.status().is_client_error() => SessionHealth::Lost,
             _ => SessionHealth::Unreachable,
         };
-        let mut current = self.current.write().expect("remote session");
-        if current.0 != cookie {
+        self.observe_status(&cookie, result).await
+    }
+
+    async fn observe_status(&self, cookie: &str, result: SessionHealth) -> SessionHealth {
+        let mut current = self.current.lock().await;
+        if current.cookie != cookie {
             // A later exchange won the race. Don't withdraw its session.
             return SessionHealth::Unreachable;
         }
         if result == SessionHealth::ReconnectRequired {
-            current.1 = true;
+            current.signed_out = true;
         }
+        self.persist(&mut current).await;
         result
     }
 }
@@ -851,8 +881,13 @@ impl Gateway {
             remote: probe.map(|remote| SessionWatch {
                 client: client.clone(),
                 url: format!("{}/__orqella/session", config.upstream.http_base()),
-                current: Arc::new(RwLock::new((remote.probe_cookie, false))),
+                current: Arc::new(tokio::sync::Mutex::new(WatchedSession {
+                    cookie: remote.probe_cookie,
+                    signed_out: false,
+                    persisted: false,
+                })),
                 paired_proof: remote.paired_proof,
+                confirmation: remote.confirmation,
             }),
             client: client.clone(),
             upstream: config.upstream.clone(),
@@ -1375,9 +1410,13 @@ async fn proxy_http(state: Arc<ProxyState>, request: Request) -> Response {
             let allowed = match watch.check().await {
                 SessionHealth::Active => !paired_exchange,
                 SessionHealth::ReconnectRequired => {
-                    let matches = parts.headers.get(COOKIE).is_some_and(|v| {
-                        v == watch.current.read().expect("remote session").0.as_str()
-                    });
+                    let matches = {
+                        let current = watch.current.lock().await;
+                        parts
+                            .headers
+                            .get(COOKIE)
+                            .is_some_and(|v| v == current.cookie.as_str())
+                    };
                     if matches
                         && paired_exchange
                         && let Some(proof) = &watch.paired_proof
@@ -1420,6 +1459,12 @@ async fn proxy_http(state: Arc<ProxyState>, request: Request) -> Response {
     };
     let url = format!("{}{}", state.upstream.http_base(), path);
     let method = parts.method.clone();
+    let status_cookie =
+        if state.shell && method == Method::GET && parts.uri.path() == "/__orqella/session" {
+            parts.headers.get(COOKIE).cloned()
+        } else {
+            None
+        };
 
     let mut headers = parts.headers;
     clean_request_headers(&mut headers);
@@ -1466,7 +1511,7 @@ async fn proxy_http(state: Arc<ProxyState>, request: Request) -> Response {
         && status.is_success()
         && let Some(watch) = &state.manager.remote
     {
-        watch.observe_exchange(&headers);
+        watch.observe_exchange(&headers).await;
     }
     clean_response_headers(&mut headers);
     if !state.shell {
@@ -1487,6 +1532,24 @@ async fn proxy_http(state: Arc<ProxyState>, request: Request) -> Response {
             state.upstream.canonical_port,
         );
         rewrite_cookie_headers(&mut headers, state.session_prefix.as_deref());
+    }
+
+    // Remember a sign-out before returning it to the document, even if the
+    // user quits before the next health check or the page never reloads.
+    if let Some(watch) = &state.manager.remote
+        && let Some(cookie) = status_cookie.as_ref().and_then(|c| c.to_str().ok())
+        && status == StatusCode::OK
+        && response.content_length().is_some_and(|len| len <= 16384)
+    {
+        let Ok(bytes) = response.bytes().await else {
+            return StatusCode::BAD_GATEWAY.into_response();
+        };
+        if serde_json::from_slice::<SessionStatus>(&bytes).is_ok_and(|s| s.reconnect_required) {
+            watch
+                .observe_status(cookie, SessionHealth::ReconnectRequired)
+                .await;
+        }
+        return (status, headers, bytes).into_response();
     }
 
     if state.shell && is_shell_document {
@@ -2406,6 +2469,8 @@ mod tests {
         let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
         let port = listener.local_addr().unwrap().port();
         let task = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let changes = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let store = changes.clone();
         let gateway = Gateway::start_inner(
             GatewayConfig {
                 port: 0,
@@ -2414,6 +2479,10 @@ mod tests {
             },
             Some(RemoteSession {
                 probe_cookie: "orqella_session=probe".into(),
+                confirmation: Arc::new(move |required| {
+                    store.lock().unwrap().push(required);
+                    Box::pin(async { Ok(()) })
+                }),
                 paired_proof: Some(Arc::new(|| {
                     Box::pin(async { Ok("new-private-code".into()) })
                 })),
@@ -2440,8 +2509,23 @@ mod tests {
         phase.store(1, Ordering::SeqCst);
         assert_eq!(watch.check().await, SessionHealth::Active);
         phase.store(2, Ordering::SeqCst);
+        let status = client
+            .get(format!("{base}__orqella/session"))
+            .header(COOKIE, cookie)
+            .send()
+            .await
+            .unwrap()
+            .json::<serde_json::Value>()
+            .await
+            .unwrap();
+        assert_eq!(status["reconnect_required"], true);
+        assert_eq!(*changes.lock().unwrap(), [true]);
+        phase.store(4, Ordering::SeqCst);
+        assert_eq!(watch.check().await, SessionHealth::Lost);
+        assert!(watch.requires_confirmation().await);
+        phase.store(2, Ordering::SeqCst);
         assert_eq!(watch.check().await, SessionHealth::ReconnectRequired);
-        assert!(watch.requires_confirmation());
+        assert!(watch.requires_confirmation().await);
         assert_eq!(
             client.get(base).send().await.unwrap().status(),
             StatusCode::SERVICE_UNAVAILABLE
@@ -2478,7 +2562,11 @@ mod tests {
         );
         phase.store(3, Ordering::SeqCst);
         assert_eq!(watch.check().await, SessionHealth::Active);
-        assert!(!watch.requires_confirmation());
+        watch
+            .observe_status("orqella_session=webview", SessionHealth::ReconnectRequired)
+            .await;
+        assert!(!watch.requires_confirmation().await);
+        assert_eq!(*changes.lock().unwrap(), [true, false]);
         phase.store(4, Ordering::SeqCst);
         assert_eq!(
             client

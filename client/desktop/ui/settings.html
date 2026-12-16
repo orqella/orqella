@@ -167,6 +167,11 @@
   let tailnetProbe = null;
   let tailnetPoll = null;
   let tailnetBusy = false;
+  let selection = 0;
+  function beginSelection() {
+    ++selection;
+    stopTailnetPoll();
+  }
 
   function tailnetStatusText(probe) {
     if (!probe) return "";
@@ -223,11 +228,13 @@
 
   function startTailnetPoll() {
     stopTailnetPoll();
+    const current = selection;
     let attempts = 0;
     tailnetPoll = setInterval(async () => {
       if (++attempts > 90) { stopTailnetPoll(); return; }
       try {
         const probe = await call("tailnet_probe");
+        if (current !== selection) return;
         tailnetProbe = probe;
         updateTailnetButton(probe);
         if (probe.running) {
@@ -270,6 +277,7 @@
   }
 
   async function discoverTailnet() {
+    const current = selection;
     clearError();
     stopTailnetPoll();
     $("tailnetHubs").replaceChildren();
@@ -277,6 +285,7 @@
     $("tailnetStatus").textContent = "Looking for Orqella hubs…";
     try {
       const result = await call("tailnet_discover");
+      if (current !== selection) return;
       tailnetProbe = result;
       const hubs = result.hubs || [];
       if (!result.running) {
@@ -304,12 +313,14 @@
   }
 
   async function tailnetPrimary() {
+    const current = selection;
     clearError();
     const probe = tailnetProbe;
     if (probe && probe.source !== "local_daemon"
       && (!probe.installed || probe.needs_login || !probe.running)) {
       try {
         await call("tailnet_open_login");
+        if (current !== selection) return;
         if (!probe.installed) {
           $("tailnetStatus").textContent =
             "Install Tailscale, sign in, then choose Log in with Tailscale.";
@@ -360,6 +371,7 @@
   }
 
   async function connectTailnetMachine(hub) {
+    beginSelection();
     clearError();
     const buttons = hubButtons();
     buttons.forEach((button) => { button.disabled = true; });
@@ -369,10 +381,12 @@
     } catch (error) {
       showError(error);
       buttons.forEach((button) => { button.disabled = false; });
+      await refreshStatus();
     }
   }
 
   async function connectTailnetHub(hub) {
+    beginSelection();
     clearError();
     const buttons = hubButtons();
     buttons.forEach((button) => { button.disabled = true; });
@@ -382,24 +396,33 @@
     } catch (error) {
       showError(error);
       buttons.forEach((button) => { button.disabled = false; });
+      await refreshStatus();
     }
   }
 
-  async function refreshStatus() {
+  let statusTimer;
+  let statusRequest = 0;
+  async function refreshStatus(poll = false) {
+    clearTimeout(statusTimer);
+    const request = ++statusRequest;
     try {
       const status = await call("desktop_status");
+      if (request !== statusRequest) return;
       const connected = isConnected(status);
       setMode(connected);
+      if (status.mode === "signed_out") {
+        $("subtitle").textContent = "Signed out after a dashboard lost approval. Choose Connect beside your saved hub to sign in again.";
+      }
       $("localSection").hidden = status.mode === "local";
       $("connection").textContent = status.mode === "local" ? "Local daemon" :
         status.mode === "tailnet" ? "Tailscale Direct connection" :
         status.mode === "reconnecting" ? "Reconnecting… Choose Disconnect to stop trying." :
         status.mode === "disconnected" ? "Disconnected" : status.mode;
       $("close").hidden = !connected || !status.shell_url;
-      await listTailnetMachines();
-      setMode(connected);
+      if (!poll) await listTailnetMachines();
+      if (request !== statusRequest) return;
       if (status.mode === "starting" || status.mode === "reconnecting") {
-        setTimeout(() => refreshStatus().catch(() => {}), 1000);
+        statusTimer = setTimeout(() => refreshStatus(true), 1000);
       }
     } catch (error) { showError(error); }
   }
@@ -426,6 +449,7 @@
   }
 
   $("local").onclick = async () => {
+    beginSelection();
     clearError();
     $("local").disabled = true;
     try {
@@ -434,6 +458,7 @@
     } catch (error) {
       showError(error);
       $("local").disabled = false;
+      await refreshStatus();
     }
   };
   $("tailnetPair").onclick = pairTailnetMachine;
@@ -444,6 +469,7 @@
     catch (error) { showError(error); }
   };
   $("disconnect").onclick = async () => {
+    beginSelection();
     clearError();
     try { await call("disconnect_session"); await refreshStatus(); }
     catch (error) { showError(error); }
