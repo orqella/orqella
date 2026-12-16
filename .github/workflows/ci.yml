@@ -139,6 +139,7 @@ jobs:
         run: |
           set -euo pipefail
           sudo apt-get install -y bubblewrap
+          bash tests/storage-boundaries.sh "$PWD/target/release/orqella" "$RUNNER_TEMP"/atlas/dist/*.tar.gz
           bash tests/check-cutover.sh "$PWD/target/release/orqella" \
             web/dist/orqella-shell-*.tar.gz "$RUNNER_TEMP"/atlas/dist/*.tar.gz
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
