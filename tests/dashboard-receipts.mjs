@@ -1,7 +1,9 @@
 // Exercise the extracted public client against disposable daemons. Lose only
 // the receipt, after the real server has finished writing the response.
 import assert from "node:assert/strict";
+import { once } from "node:events";
 import { readFile } from "node:fs/promises";
+import { createServer } from "node:http";
 import { join } from "node:path";
 import test from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
@@ -195,11 +197,71 @@ test("a stale or cancelled disconnect cannot remove a replacement pairing", asyn
   const denied = await probe();
   assert.equal(denied.access_denied, true);
   assert.equal(denied.wake, false);
+  await assert.rejects(target.wake(), { status: 409 });
   assert.equal(hub.state.phase, "authorized");
   await lose("pairing/revoke", () => revokePairing(hub, info, replacement));
   await assert.rejects(target.probe(), { status: 404 });
   assert.equal((await hub.target("local").modules())[0].id, "sample");
 });
+
+test("Wake rechecks identity, honours cancellation and does not repeat an uncertain request",
+  { timeout: 15000 }, async t => {
+    // Return no interfaces so even a failed lookup cannot address a physical LAN.
+    const pending = Promise.withResolvers();
+    let identity = "studio", hold = false, checks = 0;
+    const peer = createServer((req, res) => {
+      res.setHeader("Content-Type", "application/json");
+      if (req.url === "/api/v1/peer/ping") return res.end('{"ok":true}');
+      if (req.url === "/api/v1/peer/wake") return res.end('{"machine_id":"studio","interfaces":[]}');
+      if (req.url === "/api/v1/peer/launch-target/local") {
+        checks++;
+        if (hold) return pending.resolve(res);
+        return res.end(JSON.stringify({ machine_id: identity }));
+      }
+      res.writeHead(404).end();
+    });
+    peer.listen(0, "127.0.0.1");
+    await once(peer, "listening");
+    t.after(() => { peer.close(); peer.closeAllConnections(); });
+    const source = await machine(t, { routes: [`[[peers]]
+id = "studio"
+name = "Studio"
+transport = "direct"
+url = "http://127.0.0.1:${peer.address().port}"
+token = "fixture"`] });
+    const { hub, writes, lose } = await client(t, source);
+    const target = hub.target("studio");
+    // Wait for the first background refresh to publish the verified binding.
+    for (let attempt = 0; ; attempt++) {
+      try { await readFile(join(source.home, "data/wake.json")); break; }
+      catch (error) {
+        if (error.code !== "ENOENT" || attempt >= 100) throw error;
+        await delay(25);
+      }
+    }
+    assert.equal((await hub.nodes()).find(n => n.id === "studio").online, true);
+    await assert.rejects(hub.target("local").wake(), { code: "scope" });
+    await assert.rejects(target.wake(AbortSignal.abort()), { code: "cancelled" });
+    assert.deepEqual(writes, []);
+    assert.equal(checks, 0);
+    const online = await target.wake();
+    assert.deepEqual([online.node, online.online, online.sent, online.tcp_targets], ["studio", true, 0, 0]);
+    identity = "other";
+    await assert.rejects(target.wake(), { status: 409 });
+    identity = "studio";
+    hold = true;
+    const controller = new AbortController();
+    const cancelled = assert.rejects(target.wake(controller.signal), { code: "cancelled" });
+    const late = await pending.promise;
+    controller.abort();
+    await cancelled;
+    hold = false;
+    late.end('{"machine_id":"studio"}');
+    await lose("nodes/studio/wake", () => target.wake());
+    assert.equal((await target.probe()).find(n => n.id === "studio").online, true);
+    assert.equal(checks, 4);
+    assert.equal(writes.filter(path => path.endsWith("/wake")).length, 4);
+  });
 
 test("lost peer Build apply and cleanup receipts preserve installed code, pending review and grants", async t => {
   const peer = await machine(t, { buildAgent });
