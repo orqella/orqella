@@ -891,6 +891,24 @@ fails; `unassessed` lists claimed profiles with no attempted scenarios.
 A failed run stops at the first thrown error. A successful run covers only
 the named workflows. No local result substitutes for a physical client run.
 
+For a shareable profile matrix, run against one **archive**, keeping only
+the compact JSON output, one run per client. Use the same extracted kit:
+
+```sh
+ORQELLA="$DAEMON" sh examples/atlas/check.sh . "$ARCHIVE" > runs.jsonl
+node conformance/matrix.mjs "$DAEMON" "$ARCHIVE" runs.jsonl > matrix.json
+```
+
+The exporter verifies the archive with the supplied daemon, checks the
+daemon, archive, tree and protocol hashes, and requires ordered scenario
+results. It rejects mixed candidates, duplicate clients, omitted checks in
+successful runs, extra fields, raw logs, screenshots and fixture data.
+Only share the resulting matrix. Failed or unsupported runs return nonzero;
+invalid input produces no matrix. Missing profiles remain `untested`.
+The matrix distinguishes simulated adapters, Connect evidence present in
+the archive and real device or live-network testing. It checks consistency,
+not the authenticity of a third party's report.
+
 Run `node --test conformance/session.test.mjs` with Node 22 or newer.
 For the browser tests set `ORQELLA_TEST_DAEMON` to an absolute daemon path,
 `PLAYWRIGHT_MODULE` to a local Playwright ES module, and `CHROMIUM_PATH`

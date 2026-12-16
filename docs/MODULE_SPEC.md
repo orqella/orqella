@@ -434,15 +434,17 @@ checkpoints, and repository state need it. The module source is never part of
 the Orqella repository.
 
 - Install from a local folder or a git URL with an optional branch.
-- Git URL installs clone the repository and keep `origin`; the cloned tree must
-  be signed by a trusted publisher unless `--allow-unsigned` is passed. Local
+- Git URL installs clone the repository and keep `origin`. An unfamiliar
+  verified publisher requires [one-release review](SIGNING.md#git-installs-and-updates)
+  or explicit trust. `--allow-unsigned` applies only to missing signatures. Local
   folder installs are initialized as repositories when needed and are not
   signature-gated.
 - Modules can also be exported as a `.orqella-module.zip` package and imported
   on another machine.
 - The validator checks the manifest, entry, permissions, backend shape, and ID.
-- Same-source updates preserve unchanged grants. Changing sources resets
-  grants and settings. New permissions appear as pending
+- Same-source updates with the same signer preserve unchanged grants.
+  Changing signer at the same source resets grants and job ownership but
+  preserves settings. Changing sources resets grants and settings. New permissions appear as pending
   and must be reviewed in the Permissions sheet before the module can use them.
 - A failed update restores the previous module directory from `data/backups/modules`.
 - Same-source updates keep `data/` and host storage. Uninstall and source

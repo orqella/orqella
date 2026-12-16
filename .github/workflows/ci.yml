@@ -92,6 +92,7 @@ jobs:
           bash tests/legacy-shell.sh
           (cd web && node --test --test-reporter=tap tests/*.test.mjs) | tee "$RUNNER_TEMP/official.tap"
           grep -qx '# skipped 0' "$RUNNER_TEMP/official.tap"
+          grep -qx '# todo 0' "$RUNNER_TEMP/official.tap"
           cargo build --locked --manifest-path client/Cargo.toml -p orqella-desktop-gateway --example conformance
           export ORQELLA_TEST_DESKTOP="$PWD/client/target/debug/examples/conformance"
           export ORQELLA_TEST_MODULES="$RUNNER_TEMP/shell-products"
@@ -106,11 +107,19 @@ jobs:
             node conformance/run.mjs "$ORQELLA_TEST_DAEMON" "$ORQELLA_OFFICIAL_PACKAGE" \
               core,modules,overview,settings,remote,apps,workspace,build,administration,fleet \
               "$GITHUB_WORKSPACE/web/tests/navigation.json" "${options[@]}"
-          done
+          done > "$RUNNER_TEMP/official.jsonl"
+          node conformance/matrix.mjs "$ORQELLA_TEST_DAEMON" "$ORQELLA_OFFICIAL_PACKAGE" \
+            "$RUNNER_TEMP/official.jsonl" > "$RUNNER_TEMP/official-matrix.json"
           "$RUNNER_TEMP/kit-browser/node_modules/.bin/tsc" --strict --noEmit --allowJs --module nodenext --target es2022 *.d.ts contracts/*.d.ts conformance/reader.js conformance/consumer.ts
           PYTHONPATH="$RUNNER_TEMP/kit-schema" node --test conformance/check-http.mjs
           node --test --test-reporter=tap --test-concurrency=4 conformance/*.test.mjs | tee "$RUNNER_TEMP/kit.tap"
           grep -qx '# skipped 0' "$RUNNER_TEMP/kit.tap"
+          grep -qx '# todo 0' "$RUNNER_TEMP/kit.tap"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: official-matrix
+          path: ${{ runner.temp }}/official-matrix.json
+          if-no-files-found: error
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: shell-author-inputs

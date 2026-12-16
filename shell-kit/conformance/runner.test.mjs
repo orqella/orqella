@@ -112,6 +112,30 @@ test("candidate reports distinguish absent, broken and unassessed claims, redact
   assert.deepEqual(partial.unassessed, ["modules"]);
   const broken = await run(1, "modules");
   assert.deepEqual(broken.scenarios.at(-1), { id: "modules.surface", status: "failed" });
+  const evidence = join(dir, "results.jsonl");
+  const archive = join(project, "dist/orqella-shell-0.1.0.tar.gz");
+  execFileSync(daemon, ["shell", "pack", project]);
+  async function matrix(records, expected) {
+    await writeFile(evidence, records.map(row => typeof row === "string" ? row : JSON.stringify(row)).join("\n"));
+    const result = spawnSync(process.execPath, [join(kit, "conformance/matrix.mjs"), daemon, archive, evidence],
+      { encoding: "utf8", timeout: 10000 });
+    assert.equal(result.status, expected);
+    assert.ok(![secret, dir].some(value => (result.stdout + result.stderr).includes(value)));
+    return result.stdout;
+  }
+  const summary = JSON.parse(await matrix([partial], 0));
+  assert.equal(summary.runs[0].profiles.core, "passed");
+  assert.equal(summary.runs[0].profiles.modules, "untested");
+  assert.equal(summary.nativeDevices, "untested");
+  assert.equal(JSON.parse(await matrix([broken], 1)).runs[0].profiles.modules, "failed");
+  for (const records of [
+    [partial, partial], [partial, absent], [{ ...partial, daemon: "0".repeat(64) }],
+    [{ ...partial, scenarios: partial.scenarios.slice(0, -1) }],
+    [{ ...partial, client: "android" }], [{ ...partial, unassessed: [] }],
+    [{ ...partial, screenshot: secret }], [{ ...partial, fixture: { prompt: secret } }],
+    [{ ...partial, scenarios: [{ ...partial.scenarios[0], ticket: secret }, ...partial.scenarios.slice(1)] }],
+    [`{"node":"${secret}",${JSON.stringify(partial).slice(1)}`], [partial, `log: ${secret}`],
+  ]) assert.equal(await matrix(records, 1), "");
   specData.product.profiles.push("connect-shared-origin");
   specData.product.clients.push("connect");
   await writeFile(spec, JSON.stringify(specData));

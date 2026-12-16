@@ -231,9 +231,9 @@ separate opt-in for each installation. See `docs/SHELL.md`.
 `orqella setup` updates the module store and config on disk. It stops and
 restarts a managed per-user service automatically; stop a manual `orqella
 serve` first. `--status` does not install modules or change Orqella config.
-`--needs-opencode` exits 0 when no usable coding agent was found. Setup and the
-installers end with a Tailscale check that reports whether it is installed,
-connected, and ready for Direct.
+`--needs-opencode` exits 0 when no usable coding agent was found. Run
+`orqella tailnet check` to check whether Tailscale is installed, connected,
+and ready for Direct.
 
 **Settings → Agents** also has an **Install OpenCode** action that downloads the
 official build and selects a free default model while the daemon is running.
@@ -463,8 +463,9 @@ degrade gracefully. Do not use dependencies to share source code.
 - Pages are served under `/m/<id>/`, cards under `/m/<id>/overview`, and custom
   settings under `/m/<id>/settings`.
 - The daemon injects `<base>` and `window.orqella`; do not add your own bridge.
-- The page runs in a sandboxed iframe with an opaque origin. It does not receive
-  the shell cookie or the sidecar module token.
+- The page normally runs in an opaque sandbox or on a dedicated origin.
+  The public Connect gateway uses a shared origin and requires mutually
+  trusted code. Never pass the shell cookie or sidecar token to a module.
 - Use `window.orqella.ready(async (context) => ...)` and
   `window.orqella.call(method, params)`.
 - `context` contains `module`, `node`, `nodes`, `surface`, `config`, `theme`,
@@ -595,7 +596,7 @@ Host APIs:
 | `app.open` | `app.open` | Open a full app surface; accepts optional `path` and `handoff`. |
 | `module.open` | none | Open this module's own page at a root-relative path. |
 | `modules.open` | none | Open an installed module page by caller-relative machine ID (`{ module, node, path, wake? }`); navigation only. Peer links need verified identity before Wake and live verification before opening. Never use a display name. |
-| `shell.fullscreen` | none | Desktop shell only: enter or leave native window fullscreen. |
+| `shell.fullscreen` | none | Ask the host to enter or leave fullscreen for this document; handle refusal. |
 | `external.open` | none | Open an HTTP(S) URL in a new tab; the SDK routes `target="_blank"` links with `noopener`/`noreferrer` through it. |
 | `system.pick_directory` | `fs.pick` | Trusted-shell folder picker; returns the chosen path. |
 | `hooks.list` / `hooks.run` | none / hook-specific | Discover and run named hooks. |
@@ -667,9 +668,9 @@ ready_timeout_ms = 15000
   Settings → Modules when startup or `backend.request` fails.
 
 `[backend] sandbox = false` opts out of filesystem sandboxing for modules that
-need local desktop, keyring, model, or setup access. The permission review shows
-the unsandboxed warning in the `backend` permission description; checking
-`backend` accepts it. Treat the sidecar as trusted code either way.
+need local desktop, keyring, model, or setup access. Review the effective
+policy and explicitly acknowledge unsandboxed execution before saving the
+grant. Treat the sidecar as trusted code either way.
 
 For a prebuilt sidecar, declare exactly one of `url` or `path` per artifact,
 plus a SHA-256 digest:
@@ -696,8 +697,9 @@ URL; artifact URLs are fetched without extra authentication headers.
 ## Install, update, and signing
 
 - Local folder: `orqella module install ./my-module` — no signature required.
-- Git URL: `orqella module install <git-url>` — the cloned tree must contain a
-  trusted `ORQELLA_SIGNATURE.json` unless `--allow-unsigned` is passed.
+- Git URL: `orqella module install <git-url>` — verify `ORQELLA_SIGNATURE.json`.
+  Use `--allow-unsigned` only for a missing signature. For an unfamiliar
+  verified publisher, review the exact release in the dashboard.
 - Git update: `orqella module update <id>` — same signature check after the
   fast-forward pull.
 - Trust a publisher: `orqella module trust <public-key-hex> --label "Name"`.
