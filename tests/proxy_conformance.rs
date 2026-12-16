@@ -690,7 +690,8 @@ async fn remote_module_websocket_starts_tls_for_https_peer() {
         id: "node".into(),
         machine_id: "node".into(),
         name: "node".into(),
-        transport: orqella::config::PeerTransport::Tailnet,
+        // Explicit HTTPS URL; this test has no Tailscale identity provider.
+        transport: orqella::config::PeerTransport::Direct,
         url: Some(format!("https://{}", peer.local_addr().unwrap())),
         token: String::new(),
         priority: 100,

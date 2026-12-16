@@ -1,5 +1,5 @@
 use crate::agent::BuildManager;
-use crate::config::{Config, Paths, PeerConfig};
+use crate::config::{Config, Paths, PeerConfig, PeerTransport};
 use crate::downloads::DownloadStore;
 use crate::fleet::{FleetAuth, FleetPeer};
 use crate::modules::SidecarManager;
@@ -73,6 +73,7 @@ pub struct AppState {
     pub tailnet_hosts: RwLock<HashSet<String>>,
     pub tailnet_origins: RwLock<HashSet<String>>,
     pub peer_health: RwLock<HashMap<String, PeerHealth>>,
+    pub(crate) peer_probes: Mutex<HashMap<String, uuid::Uuid>>,
     pub wake_cache: RwLock<crate::wake::WakeCache>,
     /// Last user-driven wake attempt per peer. Asset requests for an offline
     /// machine must not each send another magic packet.
@@ -174,6 +175,9 @@ impl AppState {
             .pool_max_idle_per_host(4)
             .build()?;
         let wake_cache = crate::wake::WakeCache::load(&paths.data_dir.join("wake.json"));
+        // Even with automatic discovery off, an explicit re-pairing can
+        // retire an old binding. Only show discovered rows when opted in.
+        let remembered = crate::fleet::remembered(&paths);
         let admin_token = load_or_create_admin_token(&paths)?;
         let bootstrap_token = load_or_create_bootstrap_token(&paths)?;
         let mcp_token = if config.mcp.enabled {
@@ -190,12 +194,13 @@ impl AppState {
             builder,
             pairing,
             fleet_auth: FleetAuth::new(),
-            fleet_cache: RwLock::new(Vec::new()),
+            fleet_cache: RwLock::new(remembered),
             tailnet: RwLock::new(None),
             tailnet_lock: tokio::sync::Mutex::new(()),
             tailnet_hosts: RwLock::new(HashSet::new()),
             tailnet_origins: RwLock::new(HashSet::new()),
             peer_health: RwLock::new(HashMap::new()),
+            peer_probes: Mutex::default(),
             wake_cache: RwLock::new(wake_cache),
             sessions: RwLock::new(HashMap::new()),
             shell_session_revision: Mutex::new(None),
@@ -299,7 +304,14 @@ impl AppState {
     pub fn stop_tailnet(&self) {
         self.tailnet.write().expect("tailnet lock").take();
         self.set_tailnet_endpoints(None, None);
-        self.set_fleet_peers(Vec::new());
+        // Keep the established discovery bindings during a Direct outage.
+        self.set_fleet_peers(
+            self.fleet_peers()
+                .into_iter()
+                .map(crate::fleet::pause)
+                .collect(),
+        );
+        self.withdraw_invalid_routes();
     }
 
     pub fn fleet_peers(&self) -> Vec<FleetPeer> {
@@ -307,28 +319,40 @@ impl AppState {
     }
 
     pub fn set_fleet_peers(&self, peers: Vec<FleetPeer>) {
+        // Explicit ping results belong to the prior discovery snapshot.
+        let mut probes = self.peer_probes.lock().expect("peer probes");
+        let config = self.config();
+        let mut health = self.peer_health.write().expect("peer health lock");
+        let configured = |id: &String| config.peers.iter().any(|p| &p.id == id);
+        probes.retain(|id, _| configured(id));
+        health.retain(|id, _| configured(id));
         *self.fleet_cache.write().expect("fleet cache lock") = peers;
     }
 
-    /// Refresh the discovered tailnet fleet without rebuilding the full
-    /// Tailscale status. Used by the dashboard's explicit Refresh action.
+    pub(crate) fn withdraw_invalid_routes(&self) {
+        let mut probes = self.peer_probes.lock().expect("peer probes");
+        let mut health = self.peer_health.write().expect("peer health lock");
+        for peer in &self.config().peers {
+            if peer.transport == PeerTransport::Tailnet && self.peer_url(peer).is_none() {
+                probes.remove(&peer.id);
+                health.remove(&peer.id);
+            }
+        }
+        for peer in self.fleet_peers() {
+            if !self.tailnet_verified(&peer.node_id, &peer.url) {
+                probes.remove(peer.id());
+                health.remove(peer.id());
+            }
+        }
+    }
+
+    /// Recheck the node map before contacting any saved addresses.
     pub async fn refresh_fleet(&self) {
+        let _guard = self.tailnet_lock.lock().await;
         let Some(manager) = self.tailnet.read().expect("tailnet lock").clone() else {
             return;
         };
-        let status = manager.status();
-        if !status.running {
-            return;
-        }
-        let fleet = crate::fleet::discover(self, &status).await;
-        let active = self.tailnet.read().expect("tailnet lock");
-        if active
-            .as_ref()
-            .is_some_and(|current| Arc::ptr_eq(current, &manager))
-        {
-            manager.set_fleet_status(&fleet);
-            self.set_fleet_peers(fleet);
-        }
+        manager.refresh(self).await;
     }
 
     pub fn config(&self) -> Arc<Config> {
@@ -355,17 +379,89 @@ impl AppState {
         if candidate.agent != guard.agent {
             self.builder.set_agent(candidate.agent.clone());
         }
-        *guard = Arc::new(candidate);
-        Ok(Some(guard.clone()))
+        let updated = Arc::new(candidate);
+        let previous = std::mem::replace(&mut *guard, updated.clone());
+        drop(guard);
+        if previous.peers != updated.peers {
+            let mut probes = self.peer_probes.lock().expect("peer probes");
+            let mut health = self.peer_health.write().expect("peer health lock");
+            for route in previous.peers.iter().chain(&updated.peers) {
+                if !previous.peers.contains(route) || !updated.peers.contains(route) {
+                    probes.remove(&route.id);
+                    health.remove(&route.id);
+                }
+            }
+        }
+        Ok(Some(updated))
     }
 
-    pub fn peer_url(&self, peer: &crate::config::PeerConfig) -> Option<String> {
-        peer.url.clone()
+    fn tailnet_verified(&self, id: &str, url: &str) -> bool {
+        self.config().tailnet.enabled
+            && self
+                .tailnet
+                .read()
+                .expect("tailnet lock")
+                .as_ref()
+                .is_some_and(|manager| manager.verifies(id, url))
+    }
+
+    pub(crate) fn binding_allows(&self, machine: &str, node: &str) -> bool {
+        self.fleet_cache
+            .read()
+            .expect("fleet cache lock")
+            .iter()
+            .all(|p| {
+                p.id() != machine
+                    || (!p.reserved
+                        && p.node_id == node
+                        && p.error.as_deref() != Some(crate::fleet::CHANGED))
+            })
+    }
+
+    pub fn peer_url(&self, peer: &PeerConfig) -> Option<String> {
+        let url = peer.url.as_ref()?;
+        if peer.transport == PeerTransport::Tailnet {
+            if !self.tailnet_verified(&peer.tailnet_node_id, url)
+                || !self.binding_allows(peer.effective_machine_id(), &peer.tailnet_node_id)
+            {
+                return None;
+            }
+            if peer.token.is_empty() {
+                if !self.config().tailnet.fleet
+                    || !self.fleet_peers().iter().any(|current| {
+                        current.id() == peer.effective_machine_id()
+                            && current.node_id == peer.tailnet_node_id
+                            && &current.url == url
+                            && current.error.as_deref() != Some(crate::peers::DENIED)
+                    })
+                {
+                    return None;
+                }
+            } else {
+                let config = self.config();
+                let route = config.peers.iter().find(|current| {
+                    current.effective_machine_id() == peer.effective_machine_id()
+                        && current.token == peer.token
+                        && current.url == peer.url
+                        && current.tailnet_node_id == peer.tailnet_node_id
+                        && current.transport == peer.transport
+                })?;
+                if let Some(lease) = self.pairing.route_lease(route).ok()?
+                    && lease.tailnet_node_id.as_deref() != Some(&peer.tailnet_node_id)
+                {
+                    return None;
+                }
+            }
+        }
+        Some(url.clone())
     }
 
     /// resolve_peer replaces the route id with a machine id. Recover the exact
     /// route, rejecting a snapshot taken before revocation or replacement.
     pub(crate) fn destination_lease(&self, peer: &PeerConfig) -> Result<Option<PairLease>> {
+        if peer.transport == PeerTransport::Tailnet && self.peer_url(peer).is_none() {
+            anyhow::bail!("Tailnet route is paused");
+        }
         if peer.token.is_empty() {
             return Ok(None);
         }
@@ -393,10 +489,8 @@ impl AppState {
             .cloned()
             .collect::<Vec<_>>();
         if routes.is_empty()
-            && let Some(fleet) = self
-                .fleet_peers()
-                .into_iter()
-                .find(|peer| peer.id() == id || peer.node_id == id || peer.machine_id == id)
+            && config.tailnet.fleet
+            && let Some(fleet) = self.fleet_peers().into_iter().find(|peer| peer.id() == id)
         {
             routes.push(PeerConfig {
                 id: fleet.id().to_string(),
@@ -409,7 +503,10 @@ impl AppState {
                 tailnet_node_id: fleet.node_id,
             });
         }
-        routes.sort_by_key(|peer| (peer.priority, peer.name.clone()));
+        for route in &mut routes {
+            route.url = self.peer_url(route);
+        }
+        routes.sort_by_key(|peer| (peer.url.is_none(), peer.priority, peer.name.clone()));
         routes
     }
 
@@ -424,7 +521,12 @@ impl AppState {
         let health = self.peer_health.read().expect("peer health lock");
         let online = routes
             .iter()
-            .filter(|peer| health.get(&peer.id).is_some_and(|health| health.online))
+            .filter(|peer| {
+                peer.url.is_some()
+                    && health
+                        .get(&peer.id)
+                        .is_some_and(|health| health.online && health.url == peer.url)
+            })
             .min_by_key(|peer| {
                 (
                     peer.priority,
@@ -450,7 +552,11 @@ impl AppState {
     /// One UI-facing machine entry aggregating all of its routes.
     pub fn machine_views(&self) -> Vec<MachineView> {
         let config = self.config();
-        let fleet = self.fleet_peers();
+        let fleet = if config.tailnet.fleet {
+            self.fleet_peers()
+        } else {
+            Vec::new()
+        };
         let health = self.peer_health.read().expect("peer health lock");
         let mut groups: BTreeMap<String, Vec<&PeerConfig>> = BTreeMap::new();
         for route in &config.peers {
@@ -463,10 +569,19 @@ impl AppState {
             .into_iter()
             .map(|(id, mut routes)| {
                 routes.sort_by_key(|peer| (peer.priority, peer.name.clone()));
-                let online_routes = routes
+                let available = routes
                     .iter()
                     .copied()
-                    .filter(|peer| health.get(&peer.id).is_some_and(|health| health.online))
+                    .filter(|peer| self.peer_url(peer).is_some())
+                    .collect::<Vec<_>>();
+                let online_routes = available
+                    .iter()
+                    .copied()
+                    .filter(|peer| {
+                        health
+                            .get(&peer.id)
+                            .is_some_and(|health| health.online && health.url == peer.url)
+                    })
                     .collect::<Vec<_>>();
                 let active = online_routes
                     .iter()
@@ -480,8 +595,9 @@ impl AppState {
                                 .unwrap_or(u128::MAX),
                         )
                     })
-                    .or_else(|| routes.first().copied());
-                let active_health = active.and_then(|peer| health.get(&peer.id));
+                    .or_else(|| available.first().copied());
+                let active_health =
+                    active.and_then(|peer| health.get(&peer.id).filter(|h| h.url == peer.url));
                 let mut transports = Vec::new();
                 for route in &routes {
                     let transport = route.transport.as_str().to_string();
@@ -489,10 +605,28 @@ impl AppState {
                         transports.push(transport);
                     }
                 }
-                let error = if online_routes.is_empty() {
-                    routes
+                let error = if available.is_empty()
+                    && routes.iter().any(|p| p.transport == PeerTransport::Tailnet)
+                {
+                    Some(
+                        if fleet.iter().any(|p| {
+                            p.id() == id
+                                && (p.reserved || p.error.as_deref() == Some(crate::fleet::CHANGED))
+                        }) {
+                            crate::fleet::CHANGED
+                        } else if routes.iter().any(|p| {
+                            p.transport == PeerTransport::Tailnet && p.tailnet_node_id.is_empty()
+                        }) {
+                            "Tailnet pairing has no verified node ID. Enable Direct and pair again."
+                        } else {
+                            crate::peers::PAUSED
+                        }
+                        .into(),
+                    )
+                } else if online_routes.is_empty() {
+                    available
                         .iter()
-                        .filter_map(|route| health.get(&route.id))
+                        .filter_map(|route| health.get(&route.id).filter(|h| h.url == route.url))
                         .filter_map(|health| health.error.clone())
                         .min_by_key(|error| error != crate::peers::DENIED)
                 } else {
@@ -505,6 +639,7 @@ impl AppState {
                     .map(|health| health.checked_at.clone())
                     .unwrap_or_default();
                 let name = active
+                    .or_else(|| routes.first().copied())
                     .map(|route| route.name.clone())
                     .unwrap_or_else(|| id.clone());
                 MachineView {
@@ -536,19 +671,30 @@ impl AppState {
                 continue;
             }
             represented.insert(id.clone());
-            let probe = health.get(&id);
-            let online = probe.map(|health| health.online).unwrap_or(peer.online);
+            let verified = self.tailnet_verified(&peer.node_id, &peer.url);
+            let probe = health
+                .get(&id)
+                .filter(|h| h.url.as_deref() == Some(&peer.url));
+            let denied = peer.error.as_deref() == Some(crate::peers::DENIED);
+            let online =
+                verified && !denied && probe.map(|health| health.online).unwrap_or(peer.online);
             views.push(MachineView {
                 id,
                 name: peer.name,
                 online,
                 local: false,
                 transports: vec!["tailnet".into()],
-                active_transport: Some("tailnet".into()),
+                active_transport: verified.then(|| "tailnet".into()),
                 latency_ms: probe
                     .map(|health| health.latency_ms)
                     .unwrap_or(peer.latency_ms as u128),
-                error: if online {
+                error: if peer.reserved || peer.error.as_deref() == Some(crate::fleet::CHANGED) {
+                    Some(crate::fleet::CHANGED.into())
+                } else if denied {
+                    Some(crate::peers::DENIED.into())
+                } else if !verified {
+                    Some(crate::peers::PAUSED.into())
+                } else if online {
                     None
                 } else {
                     probe.and_then(|health| health.error.clone()).or(peer.error)
@@ -1226,7 +1372,7 @@ mod coverage_tests {
             100,
             "http://127.0.0.1:41000",
         );
-        let tailnet = route(
+        let mut tailnet = route(
             "tailnet-peer",
             "machine-1",
             "Peer",
@@ -1234,12 +1380,23 @@ mod coverage_tests {
             10,
             "https://peer.example.ts.net:9443",
         );
+        tailnet.tailnet_node_id = "original".into();
         let config = Config {
             machine_id: "local-machine".into(),
             peers: vec![direct.clone(), tailnet.clone()],
             ..Config::default()
         };
         let state = AppState::new(paths, config).await.unwrap();
+        state
+            .update_config(|config| config.tailnet.enabled = true)
+            .unwrap();
+        *state.tailnet.write().unwrap() = Some(TailnetManager::fixture(
+            state.config().tailnet.clone(),
+            json!({
+                "BackendState":"Running",
+                "Peer":{"peer":{"ID":"original","DNSName":"peer.example.ts.net.","Online":true}}
+            }),
+        ));
         {
             let mut health = state.peer_health.write().expect("peer health lock");
             health.insert(direct.id.clone(), route_health(&direct, true, 40));
@@ -1286,6 +1443,29 @@ mod coverage_tests {
         let offline = state.resolve_peer("machine-1").expect("offline route");
         assert_eq!(offline.transport, PeerTransport::Tailnet);
         assert!(!state.machine_views()[0].online);
+
+        // A successful ping from before the identity change is not a lease.
+        {
+            let mut health = state.peer_health.write().unwrap();
+            health.insert(direct.id.clone(), route_health(&direct, true, 40));
+            health.insert(tailnet.id.clone(), route_health(&tailnet, true, 5));
+        }
+        *state.tailnet.write().unwrap() = Some(TailnetManager::fixture(
+            state.config().tailnet.clone(),
+            json!({
+                "BackendState":"Running",
+                "Peer":{"peer":{"ID":"other","DNSName":"peer.example.ts.net.","Online":true}}
+            }),
+        ));
+        assert!(state.peer_url(&resolved).is_none());
+        assert_eq!(
+            state.resolve_peer("machine-1").unwrap().transport,
+            PeerTransport::Direct
+        );
+        assert_eq!(
+            state.machine_views()[0].active_transport.as_deref(),
+            Some("direct")
+        );
     }
 
     #[tokio::test]

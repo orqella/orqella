@@ -1026,6 +1026,12 @@ async fn fleet_peer_auth(
                 (nonempty, true)
             });
     if has_token {
+        let token = request.headers()["x-orqella-peer-token"]
+            .to_str()
+            .unwrap_or_default();
+        if !pairing::token_allowed(&state, request.headers(), token).await {
+            return StatusCode::FORBIDDEN.into_response();
+        }
         return next.run(request).await;
     }
     // Fleet routes synthesize an empty token header in some call sites. Its
@@ -1381,8 +1387,8 @@ fn origin_allowed(origin: &str, config: &Config) -> bool {
 }
 
 async fn refresh_nodes(State(state): State<Arc<AppState>>) -> Response {
-    supervisors::refresh_all_peers(Arc::clone(&state)).await;
     state.refresh_fleet().await;
+    supervisors::refresh_all_peers(Arc::clone(&state)).await;
     nodes(State(state)).await
 }
 
@@ -1396,6 +1402,7 @@ async fn probe_node(State(state): State<Arc<AppState>>, Path(node): Path<String>
         && supervisors::probe_peer(Arc::clone(&state), &node)
             .await
             .is_none()
+        && state.resolve_peer(&node).is_none()
     {
         return (StatusCode::NOT_FOUND, format!("unknown machine: {node}")).into_response();
     }

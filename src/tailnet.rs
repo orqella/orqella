@@ -99,6 +99,15 @@ impl Drop for TailnetManager {
 }
 
 impl TailnetManager {
+    #[cfg(test)]
+    pub(crate) fn fixture(config: TailnetConfig, inventory: Value) -> Arc<Self> {
+        Arc::new(Self {
+            status: RwLock::new(parse_status(&inventory, &config)),
+            config,
+            task: Mutex::new(None),
+        })
+    }
+
     pub async fn start(state: Arc<AppState>) -> Arc<Self> {
         let config = state.config().tailnet.clone();
         let manager = Arc::new(Self {
@@ -134,11 +143,11 @@ impl TailnetManager {
         self.status.read().expect("tailnet status lock").clone()
     }
 
-    /// Keep the `fleet` marker on tailnet peers in sync with an out-of-band
-    /// discovery refresh.
-    pub fn set_fleet_status(&self, fleet: &[crate::fleet::FleetPeer]) {
-        let mut status = self.status.write().expect("tailnet status lock");
-        mark_fleet_peers(&mut status, fleet);
+    pub(crate) fn verifies(&self, id: &str, url: &str) -> bool {
+        let status = self.status.read().expect("tailnet status lock");
+        status
+            .node_for_url(url)
+            .is_some_and(|node| node.node_id == id)
     }
 
     pub async fn refresh_if_active(&self, state: &AppState) {
@@ -181,38 +190,54 @@ impl TailnetManager {
             status.serve_url = format_serve_url(&status.dns_name, self.config.serve_port);
         }
         mark_paired_peers(&mut status, &state.config().peers);
-        mark_fleet_peers(&mut status, &state.fleet_peers());
+        if self.config.fleet {
+            mark_fleet_peers(&mut status, &state.fleet_peers());
+        }
+        // Withdraw stale addresses before any further I/O (including discovery).
+        *self.status.write().expect("tailnet status lock") = status.clone();
+        state.withdraw_invalid_routes();
         status
     }
 
-    async fn refresh(&self, state: &AppState) {
+    pub(crate) async fn refresh(&self, state: &AppState) {
         if !state.config().tailnet.enabled {
             return;
         }
         let mut status = self.inspect(state).await;
-        let updates = route_updates(&state.config().peers, &status);
+        let config = state.config();
+        let updates = route_updates(&config.peers, &status);
         if !updates.is_empty()
-            && let Err(error) = state.update_config(|config| {
-                for update in &updates {
-                    if let Some(peer) = config
-                        .peers
-                        .iter_mut()
-                        .find(|peer| peer.id == update.peer_id)
-                    {
-                        peer.url = Some(update.url.clone());
-                        if !update.node_id.is_empty() {
-                            peer.tailnet_node_id = update.node_id.clone();
+            && let Err(error) = state.update_config_if(
+                |current| std::ptr::eq(current, config.as_ref()),
+                |config| {
+                    for update in updates {
+                        if let Some(peer) = config
+                            .peers
+                            .iter_mut()
+                            .find(|peer| peer.id == update.peer_id)
+                        {
+                            peer.url = Some(update.url);
                         }
                     }
-                }
-            })
+                },
+            )
         {
             tracing::warn!(%error, "could not persist refreshed Tailscale route URLs");
         }
-        if status.running {
+        if status.running && config.tailnet.fleet {
+            let before = state.fleet_peers();
             let fleet = crate::fleet::discover(state, &status).await;
-            mark_fleet_peers(&mut status, &fleet);
-            state.set_fleet_peers(fleet);
+            let _guard = state.pairing_lock.lock().expect("pairing operation");
+            // An explicit pairing during the scan wins over the stale scan.
+            if state.fleet_peers() == before
+                && let Err(error) = crate::fleet::publish(state, fleet)
+            {
+                tracing::warn!(%error, "fleet identity check failed");
+                state.set_fleet_peers(before.into_iter().map(crate::fleet::pause).collect());
+                status.error =
+                    Some("Cannot verify local fleet bindings. Check fleet-bindings.json.".into());
+            }
+            mark_fleet_peers(&mut status, &state.fleet_peers());
         }
         *self.status.write().expect("tailnet status lock") = status.clone();
         state.set_tailnet_endpoints(
@@ -488,7 +513,46 @@ fn serve_route(output: &str, dns: &str, port: u16, daemon_port: u16) -> Result<S
 struct RouteUpdate {
     peer_id: String,
     url: String,
-    node_id: String,
+}
+
+impl TailnetStatus {
+    // A display name (or a DNS name recycled by another device) is not an
+    // identity. Both sides of the node-to-address mapping must be unique.
+    pub(crate) fn verified_node(&self, id: &str) -> Option<&TailnetPeer> {
+        if !self.running || id.trim().is_empty() || id == self.node_id {
+            return None;
+        }
+        let mut matches = self.peers.iter().filter(|node| node.node_id == id);
+        let node = matches.next()?;
+        let dns = &node.dns_name;
+        if matches.next().is_some()
+            || dns.is_empty()
+            || !dns
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-'))
+            || self.dns_name.eq_ignore_ascii_case(dns)
+            || self
+                .peers
+                .iter()
+                .any(|other| other.node_id != id && other.dns_name.eq_ignore_ascii_case(dns))
+        {
+            return None;
+        }
+        Some(node)
+    }
+
+    pub(crate) fn node_for_url(&self, url: &str) -> Option<&TailnetPeer> {
+        let url = url::Url::parse(url).ok()?;
+        if url.scheme() != "https" || !url.username().is_empty() || url.password().is_some() {
+            return None;
+        }
+        let host = url.host_str()?.trim_end_matches('.');
+        let node = self
+            .peers
+            .iter()
+            .find(|node| node.dns_name.eq_ignore_ascii_case(host))?;
+        self.verified_node(&node.node_id)
+    }
 }
 
 /// Update paired tailnet routes after a status refresh. The node id is the
@@ -508,17 +572,7 @@ fn route_updates(peers: &[PeerConfig], status: &TailnetStatus) -> Vec<RouteUpdat
         else {
             continue;
         };
-        let node = status
-            .peers
-            .iter()
-            .find(|node| !peer.tailnet_node_id.is_empty() && node.node_id == peer.tailnet_node_id)
-            .or_else(|| {
-                status.peers.iter().find(|node| {
-                    node.dns_name.eq_ignore_ascii_case(&host)
-                        || node.hostname.eq_ignore_ascii_case(&host)
-                })
-            });
-        let Some(node) = node else {
+        let Some(node) = status.verified_node(&peer.tailnet_node_id) else {
             continue;
         };
         let mut updated_url = url.to_string();
@@ -529,16 +583,10 @@ fn route_updates(peers: &[PeerConfig], status: &TailnetStatus) -> Vec<RouteUpdat
         {
             updated_url = parsed.to_string().trim_end_matches('/').to_string();
         }
-        let node_id = if peer.tailnet_node_id.is_empty() {
-            node.node_id.clone()
-        } else {
-            peer.tailnet_node_id.clone()
-        };
-        if updated_url != url || node_id != peer.tailnet_node_id {
+        if updated_url != url {
             updates.push(RouteUpdate {
                 peer_id: peer.id.clone(),
                 url: updated_url,
-                node_id,
             });
         }
     }
@@ -548,16 +596,9 @@ fn route_updates(peers: &[PeerConfig], status: &TailnetStatus) -> Vec<RouteUpdat
 fn mark_paired_peers(status: &mut TailnetStatus, peers: &[PeerConfig]) {
     for node in &mut status.peers {
         node.paired = peers.iter().any(|peer| {
-            !peer.tailnet_node_id.is_empty() && peer.tailnet_node_id == node.node_id
-                || peer.url.as_deref().is_some_and(|url| {
-                    url::Url::parse(url)
-                        .ok()
-                        .and_then(|url| url.host_str().map(str::to_string))
-                        .is_some_and(|host| {
-                            host.eq_ignore_ascii_case(&node.dns_name)
-                                || host.eq_ignore_ascii_case(&node.hostname)
-                        })
-                })
+            peer.transport == PeerTransport::Tailnet
+                && !peer.tailnet_node_id.is_empty()
+                && peer.tailnet_node_id == node.node_id
         });
     }
 }
@@ -565,6 +606,7 @@ fn mark_paired_peers(status: &mut TailnetStatus, peers: &[PeerConfig]) {
 fn mark_fleet_peers(status: &mut TailnetStatus, fleet: &[crate::fleet::FleetPeer]) {
     let nodes = fleet
         .iter()
+        .filter(|peer| !peer.reserved)
         .map(|peer| peer.node_id.as_str())
         .collect::<std::collections::HashSet<_>>();
     for node in &mut status.peers {
@@ -1034,6 +1076,7 @@ mod tests {
             "n456",
         )];
         let status = TailnetStatus {
+            running: true,
             peers: vec![TailnetPeer {
                 node_id: "n456".into(),
                 hostname: "eoluSERV".into(),
@@ -1049,7 +1092,6 @@ mod tests {
         let updates = route_updates(&peers, &status);
         assert_eq!(updates.len(), 1);
         assert_eq!(updates[0].url, "https://server.tailnet-name.ts.net:9443");
-        assert_eq!(updates[0].node_id, "n456");
 
         let current = vec![route(
             "pair-machine-serv",
@@ -1060,13 +1102,14 @@ mod tests {
     }
 
     #[test]
-    fn discovers_the_node_id_from_a_matching_dns_name() {
+    fn unbound_and_reassigned_routes_never_follow_a_matching_name() {
         let peers = vec![route(
             "pair-machine-serv",
             "https://server.tailnet-name.ts.net:9443",
             "",
         )];
-        let status = TailnetStatus {
+        let mut status = TailnetStatus {
+            running: true,
             peers: vec![TailnetPeer {
                 node_id: "n456".into(),
                 hostname: "eoluSERV".into(),
@@ -1079,10 +1122,17 @@ mod tests {
             }],
             ..TailnetStatus::default()
         };
-        let updates = route_updates(&peers, &status);
-        assert_eq!(updates.len(), 1);
-        assert_eq!(updates[0].node_id, "n456");
-        assert_eq!(updates[0].url, "https://server.tailnet-name.ts.net:9443");
+        assert!(route_updates(&peers, &status).is_empty());
+        let old = route("pair-machine-serv", "https://eoluSERV:9443", "gone");
+        assert!(route_updates(std::slice::from_ref(&old), &status).is_empty());
+        mark_paired_peers(&mut status, &[old, peers[0].clone()]);
+        assert!(!status.peers[0].paired);
+        let url = peers[0].url.as_deref().unwrap();
+        assert_eq!(status.node_for_url(url).unwrap().node_id, "n456");
+        status.peers.push(status.peers[0].clone());
+        assert!(status.node_for_url(url).is_none());
+        status.peers[1].node_id = "another".into();
+        assert!(status.node_for_url(url).is_none());
     }
 
     #[test]
@@ -1154,6 +1204,7 @@ mod tests {
         mark_fleet_peers(
             &mut status,
             &[crate::fleet::FleetPeer {
+                reserved: false,
                 node_id: "n456".into(),
                 machine_id: "machine-serv".into(),
                 name: "eoluSERV".into(),

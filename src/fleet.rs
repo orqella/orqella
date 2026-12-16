@@ -12,7 +12,7 @@ use crate::tailnet::{TailnetIdentity, TailnetPeer, TailnetStatus};
 use axum::http::{HeaderMap, StatusCode};
 use futures_util::{StreamExt, stream};
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::net::IpAddr;
 use std::sync::RwLock;
 use std::time::{Duration, Instant};
@@ -24,6 +24,10 @@ const PROBE_CONCURRENCY: usize = 8;
 /// One Orqella hub discovered on the tailnet.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct FleetPeer {
+    /// The node was explicitly paired as another installation. Only a new
+    /// pairing of this machine ID may reactivate its saved links.
+    #[serde(default)]
+    pub reserved: bool,
     /// Tailscale node id. Stable for the life of the device registration.
     pub node_id: String,
     /// Orqella machine id reported by the remote daemon.
@@ -49,6 +53,135 @@ impl FleetPeer {
             &self.machine_id
         }
     }
+}
+
+// This file is destination-local. A restored dashboard may refer to a machine
+// ID, but neither a backup nor Sync can vouch for its Tailscale registration.
+pub(crate) const BINDINGS: &str = "fleet-bindings.json";
+pub(crate) const CHANGED: &str =
+    "Tailnet route paused. The machine ID changed. Pair the new installation separately.";
+
+#[derive(Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+struct Binding {
+    machine_id: String,
+    node_id: String,
+    name: String,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    reserved: bool,
+}
+
+impl Binding {
+    fn paused(self) -> FleetPeer {
+        FleetPeer {
+            reserved: self.reserved,
+            node_id: self.node_id,
+            machine_id: self.machine_id,
+            name: self.name,
+            dns_name: String::new(),
+            url: String::new(),
+            online: false,
+            version: String::new(),
+            latency_ms: 0,
+            checked_at: String::new(),
+            error: Some(crate::peers::PAUSED.into()),
+        }
+    }
+}
+
+fn read_bindings(paths: &crate::config::Paths) -> anyhow::Result<Vec<Binding>> {
+    let bytes = match std::fs::read(paths.data_dir.join(BINDINGS)) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) => return Err(error.into()),
+    };
+    let bindings: Vec<Binding> = serde_json::from_slice(&bytes)?;
+    let mut nodes = HashSet::new();
+    let mut machines = HashSet::new();
+    for binding in &bindings {
+        crate::util::validate_module_id(&binding.machine_id)?;
+        anyhow::ensure!(
+            binding.machine_id != "local"
+                && !binding.node_id.trim().is_empty()
+                && machines.insert(&binding.machine_id)
+                && (binding.reserved || nodes.insert(&binding.node_id)),
+            "invalid or ambiguous fleet binding"
+        );
+    }
+    Ok(bindings)
+}
+
+pub(crate) fn remembered(paths: &crate::config::Paths) -> Vec<FleetPeer> {
+    match read_bindings(paths) {
+        Ok(bindings) => bindings.into_iter().map(Binding::paused).collect(),
+        Err(error) => {
+            tracing::warn!(%error, "cannot read local fleet bindings; pausing discovery");
+            Vec::new()
+        }
+    }
+}
+
+/// Called with pairing_lock held. Never publish a first sighting without
+/// saving its binding, or overwrite a damaged file as though it were empty.
+pub(crate) fn publish(state: &AppState, peers: Vec<FleetPeer>) -> anyhow::Result<()> {
+    let previous = read_bindings(&state.paths)?;
+    let cached = state.fleet_peers();
+    anyhow::ensure!(
+        previous.len() == cached.len()
+            && previous
+                .iter()
+                .all(|binding| cached.iter().any(|p| p.id() == binding.machine_id
+                    && p.node_id == binding.node_id
+                    && p.reserved == binding.reserved)),
+        "local fleet bindings changed; restart to verify them"
+    );
+    let mut bindings: Vec<_> = peers
+        .iter()
+        .map(|peer| Binding {
+            reserved: peer.reserved,
+            machine_id: peer.id().to_string(),
+            node_id: peer.node_id.clone(),
+            name: peer.name.clone(),
+        })
+        .collect();
+    bindings.sort_by(|a, b| a.machine_id.cmp(&b.machine_id));
+    if previous != bindings {
+        crate::util::write_atomic(
+            &state.paths.data_dir.join(BINDINGS),
+            &serde_json::to_vec(&bindings)?,
+        )?;
+    }
+    state.set_fleet_peers(peers);
+    Ok(())
+}
+
+/// Only an explicit verified hub pairing can replace an existing binding.
+pub(crate) fn rebind(
+    state: &AppState,
+    machine: &str,
+    node: &str,
+    name: &str,
+) -> anyhow::Result<()> {
+    let mut peers = state.fleet_peers();
+    peers.retain(|p| p.id() != machine);
+    // A reinstall is a new destination, not a rename of the old machine.
+    // Preserve every displaced ID even if multiple reinstalls share a node.
+    for peer in peers.iter_mut().filter(|p| p.node_id == node) {
+        peer.reserved = true;
+        peer.online = false;
+        peer.url.clear();
+        peer.error = Some(crate::peers::PAUSED.into());
+    }
+    peers.push(
+        Binding {
+            reserved: false,
+            machine_id: machine.to_string(),
+            node_id: node.to_string(),
+            name: name.to_string(),
+        }
+        .paused(),
+    );
+    publish(state, peers)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -105,7 +238,9 @@ impl ServeRequest {
         // the last entry so a client-supplied value cannot choose the address
         // that `tailscale whois` checks.
         let source_ip = headers
-            .get("x-forwarded-for")
+            .get_all("x-forwarded-for")
+            .iter()
+            .next_back()
             .and_then(|value| value.to_str().ok())
             .and_then(|value| value.split(',').next_back())
             .map(str::trim)
@@ -153,11 +288,19 @@ impl FleetAuth {
             validate_identity(&request, &identity)?;
             return Ok(identity);
         }
+        self.verify_fresh(headers).await
+    }
+
+    pub(crate) async fn verify_fresh(
+        &self,
+        headers: &HeaderMap,
+    ) -> Result<TailnetIdentity, FleetAuthError> {
+        let request = ServeRequest::from_headers(headers)?;
         let identity = crate::tailnet::whois(&request.source_ip)
             .await
             .map_err(|_| FleetAuthError::IdentityUnverified)?;
-        self.remember(&request.source_ip, &identity);
         validate_identity(&request, &identity)?;
+        self.remember(&request.source_ip, &identity);
         Ok(identity)
     }
 
@@ -187,7 +330,7 @@ fn validate_identity(
     request: &ServeRequest,
     identity: &TailnetIdentity,
 ) -> Result<(), FleetAuthError> {
-    if !identity.machine_authorized {
+    if identity.node_id.trim().is_empty() || !identity.machine_authorized {
         return Err(FleetAuthError::DeviceUnauthorized);
     }
     let login = identity.login_name.trim();
@@ -214,9 +357,9 @@ struct PeerInfo {
 }
 
 enum ProbeError {
-    /// The remote is reachable but did not authorize the request. That means
-    /// Tailscale ACLs, a disabled fleet, or a non-Orqella service; omit it.
+    /// A denial is distinct from a temporary outage for a known machine.
     Denied,
+    Unverified,
     Other(String),
 }
 
@@ -252,10 +395,10 @@ async fn probe_peer(
     if !status.is_success() {
         return Err(ProbeError::Other(format!("HTTP {status}")));
     }
-    let info = response
-        .json::<PeerInfo>()
+    let info = crate::peers::read_reply(response, crate::peers::JSON_LIMIT)
         .await
-        .map_err(|error| ProbeError::Other(format!("invalid peer identity: {error}")))?;
+        .and_then(|bytes| Ok(serde_json::from_slice::<PeerInfo>(&bytes)?))
+        .map_err(|_| ProbeError::Unverified)?;
     Ok(fleet_peer_from_info(
         peer,
         info,
@@ -278,12 +421,13 @@ fn fleet_peer_from_info(
         info.machine_id.trim().to_string()
     };
     FleetPeer {
+        reserved: false,
         node_id: peer.node_id.clone(),
         machine_id,
         name: if info.name.trim().is_empty() {
             peer.hostname.clone()
         } else {
-            info.name.trim().to_string()
+            info.name.trim().chars().take(256).collect()
         },
         dns_name: peer.dns_name.trim_end_matches('.').trim().to_string(),
         url,
@@ -295,24 +439,47 @@ fn fleet_peer_from_info(
     }
 }
 
-/// Refresh the fleet cache. Only online peers are probed; a peer blocked by
-/// Tailscale ACLs is dropped. A previously discovered machine that is merely
-/// offline stays visible as offline until it disappears from the tailnet.
+/// Refresh the fleet cache. Only online peers are probed; an unknown service
+/// declining access is omitted. A previously discovered machine that is merely
+/// offline stays visible. A missing or conflicting identity stays paused;
+/// a different node cannot take over a saved machine by reusing its name.
 pub async fn discover(state: &AppState, status: &TailnetStatus) -> Vec<FleetPeer> {
     let config = state.config();
     if !config.tailnet.enabled || !config.tailnet.fleet {
         return Vec::new();
     }
-    let previous = state.fleet_peers();
+    let (mut paused, previous): (Vec<_>, Vec<_>) =
+        state.fleet_peers().into_iter().partition(|p| p.reserved);
+    let reserved: HashSet<_> = paused.iter().map(|p| p.id().to_string()).collect();
     let previous_by_node = previous
         .into_iter()
         .map(|peer| (peer.node_id.clone(), peer))
         .collect::<HashMap<_, _>>();
     let client = state.client.clone();
     let port = config.tailnet.serve_port;
-    let peers = status.peers.clone();
+    let peers: Vec<_> = status
+        .peers
+        .iter()
+        .filter(|peer| status.verified_node(&peer.node_id).is_some())
+        .cloned()
+        .collect();
+    for previous in previous_by_node.values() {
+        if status.verified_node(&previous.node_id).is_none() {
+            paused.push(pause(previous.clone()));
+        }
+    }
     let results = stream::iter(peers.into_iter().map(|peer| {
-        let previous = previous_by_node.get(&peer.node_id).cloned();
+        let previous = previous_by_node
+            .get(&peer.node_id)
+            .cloned()
+            .map(|previous| {
+                if peer.dns_name.eq_ignore_ascii_case(&previous.dns_name) {
+                    previous
+                } else {
+                    // Don't contact the old URL or adopt a new one before /info.
+                    pause(previous)
+                }
+            });
         let client = client.clone();
         async move {
             if !peer.online {
@@ -324,8 +491,20 @@ pub async fn discover(state: &AppState, status: &TailnetStatus) -> Vec<FleetPeer
                 });
             }
             match probe_peer(&client, &peer, port).await {
-                Ok(fleet) => Some(fleet),
-                Err(ProbeError::Denied) => None,
+                Ok(fleet) => match previous {
+                    Some(old) if old.id() != fleet.id() => {
+                        let mut old = pause(old);
+                        old.error = Some(CHANGED.into());
+                        Some(old)
+                    }
+                    _ => Some(fleet),
+                },
+                Err(ProbeError::Unverified) => previous.map(pause),
+                Err(ProbeError::Denied) => previous.map(|old| {
+                    let mut fleet = pause(old);
+                    fleet.error = Some(crate::peers::DENIED.into());
+                    fleet
+                }),
                 Err(ProbeError::Other(error)) => previous.map(|mut fleet| {
                     fleet.online = false;
                     fleet.error = Some(error);
@@ -340,6 +519,31 @@ pub async fn discover(state: &AppState, status: &TailnetStatus) -> Vec<FleetPeer
     .collect::<Vec<_>>()
     .await;
     let mut results = results;
+    results.append(&mut paused);
+    // Prefer an established node binding, never order of network completion.
+    let mut counts = HashMap::new();
+    for peer in &results {
+        *counts.entry(peer.id().to_owned()).or_insert(0usize) += 1;
+    }
+    results.retain(|peer| {
+        if reserved.contains(peer.id()) {
+            return peer.reserved;
+        }
+        if let Some(bound) = previous_by_node.values().find(|old| old.id() == peer.id()) {
+            return bound.node_id == peer.node_id;
+        }
+        counts[peer.id()] == 1
+            && peer.id() != "local"
+            && peer.id() != config.machine_id
+            // An existing configuration predates the discovery file on
+            // upgrade or restore. A new sighting cannot supersede it.
+            && !config.peers.iter().any(|route| {
+                (route.id == peer.id() && route.effective_machine_id() != peer.id())
+                    || (route.transport == crate::config::PeerTransport::Tailnet
+                        && (route.effective_machine_id() == peer.id()) != (route.tailnet_node_id == peer.node_id))
+            })
+            && crate::util::validate_module_id(peer.id()).is_ok()
+    });
     results.sort_by(|left, right| {
         left.name
             .to_lowercase()
@@ -347,6 +551,14 @@ pub async fn discover(state: &AppState, status: &TailnetStatus) -> Vec<FleetPeer
             .then_with(|| left.id().cmp(right.id()))
     });
     results
+}
+
+pub(crate) fn pause(mut peer: FleetPeer) -> FleetPeer {
+    peer.online = false;
+    peer.url.clear();
+    peer.error = Some(crate::peers::PAUSED.into());
+    peer.checked_at = crate::util::now_iso();
+    peer
 }
 
 #[cfg(test)]
@@ -376,8 +588,12 @@ mod tests {
 
     #[test]
     fn parses_the_last_forwarded_address() {
-        let request = ServeRequest::from_headers(&headers("a@example.com", "1.2.3.4, 100.64.0.2"))
-            .expect("request");
+        let mut chain = headers("a@example.com", "100.64.0.3");
+        chain.append(
+            "x-forwarded-for",
+            HeaderValue::from_static("1.2.3.4, 100.64.0.2"),
+        );
+        let request = ServeRequest::from_headers(&chain).expect("request");
         assert_eq!(request.login, "a@example.com");
         assert_eq!(request.source_ip, "100.64.0.2");
     }
@@ -462,6 +678,7 @@ mod tests {
     #[test]
     fn fleet_peer_uses_machine_id_then_node_id() {
         let mut peer = FleetPeer {
+            reserved: false,
             node_id: "n123".into(),
             machine_id: "machine-1".into(),
             name: "Studio".into(),

@@ -1693,6 +1693,7 @@ mod tests {
         std::fs::write(paths.config_dir.join("themes/custom-demo.json"), "{}").unwrap();
         std::fs::write(&paths.state_file, "{}").unwrap();
         std::fs::write(paths.data_dir.join("paired-devices.json"), "{}").unwrap();
+        std::fs::write(paths.data_dir.join(crate::fleet::BINDINGS), "private").unwrap();
         std::fs::write(paths.data_dir.join("dashboards.json"), "{}").unwrap();
         std::fs::write(paths.data_dir.join("audit.jsonl"), "{}\n").unwrap();
         std::fs::write(paths.data_dir.join("module-signing.key"), "signing").unwrap();
@@ -1732,6 +1733,11 @@ mod tests {
             );
         }
         assert!(!names.iter().any(|name| name.ends_with("sidecar.log")));
+        assert!(
+            !names
+                .iter()
+                .any(|name| name.ends_with(crate::fleet::BINDINGS))
+        );
     }
 
     #[tokio::test]
@@ -1906,12 +1912,17 @@ command=["demo"]
         std::fs::write(&target.state_file, "{\"old\":true}").unwrap();
         std::fs::write(target.data_dir.join("dashboards.json"), "{\"old\":true}").unwrap();
         std::fs::write(target.data_dir.join("audit.jsonl"), "old\n").unwrap();
+        std::fs::write(target.data_dir.join(crate::fleet::BINDINGS), "destination").unwrap();
         std::fs::create_dir_all(target.modules_dir.join("old")).unwrap();
         std::fs::write(target.modules_dir.join("old/file"), "old").unwrap();
         std::fs::create_dir_all(target.data_dir.join("module-data")).unwrap();
         std::fs::write(target.data_dir.join("module-data/old.json"), "{}").unwrap();
 
         let report = restore_backup(&target, &destination).unwrap();
+        assert_eq!(
+            fs::read_to_string(target.data_dir.join(crate::fleet::BINDINGS)).unwrap(),
+            "destination"
+        );
         assert_eq!(report.modules, vec!["demo".to_string()]);
         assert_eq!(
             std::fs::read_to_string(&target.config_file).unwrap(),

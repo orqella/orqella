@@ -22,6 +22,80 @@ fn default_transport() -> String {
     "direct".into()
 }
 
+// Bind a Tailnet route during the explicit exchange, never later from a
+// hostname found in a saved config. No Serve changes or fleet scans here.
+async fn pairing_node(state: &AppState, transport: &str, url: &str) -> Option<String> {
+    if transport != "tailnet" {
+        return Some(String::new());
+    }
+    let _guard = state.tailnet_lock.lock().await;
+    let manager = state.tailnet.read().expect("tailnet lock").clone()?;
+    let status = manager.inspect(state).await;
+    let node = status.node_for_url(url)?;
+    node.online.then(|| node.node_id.clone())
+}
+
+async fn claim_node(state: &AppState, headers: &HeaderMap, route: Option<&str>) -> Option<String> {
+    if !state.tailnet_host_allowed(host_name(headers)?) {
+        return None;
+    }
+    let _guard = state.tailnet_lock.lock().await;
+    let manager = state.tailnet.read().expect("tailnet lock").clone()?;
+    let status = manager.inspect(state).await;
+    let source = state.fleet_auth.verify_fresh(headers).await.ok()?;
+    let peer = status.verified_node(&source.node_id)?;
+    if status.node_id.trim().is_empty()
+        || !peer.online
+        || route.is_some_and(|url| {
+            status
+                .node_for_url(url)
+                .is_none_or(|node| node.node_id != source.node_id)
+        })
+    {
+        return None;
+    }
+    Some(source.node_id)
+}
+
+pub(super) async fn token_allowed(state: &AppState, headers: &HeaderMap, token: &str) -> bool {
+    let Some(lease) = state.pairing.peer_lease(token) else {
+        // Unknown tokens are rejected by the route's normal authorization.
+        return true;
+    };
+    pairing_source_matches(state, headers, &lease).await
+}
+
+// The credential outlives an IP assignment. Never let a cached whois for
+// the previous occupant authorize the next one, even under the same login.
+pub(super) async fn pairing_source_matches(
+    state: &AppState,
+    headers: &HeaderMap,
+    lease: &crate::pairing::PairLease,
+) -> bool {
+    let Some(id) = lease.tailnet_node_id.as_deref() else {
+        return lease.valid();
+    };
+    let host = host_name(headers).unwrap_or("");
+    if id.trim().is_empty() || !state.tailnet_host_allowed(host) {
+        return false;
+    }
+    state
+        .fleet_auth
+        .verify_fresh(headers)
+        .await
+        .is_ok_and(|source| source.node_id == id)
+        && state.config().tailnet.enabled
+        && state.tailnet_host_allowed(host)
+        && state.tailnet_status().verified_node(id).is_some()
+        && state.binding_allows(&lease.machine_id, id)
+        && lease.valid()
+}
+
+const UNVERIFIED: (StatusCode, &str) = (
+    StatusCode::CONFLICT,
+    "Enable Direct on both hubs and use the original device's full Tailscale HTTPS address.",
+);
+
 #[derive(Deserialize)]
 pub(super) struct PairingClaimRequest {
     code: String,
@@ -70,6 +144,7 @@ pub(super) async fn pairing_start(State(state): State<Arc<AppState>>) -> Respons
 /// peer route after the target verifies that code.
 pub(super) async fn pairing_claim(
     State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
     Json(body): Json<PairingClaimRequest>,
 ) -> Response {
     if !state.pairing.allow_claim_attempt() {
@@ -92,7 +167,9 @@ pub(super) async fn pairing_claim(
             .map(str::to_string),
         transport: body.source.transport.trim().to_ascii_lowercase(),
     };
-    if source.machine_id.is_empty()
+    if crate::util::validate_module_id(&source.machine_id).is_err()
+        || source.machine_id == "local"
+        || source.machine_id == state.config().machine_id
         || source.name.is_empty()
         || !matches!(source.transport.as_str(), "direct" | "tailnet")
         || source
@@ -102,8 +179,24 @@ pub(super) async fn pairing_claim(
     {
         return (StatusCode::BAD_REQUEST, "invalid pairing source").into_response();
     }
+    let route = source.url.as_deref().filter(|_| source.kind == "hub");
+    let node_id = if source.transport == "tailnet" {
+        let Some(id) = claim_node(&state, &headers, route).await else {
+            return UNVERIFIED.into_response();
+        };
+        id
+    } else if host_name(&headers).is_some_and(|host| state.tailnet_host_allowed(host)) {
+        // A Serve caller cannot opt out of the binding by labeling a
+        // Tailnet pairing as a direct LAN pairing.
+        return UNVERIFIED.into_response();
+    } else {
+        String::new()
+    };
     let _guard = state.pairing_lock.lock().expect("pairing operation");
-    let claim = match state.pairing.claim(body.code.trim(), &source) {
+    let claim = match state
+        .pairing
+        .claim_bound(body.code.trim(), &source, &node_id)
+    {
         Ok(Some(claim)) => claim,
         Ok(None) => {
             return (
@@ -116,7 +209,6 @@ pub(super) async fn pairing_claim(
             return (StatusCode::INTERNAL_SERVER_ERROR, error.to_string()).into_response();
         }
     };
-    let route = source.url.as_deref().filter(|_| source.kind == "hub");
     if let Err(error) = upsert_pair_route(
         &state,
         &source.machine_id,
@@ -124,6 +216,7 @@ pub(super) async fn pairing_claim(
         route,
         &claim.token,
         &source.transport,
+        node_id,
     ) {
         return (StatusCode::INTERNAL_SERVER_ERROR, error.to_string()).into_response();
     }
@@ -177,6 +270,9 @@ pub(super) async fn pairing_connect(
     {
         return (StatusCode::BAD_REQUEST, "invalid source URL").into_response();
     }
+    let Some(node_id) = pairing_node(&state, &transport, target_url).await else {
+        return UNVERIFIED.into_response();
+    };
     let source = PairingSource {
         machine_id: config.machine_id.clone(),
         name: local_name(),
@@ -236,24 +332,43 @@ pub(super) async fn pairing_connect(
     let Some(machine_id) = target.get("machine_id").and_then(Value::as_str) else {
         return (StatusCode::BAD_GATEWAY, "target returned no machine id").into_response();
     };
+    if crate::util::validate_module_id(machine_id).is_err()
+        || machine_id == "local"
+        || machine_id == config.machine_id
+    {
+        return (
+            StatusCode::BAD_GATEWAY,
+            "target returned an invalid machine id",
+        )
+            .into_response();
+    }
     let Some(name) = target.get("name").and_then(Value::as_str) else {
         return (StatusCode::BAD_GATEWAY, "target returned no machine name").into_response();
     };
     let Some(token) = value.get("token").and_then(Value::as_str) else {
         return (StatusCode::BAD_GATEWAY, "target returned no pair token").into_response();
     };
+    if source.transport == "tailnet"
+        && (target["tailnet_node_id"].as_str() != Some(node_id.as_str())
+            || pairing_node(&state, &source.transport, target_url)
+                .await
+                .as_ref()
+                != Some(&node_id))
+    {
+        return UNVERIFIED.into_response();
+    }
     let _guard = state.pairing_lock.lock().expect("pairing operation");
     if crate::pairing::current_access().is_some_and(|lease| !lease.valid()) {
         return StatusCode::UNAUTHORIZED.into_response();
     }
-    if let Err(error) = state.pairing.register_peer(
-        machine_id,
-        name,
-        "hub",
-        &source.transport,
-        token,
-        Some(target_url),
-    ) {
+    let destination = PairingSource {
+        machine_id: machine_id.to_string(),
+        name: name.to_string(),
+        kind: "hub".into(),
+        transport: source.transport.clone(),
+        url: Some(target_url.to_string()),
+    };
+    if let Err(error) = state.pairing.register_bound(&destination, token, &node_id) {
         return (StatusCode::INTERNAL_SERVER_ERROR, error.to_string()).into_response();
     }
     if let Err(error) = upsert_pair_route(
@@ -263,6 +378,7 @@ pub(super) async fn pairing_connect(
         Some(target_url),
         token,
         &source.transport,
+        node_id,
     ) {
         return (StatusCode::INTERNAL_SERVER_ERROR, error.to_string()).into_response();
     }
@@ -388,6 +504,9 @@ pub(super) async fn pairing_native_start(
         )
             .into_response();
     };
+    if !token_allowed(&state, &headers, token).await {
+        return UNVERIFIED.into_response();
+    }
     let Some(code) = state.pairing.start_native(token) else {
         return (StatusCode::UNAUTHORIZED, "paired device token is invalid").into_response();
     };
@@ -405,6 +524,7 @@ fn upsert_pair_route(
     url: Option<&str>,
     token: &str,
     transport: &str,
+    tailnet_node_id: String,
 ) -> anyhow::Result<()> {
     let transport = match transport {
         "tailnet" => PeerTransport::Tailnet,
@@ -418,6 +538,9 @@ fn upsert_pair_route(
             .any(|p| p.machine_id == machine_id && p.is_pair_route())
     {
         return Ok(());
+    }
+    if transport == PeerTransport::Tailnet && url.is_some() {
+        crate::fleet::rebind(state, machine_id, &tailnet_node_id, name)?;
     }
     state.update_config(|config| {
         config
@@ -434,7 +557,7 @@ fn upsert_pair_route(
             url: Some(url.trim_end_matches('/').to_string()),
             token: token.to_string(),
             priority: transport.default_priority(),
-            tailnet_node_id: String::new(),
+            tailnet_node_id,
         });
     })
 }

@@ -37,6 +37,8 @@ struct PairedDevice {
     name: String,
     kind: String,
     transport: String,
+    #[serde(default)]
+    tailnet_node_id: String,
     /// SHA-256 hex of the shared pair token.
     token_hash: String,
     /// Present only for hub pairs; needed for outbound calls to the source.
@@ -71,6 +73,7 @@ impl Default for Generation {
 #[derive(Debug, Clone)]
 pub(crate) struct PairLease {
     pub machine_id: String,
+    pub tailnet_node_id: Option<String>,
     pub id: uuid::Uuid,
     live: tokio::sync::watch::Receiver<()>,
 }
@@ -89,6 +92,7 @@ impl PairedDevice {
     fn lease(&self) -> PairLease {
         PairLease {
             machine_id: self.machine_id.clone(),
+            tailnet_node_id: (self.transport == "tailnet").then(|| self.tailnet_node_id.clone()),
             id: self.generation.id,
             live: self.generation.live.subscribe(),
         }
@@ -283,6 +287,15 @@ impl PairingStore {
     /// Claim a target-side pairing code. Returns the target identity and the
     /// shared token the source must store.
     pub fn claim(&self, code: &str, source: &PairingSource) -> Result<Option<PairingClaim>> {
+        self.claim_bound(code, source, "")
+    }
+
+    pub(crate) fn claim_bound(
+        &self,
+        code: &str,
+        source: &PairingSource,
+        node_id: &str,
+    ) -> Result<Option<PairingClaim>> {
         let Some(pending) = self
             .pending
             .write()
@@ -295,14 +308,7 @@ impl PairingStore {
             return Ok(None);
         }
         let token = random_token();
-        self.register_peer(
-            &source.machine_id,
-            &source.name,
-            &source.kind,
-            &source.transport,
-            &token,
-            source.url.as_deref(),
-        )?;
+        self.register_bound(source, &token, node_id)?;
         Ok(Some(PairingClaim {
             target_machine_id: pending.target_machine_id,
             target_name: pending.target_name,
@@ -321,7 +327,33 @@ impl PairingStore {
         token: &str,
         source_url: Option<&str>,
     ) -> Result<()> {
-        let machine_id = machine_id.trim();
+        self.register_bound(
+            &PairingSource {
+                machine_id: machine_id.to_string(),
+                name: name.to_string(),
+                kind: kind.to_string(),
+                transport: transport.to_string(),
+                url: source_url.map(str::to_string),
+            },
+            token,
+            "",
+        )
+    }
+
+    pub(crate) fn register_bound(
+        &self,
+        source: &PairingSource,
+        token: &str,
+        node_id: &str,
+    ) -> Result<()> {
+        let machine_id = source.machine_id.trim();
+        let name = &source.name;
+        let kind = source.kind.as_str();
+        let transport = &source.transport;
+        let source_url = source.url.as_deref();
+        if transport == "tailnet" && node_id.trim().is_empty() {
+            anyhow::bail!("a verified Tailnet node is required");
+        }
         let token = token.trim();
         if machine_id.is_empty() || token.is_empty() {
             anyhow::bail!("a machine id and pair token are required");
@@ -346,6 +378,7 @@ impl PairingStore {
             existing.name = name.to_string();
             existing.kind = kind.to_string();
             existing.transport = transport.to_string();
+            existing.tailnet_node_id = node_id.to_string();
             existing.token_hash = token_hash;
             existing.token = saved_token;
             existing.source_url = source_url.map(str::to_string);
@@ -361,6 +394,7 @@ impl PairingStore {
                 name: name.to_string(),
                 kind: kind.to_string(),
                 transport: transport.to_string(),
+                tailnet_node_id: node_id.to_string(),
                 token_hash,
                 token: saved_token,
                 source_url: source_url.map(str::to_string),

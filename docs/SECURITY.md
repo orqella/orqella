@@ -254,6 +254,17 @@ permission-checked RPC. `moduleOrigins=0` is the fail-closed kill switch.
   using a saved credential. Never adopt a node by matching a saved name.
   Missing or conflicting identity pauses the route, including background
   checks and Wake. Re-pair a replacement or an older unbound route.
+  On a Tailnet pairing claim, verify the source with Serve and `whois`,
+  including when no reverse URL is requested. Check the node again when
+  a paired peer uses its token and when issuing and redeeming a native
+  unlock code. A LAN pairing does not depend on Direct.
+- The hub stores machine ID, node ID, display name and any reservation
+  for an old machine ID in private `fleet-bindings.json` in its data
+  directory. Backup, restore and Sync exclude this file. After restart, a saved discovery is paused
+  until its node and `/peer/info` identity match again. An unreadable file
+  pauses discovery rather than silently replacing remembered identities.
+  Pairing a new installation on a known node reserves the displaced machine
+  ID. Discovery cannot reactivate it or redirect existing links.
 - WebSocket and HTTP header handling should be covered by upstream-specific tests.
 
 ## Sidecars

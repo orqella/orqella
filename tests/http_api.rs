@@ -3351,7 +3351,8 @@ async fn nodes_merge_multiple_routes_for_one_machine() {
     assert_eq!(remote.len(), 1, "{nodes}");
     assert_eq!(remote[0]["name"], "Peer One");
     assert_eq!(remote[0]["transports"], json!(["tailnet", "direct"]));
-    assert_eq!(remote[0]["active_transport"], "tailnet");
+    // Direct is off, so an unverified Tailnet route cannot win on priority.
+    assert_eq!(remote[0]["active_transport"], "direct");
 
     let response = harness
         .request(Method::GET, "/api/v1/peers", harness.admin_headers(), None)
@@ -3904,11 +3905,12 @@ esac
 }
 
 #[tokio::test]
-async fn fleet_peers_merge_into_machine_views_without_a_pairing() {
+async fn cached_fleet_peers_without_current_identity_are_visible_but_paused() {
     use orqella::fleet::FleetPeer;
 
     let harness = Harness::new().await;
     harness.state.set_fleet_peers(vec![FleetPeer {
+        reserved: false,
         node_id: "n-fleet".into(),
         machine_id: "machine-fleet".into(),
         name: "Studio".into(),
@@ -3926,7 +3928,8 @@ async fn fleet_peers_merge_into_machine_views_without_a_pairing() {
         .iter()
         .find(|machine| machine.id == "machine-fleet")
         .expect("fleet machine");
-    assert!(studio.online);
+    assert!(!studio.online);
+    assert!(studio.error.as_deref().unwrap().contains("paused"));
     assert_eq!(studio.transports, vec!["tailnet"]);
 
     let peer = harness
@@ -3934,9 +3937,454 @@ async fn fleet_peers_merge_into_machine_views_without_a_pairing() {
         .resolve_peer("machine-fleet")
         .expect("fleet route");
     assert!(peer.token.is_empty());
-    assert_eq!(
-        peer.url.as_deref(),
-        Some("https://studio.tailnet-name.ts.net:9443")
-    );
+    assert!(peer.url.is_none());
     assert_eq!(peer.tailnet_node_id, "n-fleet");
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn tls_fleet_and_pairing_follow_only_the_verified_node_across_renames() {
+    use std::fs;
+    use std::io::{BufRead, BufReader};
+    use std::os::unix::fs::PermissionsExt;
+    use std::process::{Child, Command, Stdio};
+
+    struct Fixture(Child, Option<std::ffi::OsString>);
+    impl Drop for Fixture {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+            // All tests substituting the CLI hold TAILSCALE_BIN_LOCK.
+            unsafe {
+                match self.1.take() {
+                    Some(bin) => std::env::set_var("ORQELLA_TAILSCALE_BIN", bin),
+                    None => std::env::remove_var("ORQELLA_TAILSCALE_BIN"),
+                }
+            }
+        }
+    }
+
+    let _guard = TAILSCALE_BIN_LOCK.lock().await;
+    let mut hub = Harness::new().await;
+    let root = hub._root.path();
+    let binary = root.join("tailscale");
+    fs::write(
+        &binary,
+        r#"#!/bin/sh
+case "$*" in
+  "status --json") cat "$(dirname "$0")/status" ;;
+  "serve status --json") echo '{}' ;;
+  "whois --json 100.64.0.9") cat "$(dirname "$0")/identity" ;;
+  *) exit 1 ;;
+esac
+"#,
+    )
+    .unwrap();
+    fs::set_permissions(&binary, fs::Permissions::from_mode(0o700)).unwrap();
+    let mut fixture = Fixture(
+        Command::new("python3")
+            .arg(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/shell-feed.py"))
+            .current_dir(root)
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap(),
+        std::env::var_os("ORQELLA_TAILSCALE_BIN"),
+    );
+    unsafe {
+        std::env::set_var("ORQELLA_TAILSCALE_BIN", binary);
+    }
+    let url = BufReader::new(fixture.0.stdout.take().unwrap())
+        .lines()
+        .next()
+        .unwrap()
+        .unwrap();
+    let port = url::Url::parse(&url).unwrap().port().unwrap();
+    // Trust this fixture only in the disposable hub's client.
+    let mut state = Arc::try_unwrap(hub.state).ok().unwrap();
+    let cert = reqwest::Certificate::from_pem(&fs::read(root.join("cert.pem")).unwrap()).unwrap();
+    state.client = reqwest::Client::builder()
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .add_root_certificate(cert)
+        .build()
+        .unwrap();
+    state
+        .update_config(|config| {
+            config.tailnet.auto_serve = false;
+            config.tailnet.serve_port = port;
+        })
+        .unwrap();
+    hub.state = Arc::new(state);
+    let peer = root.join("public/api/v1/peer");
+    fs::create_dir_all(&peer).unwrap();
+    fs::write(
+        peer.join("info"),
+        r#"{"machine_id":"studio","name":"Studio"}"#,
+    )
+    .unwrap();
+    fs::write(peer.join("system"), r#"{"fixture":"studio"}"#).unwrap();
+    fs::write(peer.join("ping"), r#"{"ok":true}"#).unwrap();
+    fs::write(root.join("expected-host"), "127.0.0.1").unwrap();
+    let inventory = |node: &str, host: &str, online: bool| {
+        fs::write(root.join("status"), json!({
+            "BackendState":"Running", "Self":{"ID":"hub","DNSName":"hub.test."},
+            "Peer":{"device":{"ID":node,"DNSName":format!("{host}."),"HostName":"Studio","Online":online}}
+        }).to_string()).unwrap();
+    };
+    let connect = || {
+        hub.json(
+            Method::POST,
+            "/api/v1/pairing/connect",
+            json!({"target_url":url,"transport":"tailnet","code":"fixture"}),
+        )
+    };
+    let system = || {
+        hub.request(
+            Method::GET,
+            "/api/v1/nodes/studio/system",
+            hub.admin_headers(),
+            None,
+        )
+    };
+    let refresh = || hub.json(Method::POST, "/api/v1/nodes/refresh", json!({}));
+    let probe = || hub.json(Method::POST, "/api/v1/nodes/studio/probe", json!({}));
+    inventory("original", "127.0.0.1", true);
+    assert_eq!(connect().await.status(), StatusCode::CONFLICT);
+    assert_eq!(
+        hub.json(Method::POST, "/api/v1/tailnet/enable", json!({}))
+            .await
+            .status(),
+        StatusCode::OK
+    );
+    assert!(hub.state.resolve_peer("studio").unwrap().token.is_empty());
+    assert_eq!(body_json(system().await).await["fixture"], "studio");
+    assert_eq!(body_json(probe().await).await[1]["online"], true);
+    fs::write(root.join("deny"), "").unwrap();
+    let denied = body_json(refresh().await).await;
+    assert_eq!(denied[1]["access_denied"], true);
+    assert_eq!(denied[1]["wake"], false);
+    assert_eq!(system().await.status(), StatusCode::BAD_GATEWAY);
+    fs::remove_file(root.join("deny")).unwrap();
+    assert_eq!(body_json(refresh().await).await[1]["online"], true);
+    for bad in ["{", r#"{"machine_id":"other"}"#] {
+        fs::write(peer.join("info"), bad).unwrap();
+        assert_eq!(body_json(refresh().await).await[1]["online"], false);
+        assert_eq!(body_json(probe().await).await[1]["online"], false);
+        assert_eq!(system().await.status(), StatusCode::BAD_GATEWAY);
+    }
+    fs::write(
+        peer.join("info"),
+        r#"{"machine_id":"studio","name":"Studio"}"#,
+    )
+    .unwrap();
+    assert_eq!(body_json(refresh().await).await[1]["online"], true);
+
+    // A new device using the same address and machine ID cannot inherit a route.
+    inventory("replacement", "127.0.0.1", true);
+    let bindings = hub.paths.data_dir.join("fleet-bindings.json");
+    let saved = fs::read(&bindings).unwrap();
+    assert_eq!(
+        serde_json::from_slice::<Value>(&saved).unwrap(),
+        json!([{"machine_id":"studio","name":"Studio","node_id":"original"}])
+    );
+    assert_eq!(
+        fs::metadata(&bindings).unwrap().permissions().mode() & 0o077,
+        0
+    );
+    // Recreate all runtime state and use only the on-disk identity.
+    let mut config = (*hub.state.config()).clone();
+    config.tailnet.enabled = false;
+    let restarted = AppState::new(hub.paths.clone(), config).await.unwrap();
+    let mut restarted = Arc::try_unwrap(restarted).ok().unwrap();
+    restarted.client = hub.state.client.clone();
+    let restarted = Harness {
+        _root: tempfile::tempdir().unwrap(),
+        paths: hub.paths.clone(),
+        state: Arc::new(restarted),
+    };
+    assert!(!restarted.state.machine_views()[0].online);
+    assert_eq!(
+        restarted
+            .json(Method::POST, "/api/v1/tailnet/enable", json!({}))
+            .await
+            .status(),
+        StatusCode::OK
+    );
+    let paused = restarted.state.resolve_peer("studio").unwrap();
+    assert_eq!(paused.tailnet_node_id, "original");
+    assert!(paused.url.is_none());
+    drop(restarted);
+    let nodes = body_json(refresh().await).await;
+    assert_eq!(nodes[1]["id"], "studio");
+    assert_eq!(nodes[1]["online"], false);
+    assert_eq!(system().await.status(), StatusCode::BAD_GATEWAY);
+    inventory("original", "localhost", false);
+    assert_eq!(body_json(refresh().await).await[1]["online"], false);
+    assert_eq!(system().await.status(), StatusCode::BAD_GATEWAY);
+    inventory("original", "localhost", true);
+    assert_eq!(body_json(refresh().await).await[1]["online"], true);
+    assert_eq!(body_json(system().await).await["fixture"], "studio");
+
+    fs::write(&bindings, b"broken").unwrap();
+    assert_eq!(body_json(refresh().await).await[1]["online"], false);
+    assert_eq!(system().await.status(), StatusCode::BAD_GATEWAY);
+    assert_eq!(fs::read(&bindings).unwrap(), b"broken");
+    fs::write(&bindings, saved).unwrap();
+    inventory("original", "127.0.0.1", true);
+    let claim = |id: &str| {
+        fs::write(root.join("claim"), json!({
+        "target":{"machine_id":"studio","name":"Studio","tailnet_node_id":id},"token":"test-only"
+    }).to_string()).unwrap()
+    };
+    claim("different");
+    assert_eq!(connect().await.status(), StatusCode::CONFLICT);
+    assert!(hub.state.config().peers.is_empty());
+    claim("original");
+    assert_eq!(connect().await.status(), StatusCode::OK);
+    assert_eq!(hub.state.config().peers[0].tailnet_node_id, "original");
+    assert_eq!(body_json(system().await).await["fixture"], "studio");
+    inventory("replacement", "127.0.0.1", true);
+    fs::write(root.join("expected-host"), "localhost").unwrap();
+    assert_eq!(body_json(refresh().await).await[1]["online"], false);
+    assert_eq!(body_json(probe().await).await[1]["wake"], false);
+    assert_eq!(system().await.status(), StatusCode::BAD_GATEWAY);
+    inventory("original", "localhost", true);
+    assert_eq!(body_json(refresh().await).await[1]["online"], true);
+    assert_eq!(
+        hub.state.config().peers[0].url,
+        Some(format!("https://localhost:{port}"))
+    );
+    assert_eq!(body_json(system().await).await["fixture"], "studio");
+    fs::write(root.join("deny"), "").unwrap();
+    assert_eq!(body_json(probe().await).await[1]["access_denied"], true);
+    assert_eq!(
+        hub.json(Method::POST, "/api/v1/tailnet/disable", json!({}))
+            .await
+            .status(),
+        StatusCode::OK
+    );
+    assert_eq!(system().await.status(), StatusCode::BAD_GATEWAY);
+    assert!(!root.join("wrong-host").exists());
+
+    fs::remove_file(root.join("deny")).unwrap();
+    assert_eq!(
+        hub.json(Method::POST, "/api/v1/tailnet/enable", json!({}))
+            .await
+            .status(),
+        StatusCode::OK
+    );
+    assert_eq!(body_json(probe().await).await[1]["online"], true);
+    let identity = |id: &str| {
+        fs::write(
+            root.join("identity"),
+            json!({
+                "Node":{"StableID":id,"MachineAuthorized":true,"Name":"localhost."},
+                "UserProfile":{"LoginName":"user@example.com"}
+            })
+            .to_string(),
+        )
+        .unwrap();
+    };
+    let mut headers = hub.admin_headers();
+    headers.remove("x-orqella-admin-token");
+    headers.insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("application/json"),
+    );
+    headers.insert(header::HOST, HeaderValue::from_static("hub.test"));
+    headers.insert("x-forwarded-for", HeaderValue::from_static("100.64.0.9"));
+    headers.insert(
+        "tailscale-user-login",
+        HeaderValue::from_static("user@example.com"),
+    );
+    let start = body_json(
+        hub.json(Method::POST, "/api/v1/pairing/start", json!({}))
+            .await,
+    )
+    .await;
+    let claim =
+        |source_url: Option<String>| {
+            hub.request(Method::POST, "/api/v1/pairing/claim", headers.clone(),
+        Some(Body::from(json!({"code": start["code"], "source": {
+            "machine_id":"studio", "name":"Studio", "transport":"tailnet", "url": source_url
+        }}).to_string())))
+        };
+    // An unverified one-way claim or wrong reverse address never consumes the invitation.
+    assert_eq!(
+        hub.request(
+            Method::POST,
+            "/api/v1/pairing/claim",
+            headers.clone(),
+            Some(Body::from(
+                json!({"code":start["code"],"source":{
+                    "machine_id":"studio","name":"Studio","transport":"direct"
+                }})
+                .to_string()
+            ))
+        )
+        .await
+        .status(),
+        StatusCode::CONFLICT
+    );
+    identity("different");
+    assert_eq!(claim(None).await.status(), StatusCode::CONFLICT);
+    identity("original");
+    assert_eq!(
+        claim(Some(url.clone())).await.status(),
+        StatusCode::CONFLICT
+    );
+    let response = claim(Some(format!("https://localhost:{port}"))).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let result = body_json(response).await;
+    assert_eq!(result["target"]["tailnet_node_id"], "hub");
+    assert_eq!(hub.state.config().peers[0].tailnet_node_id, "original");
+    let unlock = || {
+        hub.request(
+            Method::POST,
+            "/api/v1/pairing/native/start",
+            headers.clone(),
+            Some(Body::from(json!({"token":result["token"]}).to_string())),
+        )
+    };
+    let redeem = |code: Value| {
+        hub.request(
+            Method::POST,
+            "/__orqella/native-session",
+            headers.clone(),
+            Some(Body::from(json!({"code":code}).to_string())),
+        )
+    };
+    let mut paired = headers.clone();
+    paired.insert(
+        "x-orqella-peer-token",
+        HeaderValue::from_str(result["token"].as_str().unwrap()).unwrap(),
+    );
+    let ping = || hub.request(Method::GET, "/api/v1/peer/ping", paired.clone(), None);
+    assert_eq!(ping().await.status(), StatusCode::OK);
+    let code = body_json(unlock().await).await["code"].clone();
+    identity("different");
+    assert_eq!(ping().await.status(), StatusCode::FORBIDDEN);
+    assert_eq!(redeem(code.clone()).await.status(), StatusCode::FORBIDDEN);
+    assert_eq!(unlock().await.status(), StatusCode::CONFLICT);
+    identity("original");
+    assert_eq!(redeem(code).await.status(), StatusCode::UNAUTHORIZED);
+    assert_eq!(
+        redeem(body_json(unlock().await).await["code"].clone())
+            .await
+            .status(),
+        StatusCode::OK
+    );
+    let mut outside = hub.admin_headers();
+    outside.remove("x-orqella-admin-token");
+    outside.insert(
+        "x-orqella-peer-token",
+        HeaderValue::from_str(result["token"].as_str().unwrap()).unwrap(),
+    );
+    assert_eq!(
+        hub.request(Method::GET, "/api/v1/peer/ping", outside, None)
+            .await
+            .status(),
+        StatusCode::FORBIDDEN
+    );
+
+    // A fresh code can deliberately bind the replacement, never the old credential.
+    inventory("replacement", "127.0.0.1", true);
+    fs::write(
+        root.join("claim"),
+        json!({
+            "target":{"machine_id":"studio","name":"Studio","tailnet_node_id":"replacement"},
+            "token":"fresh-pair"
+        })
+        .to_string(),
+    )
+    .unwrap();
+    assert_eq!(connect().await.status(), StatusCode::OK);
+    assert_eq!(
+        serde_json::from_slice::<Value>(&fs::read(&bindings).unwrap()).unwrap()[0]["node_id"],
+        "replacement"
+    );
+
+    // Reinstall on the same node. Neither a stored route nor a later
+    // discovery of the old machine ID can inherit the new installation.
+    fs::write(
+        peer.join("info"),
+        r#"{"machine_id":"new-studio","name":"Studio"}"#,
+    )
+    .unwrap();
+    let changed = body_json(refresh().await).await;
+    assert!(
+        changed[1]["error"]
+            .as_str()
+            .unwrap()
+            .contains("machine ID changed")
+    );
+    assert!(!root.join("wrong-host").exists());
+    assert_eq!(system().await.status(), StatusCode::BAD_GATEWAY);
+    fs::write(
+        root.join("claim"),
+        json!({
+            "target":{"machine_id":"new-studio","name":"Studio","tailnet_node_id":"replacement"},
+            "token":"new-install"
+        })
+        .to_string(),
+    )
+    .unwrap();
+    assert_eq!(connect().await.status(), StatusCode::OK);
+    assert!(hub.state.resolve_peer("studio").unwrap().url.is_none());
+    assert_eq!(
+        hub.state.resolve_peer("new-studio").unwrap().url.as_deref(),
+        Some(url.as_str())
+    );
+    let bindings = serde_json::from_slice::<Value>(&fs::read(&bindings).unwrap()).unwrap();
+    assert_eq!(bindings[1]["machine_id"], "studio");
+    assert_eq!(bindings[1]["reserved"], true);
+    let mut config = (*hub.state.config()).clone();
+    config.tailnet.enabled = false;
+    config.peers.clear();
+    let restored = AppState::new(hub.paths.clone(), config).await.unwrap();
+    let mut restored = Arc::try_unwrap(restored).ok().unwrap();
+    restored.client = hub.state.client.clone();
+    let restored = Harness {
+        _root: tempfile::tempdir().unwrap(),
+        paths: hub.paths.clone(),
+        state: Arc::new(restored),
+    };
+    inventory("original", "127.0.0.1", true);
+    fs::write(
+        peer.join("info"),
+        r#"{"machine_id":"studio","name":"Studio"}"#,
+    )
+    .unwrap();
+    assert_eq!(
+        restored
+            .json(Method::POST, "/api/v1/tailnet/enable", json!({}))
+            .await
+            .status(),
+        StatusCode::OK
+    );
+    assert_eq!(restored.state.machine_views().len(), 2);
+    assert!(restored.state.resolve_peer("studio").unwrap().url.is_none());
+    fs::write(
+        peer.join("info"),
+        r#"{"machine_id":"new-studio","name":"Studio"}"#,
+    )
+    .unwrap();
+    inventory("replacement", "127.0.0.1", true);
+    assert_eq!(
+        restored
+            .json(Method::POST, "/api/v1/nodes/refresh", json!({}))
+            .await
+            .status(),
+        StatusCode::OK
+    );
+    assert!(restored.state.resolve_peer("studio").unwrap().url.is_none());
+    assert_eq!(
+        restored
+            .state
+            .resolve_peer("new-studio")
+            .unwrap()
+            .url
+            .as_deref(),
+        Some(url.as_str())
+    );
 }

@@ -263,6 +263,13 @@ pub(super) async fn native_session(
         )
             .into_response();
     };
+    if !pairing::pairing_source_matches(&state, &headers, &lease).await {
+        return (
+            StatusCode::FORBIDDEN,
+            "Could not verify the paired Tailscale device. Reconnect.",
+        )
+            .into_response();
+    }
     let machine_id = lease.machine_id.clone();
     state.audit("session.native_unlock", json!({ "machine_id": machine_id }));
     session_response(

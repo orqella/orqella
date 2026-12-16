@@ -1,4 +1,4 @@
-"""Isolated TLS origin for the signed shell feed tests (Linux CI)."""
+"""Isolated TLS origin for signed feeds and the loopback fleet fixture (Linux CI)."""
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 import ssl
@@ -9,9 +9,26 @@ class Feed(BaseHTTPRequestHandler):
     def log_message(self, *args):
         pass
 
+    def do_POST(self):
+        if self.path != "/api/v1/pairing/claim" or not Path("claim").exists():
+            return self.send_error(404)
+        self.reply(Path("claim").read_bytes())
+
     def do_GET(self):
         with open("requests", "a") as log:
             print(self.path, file=log)
+        if self.path.startswith("/api/v1/peer/"):
+            paired = self.headers.get("X-Orqella-Peer-Token")
+            if paired:
+                if self.headers["Host"].split(":")[0] != Path("expected-host").read_text():
+                    Path("wrong-host").touch()
+                    return self.send_error(403)
+                if paired != "test-only":
+                    return self.send_error(401)
+            elif self.headers.get("X-Orqella") != "1":
+                return self.send_error(403)
+            if Path("deny").exists():
+                return self.send_error(403)
         root = Path("public").resolve()
         path = (root / self.path.lstrip("/")).resolve()
         if not path.is_relative_to(root) or not path.is_file():
@@ -23,7 +40,9 @@ class Feed(BaseHTTPRequestHandler):
             return
         if self.path == "/limited/index.json":
             return self.send_error(429)
-        data = path.read_bytes()
+        self.reply(path.read_bytes())
+
+    def reply(self, data):
         self.send_response(200)
         self.send_header("Content-Length", str(len(data)))
         self.end_headers()
@@ -32,7 +51,7 @@ class Feed(BaseHTTPRequestHandler):
 
 subprocess.run([
     "openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "1",
-    "-subj", "/CN=127.0.0.1", "-addext", "subjectAltName=IP:127.0.0.1",
+    "-subj", "/CN=127.0.0.1", "-addext", "subjectAltName=IP:127.0.0.1,DNS:localhost",
     "-addext", "basicConstraints=critical,CA:FALSE", "-keyout", "key.pem",
     "-out", "cert.pem",
 ], check=True, stderr=subprocess.PIPE)

@@ -1391,6 +1391,10 @@ pub(super) async fn remote_module_ws(
             return StatusCode::BAD_GATEWAY.into_response();
         };
         request.headers_mut().insert("X-Orqella-Peer-Token", value);
+    } else {
+        request
+            .headers_mut()
+            .insert("X-Orqella", HeaderValue::from_static("1"));
     }
     // A token minted while the backend was unavailable must not start
     // working when a grant appears. Older peers ignore this precondition.

@@ -303,6 +303,13 @@ contacting the old address, offering Wake or choosing a namesake. Resume
 when the original node is verified, including at a new DNS name. Require a
 fresh pairing for a replacement or unbound route. Keep independent verified
 routes available. Discovery must also confirm a renamed hub's machine ID.
+Keep the discovered machine-to-node bindings locally across restarts, with
+display names for offline rows. Do not transfer them in backups or Sync.
+Only a verified new pairing may replace an established binding.
+If a reinstalled hub has a new machine ID on the same Tailscale node,
+pairing it creates a separate destination. Reserve the displaced ID across
+restarts. Keep its links paused until that ID is explicitly paired again;
+the user may instead edit individual dashboard links to the new machine.
 
 Standalone Desktop can use the system Tailscale node list when a local
 daemon is absent or Direct is off locally. Verify the remote hub before

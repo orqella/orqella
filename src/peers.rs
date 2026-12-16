@@ -43,6 +43,8 @@ pub fn with_auth(request: reqwest::RequestBuilder, peer: &PeerConfig) -> reqwest
 }
 
 pub(crate) const DENIED: &str = "Access denied by the machine";
+pub(crate) const PAUSED: &str =
+    "Tailnet route paused. Enable Direct and verify the original device on Tailscale.";
 
 pub async fn probe(
     client: &reqwest::Client,

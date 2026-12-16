@@ -62,24 +62,48 @@ pub async fn sidecar_supervisor(state: Arc<AppState>) {
     }
 }
 
-fn annotate_probe_error(_health: &mut peers::PeerHealth) {}
+/// An older ping must never restore an online state after a newer ping,
+/// discovery refresh, route replacement, or withdrawal. No locks across I/O.
+async fn check_route(
+    state: &AppState,
+    mut peer: crate::config::PeerConfig,
+) -> Option<peers::PeerHealth> {
+    let ticket = uuid::Uuid::new_v4();
+    {
+        let mut pending = state.peer_probes.lock().expect("peer probes");
+        peer.url = state.peer_url(&peer);
+        if !state
+            .routes_for_machine(peer.effective_machine_id())
+            .contains(&peer)
+        {
+            return None;
+        }
+        pending.insert(peer.id.clone(), ticket);
+    }
+    let health = peers::probe(&state.client, &peer, peer.url.as_deref()).await;
+    let mut pending = state.peer_probes.lock().expect("peer probes");
+    if pending.get(&peer.id) != Some(&ticket) {
+        return None;
+    }
+    pending.remove(&peer.id);
+    if !state
+        .routes_for_machine(peer.effective_machine_id())
+        .contains(&peer)
+    {
+        return None;
+    }
+    state
+        .peer_health
+        .write()
+        .expect("peer health lock")
+        .insert(peer.id, health.clone());
+    Some(health)
+}
 
 /// Probe every configured peer immediately, ignoring the background schedule.
 pub async fn refresh_all_peers(state: Arc<AppState>) {
     let peers = state.config().peers.clone();
-    let checks = peers.into_iter().map(|peer| {
-        let state = Arc::clone(&state);
-        async move { peers::probe(&state.client, &peer, peer.url.as_deref()).await }
-    });
-    let health = futures_util::future::join_all(checks)
-        .await
-        .into_iter()
-        .map(|mut health| {
-            annotate_probe_error(&mut health);
-            (health.id.clone(), health)
-        })
-        .collect();
-    *state.peer_health.write().expect("peer health lock") = health;
+    futures_util::future::join_all(peers.into_iter().map(|peer| check_route(&state, peer))).await;
 }
 
 /// Probe every route for one machine immediately and publish the results.
@@ -92,13 +116,9 @@ pub async fn probe_peer(state: Arc<AppState>, id: &str) -> Option<peers::PeerHea
     let mut fallback = None;
     let mut online = None;
     for peer in routes {
-        let mut health = peers::probe(&state.client, &peer, peer.url.as_deref()).await;
-        annotate_probe_error(&mut health);
-        state
-            .peer_health
-            .write()
-            .expect("peer health lock")
-            .insert(health.id.clone(), health.clone());
+        let Some(health) = check_route(&state, peer).await else {
+            continue;
+        };
         if fallback.is_none() {
             fallback = Some(health.clone());
         }
@@ -223,33 +243,19 @@ async fn refresh_due_peers(
         .filter(|peer| next_probe.get(&peer.id).is_none_or(|at| *at <= now))
         .cloned()
         .collect::<Vec<_>>();
-    let checks = due.into_iter().map(|peer| {
-        let state = Arc::clone(&state);
-        async move { peers::probe(&state.client, &peer, peer.url.as_deref()).await }
-    });
+    let checks = due.into_iter().map(|peer| check_route(&state, peer));
     let results = futures_util::future::join_all(checks).await;
     let mut updates = Vec::with_capacity(results.len());
-    for mut health in results {
-        annotate_probe_error(&mut health);
-        let next = if health.online {
+    for health in results.into_iter().flatten() {
+        let next = if health.url.is_none() {
+            Instant::now() + PEER_LOOP_TICK
+        } else if health.online {
             Instant::now() + PEER_ONLINE_INTERVAL
         } else {
             Instant::now() + PEER_OFFLINE_BACKOFF
         };
         updates.push((health.id.clone(), health, next));
     }
-    let configured = peers
-        .iter()
-        .map(|peer| peer.id.as_str())
-        .collect::<Vec<_>>();
-    let mut current = state.peer_health.write().expect("peer health lock");
-    current.retain(|id, _| configured.iter().any(|known| *known == id));
-    current.extend(
-        updates
-            .iter()
-            .map(|(id, health, _)| (id.clone(), health.clone())),
-    );
-    drop(current);
     for (id, _, next) in &updates {
         next_probe.insert(id.clone(), *next);
     }
@@ -415,6 +421,62 @@ mod coverage_tests {
         let cache = std::fs::read_to_string(paths.data_dir.join("wake.json")).unwrap();
         assert!(cache.contains("enp6s0"));
         assert!(cache.contains("aa:bb:cc:dd:ee:ff"));
+    }
+
+    #[tokio::test]
+    async fn late_probe_cannot_replace_a_newer_denial_or_a_new_pairing_at_the_same_url() {
+        let root = tempfile::tempdir().unwrap();
+        let paths = paths(root.path());
+        paths.ensure().unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let config = Config {
+            peers: vec![PeerConfig {
+                id: "route".into(),
+                machine_id: "studio".into(),
+                name: "Studio".into(),
+                transport: crate::config::PeerTransport::Direct,
+                url: Some(format!("http://{}", listener.local_addr().unwrap())),
+                token: "first".into(),
+                priority: 100,
+                tailnet_node_id: String::new(),
+            }],
+            ..Config::default()
+        };
+        let state = AppState::new(paths, config).await.unwrap();
+        let ping = || tokio::spawn(probe_peer(Arc::clone(&state), "studio"));
+        let accept = async || {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut request = [0; 4096];
+            socket.readable().await.unwrap();
+            assert!(socket.read(&mut request).await.unwrap() > 0);
+            socket
+        };
+        let ok = b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+        let slow = ping();
+        let mut old = accept().await;
+        let fresh = ping();
+        accept()
+            .await
+            .write_all(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+            .await
+            .unwrap();
+        assert!(!fresh.await.unwrap().unwrap().online);
+        old.write_all(ok).await.unwrap();
+        assert!(slow.await.unwrap().is_none());
+        assert_eq!(
+            state.machine_views()[0].error.as_deref(),
+            Some(peers::DENIED)
+        );
+
+        let slow = ping();
+        let mut old = accept().await;
+        state
+            .update_config(|config| config.peers[0].token = "replacement".into())
+            .unwrap();
+        old.write_all(ok).await.unwrap();
+        assert!(slow.await.unwrap().is_none());
+        assert!(!state.machine_views()[0].online);
+        assert!(state.peer_health.read().unwrap().is_empty());
     }
 
     #[tokio::test]

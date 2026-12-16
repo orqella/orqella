@@ -635,7 +635,7 @@ impl PeerTransport {
 /// `id` is unique per route; `machine_id` is the canonical machine identity.
 /// Multiple routes may share a `machine_id`; the runtime resolves them to one
 /// `MachineView`.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PeerConfig {
     pub id: String,
     #[serde(default)]
