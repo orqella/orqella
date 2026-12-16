@@ -87,6 +87,125 @@ fn change(paths: &Paths, action: Change) -> Registry {
     store::change(paths, Registry::read(paths).unwrap().revision, action).unwrap()
 }
 
+// Routine runs use two independent publishers of the same product. The
+// release rehearsal supplies the exact packaged pair and detached proofs.
+#[tokio::test]
+async fn signed_pair_survives_feed_outage_switch_and_offline_restore() {
+    let home = tempfile::tempdir().unwrap();
+    let root = home.path();
+    let paths = test_paths(root);
+    paths.ensure().unwrap();
+    fs::write(&paths.config_file, "config_version = 3\n").unwrap();
+    let (server, url, feeds) = start(root);
+    let supplied = std::env::var_os("ORQELLA_TEST_RELEASE_PAIR");
+    let mut channels = Vec::new();
+    for (name, id, seed) in [
+        ("official", OFFICIAL, 11),
+        ("atlas", "io.orqella.examples.atlas", 12),
+    ] {
+        let feed = root.join("public").join(name);
+        let (product, key) = if let Some(pair) = &supplied {
+            let source = Path::new(pair).join(name);
+            let key = fs::read_to_string(source.join("publisher.pub")).unwrap();
+            let manifest: ShellManifest =
+                serde_json::from_slice(&fs::read(source.join(UPDATE_MANIFEST)).unwrap()).unwrap();
+            assert_eq!(manifest.product.id, id);
+            let version = Version::parse(&manifest.version).unwrap();
+            index(&feed, &[&manifest.version]);
+            let folder = feed.join(format!("shell-v{version}"));
+            fs::create_dir(&folder).unwrap();
+            for file in [
+                UPDATE_MANIFEST,
+                UPDATE_SIGNATURE,
+                &archive_name(&version),
+                &checksum_name(&version),
+            ] {
+                fs::copy(source.join(file), folder.join(file)).unwrap();
+            }
+            (id, key.lines().nth(1).unwrap().to_owned())
+        } else {
+            let signer = SigningKey::from_bytes(&[seed; 32]);
+            release(&feed, &signer, "1.0.0", name, true);
+            index(&feed, &["1.0.0"]);
+            ("test", public_key_base64(&signer))
+        };
+        let channel = Channel {
+            product: product.into(),
+            key,
+            repository: format!("{url}/{name}/"),
+        };
+        let preview = publisher(&feeds, &paths, channel.clone(), None)
+            .await
+            .unwrap();
+        let digest = preview["digest"].as_str().unwrap();
+        publisher(&feeds, &paths, channel.clone(), Some(digest))
+            .await
+            .unwrap();
+        let installed = Registry::read(&paths).unwrap();
+        assert_eq!(installed.default, store::EMBEDDED);
+        let status = check_product(
+            &feeds,
+            &Config::default(),
+            &paths,
+            &installed,
+            &channel.target(),
+        )
+        .await
+        .unwrap();
+        assert!(status.error.is_none() && !status.update_available);
+        assert_eq!(
+            status.latest.unwrap(),
+            installed
+                .active(&channel.target())
+                .unwrap()
+                .manifest
+                .version
+        );
+        channels.push(channel);
+    }
+    assert_ne!(channels[0].key, channels[1].key);
+    drop(server);
+    for channel in &channels {
+        let key = channel.target();
+        let selected = change(&paths, Change::Select { key: key.clone() });
+        assert!(
+            review_default(&feeds, &Config::default(), &paths)
+                .await
+                .is_err()
+        );
+        assert_eq!(Registry::read(&paths).unwrap().revision, selected.revision);
+        let release = selected.active(&key).unwrap();
+        let page = product_index(&paths, &key, false, Some(selected.revision), None).unwrap();
+        assert_eq!(page.generation, Some(release.generation));
+        assert_eq!(page.descriptor["product"]["id"], channel.product);
+        assert_eq!(
+            product_index(&paths, &key, true, Some(selected.revision), None).is_ok(),
+            release.manifest.connect_attested()
+        );
+    }
+    let backup = root.join("pair.zip");
+    crate::backup::create_backup(&paths, &backup).unwrap();
+    assert_eq!(
+        crate::backup::inspect_backup(&backup)
+            .unwrap()
+            .shell_releases,
+        2
+    );
+    let revoked = change(
+        &paths,
+        Change::Revoke {
+            key: channels[1].target(),
+        },
+    );
+    assert_eq!(revoked.default, store::EMBEDDED);
+    crate::backup::restore_backup(&paths, &backup).unwrap();
+    let restored = Registry::read(&paths).unwrap();
+    assert_eq!(restored.default, store::EMBEDDED);
+    assert!(restored.products[&channels[1].target()].revoked);
+    assert!(product_index(&paths, &channels[1].target(), false, None, None).is_err());
+    assert!(product_index(&paths, &channels[0].target(), false, None, None).is_ok());
+}
+
 #[tokio::test]
 async fn history_loss_requires_separate_destination_review_even_after_restore() {
     let home = tempfile::tempdir().unwrap();
