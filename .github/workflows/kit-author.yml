@@ -17,7 +17,8 @@ jobs:
           node-version: "22"
       - name: Prepare browser and verified inputs
         run: |
-          npm install --prefix "$RUNNER_TEMP/browser" --no-save playwright
+          npm install --prefix "$RUNNER_TEMP/browser" --ignore-scripts --save-exact playwright@1.64.1
+          npm audit --prefix "$RUNNER_TEMP/browser" --audit-level=high
           "$RUNNER_TEMP/browser/node_modules/.bin/playwright" install --with-deps chromium
           chmod +x release/orqella
           mkdir kit
@@ -32,4 +33,7 @@ jobs:
           node conformance/run.mjs "$ORQELLA_TEST_DAEMON" "$RUNNER_TEMP/starter" core
           ORQELLA="$ORQELLA_TEST_DAEMON" sh examples/atlas/build.sh . "$RUNNER_TEMP/atlas"
           ORQELLA="$ORQELLA_TEST_DAEMON" sh examples/atlas/check.sh . "$RUNNER_TEMP"/atlas/dist/*.tar.gz
-          node --test --test-concurrency=1 conformance/{atlas,reader,wire,runner}.test.mjs
+          set -o pipefail
+          node --test --test-reporter=tap --test-concurrency=1 conformance/{atlas,reader,wire,runner}.test.mjs | tee "$RUNNER_TEMP/author.tap"
+          grep -qx '# skipped 0' "$RUNNER_TEMP/author.tap"
+          grep -qx '# todo 0' "$RUNNER_TEMP/author.tap"

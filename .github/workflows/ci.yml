@@ -71,7 +71,8 @@ jobs:
           cargo build --locked --release
           sh shell-kit/archive.sh
           bash tests/shell-kit-release.sh
-          npm install --prefix "$RUNNER_TEMP/kit-browser" --no-save playwright typescript@5.9.3
+          npm install --prefix "$RUNNER_TEMP/kit-browser" --ignore-scripts --save-exact playwright@1.64.1 typescript@5.9.3
+          npm audit --prefix "$RUNNER_TEMP/kit-browser" --audit-level=high
           python3 -m pip install --target "$RUNNER_TEMP/kit-schema" jsonschema==4.25.1
           "$RUNNER_TEMP/kit-browser/node_modules/.bin/playwright" install --with-deps chromium
           mkdir "$RUNNER_TEMP/public-kit"
