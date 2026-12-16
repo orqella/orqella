@@ -167,6 +167,7 @@ test("recovery: compact touch and keyboard choices preserve scope, focus and the
   await page.getByRole("button", { name: "Approve and install" }).tap();
   const card = page.getByRole("article", { name: `${name} 0.1.0` });
   await card.getByText(/Local · unsigned/).waitFor();
+  assert.equal(await card.locator("h2:focus").count(), 1, "Continue from the installed product");
   await noOverflow();
   const state = () => JSON.parse(hub.shell("list"));
   const before = state();
@@ -606,6 +607,7 @@ test("local review, profile choice, hub default, broken shell recovery and revoc
   approve();
   await button("Approve and repair", card).click();
   await page.locator("#status", { hasText: "repaired" }).waitFor();
+  assert.equal(await card.locator("h2:focus").count(), 1, "Return to the repaired product");
   const repaired = await list();
   assert.equal(repaired.default, beforeRepair.default);
   assert.equal(repaired.products[0].releases.length, 2);
@@ -624,6 +626,7 @@ test("local review, profile choice, hub default, broken shell recovery and revoc
   approve();
   await button("Revoke approval", card).click();
   await page.getByText(/Approval revoked.*signed out/).waitFor();
+  assert.equal(await page.locator("#status:focus").count(), 1, "Read the sign-out notice");
   assert.equal(await page.locator("article").count(), 0);
   for (const client of [page, sibling, other]) {
     assert.equal((await client.request.get(products)).status(), 401);

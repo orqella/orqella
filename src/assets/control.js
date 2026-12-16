@@ -86,6 +86,7 @@ function mutate(parent, label, change, subject) {
       document.querySelector("#install").remove();
       document.querySelector("#publisher").remove();
       statusLine.textContent = `${change.action === "revoke" ? "Approval revoked" : "Installation removed"}. You’ve been signed out. Close affected tabs before signing back in.`;
+      statusLine.focus();
       return;
     }
     render();
@@ -130,6 +131,16 @@ function focusChoice(key) {
   (card?.querySelector("h2") ?? statusLine).focus();
 }
 
+// A successful install replaces the focused review controls. Continue from
+// the exact installation, even when several publishers use the same ID.
+function focusInstallation(id, channel) {
+  const item = registry.products.find(({ origin, releases }) =>
+    releases[0].product.id === id && (channel
+      ? origin.kind === "publisher" && origin.repository === channel.repository && origin.key === channel.key
+      : origin.kind === "local"));
+  focusChoice(item?.key);
+}
+
 function choices(parent, key, subject, approval) {
   if (registry.overrides) {
     action(parent, "Use once", () => open(key));
@@ -172,6 +183,7 @@ function updates(section, key, subject) {
         await submit(status.manifest_sha256);
         registry = await request(base + "products");
         render();
+        focusChoice(key);
       });
     } catch (error) {
       output.textContent = "Check failed.";
@@ -204,6 +216,7 @@ function repair(section, item, subject, release = item.releases[0]) {
     registry = await request(base + "products");
     render();
     statusLine.textContent = `${product.name} ${version} repaired on ${hub}. ${retained ? "The active version has not changed." : "Reopen the dashboard to load it."}`;
+    focusChoice(item.key);
   });
 }
 
@@ -401,6 +414,7 @@ publisher.onsubmit = async event => {
       await publish({ "X-Orqella-Approve": digest });
       registry = await request(base + "products");
       render();
+      focusInstallation(product, review.channel);
     });
     action(signed, "Cancel review", () => {
       signed.replaceChildren();
@@ -454,6 +468,7 @@ async function reviewArchive(picker, output, generation) {
       registry = await request(base + "products");
       render();
       if (generation) statusLine.textContent = `${subject} repaired. The selected version stays the same.`;
+      focusInstallation(manifest.product.id);
     });
     action(output, "Cancel review", () => {
       picker.value = "";

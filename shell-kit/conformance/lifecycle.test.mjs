@@ -269,7 +269,12 @@ test("only recovery crosses the focused module boundary; it requires a current d
         input.focus();
         parent.postMessage({ type: "orqella:recovery" }, "*");
       });
-      await page.locator("section[data-focused=true]").nth(0).waitFor();
+      // Disposal can close the first channel before it delivers blur. Its
+      // empty section is never evidence about the next document's focus.
+      await page.waitForFunction(index => {
+        const current = document.querySelectorAll("section")[index];
+        return current.dataset.focused === "true" && current.querySelector("iframe") === document.activeElement;
+      }, index);
       await page.keyboard.press("Control+k");
       await page.keyboard.press("Escape");
       assert.equal(await dialog.count(), 0);
