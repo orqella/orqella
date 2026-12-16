@@ -1459,15 +1459,25 @@ async fn proxy_http(state: Arc<ProxyState>, request: Request) -> Response {
     };
     let url = format!("{}{}", state.upstream.http_base(), path);
     let method = parts.method.clone();
-    let status_cookie =
-        if state.shell && method == Method::GET && parts.uri.path() == "/__orqella/session" {
-            parts.headers.get(COOKIE).cloned()
-        } else {
-            None
-        };
+    let status_cookie = if state.shell
+        && state.manager.remote.is_some()
+        && matches!(
+            (&method, parts.uri.path()),
+            (&Method::GET, "/__orqella/session") | (&Method::POST, "/api/v1/shell/products")
+        ) {
+        parts.headers.get(COOKIE).cloned()
+    } else {
+        None
+    };
 
     let mut headers = parts.headers;
     clean_request_headers(&mut headers);
+    if status_cookie.is_some() {
+        headers.insert(
+            axum::http::header::ACCEPT_ENCODING,
+            HeaderValue::from_static("identity"),
+        );
+    }
     if native_reconnect.is_some() {
         headers.remove(axum::http::header::CONTENT_LENGTH);
         headers.remove(CONTENT_TYPE);
@@ -1534,17 +1544,33 @@ async fn proxy_http(state: Arc<ProxyState>, request: Request) -> Response {
         rewrite_cookie_headers(&mut headers, state.session_prefix.as_deref());
     }
 
-    // Remember a sign-out before returning it to the document, even if the
-    // user quits before the next health check or the page never reloads.
+    // Either a session read or a publisher change can report sign-out. Save
+    // it before the WebView sees the reply, even with chunked Serve framing.
+    // Larger registry replies continue streaming without buffering the tree.
     if let Some(watch) = &state.manager.remote
         && let Some(cookie) = status_cookie.as_ref().and_then(|c| c.to_str().ok())
         && status == StatusCode::OK
-        && response.content_length().is_some_and(|len| len <= 16384)
+        && response.content_length().is_none_or(|len| len <= 16384)
     {
-        let Ok(bytes) = response.bytes().await else {
-            return StatusCode::BAD_GATEWAY.into_response();
-        };
-        if serde_json::from_slice::<SessionStatus>(&bytes).is_ok_and(|s| s.reconnect_required) {
+        let mut stream = response.bytes_stream();
+        let mut bytes = Vec::new();
+        while let Some(chunk) = stream.next().await {
+            let Ok(chunk) = chunk else {
+                return StatusCode::BAD_GATEWAY.into_response();
+            };
+            if bytes.len() + chunk.len() > 16384 {
+                let mut live = state.manager.live.clone();
+                let prefix = futures_util::stream::iter([Ok(bytes::Bytes::from(bytes)), Ok(chunk)]);
+                let body = Body::from_stream(prefix.chain(stream).take_until(async move {
+                    let _ = live.changed().await;
+                }));
+                return (status, headers, body).into_response();
+            }
+            bytes.extend_from_slice(&chunk);
+        }
+        if serde_json::from_slice::<serde_json::Value>(&bytes).is_ok_and(|s| {
+            s["reconnect_required"] == true && (method == Method::GET || s["signed_out"] == true)
+        }) {
             watch
                 .observe_status(cookie, SessionHealth::ReconnectRequired)
                 .await;
@@ -2429,6 +2455,21 @@ mod tests {
             .route("/", get(|| async { "dashboard" }))
             .route("/healthz", get(|| async { "ok" }))
             .route(
+                "/api/v1/shell/products",
+                post(|headers: HeaderMap, body: String| async move {
+                    assert_eq!(headers["accept-encoding"], "identity");
+                    let reply = if body == "large" {
+                        "x".repeat(32000)
+                    } else {
+                        r#"{"ok":true,"signed_out":true,"reconnect_required":true}"#.to_owned()
+                    };
+                    Body::from_stream(futures_util::stream::iter([
+                        Ok::<_, std::io::Error>(reply[..12].to_owned()),
+                        Ok(reply[12..].to_owned()),
+                    ]))
+                }),
+            )
+            .route(
                 "/__orqella/session",
                 get(move |headers: HeaderMap| {
                     let phase = observed.load(Ordering::SeqCst);
@@ -2508,6 +2549,34 @@ mod tests {
             .unwrap();
         phase.store(1, Ordering::SeqCst);
         assert_eq!(watch.check().await, SessionHealth::Active);
+        let change = || {
+            client
+                .post(format!("{base}api/v1/shell/products"))
+                .header(COOKIE, cookie)
+                .header("accept-encoding", "gzip")
+        };
+        assert_eq!(
+            change()
+                .body("large")
+                .send()
+                .await
+                .unwrap()
+                .text()
+                .await
+                .unwrap(),
+            "x".repeat(32000)
+        );
+        assert!(changes.lock().unwrap().is_empty());
+        let receipt = change()
+            .body("revoke")
+            .send()
+            .await
+            .unwrap()
+            .json::<serde_json::Value>()
+            .await
+            .unwrap();
+        assert_eq!(receipt["signed_out"], true);
+        assert_eq!(*changes.lock().unwrap(), [true]);
         phase.store(2, Ordering::SeqCst);
         let status = client
             .get(format!("{base}__orqella/session"))
