@@ -13,7 +13,7 @@ const kit = pathToFileURL(join(process.env.ORQELLA_SHELL_KIT, "kit.js"));
 const { createSession, HubError } = await import(kit);
 const { buildAgent, machine } = await import(new URL("conformance/fleet.mjs", kit));
 const { buildWorkshop, completeOnboarding, connectPairing, directStatus, moduleAdmin, pairedDevices, revokePairing, saveBuildAgent,
-  saveModuleSettings, setAudit, startPairing, themeAdmin } = await import(new URL("admin.js", kit));
+  saveModuleSettings, setAudit, startPairing, themeAdmin, updateAdmin } = await import(new URL("admin.js", kit));
 
 async function client(t, fixture) {
   const proof = (await readFile(join(fixture.home, "data/bootstrap.token"), "utf8")).trim();
@@ -288,6 +288,79 @@ token = "fixture"`] });
     assert.equal((await target.probe()).find(n => n.id === "studio").online, true);
     assert.equal(checks, 4);
     assert.equal(writes.filter(path => path.endsWith("/wake")).length, 4);
+  });
+
+test("Fleet: reconcile individual reviewed updates after a lost peer response and a hub restart",
+  { timeout: 20000 }, async t => {
+    // A real hub and public client, with loopback wire peers in place of
+    // executable replacement. Each destination has a different review ID.
+    const names = ["ready", "interrupted", "changed", "withdrawn"];
+    const attempts = [], receipts = new Map();
+    let withdrawn = false;
+    const routes = await Promise.all(names.map(async (node, index) => {
+      const review = String(index + 1).repeat(64);
+      const release = { ok: true, signed: true, available: true, machine_id: node, review,
+        current: "0.20.0", latest: "0.21.0", asset: "fixture.zip", repository: "fixture/daemon",
+        sha256: "a".repeat(64), signer: "b".repeat(64), manifest_sha256: "c".repeat(64) };
+      const server = createServer(async (req, res) => {
+        const send = value => res.writeHead(200, { "Content-Type": "application/json" }).end(JSON.stringify(value));
+        if (req.method === "POST") {
+          let raw = "";
+          for await (const chunk of req) raw += chunk;
+          const body = JSON.parse(raw);
+          attempts.push([node, req.url, body]);
+          if (node === "changed" || body.review !== review) {
+            return send({ ok: true, action: "skipped", reason: "review_changed" });
+          }
+          receipts.set(node, { review, status: "succeeded", version: release.latest, sha256: release.sha256 });
+          if (node === "interrupted") return res.destroy();
+          return send({ ok: true, action: "accepted", review });
+        }
+        if (req.url === "/api/v1/peer/capabilities") {
+          if (node === "withdrawn" && withdrawn) return res.writeHead(404).end();
+          return send({ api: "1.1", sdk: 1, broker: 1, dashboard_document: 3, features: ["updates.reviewed"] });
+        }
+        if (req.url === "/api/v1/peer/update/check") return send(release);
+        if (req.url === "/api/v1/peer/update/status") return send(receipts.get(node) || { status: "idle" });
+        res.writeHead(404).end();
+      });
+      server.listen(0, "127.0.0.1");
+      await once(server, "listening");
+      t.after(() => { server.close(); server.closeAllConnections(); });
+      return `[[peers]]
+id = "${node}"
+name = "${node}"
+transport = "direct"
+url = "http://127.0.0.1:${server.address().port}"
+token = "fixture"`;
+    }));
+    const source = await machine(t, { routes });
+    const { hub, writes, read } = await client(t, source);
+    const admin = updateAdmin(hub, "daemon", await read("info"));
+    assert.ok((await admin.peers()).every(row => row.status.status === "idle"));
+    const reviews = await admin.checkFleet(names);
+    assert.deepEqual(reviews.map(item => item.machine), names);
+    await assert.rejects(admin.applyFleet([]), { code: "review" });
+    await assert.rejects(admin.applyFleet(reviews, AbortSignal.abort()), { name: "AbortError" });
+    assert.deepEqual(writes, []);
+    withdrawn = true;
+    const results = await admin.applyFleet(reviews);
+    assert.deepEqual(results.map(row => [row.node, row.action, row.reason]), [
+      ["ready", "accepted", undefined], ["interrupted", "unconfirmed", undefined],
+      ["changed", "skipped", "review_changed"], ["withdrawn", "skipped", "unsupported_peer"],
+    ]);
+    await assert.rejects(admin.apply(reviews[1]), { code: "review" });
+    assert.deepEqual(await admin.wait(reviews[1], { timeoutMs: 3000 }), { status: "succeeded", version: "0.21.0" });
+    assert.deepEqual(writes, ["/api/v1/update/reviewed"]);
+    await source.restart();
+    await assert.rejects(admin.peers(), { status: 401 });
+    const fresh = await client(t, source);
+    const rows = await fresh.read("update/peer-status");
+    for (const { node, review, sha256, latest } of reviews.slice(0, 2)) {
+      assert.deepEqual(rows.find(row => row.id === node).status, { review, sha256, version: latest, status: "succeeded" });
+    }
+    assert.deepEqual(attempts.sort(), reviews.slice(0, 3).map(({ node, review }) =>
+      [node, "/api/v1/peer/update/reviewed", { review }]).sort());
   });
 
 test("lost peer Build apply and cleanup receipts preserve installed code, pending review and grants", async t => {
