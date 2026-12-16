@@ -173,6 +173,11 @@ addresses per hub and refuses to give another app an address already in use.
 
 - The dashboard, modules, Terminal, OpenCode, and Home Assistant load through
   the loopback gateway.
+- On Linux, full apps open in the same Desktop window. Use **Back**
+  (`Alt+Left`) to step through app history, or **Close app** (`Ctrl+W`)
+  to return directly to the dashboard.
+  The first launch in this version uses a private app profile, so you may
+  need to sign in again.
 - `F5` or `Ctrl+R` (`Cmd+R` on macOS) reloads the current window.
 - For a blank dashboard, use **Shells and recovery…** in the menu or tray.
   **Open official UI once** bypasses the selected product and development folder.

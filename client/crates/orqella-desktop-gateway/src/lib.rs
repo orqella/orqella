@@ -36,6 +36,10 @@ use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tracing::{debug, warn};
 use uuid::Uuid;
 
+mod app_view;
+use app_view::native_app_view;
+pub use app_view::{AppView, AppViewOpener};
+
 /// The hub endpoint the gateway forwards to.
 #[derive(Debug, Clone)]
 pub struct Upstream {
@@ -417,6 +421,7 @@ impl Drop for AppListener {
 }
 
 struct AppOriginManager {
+    views: app_view::Views,
     store: Option<OriginStore>,
     allocating: tokio::sync::Mutex<()>,
     live: tokio::sync::watch::Receiver<()>,
@@ -876,6 +881,7 @@ impl Gateway {
         let fullscreen_setter = Arc::new(RwLock::new(None));
         let (live, receiver) = tokio::sync::watch::channel(());
         let manager = Arc::new(AppOriginManager {
+            views: Default::default(),
             store,
             allocating: tokio::sync::Mutex::new(()),
             live: receiver,
@@ -992,6 +998,10 @@ impl Gateway {
             .expect("settings opener lock") = Some(opener);
     }
 
+    pub fn set_app_view_opener(&self, opener: AppViewOpener) {
+        self.manager.views.install(opener);
+    }
+
     pub fn set_notification_sender(&self, sender: NotificationSender) {
         *self
             .manager
@@ -1055,6 +1065,7 @@ async fn spawn_shell_listener(
         .route("/__orqella/native/shim/{token}", get(native_shim))
         .route("/__orqella/native/health", any(native_health))
         .route("/__orqella/native/app-origin", post(native_app_origin))
+        .route("/__orqella/native/app-view", post(native_app_view))
         .route("/__orqella/native/notify", post(native_notify))
         .route("/__orqella/native/settings", post(native_settings))
         .route("/__orqella/native/fullscreen", post(native_fullscreen));
@@ -1251,16 +1262,20 @@ async fn native_notify(
     if !native_token_ok(&state, &headers) {
         return StatusCode::FORBIDDEN.into_response();
     }
-    let title = request.title.trim();
-    let body = request.body.trim();
+    send_notification(&state.notification_sender, &request.title, &request.body)
+}
+
+fn send_notification(
+    sender: &RwLock<Option<NotificationSender>>,
+    title: &str,
+    body: &str,
+) -> Response {
+    let title = title.trim();
+    let body = body.trim();
     if title.is_empty() || title.chars().count() > 120 || body.chars().count() > 500 {
         return (StatusCode::BAD_REQUEST, "invalid notification payload").into_response();
     }
-    let sender = state
-        .notification_sender
-        .read()
-        .expect("notification sender lock")
-        .clone();
+    let sender = sender.read().expect("notification sender lock").clone();
     let Some(sender) = sender else {
         return StatusCode::SERVICE_UNAVAILABLE.into_response();
     };
@@ -1312,7 +1327,16 @@ async fn native_shim(
     if token != state.native_token.as_str() || !native_origin_allowed(&state, &headers) {
         return StatusCode::NOT_FOUND.into_response();
     }
-    let script = include_str!("adapter.js").replace("__NATIVE_TOKEN__", &state.native_token);
+    let script = include_str!("adapter.js")
+        .replace("__NATIVE_TOKEN__", &state.native_token)
+        .replace(
+            "__APP_VIEW__",
+            if state.manager.views.enabled() {
+                "yes"
+            } else {
+                "no"
+            },
+        );
     (
         [
             (CONTENT_TYPE, "application/javascript; charset=utf-8"),
@@ -1387,6 +1411,14 @@ async fn proxy_http(state: Arc<ProxyState>, request: Request) -> Response {
     let local_origin = request_host.as_ref().map(|value| format!("http://{value}"));
     let (parts, body) = request.into_parts();
     let path = parts.uri.path();
+    let view = (!state.shell)
+        .then(|| {
+            state
+                .manager
+                .views
+                .request(local_origin.as_deref()?, &parts.uri, &parts.headers)
+        })
+        .flatten();
     let is_shell_document = matches!(path, "/" | "/index.html" | "/__orqella/recovery")
         || path
             .strip_prefix("/__orqella/ui/")
@@ -1526,6 +1558,9 @@ async fn proxy_http(state: Arc<ProxyState>, request: Request) -> Response {
     }
     clean_response_headers(&mut headers);
     if !state.shell {
+        if let Some(view) = view {
+            state.manager.views.rewrite(view, &mut headers);
+        }
         rewrite_app_response_headers(
             &mut headers,
             local_origin.as_deref(),

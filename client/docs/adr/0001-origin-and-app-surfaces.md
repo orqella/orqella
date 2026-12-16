@@ -42,11 +42,21 @@ hosts edit for every app is not acceptable for a desktop client.
 ## Fallback
 
 If a platform or app cannot run correctly in an iframe on a loopback alias,
-open that app in a dedicated Tauri window using the same gateway and per-app
-data store. Do not move apps onto the shell origin.
+switch the existing window to a first-party app WebView using the same
+gateway and a per-app data store. Keep the dashboard mounted, restore it on
+close, and never move apps onto the shell origin.
 
 ## Implementation notes
 
+- **Linux same-window views (2026-12-16).** WebKitGTK redeemed the iframe
+  grant, then sent no cookie on the redirect. The same isolated address
+  worked as a top-level document. Use a sibling WebView in the same GTK
+  window, with native Back and Close app controls. This supersedes the
+  separate-window prototype. Scope the private data directory to the hub profile,
+  installation, node, mount and canonical host. Never import the old shared
+  WebView store. Only for that view's active grant, map partitioned
+  `Secure; SameSite=None` logins to host-only first-party `SameSite=Lax`
+  on loopback HTTP. Leave WebKit's third-party cookie policy intact.
 - **Retire and remember (2026-12-16).** Earlier clients picked dynamic
   addresses by hash without recording the owner. Opening colliding apps in
   reverse order could expose cookies from another app. Keep unique saved

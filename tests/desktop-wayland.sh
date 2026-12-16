@@ -16,6 +16,7 @@ if ! timeout 90 bwrap --die-with-parent --unshare-all --clearenv \
   --tmpfs /tmp --dir /tmp/user --tmpfs /run --dev /dev --proc /proc \
   --ro-bind "$(realpath "$1")" /orqella --ro-bind "$(realpath "$2")" /orqella-desktop \
   --ro-bind "$(realpath "$3")" /atlas.tar.gz \
+  --ro-bind "$(realpath "$(dirname "$0")/desktop-app.mjs")" /desktop-app.mjs \
   --setenv PATH /usr/bin --setenv HOME /tmp/user --setenv LANG C.UTF-8 \
   --setenv ORQELLA_HOME /tmp/hub --chdir /tmp dbus-run-session -- bash -eu -o pipefail \
   2>"$tmp/session.log" <<'CHECK'
@@ -34,7 +35,7 @@ base_url = "http://127.0.0.1:32101"
 id = "fresh"
 title = "Fresh"
 host = "fresh.orqella.localhost"
-base_url = "http://127.0.0.1:32102"
+base_url = "http://127.0.0.1:32101"
 [tailnet]
 enabled = false
 auto_serve = false
@@ -65,7 +66,7 @@ version="1.0.0"
 entry="index.html"
 overview="index.html"
 overview_default=true
-permissions=[]
+permissions=["app.open"]
 MODULE
 cat >sample/index.html <<'HTML'
 <!doctype html>
@@ -76,6 +77,17 @@ window.orqella.ready(context => {
   const status = document.querySelector("#status");
   const input = document.querySelector("input");
   input.oninput = () => document.querySelector("#preview").textContent = input.value;
+  input.onkeydown = event => {
+    if (event.key === "f" && context.surface === "page") {
+      event.preventDefault();
+      window.orqella.call("shell.fullscreen", { enabled: true }).then(result => {
+        if (result.ok) status.textContent = "Fullscreen accepted";
+      });
+    }
+    if (event.key === "Enter") window.orqella.call("app.open", {
+      mount: "saved", handoff: "/pair", path: "/panel"
+    }).catch(() => { status.textContent = "Launch failed"; });
+  };
   const width = innerWidth;
   function report() {
     status.textContent = [context.client, context.surface, document.documentElement.dataset.orqellaMotion,
@@ -83,6 +95,10 @@ window.orqella.ready(context => {
   }
   window.addEventListener("resize", report);
   report();
+  if (context.surface === "page") {
+    input.onfocus = () => { document.querySelector("#preview").textContent = "Ready to launch"; };
+    input.onblur = () => { document.querySelector("#preview").textContent = ""; };
+  }
 });
 </script>
 HTML
@@ -99,6 +115,13 @@ done
 SWAYSOCK=$(echo "$XDG_RUNTIME_DIR"/sway-ipc*.sock)
 export SWAYSOCK
 dbus-update-activation-environment WAYLAND_DISPLAY XDG_RUNTIME_DIR GDK_BACKEND
+dbus-monitor --session "type='method_call',interface='org.freedesktop.Notifications',member='Notify'" >notices.log &
+node /desktop-app.mjs &
+for _ in {1..100}; do
+  if [[ -e app.ready ]]; then break; fi
+  sleep .05
+done
+test -e app.ready
 # Keep a keyboard attached between gestures, including before GTK starts.
 wtype -s 95000 -k F12 &
 sleep .2
@@ -106,6 +129,8 @@ sleep .2
 # startup migration before allowing even the embedded shell to run there.
 profile="$HOME/.config/io.orqella.desktop/profile.json"
 mkdir -p "$(dirname "$profile")"
+mkdir -p "$HOME/Downloads"
+echo 'XDG_DOWNLOAD_DIR="$HOME/Downloads"' >"$HOME/.config/user-dirs.dirs"
 cat >"$profile" <<'JSON'
 {
   "shell_port":19477,
@@ -129,15 +154,26 @@ expect() {
     sleep .2
   done
   echo "Missing: $1" >&2
+  if [[ "$1" == "Socket login verified" ]]; then
+    grep -Eio 'Opening app|Open this application|unlocked Orqella|Waiting for socket|Checking child messages|Signing in|Launch failed [a-z_]+|Application open|Application closed|Login missing' <<<"$text" >&2 || true
+  fi
   return 1
 }
 keys() { wtype -s 90 "$@" -s 100; sleep .25; }
+desktop_id() {
+  swaymsg -t get_tree | jq -er '[.. | objects | select(.app_id == "orqella-desktop")] |
+    select(length == 1) | .[0].id'
+}
+same_window() {
+  test "$(desktop_id)" = "$main_id"
+}
 # wtype assigns successive keycodes starting at 1. Reserve the first 51
 # using releases so WebKit gets the physical Period (KEY_DOT = 52).
 pad=()
 for key in {a..z} {0..9} F{1..15}; do pad+=(-p "$key"); done
 shortcut() { keys "${pad[@]}" -M ctrl -M shift -s 80 -k period -s 100 -m shift -m ctrl; }
 expect "desktop overview reduce normal"
+main_id=$(desktop_id)
 jq -e '.retired_ports == [19477] and .shell_ports.local == 19479 and
   .shell_ports.second == 19478 and (.shell_ports | has("first") | not) and
   [.hubs[].machine_id] == ["first-hub", "second-hub"]' "$profile" >/dev/null
@@ -165,6 +201,29 @@ keys -k Tab -s 100 -k Return
 expect "Open Sample"
 keys -k F5
 expect "desktop overview reduce normal"
+keys "${tabs[@]}"
+keys -k Return
+expect "Socket login verified"
+same_window
+expect "Close app"
+keys -M ctrl -k equal -m ctrl
+expect "App enlarged"
+keys -M ctrl -k 0 -m ctrl
+expect "App normal"
+keys -k Tab -s 100 -k Return
+for _ in {1..40}; do
+  if [[ -s "$HOME/Downloads/saved.txt" ]]; then break; fi
+  sleep .05
+done
+printf 'same window download' | cmp - "$HOME/Downloads/saved.txt"
+echo "The app view saved the authenticated file"
+keys -k F5
+expect "Reloaded app"
+same_window
+keys -M ctrl -k w -m ctrl
+expect "desktop overview reduce normal"
+same_window
+echo "Atlas opened the app and returned to its card in the same window"
 
 # A correctly packaged but unusable dashboard can also ship global CSS
 # that hides dialogs. The startup watchdog must still offer a way out.
@@ -187,13 +246,41 @@ keys -k Tab -s 100 -k Tab -s 100 -k Return
 expect "Open Sample"
 test "$revision" = "$(/orqella shell list | jq -er .revision)"
 echo "Linux Desktop offline recovery, keyboard editing, zoom, reload and failed startup passed"
+keys -M ctrl -k k -m ctrl
+keys "Sample"
+keys -k Return
+expect "desktop page reduce normal"
+for _ in {1..24}; do
+  keys -k Tab
+  grim screen.png
+  if tesseract screen.png stdout --psm 11 2>/dev/null | grep -iq "Ready to launch"; then break; fi
+done
+expect "Ready to launch"
+keys "f"
+expect "Fullscreen accepted"
+swaymsg -t get_tree | jq -e --argjson id "$main_id" '.. | objects | select(.id == $id) | .fullscreen_mode == 1' >/dev/null
+keys -k Return
+expect "Socket login verified"
+same_window
+swaymsg -t get_tree | jq -e --argjson id "$main_id" '.. | objects | select(.id == $id) | .fullscreen_mode == 0' >/dev/null
+echo "Retiring the module exited native fullscreen"
+keys -M ctrl -k w -m ctrl
+expect "Application closed"
+same_window
+# Home has focus; the preceding action must reopen this module at its root.
+keys -M shift -k Tab -m shift -s 150 -k Return
+expect "desktop page reduce normal"
+echo "Embedded official returned to the launcher in the same window"
 
 # Resolve the same mount on two peers in opposite orders across an actual
 # Desktop restart. No external app, network or saved user profile is used.
 /orqella shell init leases --id org.example.leases --name Leases >/dev/null
 jq '.product.clients += ["desktop"]' leases/shell.json >updated.json
 mv updated.json leases/shell.json
+tar -C leases -xzf /atlas.tar.gz web/runtime/kit.js web/runtime/apps.js
 cat >leases/web/start.js <<'JS'
+import { presentApp } from "./runtime/apps.js";
+import { createSession } from "./runtime/kit.js";
 (async () => {
   const order = localStorage.getItem("peers") ? ["two", "one"] : ["one", "two"];
   for (const [mount, address] of [["saved", "127.0.0.7"], ["fresh", "127.0.1.2"]]) {
@@ -213,12 +300,58 @@ cat >leases/web/start.js <<'JS'
   localStorage.setItem("peers", "saved");
   document.body.innerHTML = `<h1>Verified peer order ${order.join(" ")}</h1>`;
   window.dispatchEvent(new Event("orqella:shell-ready"));
+  const progress = document.createElement("h2");
+  document.body.append(progress);
+  progress.textContent = "Opening app";
+  const hub = createSession();
+  await hub.connect();
+  const info = await hub.describe();
+  const controller = new AbortController();
+  let returns = 0;
+  const payload = { node: "local", mount: "saved", host: "saved.orqella.localhost",
+    url: "http://saved.orqella.localhost:9477/", handoff: "/pair", path: "/panel" };
+  // Same upstream, different app. Open without a handoff.
+  const plain = new AbortController();
+  const closed = Promise.withResolvers();
+  await presentApp({ node: "local", mount: "fresh", host: "fresh.orqella.localhost",
+    url: "http://fresh.orqella.localhost:9477/", path: "/plain" }, {
+    hub, info, signal: plain.signal, onNative() { progress.textContent = "Plain app open"; },
+    onReturn() { closed.resolve(); },
+  });
+  await closed.promise;
+  plain.abort();
+  try {
+    await presentApp({ ...payload, handoff: "/rejected", path: "/must-not-open" },
+      { hub, info, signal: controller.signal });
+    throw Error("Rejected handoff accepted");
+  } catch (error) {
+    if (error.code !== "handoff_failed") throw error;
+  }
+  await presentApp(payload, {
+    hub, info, signal: controller.signal,
+    onNative() { progress.textContent = "Application open"; },
+    onReturn() { progress.textContent = ++returns === 1 && progress.textContent === "Application open"
+      ? "Application closed" : "Unexpected close"; },
+  }).catch(error => { progress.textContent = "Launch failed " + error.code; });
 })();
 JS
 /orqella shell pack leases >/dev/null
 activate leases/dist/orqella-shell-0.1.0.tar.gz org.example.leases
+plain_app() {
+  expect "Isolated plain app"
+  same_window
+  keys -M alt -k Left -m alt
+}
 keys -k F5
+plain_app
+expect "Socket login verified"
+same_window
+keys -M alt -k Left -m alt
+expect "Previous page"
+keys -M alt -k Left -m alt
+expect "Application closed"
 expect "Verified peer order one two"
+same_window
 jq -e '.peer_app_origins.local | .["one|demo|demo.one.orqella.localhost"].ip == 2 and
   .["two|demo|demo.two.orqella.localhost"].ip == 3' "$profile" >/dev/null
 test "$(stat -c %a "$profile")" = 600
@@ -226,7 +359,15 @@ kill "$client"
 wait "$client" || true
 /orqella-desktop >restarted.log 2>&1 &
 client=$!
+expect "Isolated plain app"
+main_id=$(desktop_id)
+plain_app
+expect "Socket login verified"
+same_window
+keys -M ctrl -k w -m ctrl
+expect "Application closed"
 expect "Verified peer order two one"
+same_window
 echo "Desktop retained private peer app addresses after restart"
 kill "$client"
 wait "$client" || true
@@ -237,11 +378,23 @@ mv paused.json "$profile"
 /orqella-desktop >paused.log 2>&1 &
 client=$!
 expect "dashboard lost approval"
+main_id=$(desktop_id)
 if curl -fsS http://127.0.0.1:19479/healthz >/dev/null 2>&1; then exit 1; fi
 keys -k Tab -s 150 -k Return
-expect "Verified peer order two one"
+plain_app
 jq -e '.mode == "local" and .auto_connect' "$profile" >/dev/null
 echo "Desktop waited for deliberate selection after sign-out"
+expect "Socket login verified"
+same_window
+shortcut
+expect "Hub: desktop-test"
+test ! -e unexpected
+same_window
+count=$(grep -c 'Orqella native notice' notices.log || true)
+echo "App-owner notifications: $count"
+test "$count" = 6
+if grep -q 'Forbidden notice' notices.log; then exit 1; fi
+echo "Native recovery retired the app view; only app-owner notifications reached D-Bus"
 CHECK
 then
   tail -12 "$tmp/session.log" >&2

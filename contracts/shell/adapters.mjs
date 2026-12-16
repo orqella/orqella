@@ -22,7 +22,7 @@ const cases = {
 assert.deepEqual(new Set(Object.values(cases).flat()), new Set([...adapter.operations, ...adapter.flags]),
   "New or removed adapter members require an explicit client case");
 
-export function verifyBridge(source, client, enabled = true) {
+export function verifyBridge(source, client, enabled = true, nativeView = false) {
   const kind = ["android", "ios"].includes(client) ? "mobile" : client;
   checkSource(client, source, "bridge", adapter);
   const window = new EventTarget();
@@ -38,7 +38,8 @@ export function verifyBridge(source, client, enabled = true) {
   assert.ok(Object.isFrozen(bridge));
   const property = Object.getOwnPropertyDescriptor(window, "OrqellaClient");
   assert.ok(property.value === bridge && !property.writable && !property.configurable, `${client}: replaceable adapter`);
-  const expected = kind === "mobile" && !enabled ? mobile : cases[kind];
+  const expected = kind === "mobile" && !enabled ? mobile :
+    kind === "desktop" && nativeView ? [...cases.desktop, "openApp", "verifiedHandoff"] : cases[kind];
   assert.deepEqual(Reflect.ownKeys(bridge).sort(), [...base, ...expected].sort(), `${client}: adapter drift`);
   for (const key of expected) assert.equal(typeof bridge[key] === "function", adapter.operations.includes(key), key);
   assert.deepEqual(Object.getOwnPropertyNames(window).sort(),
@@ -49,7 +50,8 @@ export async function checkClient(kind, root) {
   const source = path => readFile(join(root, path), "utf8");
   const paths = {
     desktop: ["client/crates/orqella-desktop-gateway/src/adapter.js", "client/crates/orqella-desktop-gateway/src/lib.rs",
-      "client/desktop/src-tauri/src/lib.rs"],
+      "client/desktop/src-tauri/src/lib.rs", "client/crates/orqella-desktop-gateway/src/app_view.rs",
+      "client/desktop/src-tauri/src/app_view.rs"],
     connect: ["connect/gateway-app-resolver.js", "connect-sw.js", "connect/gateway-core.js"],
     mobile: ["adapter/mobile.js", "android/app/src/main/java/dev/orqella/mobile/MainActivity.kt",
       "ios/OrqellaMobile/ContentView.swift"],
@@ -58,6 +60,7 @@ export async function checkClient(kind, root) {
   const bridge = await source(script);
   if (kind === "desktop") {
     verifyBridge(bridge, kind);
+    verifyBridge(bridge.replace("__APP_VIEW__", "yes"), kind, true, true);
     for (const file of ["control", "open-app", "shortcut", "reconnect"]) {
       const name = `src/assets/${file}.js`;
       checkSource(name, await source(name), "controller", adapter);

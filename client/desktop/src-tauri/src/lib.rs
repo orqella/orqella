@@ -1,5 +1,7 @@
 #[cfg(target_os = "linux")]
 use gtk::prelude::*;
+#[cfg(target_os = "linux")]
+mod app_view;
 
 use anyhow::{Context, Result};
 use orqella_desktop_gateway::{
@@ -1086,6 +1088,15 @@ pub fn run() {
 fn navigation_plugin<R: tauri::Runtime>(state: Arc<AppState>) -> tauri::plugin::TauriPlugin<R> {
     tauri::plugin::Builder::new("orqella-navigation")
         .on_navigation(move |_webview, url| {
+            #[cfg(target_os = "linux")]
+            if _webview.label() == "main"
+                && state
+                    .navigation_origins
+                    .lock()
+                    .is_ok_and(|origins| origins.contains(&url.origin().ascii_serialization()))
+            {
+                return false;
+            }
             if is_embedded_auth_frame(url) {
                 return false;
             }
@@ -3265,6 +3276,13 @@ async fn start_gateway(
                     return Err(error.context("could not save isolated Desktop origins"));
                 }
                 remember_app_origin_ports(app, state, &gateway, &app_origin_specs).await;
+                #[cfg(target_os = "linux")]
+                gateway.set_app_view_opener(app_view::opener(
+                    app,
+                    state,
+                    profile_key,
+                    &hub.config.machine_id,
+                ));
                 let settings_app = app.clone();
                 let settings_opener: SettingsOpener = Arc::new(move || {
                     let app = settings_app.clone();

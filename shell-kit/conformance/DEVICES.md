@@ -25,7 +25,10 @@ Do not attach URLs, identifiers, credentials, user content or raw logs.
 | `device.controls` | In Atlas open Client settings, return and cancel a hub switch. On mobile pull at the top of Modules, then try in a module frame and a dashboard form: only the list should reload. Confirm Disconnect during an app launch. No late result may open an app. |
 | `device.limits` | Disable an optional native capability. Expect a specific unavailable action. On Android without document-start support, verify update guidance, Retry and Disconnect; without separate profiles, only full apps are unavailable. |
 
-Repeat Desktop on Linux, Windows and macOS. Repeat Android and iOS using
+Repeat Desktop on Linux, Windows and macOS. Confirm Linux uses one window
+throughout. Try Back, Alt+Left, Close app, Ctrl+W, zoom and recovery.
+Confirm focus returns to the dashboard
+and a rejected socket never reports Open. Repeat Android and iOS using
 each available transport. For Connect use two simultaneous hubs, replace
 the service worker, and confirm explicit reconnect without cross-tab routing.
 Stop the test hubs and remove only the disposable profiles after the run.

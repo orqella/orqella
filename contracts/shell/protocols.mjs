@@ -131,7 +131,7 @@ export const protocols = {
   gateways: {
     desktop: {
       native: [
-        ["GET", "shim/{token}"], ["ANY", "health"], ["POST", "app-origin"], ["POST", "notify"],
+        ["GET", "shim/{token}"], ["ANY", "health"], ["POST", "app-origin"], ["POST", "app-view"], ["POST", "notify"],
         ["POST", "settings"], ["POST", "fullscreen"], ["ANY", "test-download"],
       ].map(([method, name]) => ({
         method, path: `/__orqella/native/${name}`, audience: "client-only",

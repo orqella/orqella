@@ -423,6 +423,13 @@ must not fall back to forwarding the dashboard cookie. For a direct bookmark
 without app access the daemon handles unlock and return independently of
 the selected shell. Only a top-level navigation can initiate this flow.
 
+HTTP availability does not imply app WebSocket support. For a remote
+app the hub verifies fresh authenticated `apps.ws.accepted` support on
+the target before forwarding the upgrade or its login cookies. An older
+peer can still serve the HTTP page. A rejected socket never reports Open;
+on success the app receives the upstream's selected subprotocol. The hub
+keeps dashboard and app-access cookies out of the application.
+
 For a login or pairing handoff, require `apps.handoff` and include
 `handoff: true` in the access request. Keep the returned `handoff_id` in
 the dashboard only. After the temporary frame or native view finishes
@@ -441,6 +448,11 @@ view. If returning would remount a module page, show **Reopen module** and
 **Home** instead: the module might auto-launch the app. Forward must never
 repeat a launch, handoff or accepted job. Keep history markers opaque and
 ignore callbacks for a closed or replaced launch.
+
+Check `openApp` rather than the client name. Linux Desktop switches to a
+first-party app view in the same window; other Desktop clients can use
+registered frames. Retain the launch signal and abort it on navigation,
+disconnect or replacement. Restore the originating view on native close.
 
 ## Bundle layout
 

@@ -10,8 +10,47 @@
     headers: { "Content-Type": "application/json", "X-Orqella-Native": nativeToken },
     body: JSON.stringify(body),
   });
+  const windowCommand = (body, signal) => post("/__orqella/native/app-view", body, signal);
+  async function openApp({ url, handoff }, signal, onClose, confirmHandoff) {
+    signal.throwIfAborted();
+    const origin = new URL(url).origin;
+    if (!leases.has(origin) || (handoff && new URL(handoff).origin !== origin)) return false;
+    const id = crypto.randomUUID();
+    const cancel = () => {
+      signal.removeEventListener("abort", cancel);
+      window.removeEventListener("pagehide", cancel);
+      windowCommand({ action: "close", id }).catch(() => {});
+    };
+    signal.addEventListener("abort", cancel, { once: true });
+    window.addEventListener("pagehide", cancel, { once: true });
+    let active = false;
+    try {
+      const response = await windowCommand({ action: "open", id, url, handoff: handoff || null }, signal);
+      if (!response.ok) return false;
+      // The first byte acknowledges WebKit load. EOF means the app closed.
+      const reader = response.body.getReader();
+      const first = await reader.read();
+      if (first.done || first.value[0] !== 49) return false;
+      if (handoff && (!await confirmHandoff() ||
+          !(await windowCommand({ action: "confirm", id }, signal)).ok)) {
+        throw Object.assign(new Error("Sign-in was not confirmed."), { code: "handoff_failed" });
+      }
+      signal.throwIfAborted();
+      active = true;
+      const finish = () => {
+        signal.removeEventListener("abort", cancel);
+        window.removeEventListener("pagehide", cancel);
+        if (!signal.aborted) onClose();
+      };
+      reader.read().then(finish, finish);
+      return true;
+    } finally {
+      if (!active && !signal.aborted) cancel();
+    }
+  }
   const adapter = Object.freeze({
     version: 1, client: "desktop",
+    ...("__APP_VIEW__" === "yes" ? { openApp, verifiedHandoff: true } : {}),
     async resolveApp({ node, mount, host }, signal) {
       const response = await post("/__orqella/native/app-origin", { node, mount, canonical_host: host }, signal);
       if (!response.ok) throw new Error("Could not allocate application origin.");

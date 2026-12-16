@@ -5,8 +5,8 @@ The desktop client keeps the hub's existing app-surface contract: a module calls
 
 ## Native implementation
 
-- Linux/Windows: the gateway allocates a loopback IP per app (`127.0.0.2`,
-  `127.0.0.3`, ...) on the shell port.
+- Linux/Windows: the gateway allocates a [loopback IP per app](adr/0001-origin-and-app-surfaces.md)
+  on the shell port.
 - macOS: only `127.0.0.1` exists on `lo0` by default, so the gateway maps the
   canonical `*.orqella.localhost` host to `*.orqella.local`, binds a unique
   loopback port, and registers the name over mDNS with `dns-sd`. Cookies and
@@ -14,10 +14,14 @@ The desktop client keeps the hub's existing app-surface contract: a module calls
   entry and no sudo; core's Safari/browser hosts management is separate.
 - The gateway installs [adapter 1](../../docs/shell/WIRE.md) before dashboard
   scripts. `resolveApp({node, mount, host}, signal)` obtains a loopback origin.
-  The shell requests scoped app access and calls `registerFrame` with the
+  The shell requests scoped app access. On Linux, `openApp` switches the
+  same window to a first-party WebView. **Close app** (Ctrl+W) returns to
+  the dashboard. **Back** (Alt+Left) steps through app history first.
+  Settings, recovery, switching hubs and leaving the app retire the WebView.
+  Windows and macOS use `registerFrame` with the
   connected iframe and leased origin before navigating. Dispose the registration
   after failure, cancellation or closure. The gateway rejects path-based apps.
-- For one-use login links the shell waits for both the frame load and hub
+- For one-use login links the shell waits for both the document load and hub
   delivery confirmation within 15 seconds. On failure, return to the launcher
   for a new link. A delivered response does not establish login success.
 - Upstream `Host`, `Origin`, `Referer`, `Location`, and cookie `Domain` values
@@ -29,7 +33,8 @@ The desktop client keeps the hub's existing app-surface contract: a module calls
   microphone, camera, display capture, fullscreen, and clipboard. Apps can send
   native notifications with
   `parent.postMessage({ type: "orqella:notify", title, body }, "*")` when
-  embedded. Both the source window and registered origin must match.
+  embedded or in the Linux app view. Both the source window and leased
+  origin must match.
 - HTTP, WebSocket, and SSE are streamed through the gateway.
 
 ## Previous native checks

@@ -43,6 +43,9 @@ axum.workspace = true
 
 [target.'cfg(target_os = "linux")'.dependencies]
 gtk = "0.19"
+sha2 = "0.10"
+webkit2gtk = "3"
+wry = { version = "0.58.2", default-features = false, features = ["os-webview"] }
 
 [target.'cfg(target_os = "windows")'.dependencies]
 windows-sys = { version = "0.60", features = ["Win32_Foundation", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }
