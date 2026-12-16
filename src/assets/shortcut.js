@@ -5,16 +5,27 @@
   const generation = script.dataset.generation;
   const descriptor = JSON.parse(script.dataset.descriptor || "null");
   const destination = location.search;
+  const adapter = window.OrqellaClient ?? { version: 1, client: "browser" };
+  // Never ask an incompatible bridge to rewrite a recovery URL. Its routing
+  // rules may have changed, and even documentUrl() can throw before stop().
+  if (adapter.version !== 1 || !["browser", "desktop", "android", "ios", "connect"].includes(adapter.client)) {
+    window.stop();
+    history.replaceState(null, "", location.pathname + destination);
+    document.title = "Dashboard recovery · Orqella";
+    const message = document.createElement("p");
+    message.setAttribute("role", "alert");
+    message.textContent = "This client is incompatible with the hub. Update or restore the client and reconnect. You can also open Shells and recovery from a supported browser on the hub.";
+    document.documentElement.replaceChildren(message);
+    return;
+  }
   const urlFor = path => window.OrqellaClient?.documentUrl?.(path) ?? path;
   // A copied launch URL or a hub-wide development folder can bypass the
   // chooser. Recheck the actual client before parsing any product scripts.
   // This is a compatibility check; the daemon enforces trust and sessions.
   if (descriptor?.product && (generation || script.hasAttribute("data-development"))) {
-    const adapter = window.OrqellaClient ?? { version: 1, client: "browser" };
     if (descriptor.product.adapter !== adapter.version || !descriptor.product.clients.includes(adapter.client)) {
-      const fallback = urlFor(recovery + destination + location.hash);
       window.stop();
-      location.replace(fallback);
+      location.replace(urlFor(recovery + destination + location.hash));
       return;
     }
   }

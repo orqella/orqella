@@ -96,6 +96,18 @@ test("offline cutover: old writes, two products, embedded reset and separate rol
     assert.deepEqual(await snapshot(hub), saved);
   }
   await hub.stop();
+  // A damaged pre-upgrade backup must not remove the installed products,
+  // destination grants or edited workspace. Keep the intact original for
+  // the independent previous-version rollback below.
+  const registry = JSON.parse(hub.shell("list"));
+  const original = await readFile("/tmp/before.zip");
+  await writeFile("/tmp/truncated.zip", original.subarray(0, original.length >> 1));
+  assert.throws(() => backup(hub, "restore", "/tmp/truncated.zip", "--yes"));
+  await hub.restart();
+  assert.deepEqual(await snapshot(hub), saved);
+  assert.equal(JSON.parse(hub.shell("list")).revision, registry.revision);
+  assert.equal((await api(hub, "info")).shell.product.id, "io.orqella.examples.atlas");
+  await hub.stop();
   hub.shell("reset");
   assert.equal(JSON.parse(hub.shell("list")).default, "embedded");
   await hub.restart();

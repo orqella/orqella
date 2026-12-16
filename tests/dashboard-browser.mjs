@@ -22,6 +22,41 @@ test(`${engine}: both packaged dashboards, module focus and embedded recovery`, 
   const browser = await browserType.launch({ executablePath: engine === "chromium" ? process.env.CHROMIUM_PATH : undefined });
   t.after(() => browser.close());
   t.diagnostic(`${engine} ${browser.version()}`);
+  await t.test("incompatible bridge stops before routing or product startup; restoring it preserves the selection", async t => {
+    const page = await browser.newPage();
+    t.after(() => page.close());
+    page.setDefaultTimeout(7000);
+    await page.addInitScript(() => {
+      if (window !== top) return;
+      Object.defineProperty(window, "OrqellaClient", { value: Object.freeze({
+        version: sessionStorage.incompatible ? 2 : 1, client: "desktop",
+        documentUrl(path) {
+          if (this.version !== 1) {
+            sessionStorage.misrouted = "yes";
+            throw new Error("Unknown transport");
+          }
+          return path;
+        },
+      }) });
+      window.addEventListener("orqella:shell-ready", () => { window.started = true; });
+    });
+    await hub.unlock(page, "/__orqella/recovery");
+    const atlas = page.locator("article", { hasText: "io.orqella.examples.atlas" });
+    await atlas.getByRole("button", { name: "Use on this client" }).click();
+    await page.waitForFunction(() => window.started && window.OrqellaShell?.descriptor.product.id === "io.orqella.examples.atlas");
+    const item = JSON.parse(hub.shell("list")).products.find(p => p.releases[0].product.id === "io.orqella.examples.atlas");
+    await page.evaluate(() => { sessionStorage.incompatible = "yes"; });
+    for (const path of ["/", `/__orqella/ui/${item.key}~${revision}`, "/__orqella/ui/embedded", "/__orqella/recovery"]) {
+      t.diagnostic(`Unsupported adapter on ${path.startsWith("/__orqella/ui/") && !path.endsWith("embedded") ? "installed" : path}`);
+      await page.goto(hub.origin + path + "?bridge=probe#orqella_native=fixture", { waitUntil: "commit" });
+      await page.getByRole("alert").filter({ hasText: "Update or restore the client" }).waitFor();
+      assert.ok(await page.evaluate(() => !window.started && !window.OrqellaShell && !sessionStorage.misrouted && !location.hash));
+    }
+    await page.evaluate(() => { delete sessionStorage.incompatible; });
+    await page.goto(hub.origin + "/", { waitUntil: "commit" });
+    await page.waitForFunction(() => window.started && window.OrqellaShell?.descriptor.product.id === "io.orqella.examples.atlas");
+    assert.equal(JSON.parse(hub.shell("list")).revision, revision);
+  });
   for (const [id] of products) {
     for (const canonical of [false, true]) {
       await t.test(`${id}: ${canonical ? "canonical" : "IP, blocked storage and no worker"}`, async t => {

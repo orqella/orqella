@@ -500,5 +500,11 @@ async function boot() {
 }
 boot().catch(error => {
   statusLine.textContent = "Dashboard launch interrupted.";
+  if (error.code === "adapter") {
+    history.replaceState(null, "", location.pathname + location.search);
+    for (const link of document.querySelectorAll("a[href]")) link.remove();
+    report(new Error("This client is incompatible with the hub. Update or restore the client and reconnect. You can also open Shells and recovery from a supported browser on the hub."));
+    return;
+  }
   report(error);
 });
