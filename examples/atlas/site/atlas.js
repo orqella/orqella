@@ -174,7 +174,9 @@ async function wakeDestination({ node: id, start }, { signal }) {
   const destination = nodes.find(entry => entry.id === id);
   if (!destination || destination.access_denied) throw new Error("Select an available machine manually.");
   const controller = new AbortController();
-  const notice = add(main, "article", `Waking ${destination.name} · ${id}… `);
+  const notice = document.createElement("article");
+  notice.textContent = `Waking ${destination.name} · ${id}… `;
+  main.before(notice);
   const previous = document.activeElement;
   button(notice, "Cancel wake", () => controller.abort()).focus();
   try {
@@ -807,13 +809,19 @@ async function start() {
   let selecting;
   machine.onchange = async () => {
     selecting?.abort();
-    selecting = new AbortController();
     const destination = nodes.find(entry => entry.id === machine.value);
     if (!destination) return;
     let prepared;
     if (!destination.local) {
-      const signal = AbortSignal.any([selecting.signal, pending.signal]);
-      machine.value = node.id;
+      const attempt = selecting = new AbortController();
+      const signal = AbortSignal.any([attempt.signal, pending.signal]);
+      // Keep the old view alive for cancellation, but never let a quick
+      // navigation abort verification and run against the previous machine.
+      nav.inert = main.inert = true;
+      const notice = document.createElement("div");
+      main.before(notice);
+      add(notice, "span", `Checking ${destination.name} · ${destination.id}… `).role = "status";
+      button(notice, "Cancel switch", () => attempt.abort());
       try {
         if (await ensureOnline(destination.id, signal) === null || signal.aborted) return;
         prepared = (await selection.select(destination.id, signal)).modules;
@@ -821,6 +829,14 @@ async function start() {
       } catch (error) {
         if (!signal.aborted) line.textContent = error.message;
         return;
+      } finally {
+        if (notice.contains(document.activeElement)) machine.focus();
+        notice.remove();
+        if (selecting === attempt) {
+          nav.inert = main.inert = false;
+          machine.value = node.id;
+          selecting = undefined;
+        }
       }
     }
     machine.value = destination.id;

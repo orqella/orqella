@@ -33,6 +33,7 @@ input:not([type=checkbox]), textarea { box-sizing: border-box; display: block; m
 input[type=checkbox] { width: 1.15rem; height: 1.15rem; vertical-align: middle; margin-right: .65rem }
 summary { padding: .7rem 0; cursor: pointer }
 button:disabled { cursor: wait; opacity: .7 }
+[inert] { opacity: .6 }
 @media (max-width: 42.5rem) {
   header, nav { gap: .5rem; justify-content: space-between }
   header { padding-bottom: .5rem; margin-bottom: .75rem }

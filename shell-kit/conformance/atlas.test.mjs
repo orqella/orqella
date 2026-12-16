@@ -59,6 +59,39 @@ test("atlas 01: packaged independent UI, target isolation, shared data and recov
   };
   const select = page.getByRole("combobox", { name: "Machine" });
   await ready("overview", "1.0.0");
+  // A fast click on Modules must not cancel the pending selection and
+  // silently operate on the previous machine. Delay the probe deterministically.
+  let release;
+  const blocked = new Promise(resolve => { release = resolve; });
+  await page.route("**/nodes/peer/probe", async route => {
+    await blocked;
+    await route.continue();
+  }, { times: 1 });
+  const probing = page.waitForRequest(request => request.url().endsWith("/nodes/peer/probe"));
+  await select.selectOption("peer");
+  await probing;
+  try {
+    const modules = page.locator("nav button", { hasText: "Modules" });
+    const bounds = await modules.boundingBox();
+    await page.mouse.click(bounds.x + bounds.width / 2, bounds.y + bounds.height / 2);
+    assert.equal(await page.locator("main iframe").count(), 1);
+    await button("Cancel switch").waitFor();
+  } finally { release(); }
+  await ready("overview", "2.0.0");
+  await select.selectOption("local");
+  await ready("overview", "1.0.0");
+  await button("Dashboards").click();
+  const draft = page.getByLabel("Dashboard name");
+  await draft.fill("Keep this draft");
+  await page.route("**/nodes/peer/probe", () => {}, { times: 1 });
+  const secondProbe = page.waitForRequest(request => request.url().endsWith("/nodes/peer/probe"));
+  await select.selectOption("peer");
+  await secondProbe;
+  await button("Cancel switch").click();
+  assert.equal(await draft.inputValue(), "Keep this draft");
+  assert.equal(await select.inputValue(), "local");
+  await button("Cards").click();
+  await ready("overview", "1.0.0");
   let attempts = 0;
   await page.route("**/nodes/studio/probe", async route => {
     const inventory = await (await route.fetch()).json();
