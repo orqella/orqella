@@ -93,7 +93,13 @@ orqella service install
 systemctl --user restart orqella.service
 EOF
 
+shell_dir="$XDG_DATA_HOME/orqella/shell"
+mkdir -p "$shell_dir/generations/existing/web"
+echo '{"default":"independent","pinned":true}' > "$shell_dir/registry-v2.json"
+echo 'alternate dashboard' > "$shell_dir/generations/existing/web/index.html"
+sha256sum "$shell_dir/registry-v2.json" "$shell_dir/generations/existing/web/index.html" > "$root/selection.sha256"
 DAEMON=managed ORQELLA_OPENCODE=ask run sh install.sh --no-agent-harness
+sha256sum -c "$root/selection.sha256"
 diff -u - "$CALLS" <<'EOF'
 orqella --version
 systemctl --user is-active --quiet orqella.service
@@ -147,6 +153,7 @@ launchctl kickstart -k gui/$UID/com.orqella.daemon
 EOF
   fi
   PLATFORM=$platform ORQELLA_OPENCODE=yes run bash "$script" --no-agent-harness
+  sha256sum -c "$root/selection.sha256"
   grep -Fxq 'orqella setup --install-opencode --no-agent-harness (installer)' "$CALLS"
 done
 
@@ -177,6 +184,7 @@ if ($env:OPT_IN -eq 'legacy') {
 PS
 for opt in no legacy yes; do
   OPT_IN=$opt run "$pwsh_home/pwsh" -NoLogo -NoProfile -NonInteractive -File "$root/windows.ps1"
+  sha256sum -c "$root/selection.sha256"
   first_start
   {
     echo 'cargo install --path . --locked --force'

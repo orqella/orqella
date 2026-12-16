@@ -1,0 +1,47 @@
+name: Release platform checks
+on:
+  workflow_call:
+    inputs:
+      commit:
+        required: true
+        type: string
+      desktop:
+        default: false
+        type: boolean
+permissions:
+  contents: read
+jobs:
+  platform:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ inputs.commit }}
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: "22"
+      - name: Check generated contracts against the previous signed kit
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y minisign
+          sh shell-kit/archive.sh
+          (cd target/shell-kit && sha256sum -c *.tar.gz.sha256)
+          mkdir "$RUNNER_TEMP/candidate"
+          tar -xzf target/shell-kit/*.tar.gz -C "$RUNNER_TEMP/candidate"
+          bash contracts/shell/released.sh "$RUNNER_TEMP/candidate"
+          cd "$RUNNER_TEMP/candidate"
+          node --test conformance/{session,compare,traffic,dispatch,actions,client}.test.mjs
+      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
+      - name: Check locked dependency policy
+        env:
+          DESKTOP: ${{ inputs.desktop }}
+        run: |
+          set -euo pipefail
+          cargo install --locked cargo-audit cargo-deny
+          if [[ "$DESKTOP" == true ]]; then cd client; fi
+          cargo audit
+          cargo deny --config "$GITHUB_WORKSPACE/deny.toml" check --hide-inclusion-graph

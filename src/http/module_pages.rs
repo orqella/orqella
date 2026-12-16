@@ -15,16 +15,35 @@ fn inject_before_scripts(html: &str, inject: &str) -> String {
     format!("{}{inject}{}", &html[..insert], &html[insert..])
 }
 
+fn inject_hub_sdk(html: &str, sdk: &str) -> String {
+    // The peer injected <base ...><script>SDK</script> together. Preserve
+    // that order: an isolated bootstrap reads the base before the first
+    // script, otherwise it will substitute the module root for ui/.
+    let script = format!("<script>{sdk}</script>");
+    if let Some(start) = html.find("<script") {
+        if html[start..].starts_with(&script) {
+            return html.to_owned();
+        }
+        if html[..start].contains("<base href=\"") {
+            return format!("{}{script}{}", &html[..start], &html[start..]);
+        }
+    }
+    inject_before_scripts(html, &script)
+}
+
 #[test]
 fn remote_sdk_precedes_peer_script_even_on_headless_fragments() {
-    let peer = "<base href=\"/m/card/\"><script>/* <head> */</script>";
+    let base = "<base href=\"/m/card/ui/\">";
+    let peer = "<script>/* <head> */</script>";
     for page in ["<p>Card</p>", "<html><head></head></html>"] {
-        let served = inject_before_scripts(page, peer);
-        let proxied = inject_before_scripts(&served, "<script>hub()</script>");
-        assert!(proxied.contains(&format!("<script>hub()</script>{peer}")));
+        let served = inject_before_scripts(page, &format!("{base}{peer}"));
+        let proxied = inject_hub_sdk(&served, "hub()");
+        assert!(proxied.contains(&format!("{base}<script>hub()</script>{peer}")));
+        assert_eq!(inject_hub_sdk(&served, "/* <head> */"), served);
         assert_eq!(
             proxied
                 .replace("<script>hub()</script>", "")
+                .replace(base, "")
                 .replace(peer, ""),
             page
         );
@@ -214,6 +233,288 @@ pub(super) async fn serve_module_file(
         .into_response()
 }
 
+fn peer_origins(value: &Value) -> Vec<String> {
+    let Some(list) = value.as_array() else {
+        return vec![];
+    };
+    if list.len() > crate::modules::manifest::MAX_FRAME_ORIGINS {
+        return vec![];
+    }
+    let Some(origins) = list
+        .iter()
+        .map(|v| v.as_str().map(str::to_owned))
+        .collect::<Option<Vec<_>>>()
+    else {
+        return vec![];
+    };
+    crate::modules::manifest::validated_frame_origins(&origins).unwrap_or_default()
+}
+
+#[test]
+fn peer_embed_policy_rejects_the_entire_invalid_declaration() {
+    for invalid in [
+        json!(null),
+        json!("https://example.test"),
+        json!(["https://valid.test", 3]),
+        json!(["https://valid.test", "https://*.example.test"]),
+        json!(["http://example.test"]),
+        json!(["https://example.test/path"]),
+        json!(["https://example.test", "https://example.test:443"]),
+    ] {
+        assert!(peer_origins(&invalid).is_empty());
+    }
+    assert_eq!(
+        peer_origins(&json!(["https://PEER.test:443"])),
+        ["https://peer.test"]
+    );
+    let untrusted = HeaderValue::from_static("frame-src *; sandbox allow-same-origin");
+    let policy = module_csp_with_sandbox(Some(&untrusted), "");
+    assert_eq!(
+        policy,
+        "sandbox allow-scripts allow-forms allow-popups; frame-src 'self'; "
+    );
+}
+
+// An incomplete snapshot is not proof of removal. Validate the complete list
+// before replacing the peer's frame policies or issuing any hub credentials.
+fn peer_inventory(bytes: &[u8]) -> Option<Vec<Value>> {
+    let mut modules: Vec<Value> = serde_json::from_slice(bytes).ok()?;
+    let mut ids = std::collections::HashSet::new();
+    for module in &mut modules {
+        let id = module["id"].as_str()?;
+        util::validate_module_id(id).ok()?;
+        if !ids.insert(id.to_string())
+            || !module["enabled"].is_boolean()
+            || !module["name"].is_string()
+            || module["version"].as_str()?.is_empty()
+            || !module["config"].is_object()
+            || !module["config_schema"]["fields"].is_array()
+        {
+            return None;
+        }
+        for key in ["permissions", "granted_permissions", "pending_permissions"] {
+            if !module[key].as_array()?.iter().all(Value::is_string) {
+                return None;
+            }
+        }
+        for key in ["has_page", "has_overview", "has_settings"] {
+            if module.get(key).is_some_and(|flag| !flag.is_boolean()) {
+                return None;
+            }
+        }
+        // Retain only the public ManifestSummary, ModuleView and inventory
+        // fields. Protocol 1 peers may omit review and continuity metadata.
+        module.as_object_mut()?.retain(|key, _| {
+            matches!(
+                key.as_str(),
+                "id" | "name"
+                    | "version"
+                    | "api_version"
+                    | "description"
+                    | "icon"
+                    | "node_scope"
+                    | "surface"
+                    | "has_page"
+                    | "has_overview"
+                    | "has_settings"
+                    | "overview_default"
+                    | "overview_width"
+                    | "overview_height"
+                    | "frame_origins"
+                    | "page_default"
+                    | "permissions"
+                    | "dependencies"
+                    | "backend"
+                    | "backend_supported"
+                    | "backend_platform"
+                    | "backend_platforms"
+                    | "backend_sandbox"
+                    | "backend_network"
+                    | "backend_command"
+                    | "backend_read_paths"
+                    | "mcp"
+                    | "git_signer"
+                    | "enabled"
+                    | "granted_permissions"
+                    | "pending_permissions"
+                    | "grant_ids"
+                    | "instance_id"
+                    | "resume_id"
+                    | "permission_revision"
+                    | "permission_changes"
+                    | "config_schema"
+                    | "config_revision"
+                    | "config_changes"
+                    | "config"
+                    | "source"
+                    | "installed_at"
+                    | "backend_sandbox_effective"
+                    | "git"
+                    | "access_revision"
+                    | "sidecar"
+            )
+        });
+    }
+    Some(modules)
+}
+
+#[test]
+fn legacy_inventory_omits_unverified_fields_and_rejects_partial_snapshots() {
+    let old = json!({"id":"sample","version":"1.0","name":"Example","enabled":true,
+        "permissions":[],"granted_permissions":[],"pending_permissions":[],
+        "config":{},"config_schema":{"fields":[]},"surface":"future",
+        "remote_node":"wrong","ws_token":"private","agent_lineage":"private",
+        "browser_origin_id":"wrong","unexpected":"future"});
+    let parse = |rows: Value| peer_inventory(&serde_json::to_vec(&rows).unwrap());
+    let entries = parse(json!([old])).unwrap();
+    assert_eq!(entries[0]["surface"], "future");
+    for key in [
+        "remote_node",
+        "ws_token",
+        "agent_lineage",
+        "browser_origin_id",
+        "unexpected",
+        "instance_id",
+        "permission_revision",
+        "resume_id",
+    ] {
+        assert!(entries[0].get(key).is_none(), "{key}");
+    }
+    assert!(parse(json!([old, old])).is_none());
+    assert!(parse(json!([old, null])).is_none());
+    for (key, bad) in [
+        ("enabled", json!("false")),
+        ("id", json!("..")),
+        ("config", Value::Null),
+        ("permissions", json!([{}])),
+    ] {
+        let mut other = old.clone();
+        other["id"] = json!("other");
+        other[key] = bad;
+        assert!(parse(json!([old, other])).is_none(), "{key}");
+    }
+}
+
+fn project_peer_inventory(state: &AppState, node: &str, modules: &mut [Value]) {
+    let mut policies = Vec::new();
+    for module in modules {
+        let id = module["id"].as_str().expect("validated peer module id");
+        let scope = format!("{node}:{id}");
+        let origins = if module["enabled"] == true {
+            peer_origins(&module["frame_origins"])
+        } else {
+            vec![]
+        };
+        let sources = origins.join(" ");
+        // A peer cannot choose another machine's storage or CSP label. Bind
+        // the policy to the release so a stale view cannot gain new providers.
+        let label = crate::modules::store::browser_origin_id(&format!(
+            "peer\0{node}\0{id}\0{}\0{sources}",
+            module["version"]
+        ));
+        if !sources.is_empty() {
+            policies.push((
+                label.clone(),
+                crate::state::PeerFramePolicy {
+                    node: node.to_owned(),
+                    module: id.to_owned(),
+                    sources: format!(" {sources}"),
+                },
+            ));
+        }
+        module["browser_origin_id"] = json!(label);
+        module["frame_origins"] = json!(origins);
+        let backend = module["grant_ids"]["backend"]
+            .as_str()
+            .and_then(|s| s.parse().ok());
+        module["ws_token"] = json!(state.ws_token_for(&scope, backend));
+        module["remote_node"] = json!(node);
+    }
+    let mut cache = state.peer_frames.write().expect("peer frame policies");
+    cache.retain(|_, entry| entry.node != node);
+    let available = 4096usize.saturating_sub(cache.len());
+    cache.extend(policies.into_iter().take(available));
+}
+
+#[derive(Deserialize)]
+pub(super) struct AccessQuery {
+    after: uuid::Uuid,
+}
+
+fn revision_response(revision: uuid::Uuid) -> Response {
+    (
+        [(header::CACHE_CONTROL, "no-store")],
+        Json(json!({ "revision": revision })),
+    )
+        .into_response()
+}
+
+async fn local_access(state: &AppState, query: AccessQuery) -> Response {
+    let mut revision = state.modules.watch_access();
+    if *revision.borrow() == query.after {
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(2), revision.changed()).await;
+    }
+    revision_response(*revision.borrow())
+}
+
+pub(super) async fn peer_access(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Query(query): Query<AccessQuery>,
+) -> Response {
+    if !peer_authorized(&state, &headers) {
+        return (StatusCode::UNAUTHORIZED, "invalid peer token").into_response();
+    }
+    local_access(&state, query).await
+}
+
+pub(super) async fn node_access(
+    State(state): State<Arc<AppState>>,
+    Path(node): Path<String>,
+    Query(query): Query<AccessQuery>,
+) -> Response {
+    if node == "local" {
+        return local_access(&state, query).await;
+    }
+    let Some(peer) = state.resolve_peer(&node) else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    let Some(url) = state.peer_url(&peer) else {
+        return StatusCode::BAD_GATEWAY.into_response();
+    };
+    let request = state.client.get(format!(
+        "{}/api/v1/peer/module-access?after={}",
+        url.trim_end_matches('/'),
+        query.after
+    ));
+    let Ok(mut response) = peers::with_auth(request, &peer)
+        .timeout(std::time::Duration::from_secs(6))
+        .send()
+        .await
+    else {
+        return StatusCode::BAD_GATEWAY.into_response();
+    };
+    if response.status() != StatusCode::OK {
+        return StatusCode::BAD_GATEWAY.into_response();
+    }
+    let mut bytes = Vec::new();
+    loop {
+        match response.chunk().await {
+            Ok(Some(chunk)) if bytes.len() + chunk.len() <= 256 => bytes.extend_from_slice(&chunk),
+            Ok(None) => break,
+            _ => return StatusCode::BAD_GATEWAY.into_response(),
+        }
+    }
+    #[derive(Deserialize)]
+    struct Revision {
+        revision: uuid::Uuid,
+    }
+    match serde_json::from_slice::<Revision>(&bytes) {
+        Ok(value) => revision_response(value.revision),
+        Err(_) => StatusCode::BAD_GATEWAY.into_response(),
+    }
+}
+
 pub(super) async fn node_modules(
     State(state): State<Arc<AppState>>,
     Path(node): Path<String>,
@@ -221,35 +522,57 @@ pub(super) async fn node_modules(
     if node == "local" {
         return modules::list_modules(State(state)).await;
     }
-    let peer = match peer_by_id(&state, &node).await {
+    let peer = match peer_by_id(&state, &node) {
         Ok(peer) => peer,
         Err(error) => return (StatusCode::NOT_FOUND, error.to_string()).into_response(),
     };
     let Some(url) = state.peer_url(&peer) else {
         return (StatusCode::BAD_GATEWAY, "peer has no reachable URL").into_response();
     };
-    match peers::fetch_json(&state.client, &peer, Some(&url), "/api/v1/peer/modules").await {
-        Ok(mut value) => {
-            if let Some(modules) = value.as_array_mut() {
-                for module in modules {
-                    if let Some(id) = module.get("id").and_then(Value::as_str) {
-                        let scope = format!("{node}:{id}");
-                        module["ws_token"] = json!(state.ws_token(&scope));
-                    }
-                }
-            }
-            Json(value).into_response()
+    let Ok(lease) = state.destination_lease(&peer) else {
+        return target_unauthorized();
+    };
+    let request = state
+        .client
+        .get(format!("{}/api/v1/peer/modules", url.trim_end_matches('/')));
+    let response = match peers::with_auth(request, &peer)
+        .timeout(Duration::from_secs(4))
+        .send()
+        .await
+    {
+        Ok(response) => response,
+        Err(error) => return target_error(error),
+    };
+    match response.status() {
+        StatusCode::OK => {}
+        StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN => return target_unauthorized(),
+        StatusCode::NOT_FOUND | StatusCode::METHOD_NOT_ALLOWED => {
+            return api_error(
+                StatusCode::BAD_GATEWAY,
+                "unsupported",
+                "this machine is running an older Orqella build; update it to enable remote modules",
+            );
         }
-        Err(error) => {
-            let message = if error.to_string().contains("404") {
-                "this machine is running an older Orqella build; update it to enable remote modules"
-                    .to_string()
-            } else {
-                format!("could not load peer modules: {error:#}")
-            };
-            (StatusCode::BAD_GATEWAY, message).into_response()
+        _ => {
+            return api_error(
+                StatusCode::BAD_GATEWAY,
+                "target_failure",
+                "Could not load peer modules.",
+            );
         }
     }
+    let Some(mut modules) = peers::read_reply(response, peers::JSON_LIMIT)
+        .await
+        .ok()
+        .and_then(|bytes| peer_inventory(&bytes))
+    else {
+        return invalid_target_response();
+    };
+    if lease.is_some_and(|lease| !lease.valid()) || !launches::same_route(&state, &node, &peer) {
+        return target_unauthorized();
+    }
+    project_peer_inventory(&state, &node, &mut modules);
+    Json(modules).into_response()
 }
 
 pub(super) async fn node_module_rpc(
@@ -263,101 +586,177 @@ pub(super) async fn node_module_rpc(
     if node == "local" {
         return module_rpc(State(state), Path(id), Json(body)).await;
     }
-    let peer = match peer_by_id(&state, &node).await {
+    let peer = match peer_by_id(&state, &node) {
         Ok(peer) => peer,
         Err(error) => return (StatusCode::NOT_FOUND, error.to_string()).into_response(),
     };
     let Some(url) = state.peer_url(&peer) else {
         return (StatusCode::BAD_GATEWAY, "peer has no reachable URL").into_response();
     };
+    // Old peers ignore new request fields. Never let one answer a job
+    // lookup without checking its installation owner, even after downgrade.
+    let lookup = body.method == "agent.status"
+        || (body.method == "hooks.run"
+            && body.params["name"] == "conversation.open"
+            && body.params["params"].get("job").is_some());
     let target = format!(
-        "{}/api/v1/peer/modules/{}/rpc",
+        "{}/api/v1/peer/modules/{id}/rpc{}",
         url.trim_end_matches('/'),
-        id
+        if lookup { "/owned-job" } else { "" }
     );
-    let response = state
-        .client
-        .post(target)
-        .header("X-Orqella-Peer-Token", &peer.token)
-        .json(&json!({ "method": body.method, "params": body.params }))
+    let Ok(destination) = launches::Destination::for_rpc(&state, &peer, &body).await else {
+        return (
+            StatusCode::CONFLICT,
+            "Cannot verify the destination machine.",
+        )
+            .into_response();
+    };
+    let response = peers::with_auth(state.client.post(target), &peer)
+        .json(&body)
         .timeout(std::time::Duration::from_secs(180))
         .send()
         .await;
     match response {
         Ok(response) => {
             let status = response.status();
-            let text = response.text().await.unwrap_or_default();
-            let mut value: Value =
-                serde_json::from_str(&text).unwrap_or_else(|_| json!({ "error": text }));
-            let ok = value.get("ok").and_then(Value::as_bool) == Some(true);
-            if ok {
-                match body.method.as_str() {
-                    "app.open" | "proxy.status" => {
-                        if let Some(result) = value.get_mut("result").and_then(Value::as_object_mut)
-                        {
-                            let mount = body
-                                .params
-                                .get("mount")
-                                .and_then(Value::as_str)
-                                .unwrap_or_default();
-                            let url = app_url_for_node(&state, mount, &node).unwrap_or_default();
-                            let host = url
-                                .strip_prefix("http://")
-                                .and_then(|rest| rest.split(':').next())
-                                .map(str::to_string);
-                            result.insert("node".into(), json!(node));
-                            result.insert("remote".into(), json!(true));
-                            result.insert("host".into(), json!(host));
-                            result.insert("url".into(), json!(url));
-                        }
-                    }
-                    "download.prepare" => {
-                        if let Some(result) = value.get_mut("result").and_then(Value::as_object_mut)
-                        {
-                            let url = result
-                                .get("url")
-                                .and_then(Value::as_str)
-                                .unwrap_or_default()
-                                .to_string();
-                            if let Some(rest) = url.strip_prefix("/api/v1/downloads/") {
-                                result.insert(
-                                    "url".into(),
-                                    json!(format!("/api/v1/nodes/{node}/downloads/{rest}")),
-                                );
-                            }
-                        }
-                    }
-                    "media.capability" => {
-                        if let Some(result) = value.get_mut("result").and_then(Value::as_object_mut)
-                        {
-                            let prefix = result
-                                .get("prefix")
-                                .and_then(Value::as_str)
-                                .unwrap_or_default()
-                                .to_string();
-                            let local = format!("/m/{id}/media/");
-                            if let Some(rest) = prefix.strip_prefix(&local) {
-                                result.insert(
-                                    "prefix".into(),
-                                    json!(format!("/n/{node}/m/{id}/media/{rest}")),
-                                );
-                            }
-                        }
-                    }
-                    _ => {}
-                }
+            if status == StatusCode::UNAUTHORIZED {
+                return target_unauthorized();
             }
-            (
-                StatusCode::from_u16(status.as_u16()).unwrap_or(StatusCode::BAD_GATEWAY),
-                Json(value),
-            )
-                .into_response()
+            if lookup
+                && matches!(
+                    status,
+                    StatusCode::NOT_FOUND | StatusCode::METHOD_NOT_ALLOWED
+                )
+            {
+                return (StatusCode::CONFLICT, Json(json!({"ok": false, "code": "unsupported", "error":
+                    "Check the module installation and update Orqella on this machine to look up agent jobs."}))).into_response();
+            }
+            if !status.is_success() && !status.is_client_error() {
+                return api_error(
+                    StatusCode::BAD_GATEWAY,
+                    "target_failure",
+                    "Remote module unavailable.",
+                );
+            }
+            let header_code = response.headers().get("x-orqella-error").cloned();
+            let Ok(bytes) = peers::read_reply(response, peers::JSON_LIMIT).await else {
+                return invalid_target_response();
+            };
+            let mut value: Value = match serde_json::from_slice(&bytes) {
+                Ok(Value::Object(map))
+                    if map.get("ok") == Some(&Value::Bool(false))
+                        && map.get("error").is_some_and(Value::is_string) =>
+                {
+                    Value::Object(map)
+                }
+                Ok(Value::Object(map))
+                    if status.is_success()
+                        && map.get("ok") == Some(&Value::Bool(true))
+                        && map.contains_key("result") =>
+                {
+                    Value::Object(map)
+                }
+                _ if !status.is_success() => {
+                    json!({"ok": false, "error": "Remote module unavailable."})
+                }
+                _ => return invalid_target_response(),
+            };
+            let ok = value.get("ok").and_then(Value::as_bool) == Some(true);
+            // Only the hub can report a session or transport failure. Keep
+            // legacy HTTP-200 denials, but project only RPC-domain codes.
+            if !ok {
+                let mut failure = json!({"ok":false, "error":value["error"]});
+                if let Some(code) = header_code
+                    .as_ref()
+                    .and_then(|v| v.to_str().ok())
+                    .or_else(|| value["code"].as_str())
+                    .filter(|code| {
+                        matches!(
+                            *code,
+                            "module_changed"
+                                | "grant_required"
+                                | "access_revoked"
+                                | "invalid_request"
+                                | "unsupported"
+                        )
+                    })
+                {
+                    failure["code"] = json!(code);
+                }
+                return (status, Json(failure)).into_response();
+            }
+            value
+                .as_object_mut()
+                .unwrap()
+                .retain(|key, _| matches!(key.as_str(), "ok" | "result"));
+            if let Some(destination) = destination
+                && (!value["result"].is_object()
+                    || destination
+                        .project(&state, &body, &mut value["result"])
+                        .is_err())
+            {
+                if body.method != "hooks.run" || !value["result"].is_object() {
+                    return (StatusCode::BAD_GATEWAY, "Invalid app destination.").into_response();
+                }
+                // A job may already exist. Preserve its ID and report the
+                // failed navigation separately so clients don't resubmit.
+                value["result"].as_object_mut().unwrap().remove("open");
+                value["result"]["open_error"] = json!("Invalid viewer destination.");
+            }
+            match body.method.as_str() {
+                "download.prepare" => {
+                    if let Some(result) = value.get_mut("result").and_then(Value::as_object_mut) {
+                        let url = result
+                            .get("url")
+                            .and_then(Value::as_str)
+                            .unwrap_or_default()
+                            .to_string();
+                        if let Some(rest) = url.strip_prefix("/api/v1/downloads/") {
+                            result.insert(
+                                "url".into(),
+                                json!(format!("/api/v1/nodes/{node}/downloads/{rest}")),
+                            );
+                        }
+                    }
+                }
+                "media.capability" => {
+                    if let Some(result) = value.get_mut("result").and_then(Value::as_object_mut) {
+                        let prefix = result
+                            .get("prefix")
+                            .and_then(Value::as_str)
+                            .unwrap_or_default()
+                            .to_string();
+                        let local = format!("/m/{id}/media/");
+                        let Some(token) = prefix
+                            .strip_prefix(&local)
+                            .and_then(|rest| rest.strip_suffix('/'))
+                            .filter(|s| {
+                                !matches!(*s, "" | "." | "..")
+                                    && s.len() <= 2048
+                                    && s.bytes()
+                                        .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+                            })
+                        else {
+                            return (StatusCode::BAD_GATEWAY, "invalid peer media prefix")
+                                .into_response();
+                        };
+                        let ttl = result
+                            .get("expires_in")
+                            .and_then(Value::as_u64)
+                            .unwrap_or(1800)
+                            .min(21600);
+                        let grant = crate::media::issue_for(&format!("{node}:{id}"), ttl, token);
+                        result.insert(
+                            "prefix".into(),
+                            json!(format!("/n/{node}/m/{id}/media/{grant}/")),
+                        );
+                    }
+                }
+                _ => {}
+            }
+            (status, Json(value)).into_response()
         }
-        Err(error) => (
-            StatusCode::BAD_GATEWAY,
-            format!("remote module request failed: {error}"),
-        )
-            .into_response(),
+        Err(error) => target_error(error),
     }
 }
 
@@ -459,7 +858,7 @@ pub(super) async fn remote_module_asset(
     remote_module_file(state, node, id, ModuleSurface::Page, Some(path)).await
 }
 
-fn module_csp_with_sandbox(peer: Option<&HeaderValue>) -> HeaderValue {
+fn module_csp_with_sandbox(peer: Option<&HeaderValue>, sources: &str) -> HeaderValue {
     const DEFAULT: &str = "default-src 'self' data: blob:; script-src 'unsafe-inline' 'unsafe-eval' *; style-src 'unsafe-inline' *; img-src * data:; connect-src 'self' ws: wss:; frame-src 'self'";
     let peer = peer
         .and_then(|value| value.to_str().ok())
@@ -470,6 +869,7 @@ fn module_csp_with_sandbox(peer: Option<&HeaderValue>) -> HeaderValue {
         .filter(|directive| {
             !directive.is_empty()
                 && !directive.to_ascii_lowercase().starts_with("sandbox")
+                && !directive.to_ascii_lowercase().starts_with("frame-src")
                 && !directive
                     .to_ascii_lowercase()
                     .starts_with("frame-ancestors")
@@ -481,11 +881,11 @@ fn module_csp_with_sandbox(peer: Option<&HeaderValue>) -> HeaderValue {
     // still owns top-level framing; module scripts remain sandboxed and cannot
     // read the parent origin.
     let policy = format!(
-        "sandbox allow-scripts allow-forms allow-popups; {}",
+        "sandbox allow-scripts allow-forms allow-popups; frame-src 'self'{sources}; {}",
         directives.join("; ")
     );
     HeaderValue::from_str(&policy).unwrap_or_else(|_| {
-        HeaderValue::from_static("sandbox allow-scripts allow-forms allow-popups")
+        HeaderValue::from_static("sandbox allow-scripts allow-forms allow-popups; frame-src 'self'")
     })
 }
 
@@ -499,7 +899,7 @@ pub(super) async fn remote_module_file(
     if util::validate_module_id(&id).is_err() {
         return (StatusCode::BAD_REQUEST, "invalid module id").into_response();
     }
-    let peer = match peer_by_id(&state, &node).await {
+    let peer = match peer_by_id(&state, &node) {
         Ok(peer) => peer,
         Err(error) => return (StatusCode::NOT_FOUND, error.to_string()).into_response(),
     };
@@ -529,21 +929,14 @@ pub(super) async fn remote_module_file(
             suffix
         )
     };
-    let response = state
-        .client
-        .get(target)
-        .header("X-Orqella-Peer-Token", &peer.token)
+    let response = peers::with_auth(state.client.get(target), &peer)
         .timeout(std::time::Duration::from_secs(15))
         .send()
         .await;
     let response = match response {
         Ok(response) => response,
-        Err(error) => {
-            return (
-                StatusCode::BAD_GATEWAY,
-                format!("remote module request failed: {error}"),
-            )
-                .into_response();
+        Err(_) => {
+            return (StatusCode::BAD_GATEWAY, "remote module request failed").into_response();
         }
     };
     let status = response.status();
@@ -561,15 +954,25 @@ pub(super) async fn remote_module_file(
         .headers()
         .get(header::X_CONTENT_TYPE_OPTIONS)
         .cloned();
-    let frame_origins = response.headers().get("x-orqella-frame-origins").cloned();
-    let bytes = match response.bytes().await {
+    let sources = state
+        .peer_frames
+        .read()
+        .expect("peer frame policies")
+        .values()
+        .find(|p| p.node == node && p.module == id)
+        .map(|p| p.sources.clone())
+        .unwrap_or_default();
+    // Peers add a base and their SDK after checking the file size.
+    let limit = MAX_MODULE_ASSET_BYTES as usize
+        + if content_type.starts_with("text/html") {
+            256 * 1024
+        } else {
+            0
+        };
+    let bytes = match peers::read_reply(response, limit).await {
         Ok(bytes) => bytes,
-        Err(error) => {
-            return (
-                StatusCode::BAD_GATEWAY,
-                format!("remote module response failed: {error}"),
-            )
-                .into_response();
+        Err(_) => {
+            return (StatusCode::BAD_GATEWAY, "remote module response failed").into_response();
         }
     };
     let bytes = if content_type.starts_with("text/html") {
@@ -580,30 +983,35 @@ pub(super) async fn remote_module_file(
         // Use this daemon's SDK for remote pages too. Besides keeping the
         // frame nonce contract consistent across a rolling upgrade, it avoids
         // trusting a peer's older (or modified) SDK for the local frame.
-        let sdk = include_str!("../assets/sdk.js");
-        let inject = format!("<script>{sdk}</script>");
-        inject_before_scripts(&html, &inject).into_bytes()
+        inject_hub_sdk(&html, include_str!("../assets/sdk.js")).into_bytes()
     } else {
-        bytes.to_vec()
+        bytes
     };
     let mut headers = HeaderMap::new();
     if let Ok(value) = HeaderValue::from_str(&content_type) {
         headers.insert(header::CONTENT_TYPE, value);
     }
-    headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
+    let cache = if content_type.starts_with("text/html") {
+        "no-store"
+    } else {
+        "no-cache"
+    };
+    headers.insert(header::CACHE_CONTROL, HeaderValue::from_static(cache));
     headers.insert(
         header::ACCESS_CONTROL_ALLOW_ORIGIN,
         HeaderValue::from_static("*"),
     );
     headers.insert(
         header::CONTENT_SECURITY_POLICY,
-        module_csp_with_sandbox(content_security_policy.as_ref()),
+        module_csp_with_sandbox(content_security_policy.as_ref(), &sources),
     );
     headers.insert(
         header::X_CONTENT_TYPE_OPTIONS,
         content_type_options.unwrap_or_else(|| HeaderValue::from_static("nosniff")),
     );
-    if let Some(value) = frame_origins {
+    if !sources.is_empty()
+        && let Ok(value) = HeaderValue::from_str(sources.trim())
+    {
         headers.insert(
             header::HeaderName::from_static("x-orqella-frame-origins"),
             value,
@@ -618,9 +1026,20 @@ pub(super) async fn remote_module_file(
 }
 
 pub(super) fn ws_query(uri: &Uri) -> String {
-    uri.query()
-        .map(|query| format!("?{query}"))
+    let query = uri
+        .query()
         .unwrap_or_default()
+        .split('&')
+        .filter(|part| {
+            !url::form_urlencoded::parse(part.as_bytes()).any(|(key, _)| key == "__orqella_ws")
+        })
+        .collect::<Vec<_>>()
+        .join("&");
+    if query.is_empty() {
+        String::new()
+    } else {
+        format!("?{query}")
+    }
 }
 
 pub(super) fn ws_token(uri: &Uri) -> Option<String> {
@@ -629,41 +1048,118 @@ pub(super) fn ws_token(uri: &Uri) -> Option<String> {
         .map(|(_, value)| value.into_owned())
 }
 
-pub(super) fn ws_token_authorized(state: &AppState, scope: &str, uri: &Uri) -> bool {
-    let expected = state.ws_token(scope);
-    ws_token(uri).is_some_and(|supplied| constant_time_eq(supplied.as_bytes(), expected.as_bytes()))
+fn socket_grant(
+    state: &AppState,
+    scope: &str,
+    uri: &Uri,
+) -> Option<(Option<crate::pairing::AccessLease>, Option<uuid::Uuid>)> {
+    state.socket_grant(scope, &ws_token(uri)?)
 }
 
-pub(super) async fn connect_sidecar_websocket(
-    state: &AppState,
-    id: &str,
-    path: &str,
-    query: &str,
-) -> Result<
-    tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>,
-> {
-    let (port, token) = state.sidecars.websocket_target(id)?;
+// Establish the upstream first: a browser must not observe OPEN (or a
+// guessed subprotocol) when a peer or sidecar rejects the handshake.
+async fn module_upgrade(
+    (mut ws, headers): (WebSocketUpgrade, HeaderMap),
+    mut request: Request<()>,
+    grant: Option<AccessLease>,
+    destination: Option<crate::pairing::PairLease>,
+    lease: Option<ModuleLease>,
+) -> Response {
+    let mut offered = String::new();
+    // requested_protocols() is a set. Preserve the client's preference
+    // order on both hops and use the set only to verify the chosen value.
+    for value in headers.get_all(header::SEC_WEBSOCKET_PROTOCOL) {
+        let Ok(protocols) = value.to_str() else {
+            return StatusCode::BAD_REQUEST.into_response();
+        };
+        for protocol in protocols.split(',').map(str::trim) {
+            if protocol.is_empty() {
+                return StatusCode::BAD_REQUEST.into_response();
+            }
+            if !offered.is_empty() {
+                offered.push_str(", ");
+            }
+            offered.push_str(protocol);
+            if offered.len() > 4096 {
+                return StatusCode::BAD_REQUEST.into_response();
+            }
+        }
+    }
+    if !offered.is_empty() {
+        let Ok(value) = HeaderValue::from_str(&offered) else {
+            return StatusCode::BAD_REQUEST.into_response();
+        };
+        request
+            .headers_mut()
+            .insert(header::SEC_WEBSOCKET_PROTOCOL, value);
+    }
+    let denied = || StatusCode::FORBIDDEN.into_response();
+    async fn backend_revoked(lease: Option<ModuleLease>) {
+        match lease {
+            Some(lease) => lease.revoked().await,
+            None => std::future::pending().await,
+        }
+    }
+    let (upstream, response) = tokio::select! {
+        biased;
+        _ = access_revoked(crate::pairing::current_access()) => return denied(),
+        _ = access_revoked(grant.clone()) => return denied(),
+        _ = access_revoked(destination.clone().map(AccessLease::Peer)) => return denied(),
+        _ = backend_revoked(lease.clone()) => return denied(),
+        result = tokio::time::timeout(Duration::from_secs(15), tokio_tungstenite::connect_async(request)) => match result {
+            Ok(Ok(pair)) => pair,
+            Ok(Err(_)) => return StatusCode::BAD_GATEWAY.into_response(),
+            Err(_) => return StatusCode::GATEWAY_TIMEOUT.into_response(),
+        }
+    };
+    if let Some(protocol) = response.headers().get(header::SEC_WEBSOCKET_PROTOCOL) {
+        if !ws.requested_protocols().any(|value| value == protocol) {
+            return StatusCode::BAD_GATEWAY.into_response();
+        }
+        ws.set_selected_protocol(protocol.clone());
+    }
+    guarded_upgrade(ws, grant, destination, move |socket| async move {
+        tokio::select! {
+            biased;
+            _ = backend_revoked(lease) => {},
+            _ = proxy::bridge(socket, upstream) => {},
+        }
+    })
+}
+
+async fn sidecar_upgrade(
+    ws: (WebSocketUpgrade, HeaderMap),
+    state: Arc<AppState>,
+    id: String,
+    path: String,
+    uri: Uri,
+    grant: Option<AccessLease>,
+    lease: ModuleLease,
+) -> Response {
+    let query = ws_query(&uri);
+    let Ok((port, token)) = state.sidecars.websocket_target(&id) else {
+        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+    };
     let target = format!(
         "ws://127.0.0.1:{port}/ws/{}{query}",
         path.trim_start_matches('/')
     );
-    let mut request = target
-        .as_str()
-        .into_client_request()
-        .context("invalid sidecar websocket request")?;
-    request.headers_mut().insert(
-        "X-Orqella-Module-Token",
-        HeaderValue::from_str(&token).context("invalid sidecar token")?,
-    );
-    let (stream, _) = tokio_tungstenite::connect_async(request)
-        .await
-        .context("sidecar websocket connection failed")?;
-    Ok(stream)
+    let (Ok(mut request), Ok(token)) = (
+        target.as_str().into_client_request(),
+        HeaderValue::from_str(&token),
+    ) else {
+        return StatusCode::BAD_GATEWAY.into_response();
+    };
+    request
+        .headers_mut()
+        .insert("X-Orqella-Module-Token", token);
+    module_upgrade(ws, request, grant, None, Some(lease)).await
 }
 
 pub(super) async fn module_ws(
     State(state): State<Arc<AppState>>,
     Path((id, path)): Path<(String, String)>,
+    headers: HeaderMap,
     OriginalUri(uri): OriginalUri,
     ws: WebSocketUpgrade,
 ) -> Response {
@@ -677,16 +1173,16 @@ pub(super) async fn module_ws(
         )
             .into_response();
     }
-    if !ws_token_authorized(&state, &id, &uri) {
+    let Some((grant, backend)) = socket_grant(&state, &id, &uri) else {
         return (StatusCode::FORBIDDEN, "invalid module WebSocket token").into_response();
+    };
+    let Ok(lease) = module.lease(&["backend"]) else {
+        return StatusCode::FORBIDDEN.into_response();
+    };
+    if backend != module.grant_id("backend") {
+        return StatusCode::FORBIDDEN.into_response();
     }
-    let query = ws_query(&uri);
-    ws.on_upgrade(move |socket| async move {
-        if let Ok(upstream) = connect_sidecar_websocket(&state, &id, &path, &query).await {
-            proxy::bridge(socket, upstream).await;
-        }
-    })
-    .into_response()
+    sidecar_upgrade((ws, headers), state, id, path, uri, grant, lease).await
 }
 
 /// Same-origin streaming proxy for a module's own sidecar. Authorized by the
@@ -727,12 +1223,22 @@ pub(super) async fn remote_module_media(
     if node == "local" {
         return serve_module_media(&state, &id, &token, &path, &uri, &headers).await;
     }
-    let peer = match peer_by_id(&state, &node).await {
+    let Some((owner, token)) = crate::media::authorize(
+        |id| state.access_generation(id),
+        &token,
+        &format!("{node}:{id}"),
+    ) else {
+        return (StatusCode::FORBIDDEN, "invalid or expired media capability").into_response();
+    };
+    let peer = match peer_by_id(&state, &node) {
         Ok(peer) => peer,
         Err(error) => return (StatusCode::NOT_FOUND, error.to_string()).into_response(),
     };
     let Some(peer_url) = state.peer_url(&peer) else {
         return (StatusCode::BAD_GATEWAY, "peer has no reachable URL").into_response();
+    };
+    let Ok(destination) = state.destination_lease(&peer) else {
+        return StatusCode::FORBIDDEN.into_response();
     };
     let Some(rest) = proxy::safe_rest(&path) else {
         return (StatusCode::BAD_REQUEST, "invalid media path").into_response();
@@ -761,37 +1267,27 @@ pub(super) async fn remote_module_media(
     }
     let upstream = match request.send().await {
         Ok(response) => response,
-        Err(error) => {
-            return (
-                StatusCode::BAD_GATEWAY,
-                format!("could not reach {}: {error}", peer.name),
-            )
-                .into_response();
+        Err(_) => {
+            return (StatusCode::BAD_GATEWAY, "could not reach the media machine").into_response();
         }
     };
     let status = upstream.status();
     if !status.is_success() {
-        let text = upstream.text().await.unwrap_or_default();
-        return (status, text).into_response();
+        return (status, "media unavailable or expired").into_response();
     }
-    let mut response = Response::builder().status(status.as_u16());
-    for (name, value) in upstream.headers() {
-        if matches!(
-            name.as_str().to_ascii_lowercase().as_str(),
-            "connection" | "transfer-encoding" | "set-cookie" | "content-encoding"
-        ) {
-            continue;
-        }
-        response = response.header(name, value);
-    }
+    let response = super::downloads::transfer_headers(status, upstream.headers());
     let stream = upstream
         .bytes_stream()
         .map(|result| result.map_err(std::io::Error::other));
-    response
+    let response = response
         .body(Body::from_stream(stream))
         .unwrap_or_else(|_| {
             (StatusCode::BAD_GATEWAY, "could not build media response").into_response()
-        })
+        });
+    guard_stream(
+        guard_stream(response, owner),
+        destination.map(crate::pairing::AccessLease::Peer),
+    )
 }
 
 async fn serve_module_media(
@@ -818,9 +1314,13 @@ async fn serve_module_media(
         )
             .into_response();
     }
-    if !crate::media::verify(token, id) {
+    let (Some(scope), Ok(lease)) = (module.media_scope(), module.lease(&["backend"])) else {
+        return StatusCode::FORBIDDEN.into_response();
+    };
+    let Some((owner, _)) = crate::media::authorize(|id| state.access_generation(id), token, &scope)
+    else {
         return (StatusCode::FORBIDDEN, "invalid or expired media capability").into_response();
-    }
+    };
     let Some(rest) = crate::proxy::safe_rest(path) else {
         return (StatusCode::BAD_REQUEST, "invalid media path").into_response();
     };
@@ -832,12 +1332,20 @@ async fn serve_module_media(
         .map(|query| format!("?{query}"))
         .unwrap_or_default();
     let target = format!("/{rest}{query}");
-    super::downloads::stream_sidecar_path(state, id, &target, headers, "private, no-store").await
+    guard_stream(
+        module_response(
+            lease,
+            super::downloads::stream_sidecar_path(state, id, &target, headers),
+        )
+        .await,
+        owner,
+    )
 }
 
 pub(super) async fn remote_module_ws(
     State(state): State<Arc<AppState>>,
     Path((node, id, path)): Path<(String, String, String)>,
+    headers: HeaderMap,
     OriginalUri(uri): OriginalUri,
     ws: WebSocketUpgrade,
 ) -> Response {
@@ -847,20 +1355,20 @@ pub(super) async fn remote_module_ws(
     let Some(path) = proxy::safe_rest(&path) else {
         return (StatusCode::BAD_REQUEST, "invalid module websocket path").into_response();
     };
-    let peer = match peer_by_id(&state, &node).await {
+    let peer = match peer_by_id(&state, &node) {
         Ok(peer) => peer,
         Err(error) => return (StatusCode::NOT_FOUND, error.to_string()).into_response(),
     };
     let Some(peer_url) = state.peer_url(&peer) else {
         return (StatusCode::BAD_GATEWAY, "peer has no reachable URL").into_response();
     };
-    if !ws_token_authorized(&state, &format!("{node}:{id}"), &uri) {
+    let Some((grant, backend)) = socket_grant(&state, &format!("{node}:{id}"), &uri) else {
         return (
             StatusCode::FORBIDDEN,
             "invalid remote module WebSocket token",
         )
             .into_response();
-    }
+    };
     let query = ws_query(&uri);
     let ws_base = peer_url
         .replacen("http://", "ws://", 1)
@@ -872,18 +1380,25 @@ pub(super) async fn remote_module_ws(
         path.trim_start_matches('/')
     );
     let token = peer.token.clone();
-    ws.on_upgrade(move |socket| async move {
-        let Ok(mut request) = target.as_str().into_client_request() else {
-            return;
+    let Ok(destination) = state.destination_lease(&peer) else {
+        return StatusCode::FORBIDDEN.into_response();
+    };
+    let Ok(mut request) = target.as_str().into_client_request() else {
+        return StatusCode::BAD_GATEWAY.into_response();
+    };
+    if !token.is_empty() {
+        let Ok(value) = HeaderValue::from_str(&token) else {
+            return StatusCode::BAD_GATEWAY.into_response();
         };
-        if let Ok(value) = HeaderValue::from_str(&token) {
-            request.headers_mut().insert("X-Orqella-Peer-Token", value);
-        }
-        if let Ok((upstream, _)) = tokio_tungstenite::connect_async(request).await {
-            proxy::bridge(socket, upstream).await;
-        }
-    })
-    .into_response()
+        request.headers_mut().insert("X-Orqella-Peer-Token", value);
+    }
+    // A token minted while the backend was unavailable must not start
+    // working when a grant appears. Older peers ignore this precondition.
+    request.headers_mut().insert(
+        "X-Orqella-Backend-Grant",
+        HeaderValue::from_str(&backend.unwrap_or_default().to_string()).expect("UUID header"),
+    );
+    module_upgrade((ws, headers), request, grant, destination, None).await
 }
 
 pub(super) async fn peer_module_ws(
@@ -906,11 +1421,13 @@ pub(super) async fn peer_module_ws(
         )
             .into_response();
     }
-    let query = ws_query(&uri);
-    ws.on_upgrade(move |socket| async move {
-        if let Ok(upstream) = connect_sidecar_websocket(&state, &id, &path, &query).await {
-            proxy::bridge(socket, upstream).await;
-        }
-    })
-    .into_response()
+    let Ok(lease) = module.lease(&["backend"]) else {
+        return StatusCode::FORBIDDEN.into_response();
+    };
+    if let Some(expected) = headers.get("x-orqella-backend-grant")
+        && expected.to_str().ok().and_then(|s| s.parse().ok()) != module.grant_id("backend")
+    {
+        return StatusCode::FORBIDDEN.into_response();
+    }
+    sidecar_upgrade((ws, headers), state, id, path, uri, None, lease).await
 }

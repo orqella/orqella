@@ -19,10 +19,9 @@ The gateway rewrites the upstream `Host`, `Origin`, `Referer`, `Location`, and
 cookie `Domain` values. It also rewrites the shell CSP `frame-src` directive to
 include the allocated app origins.
 
-The shell receives an injected resolver and an iframe `src` rewrite shim. The
-resolver is the forward-compatible path; the iframe hook keeps older hub shells
-working until the optional `window.__ORQELLA_APP_ORIGIN_RESOLVER` hook is
-released in core.
+The original iframe rewrite hook is superseded by [adapter 1](../../../docs/shell/WIRE.md)
+under [ADR 0010](../../../docs/adr/0010-interchangeable-shells.md).
+The shell explicitly resolves an app origin and registers its frame.
 
 ## Why not `*.orqella.localhost`
 
@@ -54,9 +53,8 @@ data store. Do not move apps onto the shell origin.
 - The shell CSP lists the gateway's app-origin allocation namespace rather than
   only the current leases. A shell document cannot learn about a later lease
   without a reload, and peer apps are leased on demand.
-- Path-based `/p/` and `/n/<node>/p/` URLs are compatibility input only: the
-  shim rewrites them to an app origin, and the gateway rejects them if they
-  reach the shell listener.
+- The gateway rejects path-based `/p/` and `/n/<node>/p/` URLs on the
+  shell listener. The dashboard must navigate to the leased origin.
 
 ## Verified
 

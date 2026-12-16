@@ -1,0 +1,504 @@
+import { createSession, discoverAdapter, shellChoice } from "./session.js";
+const statusLine = document.querySelector("#status");
+const products = document.querySelector("#products");
+const review = document.querySelector("#review");
+const errorLine = document.querySelector("[role=alert]");
+const base = "/api/v1/shell/";
+const ui = "/__orqella/ui/";
+let registry;
+let preference;
+let displayedPreference;
+let adapter;
+
+function report(error) {
+  errorLine.textContent = error.message || "Could not reach this hub.";
+  errorLine.focus();
+}
+
+async function request(path, options = {}) {
+  const response = await fetch(path, {
+    cache: "no-store", signal: AbortSignal.timeout(15000), ...options,
+    headers: { "X-Orqella": "1", ...options.headers },
+  });
+  if (!response.ok) {
+    const text = await response.text();
+    throw new Error(text || `Hub returned HTTP ${response.status}`);
+  }
+  return response.json();
+}
+
+async function unlock() {
+  const session = createSession();
+  const state = await session.connect();
+  session.close();
+  if (state.phase === "authorized") return true;
+  // A cross-site navigation can omit the Strict cookie even though the
+  // same-origin status request sees it. Re-enter the daemon gate.
+  if (state.code === "reconnect_required") {
+    location.reload();
+    return false;
+  }
+  if (state.code === "proof_required") return false;
+  if (state.code === "cookie") throw new Error("This client did not retain the sign-in cookie. Allow cookies for this hub and sign in again.");
+  if (state.phase === "reconnecting") throw new Error("Could not reach the hub. Check your connection and reopen the dashboard.");
+  throw new Error(`Could not verify hub access (${state.code}). Reconnect and try again.`);
+}
+
+function add(parent, tag, label) {
+  const item = document.createElement(tag);
+  item.textContent = label;
+  parent.append(item);
+  return item;
+}
+
+function action(parent, label, run) {
+  const button = add(parent, "button", label);
+  button.onclick = async () => {
+    const focused = document.activeElement === button;
+    errorLine.textContent = "";
+    button.disabled = true;
+    try { await run(); } catch (error) { report(error); }
+    finally {
+      button.disabled = false;
+      if (focused && document.activeElement === document.body && button.isConnected) button.focus();
+    }
+  };
+}
+
+function mutate(parent, label, change, subject) {
+  const revision = registry.revision;
+  action(parent, label, async () => {
+    const endsSessions = change.action === "revoke" || change.action === "remove";
+    const warning = endsSessions
+      ? "\nSessions that opened this installation will be signed out, including other tabs sharing those sessions. Unsaved work may be lost. Close affected tabs before signing back in."
+      : "";
+    if (!confirm(`${label}?\n${subject}\nHub: ${registry.hub}\nThis affects the whole hub.${warning}`)) return;
+    registry = await request(base + "products", {
+      method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ revision, change }),
+    });
+    if (registry.signed_out) {
+      if (registry.reconnect_required) {
+        location.reload();
+        return;
+      }
+      products.replaceChildren();
+      document.querySelector("#install").remove();
+      document.querySelector("#publisher").remove();
+      statusLine.textContent = `${change.action === "revoke" ? "Approval revoked" : "Installation removed"}. You’ve been signed out. Close affected tabs before signing back in.`;
+      return;
+    }
+    render();
+    focusChoice(change.key);
+  });
+}
+
+function readPreference() {
+  try { return localStorage.getItem(preference); }
+  catch { return undefined; }
+}
+
+function open(key, knownGood) {
+  const selection = key === "embedded" ? key : `${key}~${registry.revision}${knownGood ? "~" + knownGood : ""}`;
+  const url = ui + encodeURIComponent(selection) + location.search + location.hash;
+  location.replace(adapter.documentUrl?.(url) ?? url);
+}
+
+async function changePreference(choice) {
+  const revision = registry.revision;
+  const expected = displayedPreference;
+  const current = await request(base + "products");
+  if (current.hub !== registry.hub || current.revision !== revision || registry.revision !== revision ||
+    readPreference() !== expected || (choice && !current.overrides)) {
+    throw new Error("The hub or your preference changed in another tab. Reload before choosing again.");
+  }
+  try {
+    if (choice) localStorage.setItem(preference, JSON.stringify(choice));
+    else localStorage.removeItem(preference);
+  } catch {
+    throw new Error("This client could not save a preference. You can still use a shell once.");
+  }
+  if (choice) open(choice.key);
+  else {
+    render();
+    focusChoice(current.default);
+  }
+}
+
+function focusChoice(key) {
+  const card = [...products.querySelectorAll("article")].find(item => item.dataset.key === key);
+  (card?.querySelector("h2") ?? statusLine).focus();
+}
+
+function choices(parent, key, subject, approval) {
+  if (registry.overrides) {
+    action(parent, "Use once", () => open(key));
+    if (displayedPreference !== undefined) {
+      action(parent, "Use on this client", () => changePreference({ key, approval }));
+    }
+  }
+  if (key !== registry.default) mutate(parent, "Make hub default", { action: "select", key }, subject);
+}
+
+function previousHigh(status) {
+  return status.below_previous_high ? ` · Manual only: below previously installed v${status.below_previous_high}` : "";
+}
+
+function connectEvidence(release) {
+  const report = release.connect_report;
+  if (!report && !release.product.profiles.includes("connect-shared-origin")) return "";
+  if (!release.connect_attested) return "Shared-origin Connect unavailable: no matching passing report for this release." +
+    (report ? `\nReported ${report.status} · suite ${report.suite} · ${report.product_id} ${report.version} · ${report.checks.join(", ")}\nTested tree SHA-256 ${report.tree_sha256}` : "");
+  return `Shared-origin Connect · suite ${report.suite} · reported passed: ${report.checks.join(", ")}.\nTested tree SHA-256 ${report.tree_sha256}`;
+}
+
+function updates(section, key, subject) {
+  const revision = registry.revision;
+  const submit = apply_manifest => request(`${base}products/${encodeURIComponent(key)}/update`, {
+    method: "POST", headers: { "Content-Type": "application/json" }, signal: AbortSignal.timeout(180000),
+    body: JSON.stringify({ revision, apply_manifest }),
+  });
+  const output = add(section, "span", "");
+  output.setAttribute("role", "status");
+  action(section, "Check for updates", async () => {
+    output.textContent = "Checking…";
+    try {
+      const status = await submit();
+      if (registry.revision !== revision) return;
+      if (status.error) throw new Error(status.error);
+      output.textContent = status.update_available ? `Available: ${status.latest}${previousHigh(status)}` : "Up to date";
+      if (status.update_available) action(output, `Install ${status.latest}`, async () => {
+        if (!confirm(`Update ${subject} to ${status.latest} on ${registry.hub}?${previousHigh(status)}\nSigned manifest: ${status.manifest_sha256}`)) return;
+        await submit(status.manifest_sha256);
+        registry = await request(base + "products");
+        render();
+      });
+    } catch (error) {
+      output.textContent = "Check failed.";
+      throw error;
+    }
+  });
+}
+
+function repair(section, item, subject, release = item.releases[0]) {
+  const { revision, hub } = registry;
+  const { generation, version, digest, product } = release;
+  const retained = release !== item.releases[0];
+  if (item.origin.kind === "local") {
+    const panel = add(section, "details", "");
+    add(panel, "summary", retained ? `Repair retained ${version} · ${digest.slice(0, 12)} from archive` : "Repair from local archive");
+    const label = add(panel, "label", `Choose the original ${product.name} ${version} package. The inventory and content must match. `);
+    const picker = add(label, "input", "");
+    picker.type = "file";
+    picker.accept = ".gz";
+    const output = add(panel, "div", "");
+    picker.onchange = () => reviewArchive(picker, output, generation);
+    return;
+  }
+  action(section, retained ? `Repair retained ${version}` : `Repair ${version}`, async () => {
+    if (!confirm(`Reinstall this exact signed release on ${hub}?\n${subject}\n${version} · ${digest}\nThis replaces the installed files for the whole hub and keeps the current settings.`)) return;
+    await request(`${base}products/${encodeURIComponent(item.key)}/update`, {
+      method: "POST", headers: { "Content-Type": "application/json" }, signal: AbortSignal.timeout(180000),
+      body: JSON.stringify({ revision, repair_generation: generation }),
+    });
+    registry = await request(base + "products");
+    render();
+    statusLine.textContent = `${product.name} ${version} repaired on ${hub}. ${retained ? "The active version has not changed." : "Reopen the dashboard to load it."}`;
+  });
+}
+
+function render(failure) {
+  products.replaceChildren();
+  review.replaceChildren();
+  const { raw, preferred: choice, supports: supported, official } = shellChoice(registry, adapter);
+  displayedPreference = raw;
+  statusLine.tabIndex = -1;
+  statusLine.textContent = `Hub: ${registry.hub}${registry.development ? " · Development directory overrides normal launches." : ""}`;
+  add(products, "p", "Every dashboard has full access to your session, including machines, files and settings. Module permissions are separate.");
+  const historyPending = registry.history_state === "pending";
+  if (historyPending) {
+    const warning = "The previous registry was unreadable. This hub may no longer detect a downgrade or a publisher reusing an earlier version with different files.";
+    add(products, "strong", "Signed dashboard history unavailable");
+    add(products, "p", warning);
+    add(products, "p", "The old files are quarantined on the hub, outside backups. You can keep using embedded and approved local dashboards.");
+    mutate(products, "Acknowledge history loss", { action: "acknowledge_history_loss" },
+      `${warning}\nYou must still review each publisher separately. This does not approve or install anything.`);
+  }
+  add(products, "p", registry.overrides
+    ? "Use once opens a dashboard until you reload. A client preference applies to this profile and hub. The hub default applies to everyone without a preference."
+    : "Client choices are disabled. Everyone follows the hub default. You can still open the official UI once for recovery.");
+  if (displayedPreference === undefined) {
+    add(products, "p", "Client storage is unavailable. This client follows the hub default.");
+  } else if (displayedPreference !== null) {
+    if (!choice) add(products, "p", "The saved dashboard is no longer approved or installed. This client follows the hub default.");
+    action(products, "Clear client preference", () => changePreference(null));
+  }
+  mutate(products, registry.overrides ? "Disable client overrides" : "Allow client overrides",
+    { action: "overrides", enabled: !registry.overrides }, "Client preferences");
+  if (registry.development_error) {
+    add(products, "p", `Development preview skipped: ${registry.development_error}. Fix the build folder, then reload.`);
+    action(products, "Recheck development folder", () => location.reload());
+    mutate(products, "Disable development folder", { action: "development", enabled: false },
+      "Keep using normal launches even after the folder is repaired.");
+  } else if (registry.development) {
+    add(products, "p", adapter.client === "connect" && adapter.sharedOrigin
+      ? "Live development files cannot run on shared-origin Connect. Open the official UI once or choose a supported dashboard."
+      : "Reloading opens the development folder before any saved choice. Use once to bypass it for a single launch.");
+    mutate(products, "Disable development folder", { action: "development", enabled: false },
+      "Normal launches will use client preferences and the hub default.");
+  }
+  if (registry.suppress_development) mutate(products, "Allow configured development folder",
+    { action: "development", enabled: true }, "Live development files can take precedence over installed products.");
+  function card(key, name) {
+    const section = add(products, "article", "");
+    section.dataset.key = key;
+    const title = add(section, "h2", name);
+    title.tabIndex = -1;
+    title.id = `choice-${key}`;
+    section.setAttribute("aria-labelledby", title.id);
+    if (key === registry.default) add(section, "strong", "Hub default ");
+    if (choice === key) add(section, "strong", registry.overrides ? "Client preference" : "Client preference (disabled)");
+    return section;
+  }
+  if (!official || registry.default === "embedded") {
+    const embedded = card("embedded", `Official · embedded ${registry.embedded_version}`);
+    choices(embedded, "embedded", "Official embedded UI");
+    if (registry.review_official) {
+      action(embedded, "Review official publisher", () => {
+        for (const [key, value] of Object.entries(registry.review_official)) publisher.elements.namedItem(key).value = value;
+        document.querySelector("#publisher").open = true;
+        publisher.querySelector("button").focus();
+        publisher.requestSubmit();
+      });
+    } else if (!historyPending && !registry.products.some(p => p.key === registry.official_key)) {
+      updates(embedded, "embedded", "Official UI");
+    }
+  }
+  const items = [...registry.products];
+  if (failure) items.sort((a, b) => Number(b.key === failure.key) - Number(a.key === failure.key));
+  for (const item of items) {
+    const { key, origin, releases, revoked, pinned } = item;
+    const { product, version, generation, compatible } = releases[0];
+    const section = card(key, `${key === registry.official_key ? "Official · " : ""}${product.name} ${version}`);
+    const source = origin.kind === "local" ? "Local · unsigned" : `Signed · ${origin.repository} · Key SHA-256 ${item.signer}`;
+    const subject = `${product.id} · ${source}`;
+    add(section, "p", subject);
+    if (origin.kind === "publisher") {
+      const details = add(section, "details", "");
+      add(details, "summary", "Publisher public key");
+      add(details, "code", origin.key);
+    }
+    add(section, "p", `Features: ${product.profiles.join(", ")} · Clients: ${product.clients.join(", ")}`);
+    const failed = failure?.key === key && failure.generation === generation;
+    if (failed) add(section, "strong", `Could not verify the installed files. ${pinned ? "Unpin to repair" : "Repair"} this release or open a different dashboard.`);
+    if (revoked) {
+      add(section, "strong", "Disabled · approval revoked");
+      if (item.known_good) mutate(section, "Clear known-good protection", { action: "revoke", key },
+        `${subject}\nThe disabled copy will no longer be protected from removal or pruning.`);
+    } else {
+      if (failed) action(section, "Retry selected release", () => open(key));
+      else if (compatible && releases[0].approved && supported(product, releases[0].connect_attested)) {
+        choices(section, key, `${product.name} ${version}\n${subject}\nTree SHA-256 ${releases[0].digest}`, item.approval);
+      }
+      else if (!compatible) add(section, "p", "This release is incompatible with the hub’s platform or protocols.");
+      else if (!releases[0].approved) add(section, "p", "Review and approve this release before opening it.");
+      else if (!product.clients.includes(adapter.client)) add(section, "p", `This release does not support this client (${adapter.client}).`);
+      else add(section, "p", "Shared-origin Connect requires explicit support and a matching passing report.");
+      mutate(section, pinned ? "Unpin" : "Pin version", { action: "pin", key, enabled: !pinned }, subject);
+      if (origin.kind === "publisher") {
+        if (!pinned) updates(section, key, subject);
+        if (item.update?.checked_at) {
+          const result = item.update.error || (item.update.update_available ? `Available: ${item.update.latest}${previousHigh(item.update)}` : "Up to date");
+          add(section, "p", `Last check: ${new Date(item.update.checked_at).toLocaleString()} · ${result}`);
+        }
+        const checks = key === registry.default || item.check_when_inactive;
+        add(section, "p", !registry.background_checks ? "Background checks are disabled in hub configuration."
+          : pinned ? "Background checks and installation paused while pinned."
+          : !checks ? "Background checks paused until this is the hub default."
+          : item.auto_apply ? "Background checks and automatic installation enabled." : "Background checks only.");
+        mutate(section, item.check_when_inactive ? "Check only when default" : "Check even when not default",
+          { action: "check_when_inactive", key, enabled: !item.check_when_inactive },
+          subject + (item.check_when_inactive ? "" : `\nThe hub will contact this publisher in the background.${item.auto_apply ? " Automatic installation is enabled." : ""}`));
+        mutate(section, item.auto_apply ? "Disable automatic installation" : "Enable automatic installation",
+          { action: "auto_apply", key, enabled: !item.auto_apply },
+          subject + (item.auto_apply ? "" : `\nInstall signed releases after background checks${item.check_when_inactive ? ", even when not the default" : " while this is the default"}.`));
+      }
+      if (!failed && compatible && releases[0].approved && item.known_good !== generation) mutate(section, "Mark known good", { action: "confirm", key, generation }, subject);
+      if (!pinned && compatible) repair(section, item, subject);
+      mutate(section, "Revoke approval", { action: "revoke", key }, subject);
+    }
+    for (const release of releases) {
+      const good = release.generation === item.known_good;
+      add(section, "p", `${release.version}${good ? " · known good" : ""} · ${release.digest}`);
+      const evidence = connectEvidence(release);
+      if (evidence) add(section, "p", evidence);
+      if (release.build) {
+        const { builder, kit, revision } = release.build;
+        add(section, "p", [`Built with ${builder}`, kit && `Shell Kit ${kit}`, revision, release.built_at]
+          .filter(Boolean).join(" · "));
+      }
+      if (good && !revoked && release.approved && release.compatible && release.generation !== generation &&
+         supported(release.product, release.connect_attested) && (registry.overrides || key === registry.default)) {
+        if (failure?.generation === release.generation) {
+          add(section, "strong", "The known-good copy could not be verified either.");
+        } else {
+          action(section, "Open known-good once", () => open(key, release.generation));
+        }
+      }
+      if (!release.approved && (release.generation === generation || !revoked) && (!historyPending || origin.kind === "local")) {
+        const reviewed_connect = origin.kind === "local" ? release.connect_report?.tree_sha256 : undefined;
+        mutate(section, "Approve full access", { action: "approve", key, generation: release.generation, reviewed_connect },
+          `${subject}\n${release.version} · ${release.digest}\n${evidence ? evidence + "\n" : ""}` +
+          (reviewed_connect ? "Confirm you reviewed this unsigned report and trust this dashboard to share the Connect origin with other hubs.\n" : "") +
+          "This grants full dashboard privileges.");
+      }
+      if (release.approved && !pinned && !revoked && release.compatible && release.generation !== generation &&
+          failure?.generation !== release.generation) {
+        mutate(section, `Restore ${release.version}`, { action: "rollback", key, generation: release.generation },
+          `${subject}\n${release.digest}${item.auto_apply ? "\nAutomatic updates will be paused." : ""}`);
+      }
+      if (release.approved && !pinned && !revoked && release.compatible && release.generation !== generation) {
+        repair(section, item, subject, release);
+      }
+    }
+    if (key !== registry.default && !pinned && !item.known_good) mutate(section, "Remove releases", { action: "remove", key },
+      `${subject}\nThis removes all release files and approvals. Browser data stays on each client.` +
+      (origin.kind === "publisher" ? "\nThe hub keeps the binding hash, version numbers and manifest fingerprints to check future reinstalls." : ""));
+  }
+  document.querySelector("#install").hidden = false;
+  document.querySelector("#publisher").hidden = historyPending;
+  document.querySelector("#signed").replaceChildren();
+}
+
+const publisher = document.querySelector("#publisher form");
+publisher.oninput = () => document.querySelector("#signed").replaceChildren();
+publisher.onsubmit = async event => {
+  event.preventDefault();
+  const signed = document.querySelector("#signed");
+  const binding = () => JSON.stringify(Object.fromEntries(new FormData(publisher)));
+  const body = binding();
+  const publish = approval => request(base + "publisher", {
+    method: "POST", body, signal: AbortSignal.timeout(180000),
+    headers: { "Content-Type": "application/json", ...approval },
+  });
+  signed.textContent = "Checking signed releases…";
+  try {
+    const { review, digest } = await publish({});
+    if (binding() !== body) return;
+    const { product, repository, key } = review.channel;
+    const subject = `${product} ${review.manifest.version}${previousHigh(review)}\n${repository}\nKey SHA-256 ${review.signer}\n${key}`;
+    signed.replaceChildren();
+    add(signed, "p", "Signature verified. Compare this key with the publisher’s public key before allowing full dashboard access.");
+    add(signed, "code", subject);
+    add(signed, "p", `Features: ${review.manifest.product.profiles.join(", ")} · Clients: ${review.manifest.product.clients.join(", ")}`);
+    const evidence = connectEvidence({ ...review.manifest, connect_attested: review.connect_attested });
+    if (evidence) add(signed, "p", evidence);
+    const list = add(signed, "details", "");
+    add(list, "summary", "View signed inventory");
+    add(list, "code", JSON.stringify(review.manifest, null, 2));
+    action(signed, "Approve publisher and install", async () => {
+      if (!confirm(`Allow this publisher full dashboard access on ${registry.hub}, including future signed updates for this product and source?\n${subject}`)) return;
+      await publish({ "X-Orqella-Approve": digest });
+      registry = await request(base + "products");
+      render();
+    });
+    action(signed, "Cancel review", () => {
+      signed.replaceChildren();
+      publisher.querySelector("button").focus();
+    });
+  } catch (error) { signed.replaceChildren(); report(error); }
+};
+
+const localPicker = document.querySelector('#install input[type="file"]');
+localPicker.onchange = () => reviewArchive(localPicker, review);
+
+async function reviewArchive(picker, output, generation) {
+  const [file] = picker.files;
+  output.replaceChildren();
+  errorLine.textContent = "";
+  if (!file) return;
+  const revision = registry.revision;
+  const headers = { "X-Orqella-Revision": revision };
+  if (generation) headers["X-Orqella-Repair"] = generation;
+  const upload = extra => request(base + "package", { method: "POST", body: file, headers: { ...headers, ...extra } });
+  try {
+    const { digest, manifest, connect_attested } = await upload({});
+    if (file !== picker.files[0] || revision !== registry.revision) return;
+    const subject = `${manifest.product.name} ${manifest.version} · ${manifest.product.id}`;
+    add(output, "h2", subject);
+    add(output, "p", `Unsigned archive · SHA-256 ${digest}`);
+    add(output, "p", `Features: ${manifest.product.profiles.join(", ")} · Clients: ${manifest.product.clients.join(", ")}`);
+    const evidence = connectEvidence({ ...manifest, connect_attested });
+    if (evidence) add(output, "p", evidence);
+    let reviewed;
+    if (manifest.connect_report) {
+      const label = add(output, "label", "");
+      reviewed = document.createElement("input");
+      reviewed.type = "checkbox";
+      label.append(reviewed, " I reviewed this unsigned report and trust this dashboard to share the Connect origin with other hubs.");
+    }
+    const list = add(output, "details", "");
+    add(list, "summary", `${manifest.assets.length} public files`);
+    add(list, "code", JSON.stringify(manifest, null, 2));
+    action(output, generation ? "Approve and repair" : "Approve and install", async () => {
+      if (reviewed && !reviewed.checked) {
+        report(new Error("Review the unsigned Connect report before installing."));
+        reviewed.focus();
+        return;
+      }
+      const effect = generation ? "Only the reviewed copy will be replaced. The selected version stays the same."
+        : "This replaces the current release of the same local product.";
+      if (!confirm(`Give this unsigned shell full dashboard access on ${registry.hub}?\n${subject}\nSHA-256 ${digest}\n${effect}`)) return;
+      if (reviewed) headers["X-Orqella-Reviewed-Connect"] = manifest.connect_report.tree_sha256;
+      await upload({ "X-Orqella-Approve": digest });
+      registry = await request(base + "products");
+      render();
+      if (generation) statusLine.textContent = `${subject} repaired. The selected version stays the same.`;
+    });
+    action(output, "Cancel review", () => {
+      picker.value = "";
+      output.replaceChildren();
+      picker.focus();
+    });
+  } catch (error) { if (file === picker.files[0] && revision === registry.revision) report(error); }
+}
+
+async function boot() {
+  adapter = discoverAdapter();
+  for (const link of document.querySelectorAll("a[href]")) {
+    const path = link.getAttribute("href") + location.search;
+    link.href = adapter.documentUrl?.(path) ?? path;
+  }
+  if (!await unlock()) {
+    statusLine.textContent = "Locked. Run orqella open on the hub to sign in.";
+    return;
+  }
+  registry = await request(base + "products");
+  const selection = shellChoice(registry, adapter);
+  preference = selection.preference;
+  const launch = location.pathname.match(/\/__orqella\/ui\/([a-f0-9]{64})(?:~([a-f0-9-]+)(?:~([a-f0-9-]+))?)?$/);
+  if (launch && document.body.dataset.mode === "recovery") {
+    const [, key, revision, generation] = launch;
+    const item = registry.products.find(p => p.key === key && !p.revoked);
+    const release = item?.releases.find(r => r.generation === (generation || item.releases[0].generation));
+    const path = "/__orqella/recovery" + location.search;
+    history.replaceState(null, "", adapter.documentUrl?.(path) ?? path);
+    if (revision === registry.revision && (registry.overrides || key === registry.default) &&
+      (!generation || (generation === item?.known_good && generation !== item.releases[0].generation)) &&
+      release?.approved && release.compatible && selection.supports(release.product, release.connect_attested)) {
+      report(new Error(`Could not load ${release.product.name} ${release.version}. Your selections are unchanged.`));
+      render({ key, generation: release.generation });
+      return;
+    }
+    report(new Error("This dashboard launch is no longer available. Review the current choices below."));
+  }
+  if (document.body.dataset.mode === "boot") {
+    if (selection.allowed) return open(selection.key);
+    report(new Error(`The selected shell is unavailable on this client (${adapter.client}). Open the official UI once or choose another shell.`));
+  }
+  render();
+}
+boot().catch(error => {
+  statusLine.textContent = "Dashboard launch interrupted.";
+  report(error);
+});

@@ -12,6 +12,34 @@
 use super::*;
 use futures_util::StreamExt;
 
+// Only representation and seek metadata may cross onto the dashboard origin.
+pub(super) fn transfer_headers(
+    status: StatusCode,
+    headers: &HeaderMap,
+) -> axum::http::response::Builder {
+    let mut response = Response::builder()
+        .status(status)
+        .header(header::CACHE_CONTROL, "private, no-store")
+        .header(header::X_CONTENT_TYPE_OPTIONS, "nosniff")
+        .header(
+            header::CONTENT_SECURITY_POLICY,
+            "sandbox; default-src 'none'",
+        );
+    for name in [
+        header::CONTENT_TYPE,
+        header::CONTENT_RANGE,
+        header::CONTENT_LENGTH,
+        header::ACCEPT_RANGES,
+        header::ETAG,
+        header::LAST_MODIFIED,
+    ] {
+        if let Some(value) = headers.get(&name) {
+            response = response.header(name, value);
+        }
+    }
+    response
+}
+
 pub(super) async fn local_download(
     State(state): State<Arc<AppState>>,
     Path((id, _filename)): Path<(String, String)>,
@@ -67,12 +95,15 @@ pub(super) async fn node_download(
     if node == "local" {
         return serve_ticket(&state, &id, &headers).await;
     }
-    let peer = match peer_by_id(&state, &node).await {
+    let peer = match peer_by_id(&state, &node) {
         Ok(peer) => peer,
         Err(error) => return (StatusCode::NOT_FOUND, error.to_string()).into_response(),
     };
     let Some(peer_url) = state.peer_url(&peer) else {
         return (StatusCode::BAD_GATEWAY, "peer has no reachable URL").into_response();
+    };
+    let Ok(destination) = state.destination_lease(&peer) else {
+        return StatusCode::FORBIDDEN.into_response();
     };
     let encoded = crate::util::percent_encode(&filename);
     let target = format!(
@@ -97,53 +128,62 @@ pub(super) async fn node_download(
     }
     let upstream = match request.send().await {
         Ok(response) => response,
-        Err(error) => {
-            return (
+        Err(_) => {
+            return download_error(
                 StatusCode::BAD_GATEWAY,
-                format!("could not reach {}: {error}", peer.name),
-            )
-                .into_response();
+                "could not reach the download machine",
+            );
         }
     };
     let status = upstream.status();
     if !status.is_success() {
-        let text = upstream.text().await.unwrap_or_default();
         let code = if status == StatusCode::UNAUTHORIZED {
             StatusCode::BAD_GATEWAY
         } else {
             status
         };
-        return download_error(code, &format!("{}: {text}", peer.name));
+        return download_error(
+            code,
+            if code == StatusCode::NOT_FOUND {
+                "this download link has expired"
+            } else {
+                "the machine could not send the file"
+            },
+        );
     }
-    let mut response = Response::builder().status(status.as_u16());
-    for (name, value) in upstream.headers() {
-        if matches!(
-            name.as_str().to_ascii_lowercase().as_str(),
-            "connection"
-                | "transfer-encoding"
-                | "set-cookie"
-                | "content-encoding"
-                | "server"
-                | "date"
-        ) {
-            continue;
-        }
-        response = response.header(name, value);
-    }
+    let disposition = upstream
+        .headers()
+        .get(header::CONTENT_DISPOSITION)
+        .and_then(|value| value.to_str().ok())
+        .filter(|value| value.starts_with("attachment;"))
+        .unwrap_or("attachment");
+    let response = transfer_headers(status, upstream.headers())
+        .header(header::CONTENT_DISPOSITION, disposition);
     let stream = upstream
         .bytes_stream()
         .map(|result| result.map_err(std::io::Error::other));
-    response
-        .body(Body::from_stream(stream))
-        .unwrap_or_else(|_| {
-            (StatusCode::BAD_GATEWAY, "could not build download response").into_response()
-        })
+    guard_stream(
+        response
+            .body(Body::from_stream(stream))
+            .unwrap_or_else(|_| {
+                (StatusCode::BAD_GATEWAY, "could not build download response").into_response()
+            }),
+        destination.map(AccessLease::Peer),
+    )
 }
 
 async fn serve_ticket(state: &Arc<AppState>, id: &str, headers: &HeaderMap) -> Response {
     let Some(ticket) = state.downloads.get(id) else {
         return download_error(StatusCode::NOT_FOUND, "this download link has expired");
     };
+    module_response(ticket.lease.clone(), stream_ticket(state, ticket, headers)).await
+}
+
+async fn stream_ticket(
+    state: &Arc<AppState>,
+    ticket: crate::downloads::DownloadTicket,
+    headers: &HeaderMap,
+) -> Response {
     let Some(module) = state.modules.get(&ticket.module) else {
         return download_error(StatusCode::NOT_FOUND, "this download link has expired");
     };
@@ -162,50 +202,18 @@ async fn serve_ticket(state: &Arc<AppState>, id: &str, headers: &HeaderMap) -> R
         .await
     {
         Ok(response) => response,
-        Err(error) => {
-            return download_error(
-                StatusCode::BAD_GATEWAY,
-                &format!("could not read the sidecar file: {error:#}"),
-            );
+        Err(_) => {
+            return download_error(StatusCode::BAD_GATEWAY, "could not read the sidecar file");
         }
     };
     let status = upstream.status();
     if !status.is_success() {
-        let text = upstream.text().await.unwrap_or_default();
-        let message = text.trim();
-        return download_error(
-            status,
-            if message.is_empty() {
-                "the sidecar did not return a file"
-            } else {
-                message
-            },
-        );
+        return download_error(status, "the sidecar did not return a file");
     }
-    let mut response = Response::builder().status(status.as_u16());
-    for (name, value) in upstream.headers() {
-        if matches!(
-            name.as_str().to_ascii_lowercase().as_str(),
-            "connection"
-                | "transfer-encoding"
-                | "content-disposition"
-                | "set-cookie"
-                | "content-encoding"
-                | "cache-control"
-                | "server"
-                | "date"
-        ) {
-            continue;
-        }
-        response = response.header(name, value);
-    }
-    response = response
-        .header(
-            header::CONTENT_DISPOSITION,
-            content_disposition(&ticket.filename),
-        )
-        .header(header::CACHE_CONTROL, "private, no-store")
-        .header(header::X_CONTENT_TYPE_OPTIONS, "nosniff");
+    let mut response = transfer_headers(status, upstream.headers()).header(
+        header::CONTENT_DISPOSITION,
+        content_disposition(&ticket.filename),
+    );
     if response
         .headers_ref()
         .and_then(|headers| headers.get(header::CONTENT_TYPE))
@@ -239,56 +247,21 @@ pub(super) async fn stream_sidecar_path(
     module: &str,
     path: &str,
     headers: &HeaderMap,
-    cache_control: &str,
 ) -> Response {
     let range = headers
         .get(header::RANGE)
         .and_then(|value| value.to_str().ok());
     let upstream = match state.sidecars.download_stream(module, path, range).await {
         Ok(response) => response,
-        Err(error) => {
-            return (
-                StatusCode::BAD_GATEWAY,
-                format!("could not read the sidecar: {error:#}"),
-            )
-                .into_response();
+        Err(_) => {
+            return (StatusCode::BAD_GATEWAY, "could not read the sidecar file").into_response();
         }
     };
     let status = upstream.status();
     if !status.is_success() {
-        let text = upstream.text().await.unwrap_or_default();
-        let message = text.trim();
-        return (
-            status,
-            if message.is_empty() {
-                "the sidecar did not return the file".to_string()
-            } else {
-                message.to_string()
-            },
-        )
-            .into_response();
+        return (status, "the sidecar did not return the file").into_response();
     }
-    let mut response = Response::builder().status(status.as_u16());
-    for (name, value) in upstream.headers() {
-        if matches!(
-            name.as_str().to_ascii_lowercase().as_str(),
-            "connection"
-                | "transfer-encoding"
-                | "set-cookie"
-                | "content-encoding"
-                | "content-disposition"
-                | "cache-control"
-                | "server"
-                | "date"
-                | "x-content-type-options"
-        ) {
-            continue;
-        }
-        response = response.header(name, value);
-    }
-    response = response
-        .header(header::CACHE_CONTROL, cache_control)
-        .header(header::X_CONTENT_TYPE_OPTIONS, "nosniff");
+    let response = transfer_headers(status, upstream.headers());
     let stream = upstream
         .bytes_stream()
         .map(|result| result.map_err(std::io::Error::other));

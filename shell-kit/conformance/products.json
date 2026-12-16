@@ -1,0 +1,17 @@
+{
+  "terminal": {
+    "repository": "orqella/orqella-terminal",
+    "commit": "a1f2411c3265d16b97cb59b2a31bb0d2e11a1921",
+    "sha256": "53becc54952d4294398aa1e900c1710ce80b46d73cd62c7b122725add137fbf7"
+  },
+  "files": {
+    "repository": "orqella/files",
+    "commit": "11b66f3e85847ecd8006fc2096fbe27f1e1a576e",
+    "sha256": "0e08e29527a73450fcae2be7a49a0526290b8b35d6fba2987af306fcaf9a1997"
+  },
+  "vm-lab": {
+    "repository": "orqella/orqella-vm-lab",
+    "commit": "91cd8019f787527f3e14545757fb72e25eeafbd9",
+    "sha256": "87d1f1b417a2782f0637d73100f7300ad151810e422c18429abb55ac90499e0b"
+  }
+}

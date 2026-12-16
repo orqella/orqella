@@ -1113,295 +1113,7 @@ async fn native_shim(
     if token != state.native_token.as_str() || !native_origin_allowed(&state, &headers) {
         return StatusCode::NOT_FOUND.into_response();
     }
-    let origins = state.app_origins.read().expect("app origin map").clone();
-    let json = serde_json::to_string(&origins).unwrap_or_else(|_| "{}".into());
-    let script = format!(
-        r#"(() => {{
-  const origins = {json};
-  const nativeToken = "{token}";
-  window.__ORQELLA_NATIVE_TOKEN = nativeToken;
-  window.__ORQELLA_APP_ORIGINS = origins;
-  window.__ORQELLA_NATIVE_FULLSCREEN = async (enabled) => {{
-    try {{
-      const response = await fetch('/__orqella/native/fullscreen', {{
-        method: 'POST',
-        headers: {{
-          'Content-Type': 'application/json',
-          'X-Orqella-Native': nativeToken,
-        }},
-        body: JSON.stringify({{ enabled: !!enabled }}),
-      }});
-      return response.ok;
-    }} catch (_) {{
-      return false;
-    }}
-  }};
-  // Keep native presentation mode working even when the hub shell predates
-  // the rail-hiding CSS for its fullscreen host method.
-  try {{
-    const fullscreenStyle = document.createElement('style');
-    fullscreenStyle.textContent = [
-      'html.shell-fullscreen .rail{{display:none!important}}',
-      'html.shell-fullscreen .app{{display:block!important;height:100%!important}}',
-      'html.shell-fullscreen .main{{height:100%!important}}',
-      'html.shell-fullscreen .content{{height:100%!important}}',
-    ].join('\n');
-    document.head.appendChild(fullscreenStyle);
-  }} catch (_) {{}}
-  // Direct fallback for module pages: lets the page fullscreen the desktop
-  // window even when the hub shell predates the shell.fullscreen host method.
-  window.addEventListener('message', (event) => {{
-    const data = event.data;
-    if (!data || data.type !== 'orqella:native-fullscreen') return;
-    const frame = document.getElementById('moduleFrame');
-    if (!frame || event.source !== frame.contentWindow) return;
-    Promise.resolve(window.__ORQELLA_NATIVE_FULLSCREEN(!!data.enabled)).then((ok) => {{
-      if (ok) document.documentElement.classList.toggle('shell-fullscreen', !!data.enabled);
-      try {{
-        event.source.postMessage({{
-          type: 'orqella:native-fullscreen-result',
-          id: data.id,
-          ok: !!ok,
-        }}, '*');
-      }} catch (_) {{}}
-    }}).catch(() => {{
-      try {{
-        event.source.postMessage({{
-          type: 'orqella:native-fullscreen-result',
-          id: data.id,
-          ok: false,
-        }}, '*');
-      }} catch (_) {{}}
-    }});
-  }});
-  // Older hub shells may not delegate media origins. Bind every capability to
-  // the app's current origin instead of granting it to any nested frame.
-  const ensureAppFramePolicy = () => {{
-    const frame = document.querySelector('#appFrame');
-    if (!frame) return;
-    let origin = '';
-    try {{
-      const src = frame.getAttribute('src') || '';
-      origin = src ? new URL(src, location.href).origin : '';
-    }} catch (_) {{}}
-    const features = ['fullscreen'];
-    if (origin && origin !== location.origin) {{
-      for (const feature of [
-        'microphone',
-        'camera',
-        'display-capture',
-        'clipboard-read',
-        'clipboard-write',
-      ]) {{
-        features.push(`${{feature}} ${{origin}}`);
-      }}
-    }}
-    frame.setAttribute('allow', features.join('; '));
-    if (!frame.hasAttribute('allowfullscreen')) frame.setAttribute('allowfullscreen', '');
-  }};
-  try {{
-    ensureAppFramePolicy();
-    const appFrame = document.querySelector('#appFrame');
-    if (appFrame) {{
-      new MutationObserver(ensureAppFramePolicy).observe(appFrame, {{
-        attributes: true,
-        attributeFilter: ['src'],
-      }});
-    }}
-  }} catch (_) {{}}
-  const rememberOrigin = (node, mount, host, origin) => {{
-    if (!origin) return origin;
-    origins[`${{node}}:${{mount}}`] = origin;
-    if (node === 'local') origins[mount] = origin;
-    if (host) origins[host] = origin;
-    window.__ORQELLA_APP_ORIGINS = origins;
-    return origin;
-  }};
-  window.__ORQELLA_APP_ORIGIN_RESOLVER = async (payload) => {{
-    if (!payload || !payload.mount) return '';
-    const node = payload.node || 'local';
-    const known = origins[`${{node}}:${{payload.mount}}`]
-      || (node === 'local' ? origins[payload.mount] : '');
-    if (known) return known;
-    try {{
-      const response = await fetch('/__orqella/native/app-origin', {{
-        method: 'POST',
-        headers: {{ 'Content-Type': 'application/json', 'X-Orqella-Native': nativeToken }},
-        body: JSON.stringify({{
-          node,
-          mount: payload.mount,
-          canonical_host: payload.host || '',
-        }}),
-      }});
-      if (!response.ok) return '';
-      const data = await response.json();
-      return rememberOrigin(node, payload.mount, payload.host || '', data.origin || '');
-    }} catch (_) {{
-      return '';
-    }}
-  }};
-
-  // Older hub shells do not call the resolver. Rewrite iframe URLs that point
-  // at a canonical app host or a path-based /p/, /n/<node>/p/ surface so native
-  // clients still get isolated origins.
-  const parseAppPath = (url) => {{
-    const parts = url.pathname.split('/').filter(Boolean);
-    if (parts[0] === 'p' && parts[1]) {{
-      return {{
-        node: 'local',
-        mount: decodeURIComponent(parts[1]),
-        rest: parts.slice(2).join('/'),
-      }};
-    }}
-    if (parts[0] === 'n' && parts[2] === 'p' && parts[3]) {{
-      return {{
-        node: decodeURIComponent(parts[1]),
-        mount: decodeURIComponent(parts[3]),
-        rest: parts.slice(4).join('/'),
-      }};
-    }}
-    return null;
-  }};
-  const appOriginFor = (node, mount) => origins[`${{node}}:${{mount}}`]
-    || (node === 'local' ? origins[mount] : '');
-  const appTarget = (value) => {{
-    try {{
-      const url = new URL(String(value), location.href);
-      const known = origins[url.hostname];
-      if (known) {{
-        return {{
-          origin: known,
-          path: url.pathname + url.search + url.hash,
-          node: 'local',
-          mount: '',
-          host: '',
-        }};
-      }}
-      // Only same-shell paths belong to the app surface. Do not rewrite an
-      // arbitrary site that happens to have a /p/ path.
-      if (url.origin !== location.origin) {{
-        const suffix = url.hostname.endsWith('.orqella.localhost')
-          ? '.orqella.localhost'
-          : url.hostname.endsWith('.orqella.local')
-            ? '.orqella.local'
-            : '';
-        if (!suffix) return null;
-        const labels = url.hostname.slice(0, -suffix.length).split('.');
-        if (labels.length < 1 || labels.length > 2) return null;
-        const mount = labels[0];
-        const node = labels.length === 2 ? labels[1] : 'local';
-        const canonical = suffix === '.orqella.local'
-          ? `${{url.hostname.slice(0, -suffix.length)}}.orqella.localhost`
-          : url.hostname;
-        return {{
-          origin: appOriginFor(node, mount),
-          path: url.pathname + url.search + url.hash,
-          node,
-          mount,
-          host: canonical,
-        }};
-      }}
-      const path = parseAppPath(url);
-      if (!path) return null;
-      return {{
-        origin: appOriginFor(path.node, path.mount),
-        path: `/${{path.rest}}${{url.search}}${{url.hash}}`,
-        node: path.node,
-        mount: path.mount,
-        host: '',
-      }};
-    }} catch (_) {{
-      return null;
-    }}
-  }};
-  const applyFrameSrc = (frame, value, apply) => {{
-    const target = appTarget(value);
-    if (!target) {{
-      apply(value);
-      return;
-    }}
-    if (target.origin) {{
-      apply(new URL(target.path, target.origin).toString());
-      return;
-    }}
-    if (frame.id !== 'appFrame') {{
-      apply(value);
-      return;
-    }}
-    window.__ORQELLA_APP_ORIGIN_RESOLVER({{
-      node: target.node,
-      mount: target.mount,
-      host: target.host,
-    }}).then((origin) => {{
-      if (!origin) {{
-        apply(value);
-        return;
-      }}
-      rememberOrigin(target.node, target.mount, target.host, origin);
-      apply(new URL(target.path, origin).toString());
-    }}).catch(() => apply(value));
-  }};
-  const descriptor = Object.getOwnPropertyDescriptor(HTMLIFrameElement.prototype, 'src');
-  if (!descriptor || !descriptor.set) return;
-  Object.defineProperty(HTMLIFrameElement.prototype, 'src', {{
-    configurable: true,
-    enumerable: descriptor.enumerable,
-    get() {{ return descriptor.get.call(this); }},
-    set(value) {{
-      applyFrameSrc(this, value, (next) => descriptor.set.call(this, next));
-    }},
-  }});
-  const setAttribute = Element.prototype.setAttribute;
-  Element.prototype.setAttribute = function (name, value) {{
-    if (this instanceof HTMLIFrameElement && String(name).toLowerCase() === 'src') {{
-      applyFrameSrc(this, value, (next) => setAttribute.call(this, name, next));
-      return;
-    }}
-    return setAttribute.call(this, name, value);
-  }};
-
-  window.addEventListener('keydown', (event) => {{
-    if (!(event.ctrlKey || event.metaKey) || event.key !== ',') return;
-    event.preventDefault();
-    fetch('/__orqella/native/settings', {{
-      method: 'POST',
-      headers: {{ 'X-Orqella-Native': nativeToken }},
-    }}).catch(() => {{}});
-  }});
-  window.__ORQELLA_NOTIFY = async (title, body = '') => {{
-    if (!title) return false;
-    try {{
-      const response = await fetch('/__orqella/native/notify', {{
-        method: 'POST',
-        headers: {{ 'Content-Type': 'application/json', 'X-Orqella-Native': nativeToken }},
-        body: JSON.stringify({{ title: String(title), body: String(body) }}),
-      }});
-      return response.ok;
-    }} catch (_) {{
-      return false;
-    }}
-  }};
-  // App frames are cross-origin, so they cannot call __ORQELLA_NOTIFY
-  // directly. Accept notifications from the current app surface only.
-  window.addEventListener('message', (event) => {{
-    const data = event.data;
-    if (!data || data.type !== 'orqella:notify') return;
-    const frame = document.querySelector('#appFrame');
-    if (!frame || event.source !== frame.contentWindow) return;
-    const allowed = Object.values(origins).some((origin) => {{
-      try {{
-        return new URL(origin).origin === event.origin;
-      }} catch (_) {{
-        return false;
-      }}
-    }});
-    if (!allowed) return;
-    window.__ORQELLA_NOTIFY(data.title, data.body);
-  }});
-}})();
-"#,
-        token = state.native_token
-    );
+    let script = include_str!("adapter.js").replace("__NATIVE_TOKEN__", &state.native_token);
     (
         [
             (CONTENT_TYPE, "application/javascript; charset=utf-8"),
@@ -1470,7 +1182,11 @@ async fn proxy_http(state: Arc<ProxyState>, request: Request) -> Response {
         .map(str::to_string);
     let local_origin = request_host.as_ref().map(|value| format!("http://{value}"));
     let (parts, body) = request.into_parts();
-    let is_shell_document = parts.uri.path() == "/" || parts.uri.path() == "/index.html";
+    let path = parts.uri.path();
+    let is_shell_document = matches!(path, "/" | "/index.html" | "/__orqella/recovery")
+        || path
+            .strip_prefix("/__orqella/ui/")
+            .is_some_and(|key| !key.is_empty() && !key.contains('/'));
     let path = parts
         .uri
         .path_and_query()
@@ -1500,11 +1216,12 @@ async fn proxy_http(state: Arc<ProxyState>, request: Request) -> Response {
 
     let response = match upstream.send().await {
         Ok(response) => response,
-        Err(error) => {
-            debug!(%error, "gateway upstream request failed");
+        Err(_) => {
+            // The failed URL may contain a launch code or a login handoff.
+            debug!("gateway upstream request failed");
             return (
                 StatusCode::BAD_GATEWAY,
-                format!("orqella gateway could not reach the hub: {error}"),
+                "orqella gateway could not reach the hub",
             )
                 .into_response();
         }
@@ -1541,27 +1258,28 @@ async fn proxy_http(state: Arc<ProxyState>, request: Request) -> Response {
         if is_html {
             let bytes = match response.bytes().await {
                 Ok(bytes) => bytes,
-                Err(error) => {
+                Err(_) => {
                     return (
                         StatusCode::BAD_GATEWAY,
-                        format!("orqella gateway could not read the shell: {error}"),
+                        "orqella gateway could not read the shell",
                     )
                         .into_response();
                 }
             };
             let mut html = String::from_utf8_lossy(&bytes).to_string();
-            let shim = format!(
-                "<span id=\"__orqella_native_marker\" hidden></span><script src=\"{}\"></script>",
-                state.shim_path
-            );
-            // Native detection runs during bootstrap. Load the shim before
-            // shell scripts even when their URLs are pinned or cache-busted.
-            if let Some(index) = html
-                .find("<script src=\"/assets/")
-                .or_else(|| html.rfind("</body>"))
+            let shim = format!("<script src=\"{}\"></script>", state.shim_path);
+            // Preserve standards mode without depending on a particular
+            // entry script, quote style, body element or framework.
+            let offset = if html
+                .trim_start()
+                .get(..9)
+                .is_some_and(|s| s.eq_ignore_ascii_case("<!doctype"))
             {
-                html.insert_str(index, &shim);
-            }
+                html.find('>').map_or(0, |i| i + 1)
+            } else {
+                0
+            };
+            html.insert_str(offset, &shim);
             rewrite_shell_csp(&mut headers, &state);
             headers.remove("content-length");
             let mut output = Response::new(Body::from(html));
@@ -1595,7 +1313,6 @@ async fn proxy_websocket(
         .map(|value| value.as_str())
         .unwrap_or("/")
         .to_string();
-    let request_path = parts.uri.path().to_string();
     let mut headers = parts.headers;
     clean_request_headers(&mut headers);
     let host = HeaderValue::from_str(&state.upstream_host)
@@ -1610,14 +1327,14 @@ async fn proxy_websocket(
     }
     let upstream_origin = state.upstream_origin.clone();
     let upstream_url = format!("{}{}", state.upstream.ws_base(), path);
-    debug!(
-        path = %request_path,
-        "gateway WebSocket upgrade"
-    );
+    debug!("gateway WebSocket upgrade");
 
     ws.on_upgrade(move |client| async move {
-        if let Err(error) = bridge_websocket(client, upstream_url, headers, upstream_origin).await {
-            debug!(%error, "gateway WebSocket bridge ended");
+        if bridge_websocket(client, upstream_url, headers, upstream_origin)
+            .await
+            .is_err()
+        {
+            debug!("gateway WebSocket bridge ended");
         }
     })
 }
@@ -1780,11 +1497,16 @@ fn rewrite_cookie_headers(headers: &mut HeaderMap, session_prefix: Option<&str>)
         let Ok(text) = value.to_str() else {
             continue;
         };
+        // A cross-site app grant is partitioned by the embedding dashboard.
+        // Removing Secure would make the entire cookie invalid on loopback.
+        let partitioned = text
+            .split(';')
+            .any(|part| part.trim().eq_ignore_ascii_case("partitioned"));
         let mut rebuilt = text
             .split(';')
             .filter(|part| {
                 let name = part.trim().to_ascii_lowercase();
-                !name.starts_with("domain=") && name != "secure"
+                !name.starts_with("domain=") && (partitioned || name != "secure")
             })
             .collect::<Vec<_>>()
             .join(";");
@@ -2147,6 +1869,15 @@ mod tests {
                     ),
                 )
             }))
+            .route("/__orqella/ui/{key}", get(|| async {
+                axum::response::Html("<!DOCTYPE html><SCRIPT type=module src='/alternate.js'></SCRIPT><main></main>")
+            }))
+            .route("/__orqella/recovery", get(|| async {
+                axum::response::Html("<script defer src='/__orqella/control.js'></script>")
+            }))
+            .route("/m/demo/", get(|| async {
+                axum::response::Html("<script src='/sdk/orqella.js'></script>")
+            }))
             .route("/event", get(|| async {
                 (
                     [(axum::http::header::CONTENT_TYPE, "text/event-stream")],
@@ -2387,7 +2118,25 @@ mod tests {
             "origin {app_origin} missing from CSP: {csp}"
         );
         let html = shell.text().await.unwrap();
-        assert!(html.contains("__orqella_native_marker"), "{html}");
+        assert!(!html.contains("__orqella_native_marker"));
+        for path in ["__orqella/ui/alternate", "__orqella/recovery", "m/demo/"] {
+            let document = client
+                .get(format!("{}{path}", gateway.base_url))
+                .send()
+                .await
+                .unwrap()
+                .text()
+                .await
+                .unwrap();
+            if path == "m/demo/" {
+                assert!(!document.contains(gateway.shim_path()));
+            } else {
+                let start = document
+                    .strip_prefix("<!DOCTYPE html>")
+                    .unwrap_or(&document);
+                assert!(start.starts_with(&format!("<script src=\"{}\"", gateway.shim_path())));
+            }
+        }
         assert!(
             html.find(gateway.shim_path()).unwrap()
                 < html.find("/assets/_shell/abc/app.js?v=1").unwrap(),
@@ -2405,7 +2154,8 @@ mod tests {
             .text()
             .await
             .unwrap();
-        assert!(shim.contains("__ORQELLA_NATIVE_TOKEN"), "{shim}");
+        assert!(shim.contains("OrqellaClient"));
+        assert!(!shim.contains("window.__ORQELLA_NATIVE_TOKEN"));
         assert!(!shim.contains("__orqella_open_window"), "{shim}");
         assert!(!shim.contains("Open app in a window"), "{shim}");
         let token = shim
@@ -2542,6 +2292,12 @@ mod tests {
                 "sid=abc; Domain=opencode.orqella.localhost; Path=/; HttpOnly; Secure",
             ),
         );
+        headers.append(
+            SET_COOKIE,
+            HeaderValue::from_static(
+                "orqella_app_access=test; Path=/; HttpOnly; SameSite=None; Secure; Partitioned",
+            ),
+        );
         headers.insert(
             LOCATION,
             HeaderValue::from_static("http://opencode.orqella.localhost:9477/login"),
@@ -2557,6 +2313,8 @@ mod tests {
         let cookie = headers.get(SET_COOKIE).unwrap().to_str().unwrap();
         assert!(!cookie.to_ascii_lowercase().contains("domain="), "{cookie}");
         assert!(!cookie.to_ascii_lowercase().contains("secure"), "{cookie}");
+        assert!(headers.get_all(SET_COOKIE).iter().any(|value| value
+            == "orqella_app_access=test; Path=/; HttpOnly; SameSite=None; Secure; Partitioned"));
         assert_eq!(
             headers.get(LOCATION).unwrap().to_str().unwrap(),
             "http://127.0.0.2:19477/login"

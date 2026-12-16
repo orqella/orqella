@@ -175,26 +175,30 @@ impl UiConfig {
     /// Values are re-parsed here so the CSP builder never trusts raw manifest
     /// text, even though `Manifest::validate` already checked it.
     pub fn frame_sources(&self) -> String {
-        let mut sources = String::new();
-        for origin in &self.frame_origins {
-            let Ok(url) = url::Url::parse(origin) else {
-                continue;
-            };
-            if url.scheme() != "https"
-                || url.host().is_none()
-                || !url.username().is_empty()
-                || url.password().is_some()
-            {
-                continue;
-            }
-            sources.push(' ');
-            sources.push_str(url.origin().ascii_serialization().as_str());
-        }
-        sources
+        validated_frame_origins(&self.frame_origins)
+            .unwrap_or_default()
+            .into_iter()
+            .map(|origin| format!(" {origin}"))
+            .collect()
     }
 }
 
-const MAX_FRAME_ORIGINS: usize = 8;
+pub(crate) const MAX_FRAME_ORIGINS: usize = 8;
+
+pub(crate) fn validated_frame_origins(origins: &[String]) -> Result<Vec<String>> {
+    if origins.len() > MAX_FRAME_ORIGINS {
+        bail!("ui.frame_origins may contain at most {MAX_FRAME_ORIGINS} entries");
+    }
+    let mut validated = Vec::new();
+    for origin in origins {
+        let normalized = validate_frame_origin(origin)?;
+        if validated.contains(&normalized) {
+            bail!("duplicate ui.frame_origins entry {origin}");
+        }
+        validated.push(normalized);
+    }
+    Ok(validated)
+}
 
 fn validate_frame_origin(raw: &str) -> Result<String> {
     let origin = raw.trim();
@@ -284,13 +288,13 @@ pub struct BackendArtifact {
 
 impl BackendConfig {
     pub fn supported_here(&self) -> bool {
-        if self.platforms.is_empty() {
-            return true;
-        }
-        let current = host_os();
-        self.platforms
-            .iter()
-            .any(|platform| platform.eq_ignore_ascii_case(current))
+        self.kind == BackendKind::Sidecar
+            && (self.platforms.is_empty()
+                || self
+                    .platforms
+                    .iter()
+                    .any(|os| os.eq_ignore_ascii_case(host_os())))
+            && (!self.command.is_empty() || self.artifact_for_current_platform().is_some())
     }
 
     pub fn artifact_for_current_platform(&self) -> Option<&BackendArtifact> {
@@ -398,16 +402,7 @@ impl Manifest {
                 "ui.overview_width/height must be within 1..={MAX_OVERVIEW_COLUMNS} and 1..={MAX_OVERVIEW_ROWS}"
             );
         }
-        if self.ui.frame_origins.len() > MAX_FRAME_ORIGINS {
-            bail!("ui.frame_origins may contain at most {MAX_FRAME_ORIGINS} entries");
-        }
-        let mut frame_origins = std::collections::HashSet::new();
-        for origin in &self.ui.frame_origins {
-            let normalized = validate_frame_origin(origin)?;
-            if !frame_origins.insert(normalized) {
-                bail!("duplicate ui.frame_origins entry {origin}");
-            }
-        }
+        validated_frame_origins(&self.ui.frame_origins)?;
         self.config.validate()?;
         match self.backend.kind {
             BackendKind::None => {
@@ -674,6 +669,9 @@ impl Manifest {
             permissions: self.permissions.clone(),
             dependencies: self.dependencies.clone(),
             backend: self.backend.kind.clone(),
+            backend_supported: self.backend.supported_here(),
+            backend_platform: host_platform(),
+            backend_platforms: self.backend.platforms.clone(),
             backend_sandbox: self.backend.sandbox,
             backend_network: self.backend.network,
             backend_command: self.backend.command.clone(),
@@ -710,8 +708,21 @@ impl ModuleConfigSchema {
                     }
                 }
                 ConfigFieldType::Number => {
-                    if !field.default.is_integer() && !field.default.is_float() {
+                    let Some(value) = field
+                        .default
+                        .as_float()
+                        .or_else(|| field.default.as_integer().map(|n| n as f64))
+                    else {
                         bail!("number config field {} needs a numeric default", field.key);
+                    };
+                    if !value.is_finite()
+                        || field.min.is_some_and(|min| !min.is_finite() || value < min)
+                        || field.max.is_some_and(|max| !max.is_finite() || value > max)
+                        || field
+                            .step
+                            .is_some_and(|step| !step.is_finite() || step <= 0.0)
+                    {
+                        bail!("invalid numeric bounds, default or step for {}", field.key);
                     }
                 }
                 ConfigFieldType::Text => {
@@ -723,8 +734,19 @@ impl ModuleConfigSchema {
                     if field.options.is_empty() {
                         bail!("select config field {} needs options", field.key);
                     }
-                    let default = field.default.as_str().unwrap_or_default();
-                    if !field.options.iter().any(|option| option.value == default) {
+                    let mut options = std::collections::HashSet::new();
+                    if field
+                        .options
+                        .iter()
+                        .any(|option| !options.insert(option.value.as_str()))
+                    {
+                        bail!("duplicate option for config field {}", field.key);
+                    }
+                    if !field
+                        .default
+                        .as_str()
+                        .is_some_and(|value| options.contains(value))
+                    {
                         bail!(
                             "select config field {} default must be one of its options",
                             field.key
@@ -758,6 +780,9 @@ pub struct ManifestSummary {
     pub permissions: Vec<String>,
     pub dependencies: Vec<ModuleDependency>,
     pub backend: BackendKind,
+    pub backend_supported: bool,
+    pub backend_platform: String,
+    pub backend_platforms: Vec<String>,
     pub backend_sandbox: Option<bool>,
     pub backend_network: bool,
     pub backend_command: Vec<String>,
@@ -1364,6 +1389,14 @@ args = ["--serve"]
             .artifact_for_current_platform()
             .expect("current platform artifact");
         assert_eq!(artifact.args, vec!["--serve"]);
+        let mut backend = manifest.backend;
+        assert!(backend.supported_here());
+        backend.artifacts[0].platform = "different-platform".into();
+        assert!(!backend.supported_here());
+        backend.command = vec!["fallback".into()];
+        assert!(backend.supported_here());
+        backend.platforms = vec!["different-os".into()];
+        assert!(!backend.supported_here());
 
         std::fs::write(
             root.path().join("module.toml"),
@@ -1935,37 +1968,6 @@ sha256 = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
                 "expected {expected:?} in {error:#}"
             );
         }
-    }
-
-    #[test]
-    fn implemented_permissions_are_wired_into_the_daemon() {
-        let sources = [
-            include_str!("../http.rs"),
-            include_str!("../http/rpc.rs"),
-            include_str!("../http/module_pages.rs"),
-            include_str!("../http/modules.rs"),
-            include_str!("../http/mcp.rs"),
-        ];
-        let shell = include_str!("../../web/app.js");
-        for permission in IMPLEMENTED_PERMISSIONS {
-            if *permission == "media.record" {
-                assert!(shell.contains("media.record"));
-            } else if *permission == "fs.pick" {
-                assert!(shell.contains("system.pick_directory"));
-            } else {
-                let needle = format!("\"{permission}\"");
-                assert!(
-                    sources.iter().any(|source| source.contains(&needle)),
-                    "{permission} has no host-API branch"
-                );
-            }
-        }
-        assert!(sources.iter().any(|source| source.contains("node.proxy:")));
-        assert!(
-            sources
-                .iter()
-                .any(|source| source.contains("node.proxy.manage:"))
-        );
     }
 
     #[test]

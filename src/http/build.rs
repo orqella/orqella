@@ -25,12 +25,16 @@ pub(super) enum WorkshopRequest {
     Validate {
         id: String,
     },
+    ClearFinished {
+        ids: Vec<String>,
+    },
 }
 
 fn workshop_info(state: &AppState) -> Response {
     let agent = state.config().agent.clone();
     Json(json!({
         "protocol": 1,
+        "clear_finished": true,
         "agent": agent.effective_preset(),
         "configured": !agent.command.trim().is_empty(),
         "available": crate::setup::find_binary(&agent.command).is_some(),
@@ -41,6 +45,13 @@ fn workshop_info(state: &AppState) -> Response {
 
 async fn workshop(state: Arc<AppState>, body: WorkshopRequest, remote: bool) -> Response {
     match body {
+        WorkshopRequest::ClearFinished { ids } => match state.builder.clear_builds(Some(&ids)) {
+            Ok(removed) => {
+                state.audit("build.clear", json!({"removed":removed,"remote":remote}));
+                Json(json!({"ok":true,"removed":removed})).into_response()
+            }
+            Err(error) => (StatusCode::CONFLICT, error.to_string()).into_response(),
+        },
         WorkshopRequest::Start {
             prompt,
             module_id,
@@ -90,7 +101,7 @@ async fn workshop(state: Arc<AppState>, body: WorkshopRequest, remote: bool) -> 
                 Ok(job) => {
                     state.audit(
                         "build.apply",
-                        json!({"job":id,"module":job.module_id,"remote":remote}),
+                        json!({"job":id,"module":job.module_id,"remote":remote,"status":job.status,"installed":job.installed}),
                     );
                     Json(json!({"ok":true,"job":job})).into_response()
                 }
@@ -415,13 +426,12 @@ pub(super) async fn open_build_session(
     }
 }
 
-pub(super) async fn build_peer(
+pub(super) fn build_peer(
     state: &AppState,
     node: &str,
 ) -> Result<crate::config::PeerConfig, (StatusCode, String)> {
-    let peer = peer_by_id(state, node)
-        .await
-        .map_err(|error| (StatusCode::NOT_FOUND, error.to_string()))?;
+    let peer =
+        peer_by_id(state, node).map_err(|error| (StatusCode::NOT_FOUND, error.to_string()))?;
     if state.peer_url(&peer).is_none() {
         return Err((
             StatusCode::BAD_GATEWAY,
@@ -439,7 +449,7 @@ async fn forward_peer_build_request(
     suffix: &str,
     body: Option<WorkshopRequest>,
 ) -> Response {
-    let peer = match build_peer(state, node).await {
+    let peer = match build_peer(state, node) {
         Ok(peer) => peer,
         Err((status, message)) => return (status, message).into_response(),
     };
@@ -516,7 +526,7 @@ pub(super) async fn node_list_builds(
     if node == "local" {
         return list_builds(State(state)).await;
     }
-    let peer = match build_peer(&state, &node).await {
+    let peer = match build_peer(&state, &node) {
         Ok(peer) => peer,
         Err((status, message)) => return (status, message).into_response(),
     };
@@ -585,7 +595,7 @@ pub(super) async fn node_start_build(
     if node == "local" {
         return start_build(State(state), Json(body)).await;
     }
-    let peer = match build_peer(&state, &node).await {
+    let peer = match build_peer(&state, &node) {
         Ok(peer) => peer,
         Err((status, message)) => return (status, message).into_response(),
     };
@@ -654,7 +664,7 @@ pub(super) async fn node_open_build(
     if node == "local" {
         return open_build_session(State(state), Path(id)).await;
     }
-    let peer = match build_peer(&state, &node).await {
+    let peer = match build_peer(&state, &node) {
         Ok(peer) => peer,
         Err((status, message)) => return (status, message).into_response(),
     };

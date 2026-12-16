@@ -24,16 +24,17 @@ function modulePageCsp(frameOrigins) {
   );
 }
 
-const registrations = new Map();
-const bridgeClients = new Set();
-let bridgeReady = false;
-let bridgeResolve = null;
-let bridgePromise = null;
+// An origin belongs to one mounted surface. Descendant frames and workers
+// share its bridge; they must never be tried as alternate relays.
+let bridge;
+let nextClient;
+const waiting = new Set();
 
-function resetBridge() {
-  bridgeReady = false;
-  bridgeResolve = null;
-  bridgePromise = null;
+function resetBridge(clientId) {
+  bridge?.control.abort();
+  bridge = null;
+  nextClient = clientId;
+  for (const done of waiting) done(null);
 }
 
 async function pingBridges() {
@@ -44,26 +45,24 @@ async function pingBridges() {
   }
 }
 
-async function waitForBridge(timeoutMs = 20000) {
-  if (bridgeReady) return true;
-  if (!bridgePromise) {
-    bridgePromise = new Promise((resolve) => {
-      bridgeResolve = resolve;
-    });
-    // Service workers are terminated aggressively on iOS. A live bridge can
-    // be asked to re-announce readiness and its registration.
-    pingBridges().catch(() => {});
-  }
-  const current = bridgePromise;
-  const result = await Promise.race([
-    current,
-    new Promise((resolve) => setTimeout(() => resolve(false), timeoutMs)),
-  ]);
-  if (!result && bridgePromise === current) {
-    bridgePromise = null;
-    bridgeResolve = null;
-  }
-  return Boolean(result);
+function waitForBridge(signal) {
+  if (signal.aborted || waiting.size >= 32) return null;
+  if (bridge) return bridge;
+  return new Promise(resolve => {
+    const cancel = () => done(null);
+    const timer = setTimeout(cancel, 10000);
+    function done(value) {
+      clearTimeout(timer);
+      signal.removeEventListener("abort", cancel);
+      waiting.delete(done);
+      resolve(value);
+    }
+    signal.addEventListener("abort", cancel, { once: true });
+    waiting.add(done);
+    // A terminated worker has lost the association. Ask the live document
+    // to re-announce; never broadcast the actual request.
+    if (waiting.size === 1) pingBridges().catch(() => {});
+  });
 }
 
 function isModulePath(path) {
@@ -75,8 +74,8 @@ function isModulePath(path) {
     || path.startsWith("/n/");
 }
 
-self.addEventListener("install", () => {
-  self.skipWaiting();
+self.addEventListener("install", event => {
+  event.waitUntil(self.skipWaiting());
 });
 
 self.addEventListener("activate", (event) => {
@@ -85,32 +84,34 @@ self.addEventListener("activate", (event) => {
 
 self.addEventListener("message", (event) => {
   const data = event.data;
-  if (!data) return;
-  if (data.type === "orqella-module-bridge-ready") {
-    if (event.source?.id) bridgeClients.add(event.source.id);
-    bridgeReady = true;
-    if (bridgeResolve) bridgeResolve(true);
+  const source = event.source;
+  if (!data || !source?.id || !isModuleClient(source)) return;
+  if (data.type === "orqella-module-retire") {
+    if (bridge?.clientId !== source.id || bridge.nonce !== data.nonce) return;
+    resetBridge();
+    // During a reload the replacement may still be committing. Limit
+    // cleanup to this random, now-empty mount origin.
+    event.waitUntil((async () => {
+      await new Promise(resolve => setTimeout(resolve, 1000));
+      const clients = await self.clients.matchAll({ type: "window", includeUncontrolled: true });
+      if (!clients.length && !bridge && !nextClient) await self.registration.unregister();
+    })());
     return;
   }
   if (data.type !== "orqella-module-register") return;
-  if (!event.source?.id || !data.module || !data.nonce) return;
-  bridgeClients.add(event.source.id);
-  const surface = data.surface || "page";
-  registrations.set(`${data.module}\u0000${surface}`, {
+  if (!data.module || !data.nonce || (nextClient && source.id !== nextClient)) return;
+  if (bridge) return;
+  nextClient = null;
+  bridge = {
     module: data.module,
+    node: data.node || "",
     nonce: data.nonce,
-    surface,
-    path: data.path || "",
-    clientId: event.source.id,
-  });
+    surface: data.surface || "page",
+    clientId: source.id,
+    control: new AbortController(),
+  };
+  for (const done of waiting) done(bridge);
 });
-
-function registrationFor(moduleId, surface) {
-  return registrations.get(`${moduleId}\u0000${surface}`)
-    || registrations.get(`${moduleId}\u0000page`)
-    || [...registrations.values()].find((entry) => entry.module === moduleId)
-    || null;
-}
 
 function surfaceFromPath(path, moduleId) {
   const prefix = `/m/${encodeURIComponent(moduleId)}`;
@@ -135,71 +136,70 @@ function isModuleClient(client) {
   }
 }
 
-async function relayClients(clientId = "") {
-  const seen = new Set();
-  const clients = [];
-  if (clientId && bridgeClients.has(clientId)) {
-    const preferred = await self.clients.get(clientId);
-    if (preferred && isModuleClient(preferred)) {
-      seen.add(preferred.id);
-      clients.push(preferred);
-    }
-  }
-  // iOS Safari has not always included nested frames in matchAll. Ask the
-  // clients that identified themselves to this worker first.
-  for (const id of bridgeClients) {
-    const client = await self.clients.get(id);
-    if (!client) {
-      bridgeClients.delete(id);
-      continue;
-    }
-    if (!isModuleClient(client)) continue;
-    seen.add(client.id);
-    clients.push(client);
-  }
-  if (!clients.length) {
-    const all = await self.clients.matchAll({ type: "window", includeUncontrolled: true });
-    for (const client of all) {
-      if (seen.has(client.id) || !isModuleClient(client)) continue;
-      clients.push(client);
-    }
-  }
-  return clients;
-}
-
-function askClient(client, request) {
+function askClient(client, request, nonce, signal) {
+  signal.throwIfAborted();
   return new Promise((resolve, reject) => {
     const channel = new MessageChannel();
-    const timer = setTimeout(() => reject(new Error("module bridge timed out")), 10000);
-    channel.port1.onmessage = (event) => {
+    const cancel = () => {
+      channel.port1.postMessage("cancel");
+      cleanup();
+      reject(new Error("Module request interrupted"));
+    };
+    const timer = setTimeout(cancel, 30000);
+    signal.addEventListener("abort", cancel, { once: true });
+    function cleanup() {
       clearTimeout(timer);
+      signal.removeEventListener("abort", cancel);
+      channel.port1.close();
+    }
+    channel.port1.onmessage = (event) => {
+      cleanup();
       resolve(event.data);
     };
     try {
       client.postMessage(
-        { type: "orqella-module-fetch", request },
-        [channel.port2],
+        { type: "orqella-module-fetch", nonce, request },
+        request.body ? [channel.port2, request.body] : [channel.port2],
       );
     } catch (error) {
-      clearTimeout(timer);
+      cleanup();
       reject(error);
     }
   });
 }
 
-async function relay(request, clientId = "") {
-  await waitForBridge();
+async function readBody(request, signal) {
+  const max = 32 * 1024 * 1024;
+  if (!request.body) return null;
+  const reader = request.body.getReader();
+  const cancel = () => reader.cancel().catch(() => {});
+  signal.addEventListener("abort", cancel, { once: true });
+  try {
+    const parts = [];
+    let size = 0;
+    while (!signal.aborted) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      size += value.byteLength;
+      if (size > max) {
+        cancel();
+        throw new RangeError("Request too large");
+      }
+      parts.push(value);
+    }
+    signal.throwIfAborted();
+    return new Blob(parts).arrayBuffer();
+  } finally {
+    signal.removeEventListener("abort", cancel);
+    reader.releaseLock();
+  }
+}
+
+async function relay(request) {
+  const registration = await waitForBridge(request.signal);
+  if (!registration || registration !== bridge) throw new Error("Module disconnected");
+  const signal = AbortSignal.any([request.signal, registration.control.signal]);
   const url = new URL(request.url);
-  const requestBody = ["GET", "HEAD"].includes(request.method)
-    ? null
-    : await request.arrayBuffer();
-  const headers = Object.fromEntries(request.headers.entries());
-  const payload = {
-    path: `${url.pathname}${url.search}`,
-    method: request.method,
-    headers,
-    body: requestBody,
-  };
 
   // A module document navigation must go back through the bootstrap, not
   // through a raw relayed document. Otherwise the replacement document loses
@@ -216,72 +216,53 @@ async function relay(request, clientId = "") {
       && (path === prefix || path === `${prefix}/overview` || path === `${prefix}/settings`);
     if (moduleId && (!fromModulePage || canonicalTop)) {
       const surface = surfaceFromPath(url.pathname, moduleId);
-      const registration = registrationFor(moduleId, surface);
-      if (registration) {
-        const target = new URL("/module-bootstrap.html", url.origin);
-        target.searchParams.set("module", moduleId);
-        target.searchParams.set("surface", surface);
-        target.searchParams.set("nonce", registration.nonce);
-        if (surface === "page") {
-          const prefix = `/m/${encodeURIComponent(moduleId)}`;
-          const inner = url.pathname.startsWith(prefix)
-            ? (url.pathname.slice(prefix.length) || "/")
-            : "/";
-          target.searchParams.set("path", `${inner}${url.search}`);
-        }
-        return Response.redirect(target.toString(), 302);
+      if (registration.module !== moduleId || registration.surface !== surface) {
+        return new Response(null, { status: 403 });
       }
+      const target = new URL("/module-bootstrap.html", url.origin);
+      target.searchParams.set("module", moduleId);
+      if (registration.node) target.searchParams.set("node", registration.node);
+      target.searchParams.set("surface", surface);
+      target.searchParams.set("nonce", registration.nonce);
+      if (surface === "page") target.searchParams.set("path", (url.pathname.slice(prefix.length) || "/") + url.search);
+      return Response.redirect(target.toString(), 302);
     }
   }
 
-  const clients = await relayClients(clientId);
-  const idempotent = ["GET", "HEAD", "OPTIONS"].includes(request.method);
-  let lastError = null;
-  for (const client of clients) {
-    try {
-      const result = await askClient(client, payload);
-      if (!result) continue;
-      if (result.error) {
-        lastError = new Error(result.error);
-        if (!idempotent) break;
-        continue;
-      }
-      const responseHeaders = new Headers();
-      for (const [name, value] of Object.entries(result.headers || {})) {
-        const lower = name.toLowerCase();
-        if (["content-length", "content-encoding", "transfer-encoding", "connection", "set-cookie"].includes(lower)) {
-          continue;
-        }
-        try { responseHeaders.set(name, value); } catch (_) {}
-      }
-      const status = result.status || 200;
-      let body = [204, 205, 304].includes(status) ? null : (result.body || null);
-      const contentType = responseHeaders.get("content-type") || "";
-      const frameOrigins = frameOriginsFromHeader(
-        responseHeaders.get("x-orqella-frame-origins"),
-      );
-      try { responseHeaders.delete("x-orqella-frame-origins"); } catch (_) {}
-      if (request.mode === "navigate" && body && contentType.includes("text/html")) {
-        let html = new TextDecoder().decode(body);
-        const inject = '<script>window.__ORQELLA_MODULE_NESTED=true;</script><script src="/module-bridge.js"></script>';
-        html = /<head(\s[^>]*)?>/i.test(html)
-          ? html.replace(/<head(\s[^>]*)?>/i, (match) => `${match}${inject}`)
-          : `${inject}${html}`;
-        body = new TextEncoder().encode(html).buffer;
-        try { responseHeaders.set("Content-Security-Policy", modulePageCsp(frameOrigins)); } catch (_) {}
-      }
-      return new Response(body, { status, headers: responseHeaders });
-    } catch (error) {
-      lastError = error;
-      // Never retry a mutation on another surface; that could duplicate a
-      // write even though the first shell may have applied it.
-      if (!idempotent) break;
+  const client = await self.clients.get(registration.clientId);
+  if (!isModuleClient(client)) throw new Error("Module disconnected");
+  const result = await askClient(client, {
+    path: `${url.pathname}${url.search}`,
+    method: request.method,
+    headers: Object.fromEntries(request.headers.entries()),
+    body: await readBody(request, signal),
+  }, registration.nonce, signal);
+  signal.throwIfAborted();
+  if (!result || result.error) throw new Error("Module request failed");
+  return relayResponse(request, result);
+}
+
+function relayResponse(request, result) {
+  const headers = new Headers(result.headers);
+  for (const name of ["content-length", "content-encoding", "transfer-encoding", "connection", "set-cookie"]) {
+    headers.delete(name);
+  }
+  const status = result.status || 200;
+  let body = [204, 205, 304].includes(status) ? null : (result.body || null);
+  const contentType = headers.get("content-type") || "";
+  const origins = frameOriginsFromHeader(headers.get("x-orqella-frame-origins"));
+  headers.delete("x-orqella-frame-origins");
+  if (request.mode === "navigate") {
+    headers.set("Content-Security-Policy", modulePageCsp(origins));
+    if (body && contentType.includes("text/html")) {
+      const html = new TextDecoder().decode(body);
+      const inject = '<script>window.__ORQELLA_MODULE_NESTED=true;</script><script src="/module-bridge.js"></script>';
+      const head = /<head(\s[^>]*)?>/i.exec(html.split(/<script\b/i, 1)[0]);
+      const at = head ? head.index + head[0].length : 0;
+      body = new TextEncoder().encode(html.slice(0, at) + inject + html.slice(at)).buffer;
     }
   }
-  return new Response(
-    lastError ? `module relay failed: ${lastError.message}` : "module is not connected to an Orqella shell",
-    { status: 503, headers: { "content-type": "text/plain; charset=utf-8" } },
-  );
+  return new Response(body, { status, headers });
 }
 
 self.addEventListener("fetch", (event) => {
@@ -294,9 +275,10 @@ self.addEventListener("fetch", (event) => {
   // readiness. Nested module iframes navigate normally and must not reset the
   // existing bridge.
   if (request.mode === "navigate" && url.pathname === "/module-bootstrap.html") {
-    resetBridge();
+    resetBridge(event.resultingClientId);
   }
   if (!isModulePath(url.pathname)) return;
   if (request.method === "OPTIONS") return;
-  event.respondWith(relay(request, event.clientId));
+  event.respondWith(relay(request).catch(error =>
+    new Response("Module request unavailable", { status: error instanceof RangeError ? 413 : 503 })));
 });

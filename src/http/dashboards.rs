@@ -12,6 +12,7 @@ const MAX_LAYOUT_KEY_LEN: usize = 200;
 const MAX_LAYOUT_COLUMNS: u64 = 48;
 const MAX_DOCUMENT_BYTES: usize = 8 * 1024 * 1024;
 const MAX_PINS: usize = 512;
+const MAX_PIN_CHANGES: usize = 2 * MAX_PINS;
 const MAX_PIN_KEY_LEN: usize = 240;
 const LAYOUT_PROFILES: [&str; 2] = ["desktop", "mobile"];
 /// Fresh daemons seed one ordinary, deletable dashboard. The client treats
@@ -30,6 +31,8 @@ pub(super) struct SharedDashboard {
     pub name: String,
     #[serde(default)]
     pub visible: BTreeMap<String, bool>,
+    #[serde(flatten)]
+    extra: BTreeMap<String, Value>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -53,8 +56,14 @@ struct DashboardDocument {
     /// it out of the dashboard payload.
     #[serde(default)]
     pins: BTreeMap<String, u64>,
+    #[serde(default, rename = "pinRevision")]
+    pin_revision: uuid::Uuid,
+    #[serde(default, rename = "pinHistory")]
+    pin_history: Vec<PinChange>,
     #[serde(default)]
     recent: Vec<Destination>,
+    #[serde(flatten)]
+    extra: BTreeMap<String, Value>,
 }
 
 impl Default for DashboardDocument {
@@ -67,7 +76,10 @@ impl Default for DashboardDocument {
             layout_revisions: BTreeMap::new(),
             layouts_initialized: false,
             pins: BTreeMap::new(),
+            pin_revision: uuid::Uuid::nil(),
+            pin_history: Vec::new(),
             recent: Vec::new(),
+            extra: BTreeMap::new(),
         }
     }
 }
@@ -75,7 +87,49 @@ impl Default for DashboardDocument {
 #[derive(Deserialize)]
 pub(super) struct DashboardUpdate {
     revision: Option<u64>,
-    dashboards: Vec<SharedDashboard>,
+    dashboards: Vec<DefinitionWrite>,
+    // Only for new IDs. Conflict copies must not lose their geometry between
+    // the definition write and a second request after a crash or disconnect.
+    #[serde(default, rename = "initialLayouts")]
+    initial_layouts: BTreeMap<String, BTreeMap<String, Value>>,
+}
+
+// A rename from a partial editor can omit visibility. Only an explicit
+// empty object clears all overrides; null and malformed values are errors.
+#[derive(Deserialize)]
+struct DefinitionWrite {
+    id: String,
+    name: String,
+    #[serde(default, deserialize_with = "provided_visibility")]
+    visible: Option<BTreeMap<String, bool>>,
+    #[serde(flatten)]
+    extra: BTreeMap<String, Value>,
+}
+
+fn provided_visibility<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> std::result::Result<Option<BTreeMap<String, bool>>, D::Error> {
+    BTreeMap::deserialize(deserializer).map(Some)
+}
+
+#[derive(Deserialize)]
+pub(super) struct SyncRequest {
+    revision: Option<u64>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct RetryRequest {
+    revision: u64,
+    retry: uuid::Uuid,
+}
+
+// Only the most recent attempt per dashboard can be retried. No routes,
+// credentials or workspace contents are kept. A restart invalidates receipts.
+pub(crate) struct SyncAttempt {
+    revision: u64,
+    token: uuid::Uuid,
+    failed: BTreeMap<String, String>,
 }
 
 #[derive(Deserialize)]
@@ -87,12 +141,108 @@ pub(super) struct LayoutUpdate {
 #[derive(Deserialize)]
 pub(super) struct PinsUpdate {
     changes: Option<BTreeMap<String, Option<u64>>>,
+    expected: Option<BTreeMap<String, Option<uuid::Uuid>>>,
+}
+
+// A private, bounded record of changed identities, not pin values or names.
+// Revisions are opaque so an old branch after restore cannot match by count.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct PinChange {
+    before: uuid::Uuid,
+    keys: Vec<String>,
+}
+
+fn pin_hash(key: &str) -> String {
+    use sha2::{Digest, Sha256};
+    format!("{:x}", Sha256::digest(key.as_bytes()))
+}
+
+impl DashboardDocument {
+    fn pin_snapshot(&self, conflicts: &[String]) -> Response {
+        Json(json!({
+            "pins": self.pins, "patch": true, "revision": self.pin_revision,
+            "conflicts": conflicts,
+        }))
+        .into_response()
+    }
+
+    fn apply_pins(
+        &mut self,
+        changes: BTreeMap<String, Option<u64>>,
+        expected: &BTreeMap<String, Option<uuid::Uuid>>,
+    ) -> std::result::Result<Vec<String>, String> {
+        if changes.len() > MAX_PIN_CHANGES || !changes.keys().eq(expected.keys()) {
+            return Err("expected one revision per changed pin".into());
+        }
+        // Index each key's last change, including unpins. A missing history
+        // boundary means we cannot prove continuity: keep the hub choice.
+        let mut snapshots = BTreeMap::new();
+        let mut last = BTreeMap::new();
+        for (i, change) in self.pin_history.iter().enumerate() {
+            snapshots.insert(change.before, i);
+            for hash in &change.keys {
+                last.insert(hash.as_str(), i);
+            }
+        }
+        snapshots.insert(self.pin_revision, self.pin_history.len());
+        let mut conflicts = Vec::new();
+        let mut keys = Vec::new();
+        for (key, value) in changes {
+            validate_pin(&key, value.unwrap_or(1))?;
+            let current = self.pins.get(&key).copied();
+            if current == value {
+                continue;
+            }
+            let hash = pin_hash(&key);
+            let unchanged = expected[&key]
+                .and_then(|revision| snapshots.get(&revision))
+                .is_some_and(|base| last.get(hash.as_str()).is_none_or(|index| index < base));
+            if !unchanged {
+                if current.is_some() != value.is_some() {
+                    conflicts.push(key);
+                }
+                continue;
+            }
+            keys.push(hash);
+            if let Some(at) = value {
+                self.pins.insert(key, at);
+            } else {
+                self.pins.remove(&key);
+            }
+        }
+        if self.pins.len() > MAX_PINS {
+            return Err(format!("at most {MAX_PINS} pinned modules are supported"));
+        }
+        if !keys.is_empty() {
+            self.pin_history.push(PinChange {
+                before: self.pin_revision,
+                keys,
+            });
+            self.pin_revision = uuid::Uuid::new_v4();
+            let mut budget = MAX_PIN_CHANGES;
+            let keep = self
+                .pin_history
+                .iter()
+                .rev()
+                .take_while(|item| {
+                    if item.keys.len() > budget {
+                        return false;
+                    }
+                    budget -= item.keys.len();
+                    true
+                })
+                .count();
+            self.pin_history.drain(..self.pin_history.len() - keep);
+        }
+        Ok(conflicts)
+    }
 }
 
 fn upgrade_required() -> Response {
     (
         StatusCode::PRECONDITION_REQUIRED,
         Json(json!({
+            "code": "review_required",
             "error": "Update the Orqella shell before editing shared dashboards or pins."
         })),
     )
@@ -133,6 +283,23 @@ pub(crate) fn validate_store(bytes: &[u8]) -> Result<()> {
     let document: DashboardDocument = serde_json::from_slice(bytes)?;
     normalize(document.dashboards).map_err(anyhow::Error::msg)?;
     normalize_pins(document.pins).map_err(anyhow::Error::msg)?;
+    if document.pin_history.len() > MAX_PIN_CHANGES
+        || document
+            .pin_history
+            .iter()
+            .map(|item| item.keys.len())
+            .sum::<usize>()
+            > MAX_PIN_CHANGES
+        || document.pin_history.iter().any(|item| {
+            item.keys.is_empty()
+                || item
+                    .keys
+                    .iter()
+                    .any(|key| key.len() != 64 || !key.bytes().all(|b| b.is_ascii_hexdigit()))
+        })
+    {
+        bail!("invalid pin history");
+    }
     for profiles in document.layouts.values() {
         for (profile, layout) in profiles {
             validate_layout(profile, layout).map_err(anyhow::Error::msg)?;
@@ -162,6 +329,76 @@ pub(super) struct DashboardSyncPayload {
     pub visible: BTreeMap<String, bool>,
     #[serde(default)]
     pub layouts: BTreeMap<String, Value>,
+}
+
+// Project before the peer request. A peer receives only bare, target-local
+// keys, even when it predates scoped layout support. Preserve target order
+// first and append hub cards that have no explicit target order.
+impl DashboardSyncPayload {
+    fn for_target(&self, node: &str) -> Self {
+        let mut out = self.clone();
+        let prefix = format!("{node}:");
+        let key = |id: &str| -> Option<String> {
+            let module = id.strip_prefix(&prefix).unwrap_or(id);
+            util::validate_module_id(module)
+                .ok()
+                .map(|_| module.to_owned())
+        };
+        out.visible = self
+            .visible
+            .iter()
+            .filter(|(id, _)| !id.contains(':'))
+            .map(|(id, value)| (id.clone(), *value))
+            .collect();
+        for (id, shown) in &self.visible {
+            if id.starts_with(&prefix)
+                && let Some(module) = key(id)
+            {
+                out.visible.insert(module, *shown);
+            }
+        }
+        out.layouts
+            .retain(|profile, _| LAYOUT_PROFILES.contains(&profile.as_str()));
+        for layout in out.layouts.values_mut() {
+            let Some(fields) = layout.as_object_mut() else {
+                continue;
+            };
+            fields.retain(|name, _| {
+                matches!(
+                    name.as_str(),
+                    "order" | "fullWidth" | "sizes" | "positions" | "columns"
+                )
+            });
+            for name in ["order", "fullWidth"] {
+                if let Some(list) = fields.get_mut(name).and_then(Value::as_array_mut) {
+                    let mut seen = HashSet::new();
+                    let ids = list.iter().filter_map(Value::as_str);
+                    *list = ids
+                        .clone()
+                        .filter(|id| id.starts_with(&prefix))
+                        .chain(ids.filter(|id| !id.contains(':')))
+                        .filter_map(key)
+                        .filter(|id| seen.insert(id.clone()))
+                        .map(Value::String)
+                        .collect();
+                }
+            }
+            for name in ["sizes", "positions"] {
+                if let Some(entries) = fields.get_mut(name).and_then(Value::as_object_mut) {
+                    let mut projected = serde_json::Map::new();
+                    for (id, value) in std::mem::take(entries) {
+                        if let Some(module) = key(&id)
+                            && (id.starts_with(&prefix) || !projected.contains_key(&module))
+                        {
+                            projected.insert(module, value);
+                        }
+                    }
+                    *entries = projected;
+                }
+            }
+        }
+        out
+    }
 }
 
 #[derive(Debug, Serialize)]
@@ -290,10 +527,15 @@ fn apply_synced_dashboard(
         visible,
         layouts,
     } = payload;
-    let incoming = normalize(vec![SharedDashboard { id, name, visible }])?
-        .into_iter()
-        .next()
-        .expect("one dashboard");
+    let incoming = normalize(vec![SharedDashboard {
+        id,
+        name,
+        visible,
+        extra: BTreeMap::new(),
+    }])?
+    .into_iter()
+    .next()
+    .expect("one dashboard");
     for (profile, layout) in &layouts {
         validate_layout(profile, layout)?;
     }
@@ -327,17 +569,23 @@ fn apply_synced_dashboard(
     let mut inserted = false;
     for existing in &document.dashboards {
         if existing.id == id || existing.name.to_lowercase() == name_key {
+            if inserted {
+                return Err("Dashboard ID and name match different dashboards. Rename one on this machine and retry.".into());
+            }
             if existing.id != id {
                 removed_ids.push(existing.id.clone());
             }
-            if !inserted {
-                dashboards.push(SharedDashboard {
-                    id: id.clone(),
-                    name: name.clone(),
-                    visible: visible.clone(),
-                });
-                inserted = true;
-            }
+            dashboards.push(SharedDashboard {
+                id: id.clone(),
+                name: name.clone(),
+                visible: visible.clone(),
+                extra: if existing.id == id {
+                    existing.extra.clone()
+                } else {
+                    BTreeMap::new()
+                },
+            });
+            inserted = true;
         } else {
             dashboards.push(existing.clone());
         }
@@ -352,6 +600,7 @@ fn apply_synced_dashboard(
             id: id.clone(),
             name: name.clone(),
             visible: visible.clone(),
+            extra: BTreeMap::new(),
         });
     }
     let dashboards = normalize(dashboards)?;
@@ -455,8 +704,11 @@ fn read_document(state: &AppState) -> Result<Option<DashboardDocument>> {
     let _ = util::restrict_file(&path);
     let raw = std::fs::read_to_string(&path)
         .with_context(|| format!("could not read {}", path.display()))?;
-    let document = serde_json::from_str(&raw)
+    let document: DashboardDocument = serde_json::from_str(&raw)
         .with_context(|| format!("invalid dashboard store {}", path.display()))?;
+    if document.version > document_version() {
+        bail!("dashboard document requires a newer daemon");
+    }
     Ok(Some(document))
 }
 
@@ -513,6 +765,7 @@ fn default_document(state: &AppState) -> DashboardDocument {
         id: DEFAULT_DASHBOARD_ID.to_string(),
         name: DEFAULT_DASHBOARD_NAME.to_string(),
         visible,
+        extra: BTreeMap::new(),
     });
     document
 }
@@ -541,9 +794,12 @@ fn normalize(
     let mut ids = HashSet::new();
     let mut names = HashSet::new();
     for dashboard in &mut dashboards {
+        for private in ["layout", "profiles", "defaultVisible", "protected"] {
+            dashboard.extra.remove(private);
+        }
         dashboard.id = dashboard.id.trim().to_string();
         dashboard.name = dashboard.name.trim().to_string();
-        if dashboard.id.is_empty()
+        if matches!(dashboard.id.as_str(), "" | "." | "..")
             || dashboard.id.chars().count() > MAX_ID_LEN
             || !dashboard
                 .id
@@ -551,7 +807,7 @@ fn normalize(
                 .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_' | '.'))
         {
             return Err(
-                "dashboard ids may contain only letters, numbers, dashes, underscores, and dots"
+                "dashboard ids may contain only letters, numbers, dashes, underscores, and dots, and cannot be . or .."
                     .into(),
             );
         }
@@ -640,39 +896,47 @@ fn normalize_pins(
         return Err(format!("at most {MAX_PINS} pinned modules are supported"));
     }
     for (key, at) in &pins {
-        if key.is_empty() || key.chars().count() > MAX_PIN_KEY_LEN {
-            return Err("invalid pinned module key".into());
-        }
-        let Some((node, module)) = key.split_once('\u{0}') else {
-            return Err("invalid pinned module key".into());
-        };
-        if node.is_empty() || module.is_empty() || module.contains('\u{0}') {
-            return Err("invalid pinned module key".into());
-        }
-        if node.chars().any(char::is_control) || module.chars().any(char::is_control) {
-            return Err("invalid pinned module key".into());
-        }
-        if *at == 0 {
-            return Err("pinned module timestamps must be positive".into());
-        }
+        validate_pin(key, *at)?;
     }
     Ok(pins)
+}
+
+fn validate_pin(key: &str, at: u64) -> std::result::Result<(), String> {
+    if key.is_empty() || key.chars().count() > MAX_PIN_KEY_LEN {
+        return Err("invalid pinned module key".into());
+    }
+    let Some((node, module)) = key.split_once('\u{0}') else {
+        return Err("invalid pinned module key".into());
+    };
+    if node.is_empty() || module.is_empty() || module.contains('\u{0}') {
+        return Err("invalid pinned module key".into());
+    }
+    if node.chars().any(char::is_control) || module.chars().any(char::is_control) {
+        return Err("invalid pinned module key".into());
+    }
+    if !(1..=9_007_199_254_740_991).contains(&at) {
+        return Err("invalid pinned module timestamp".into());
+    }
+    Ok(())
 }
 
 pub(super) async fn list_pins(State(state): State<Arc<AppState>>) -> Response {
     let _guard = state.dashboards_lock.lock().await;
     match read_document(&state) {
-        Ok(Some(document)) => Json(json!({ "pins": document.pins, "patch": true })).into_response(),
-        Ok(None) => Json(json!({ "pins": {}, "patch": true })).into_response(),
+        Ok(document) => document.unwrap_or_default().pin_snapshot(&[]),
         Err(error) => (StatusCode::INTERNAL_SERVER_ERROR, format!("{error:#}")).into_response(),
     }
+}
+
+pub(super) async fn unchecked_pins() -> Response {
+    upgrade_required()
 }
 
 pub(super) async fn save_pins(
     State(state): State<Arc<AppState>>,
     Json(body): Json<PinsUpdate>,
 ) -> Response {
-    let Some(changes) = body.changes else {
+    let (Some(changes), Some(expected)) = (body.changes, body.expected) else {
         return upgrade_required();
     };
     let _guard = state.dashboards_lock.lock().await;
@@ -683,17 +947,14 @@ pub(super) async fn save_pins(
             return (StatusCode::INTERNAL_SERVER_ERROR, format!("{error:#}")).into_response();
         }
     };
-    for (key, value) in changes {
-        if let Some(at) = value {
-            document.pins.insert(key, at);
-        } else {
-            document.pins.remove(&key);
-        }
-    }
-    document.pins = match normalize_pins(document.pins) {
-        Ok(pins) => pins,
+    let before = document.pin_revision;
+    let conflicts = match document.apply_pins(changes, &expected) {
+        Ok(conflicts) => conflicts,
         Err(error) => return (StatusCode::BAD_REQUEST, error).into_response(),
     };
+    if before == document.pin_revision {
+        return document.pin_snapshot(&conflicts);
+    }
     document.version = document_version();
     // Pin updates are not dashboard changes; leave the shared revision alone
     // so dashboard clients do not refetch on every favorite toggle.
@@ -701,7 +962,7 @@ pub(super) async fn save_pins(
         return (StatusCode::INTERNAL_SERVER_ERROR, error).into_response();
     }
     state.audit("ecosystem.pins", json!({ "count": document.pins.len() }));
-    Json(json!({ "pins": document.pins })).into_response()
+    document.pin_snapshot(&conflicts)
 }
 
 pub(super) async fn list_dashboards(State(state): State<Arc<AppState>>) -> Response {
@@ -724,16 +985,43 @@ pub(super) async fn save_dashboards(
     Json(body): Json<DashboardUpdate>,
 ) -> Response {
     let _guard = state.dashboards_lock.lock().await;
-    let dashboards = match normalize(body.dashboards) {
-        Ok(dashboards) => dashboards,
-        Err(error) => return (StatusCode::BAD_REQUEST, error).into_response(),
-    };
     let mut document = match read_document(&state) {
         Ok(Some(document)) => document,
         Ok(None) => DashboardDocument::default(),
         Err(error) => {
             return (StatusCode::INTERNAL_SERVER_ERROR, format!("{error:#}")).into_response();
         }
+    };
+    if body.dashboards.len() > MAX_DASHBOARDS {
+        return (
+            StatusCode::BAD_REQUEST,
+            format!("at most {MAX_DASHBOARDS} custom dashboards are supported"),
+        )
+            .into_response();
+    }
+    let definitions = body
+        .dashboards
+        .into_iter()
+        .map(|entry| {
+            let visible = entry.visible.unwrap_or_else(|| {
+                document
+                    .dashboards
+                    .iter()
+                    .find(|d| d.id == entry.id.trim())
+                    .map(|d| d.visible.clone())
+                    .unwrap_or_default()
+            });
+            SharedDashboard {
+                id: entry.id,
+                name: entry.name,
+                visible,
+                extra: entry.extra,
+            }
+        })
+        .collect();
+    let mut dashboards = match normalize(definitions) {
+        Ok(dashboards) => dashboards,
+        Err(error) => return (StatusCode::BAD_REQUEST, error).into_response(),
     };
     let Some(revision) = body.revision else {
         return upgrade_required();
@@ -742,15 +1030,52 @@ pub(super) async fn save_dashboards(
         return (
             StatusCode::CONFLICT,
             Json(json!({
+                "code": "stale_revision", "details": { "revision": document.revision },
                 "error": "Dashboards changed on another device. Refresh and merge your edits."
             })),
         )
             .into_response();
     }
+    for dashboard in &mut dashboards {
+        if let Some(old) = document
+            .dashboards
+            .iter()
+            .find(|old| old.id == dashboard.id)
+        {
+            for (name, value) in &old.extra {
+                dashboard
+                    .extra
+                    .entry(name.clone())
+                    .or_insert_with(|| value.clone());
+            }
+        }
+    }
     let keep: HashSet<&str> = dashboards
         .iter()
         .map(|dashboard| dashboard.id.as_str())
         .collect();
+    for (id, profiles) in body.initial_layouts {
+        if !keep.contains(id.as_str()) || document.dashboards.iter().any(|old| old.id == id) {
+            return (
+                StatusCode::BAD_REQUEST,
+                "initial layouts require a new dashboard",
+            )
+                .into_response();
+        }
+        if profiles.is_empty() {
+            continue;
+        }
+        let mut revisions = BTreeMap::new();
+        for (profile, layout) in &profiles {
+            if let Err(error) = validate_layout(profile, layout) {
+                return (StatusCode::BAD_REQUEST, error).into_response();
+            }
+            revisions.insert(profile.clone(), document.revision.saturating_add(1));
+        }
+        document.layout_revisions.insert(id.clone(), revisions);
+        document.layouts.insert(id, profiles);
+        document.layouts_initialized = true;
+    }
     document.layouts.retain(|id, _| keep.contains(id.as_str()));
     document
         .layout_revisions
@@ -778,7 +1103,7 @@ pub(super) async fn save_dashboards(
 pub(super) async fn save_layout(
     State(state): State<Arc<AppState>>,
     Path((id, profile)): Path<(String, String)>,
-    Json(body): Json<LayoutUpdate>,
+    Json(mut body): Json<LayoutUpdate>,
 ) -> Response {
     if let Err(error) = validate_layout(&profile, &body.layout) {
         return (StatusCode::BAD_REQUEST, error).into_response();
@@ -804,6 +1129,43 @@ pub(super) async fn save_layout(
     let Some(revision) = body.revision else {
         return upgrade_required();
     };
+    // Older full-profile writers know only the standard geometry fields.
+    // Preserve extension fields while allowing explicit resets of known data.
+    if let Some(previous) = document.layouts.get(&id).and_then(|p| p.get(&profile))
+        && let Some(old) = previous.as_object()
+        && let Some(next) = body.layout.as_object_mut()
+    {
+        for (name, value) in old {
+            if !matches!(
+                name.as_str(),
+                "order" | "columns" | "fullWidth" | "sizes" | "positions"
+            ) {
+                next.entry(name.clone()).or_insert_with(|| value.clone());
+            }
+        }
+        for (field, known) in [("sizes", ["width", "height"]), ("positions", ["x", "y"])] {
+            let (Some(original), Some(entries)) = (
+                old.get(field).and_then(Value::as_object),
+                next.get_mut(field).and_then(Value::as_object_mut),
+            ) else {
+                continue;
+            };
+            for (card, entry) in entries {
+                if let Some(updated) = entry.as_object_mut()
+                    && let Some(previous) = original.get(card).and_then(Value::as_object)
+                {
+                    for (key, value) in previous {
+                        if !known.contains(&key.as_str()) {
+                            updated.entry(key.clone()).or_insert_with(|| value.clone());
+                        }
+                    }
+                }
+            }
+        }
+        if let Err(error) = validate_layout(&profile, &body.layout) {
+            return (StatusCode::BAD_REQUEST, error).into_response();
+        }
+    }
     let current = document
         .layout_revisions
         .entry(id.clone())
@@ -818,6 +1180,7 @@ pub(super) async fn save_layout(
         return (
             StatusCode::CONFLICT,
             Json(json!({
+                "code": "stale_revision", "details": { "revision": *current },
                 "error": "This layout changed on another device. Review your pending layout."
             })),
         )
@@ -845,11 +1208,38 @@ pub(super) async fn save_layout(
 pub(super) async fn sync_dashboard(
     State(state): State<Arc<AppState>>,
     Path(id): Path<String>,
+    body: Option<Json<SyncRequest>>,
+) -> Response {
+    run_sync(
+        state,
+        id,
+        body.and_then(|Json(request)| request.revision),
+        None,
+    )
+    .await
+}
+
+// A distinct operation prevents an older hub ignoring a retry selector and
+// broadcasting the request to every machine.
+pub(super) async fn retry_dashboard_sync(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<String>,
+    Json(request): Json<RetryRequest>,
+) -> Response {
+    run_sync(state, id, Some(request.revision), Some(request.retry)).await
+}
+
+async fn run_sync(
+    state: Arc<AppState>,
+    id: String,
+    expected: Option<u64>,
+    retry: Option<uuid::Uuid>,
 ) -> Response {
     if id.is_empty() || id.chars().count() > MAX_ID_LEN {
         return (StatusCode::BAD_REQUEST, "invalid dashboard id").into_response();
     }
-    let payload = {
+    let token = uuid::Uuid::new_v4();
+    let (payload, revision, targets) = {
         let _guard = state.dashboards_lock.lock().await;
         let document = match read_document(&state) {
             Ok(Some(document)) => document,
@@ -860,6 +1250,15 @@ pub(super) async fn sync_dashboard(
                 return (StatusCode::INTERNAL_SERVER_ERROR, format!("{error:#}")).into_response();
             }
         };
+        if let Some(revision) = expected
+            && revision != document.revision
+        {
+            return api_error(
+                StatusCode::CONFLICT,
+                "stale_revision",
+                "Dashboards changed. Refresh and review before syncing.",
+            );
+        }
         let Some(dashboard) = document
             .dashboards
             .iter()
@@ -876,12 +1275,39 @@ pub(super) async fn sync_dashboard(
                 .entry(profile.to_string())
                 .or_insert_with(|| json!({}));
         }
-        DashboardSyncPayload {
+        let payload = DashboardSyncPayload {
             id: dashboard.id,
             name: dashboard.name,
-            visible: canonical_visibility(&dashboard.visible),
+            visible: dashboard.visible,
             layouts,
-        }
+        };
+        let mut attempts = state.dashboard_syncs.lock().expect("dashboard sync lock");
+        // Bound this table by the current document (at most 50 dashboards).
+        attempts.retain(|_, attempt| attempt.revision == document.revision);
+        let targets = if let Some(prior) = retry {
+            let Some(attempt) = attempts
+                .get_mut(&id)
+                .filter(|a| a.token == prior && !a.failed.is_empty())
+            else {
+                return api_error(
+                    StatusCode::CONFLICT,
+                    "review_expired",
+                    "Retry expired. Review the dashboard and start a new Sync.",
+                );
+            };
+            Some(std::mem::take(&mut attempt.failed))
+        } else {
+            None
+        };
+        attempts.insert(
+            id.clone(),
+            SyncAttempt {
+                revision: document.revision,
+                token,
+                failed: BTreeMap::new(),
+            },
+        );
+        (payload, document.revision, targets)
     };
     let local = json!({
         "id": "local",
@@ -889,22 +1315,53 @@ pub(super) async fn sync_dashboard(
         "ok": true,
         "omitted": [],
     });
-    let peers = state.machine_peers();
-    let results = futures_util::future::join_all(
+    let mut peers = state.machine_peers();
+    let mut missing = targets.unwrap_or_default();
+    if retry.is_some() {
+        peers.retain(|peer| missing.remove(&peer.id).is_some());
+    }
+    let mut results = futures_util::future::join_all(
         peers
             .iter()
             .map(|peer| sync_peer_dashboard(&state, peer, &payload)),
     )
     .await;
-    let failed = results
+    results.extend(missing.into_iter().map(|(id, name)| {
+        json!({
+            "id": id, "name": name, "ok": false, "error": "Machine no longer available on this hub."
+        })
+    }));
+    let failures: BTreeMap<_, _> = results
         .iter()
         .filter(|result| result.get("ok").and_then(Value::as_bool) != Some(true))
-        .count();
+        .filter_map(|row| {
+            Some((
+                row["id"].as_str()?.to_owned(),
+                row["name"].as_str()?.to_owned(),
+            ))
+        })
+        .collect();
+    let failed = failures.len();
+    let receipt = {
+        let mut attempts = state.dashboard_syncs.lock().expect("dashboard sync lock");
+        if let Some(attempt) = attempts.get_mut(&id).filter(|a| a.token == token) {
+            if failed > 0 {
+                attempt.failed = failures;
+                Some(token)
+            } else {
+                attempts.remove(&id);
+                None
+            }
+        } else {
+            None
+        }
+    };
     state.audit(
         "dashboards.sync",
-        json!({ "dashboard": id, "machines": peers.len(), "failed": failed }),
+        json!({ "dashboard": id, "machines": results.len(), "failed": failed, "retry": retry.is_some() }),
     );
-    Json(json!({ "local": local, "peers": results })).into_response()
+    Json(json!({ "local": local, "peers": results, "revision": revision, "retry": receipt }))
+        .into_response()
 }
 
 async fn sync_peer_dashboard(
@@ -920,9 +1377,20 @@ async fn sync_peer_dashboard(
             "error": "peer has no reachable URL",
         });
     };
-    let target = format!("{}/api/v1/peer/dashboards/sync", url.trim_end_matches('/'));
-    let request = crate::peers::with_auth(state.client.post(target).json(payload), peer)
-        .timeout(Duration::from_secs(DASHBOARD_SYNC_TIMEOUT_SECS));
+    // Older peer handlers can silently replace two different dashboards.
+    // Use a distinct path so they fail closed even across a daemon downgrade.
+    let target = format!(
+        "{}/api/v1/peer/dashboards/sync/checked",
+        url.trim_end_matches('/')
+    );
+    let request = crate::peers::with_auth(
+        state
+            .client
+            .post(target)
+            .json(&payload.for_target(&peer.id)),
+        peer,
+    )
+    .timeout(Duration::from_secs(DASHBOARD_SYNC_TIMEOUT_SECS));
     let response = match request.send().await {
         Ok(response) => response,
         Err(error) => {
@@ -935,18 +1403,36 @@ async fn sync_peer_dashboard(
         }
     };
     let status = response.status();
-    let text = response.text().await.unwrap_or_default();
     if status == StatusCode::NOT_FOUND {
         return json!({
             "id": peer.id,
             "name": peer.name,
             "ok": false,
             "error": format!(
-                "{} does not support dashboard sync yet; update Orqella on that machine",
+                "{} does not support collision-checked dashboard sync; update Orqella on that machine",
                 peer.name
             ),
         });
     }
+    let mut response = response;
+    let mut bytes = Vec::new();
+    let limit = if status.is_success() {
+        1024 * 1024
+    } else {
+        4096
+    };
+    loop {
+        match response.chunk().await {
+            Ok(None) => break,
+            Ok(Some(chunk)) if bytes.len() + chunk.len() <= limit => {
+                bytes.extend_from_slice(&chunk)
+            }
+            _ => {
+                return json!({"id":peer.id, "name":peer.name, "ok": false, "error":"Incomplete or oversized sync response. Check the destination."});
+            }
+        }
+    }
+    let text = String::from_utf8_lossy(&bytes);
     if !status.is_success() {
         let error = if text.trim().is_empty() {
             format!("{} returned HTTP {status}", peer.name)
@@ -961,20 +1447,20 @@ async fn sync_peer_dashboard(
         });
     }
     match serde_json::from_str::<Value>(&text) {
-        Ok(value) => json!({
+        Ok(value) if value.get("ok").is_some_and(Value::is_boolean) => json!({
             "id": peer.id,
             "name": peer.name,
-            "ok": value.get("ok").and_then(Value::as_bool).unwrap_or(true),
+            "ok": value["ok"],
             "omitted": value.get("omitted").cloned().unwrap_or_else(|| json!([])),
             "dashboard": value.get("dashboard").cloned().unwrap_or(Value::Null),
             "error": value.get("error").cloned().unwrap_or(Value::Null),
         }),
-        Err(error) => json!({
+        _ => json!({
             "id": peer.id,
             "name": peer.name,
             "ok": false,
             "error": format!(
-                "{} returned an invalid dashboard sync response: {error}",
+                "{} returned an invalid dashboard sync response",
                 peer.name
             ),
         }),
@@ -1047,6 +1533,39 @@ mod tests {
     }
 
     #[test]
+    fn expired_pin_snapshots_never_override_a_choice_after_restart() {
+        let mut doc = DashboardDocument::default();
+        let expired = doc.pin_revision;
+        for at in [1, 2, 3] {
+            let changes = (0..MAX_PINS)
+                .map(|i| (format!("local\0item-{i}"), Some(at)))
+                .collect::<BTreeMap<_, _>>();
+            let expected = changes
+                .keys()
+                .map(|key| (key.clone(), Some(doc.pin_revision)))
+                .collect();
+            assert!(doc.apply_pins(changes, &expected).unwrap().is_empty());
+        }
+        let bytes = serde_json::to_vec(&doc).unwrap();
+        validate_store(&bytes).unwrap();
+        let mut resumed: DashboardDocument = serde_json::from_slice(&bytes).unwrap();
+        let before = resumed.pin_revision;
+        assert_eq!(resumed.pin_history.len(), 2);
+        let key = "local\0item-0".to_owned();
+        let changes = BTreeMap::from([(key.clone(), None)]);
+        let stale = BTreeMap::from([(key.clone(), Some(expired))]);
+        assert_eq!(
+            resumed.apply_pins(changes.clone(), &stale).unwrap(),
+            std::slice::from_ref(&key)
+        );
+        assert_eq!(resumed.pins[&key], 3);
+        assert_eq!(resumed.pin_revision, before);
+        let reviewed = BTreeMap::from([(key.clone(), Some(before))]);
+        assert!(resumed.apply_pins(changes, &reviewed).unwrap().is_empty());
+        assert!(!resumed.pins.contains_key(&key));
+    }
+
+    #[test]
     fn normalize_pins_rejects_invalid_keys_and_timestamps() {
         for (key, at) in [
             ("missing-separator".to_string(), 1),
@@ -1071,6 +1590,31 @@ mod tests {
 
     fn installed(ids: &[&str]) -> HashSet<String> {
         ids.iter().map(|id| id.to_string()).collect()
+    }
+
+    #[test]
+    fn peer_layout_uses_only_that_peers_geometry_then_hub_defaults() {
+        let source: DashboardSyncPayload = serde_json::from_value(json!({
+            "id": "ops", "name": "Ops",
+            "visible": {"a": true, "desk:a": false, "other:b": true},
+            "layouts": {"mobile": {
+                "order": ["a", "b", "desk:c", "other:d", "desk:a"],
+                "sizes": {"a": {"height": 2}, "desk:a": {"height": 7}, "other:c": {"height": 4}}
+            }}
+        }))
+        .unwrap();
+        let desk = source.for_target("desk");
+        assert_eq!(desk.visible, BTreeMap::from([("a".to_owned(), false)]));
+        assert_eq!(desk.layouts["mobile"]["order"], json!(["c", "a", "b"]));
+        assert_eq!(desk.layouts["mobile"]["sizes"], json!({"a":{"height":7}}));
+        assert_eq!(
+            source.for_target("other").layouts["mobile"]["order"],
+            json!(["d", "a", "b"])
+        );
+        assert_eq!(
+            source.for_target("new").layouts["mobile"]["sizes"],
+            json!({"a":{"height":2}})
+        );
     }
 
     #[test]
@@ -1132,6 +1676,14 @@ mod tests {
             ]),
         };
 
+        let mut empty = DashboardDocument::default();
+        let omitted = apply_synced_dashboard(&mut empty, payload.clone(), &HashSet::new()).unwrap();
+        assert_eq!(omitted.omitted, ["hidden", "keep", "missing"]);
+        assert!(empty.dashboards[0].visible.is_empty());
+        assert_eq!(empty.layouts["ops"]["desktop"]["order"], json!([]));
+        assert_eq!(empty.layouts["ops"]["desktop"]["positions"], json!({}));
+        assert_eq!(empty.layouts["ops"]["mobile"]["sizes"], json!({}));
+
         let outcome =
             apply_synced_dashboard(&mut document, payload, &installed(&["keep", "hidden"]))
                 .unwrap();
@@ -1171,11 +1723,13 @@ mod tests {
                     id: DEFAULT_DASHBOARD_ID.to_string(),
                     name: DEFAULT_DASHBOARD_NAME.to_string(),
                     visible: BTreeMap::from([("old".to_string(), true)]),
+                    extra: BTreeMap::new(),
                 },
                 SharedDashboard {
                     id: "personal".to_string(),
                     name: "Personal".to_string(),
                     visible: BTreeMap::new(),
+                    extra: BTreeMap::new(),
                 },
             ],
             layouts: BTreeMap::from([(
@@ -1204,6 +1758,14 @@ mod tests {
             )]),
         };
 
+        let mut ambiguous = payload.clone();
+        ambiguous.id = "personal".into();
+        ambiguous.name = "DASHBOARD".into();
+        let before = serde_json::to_value(&document).unwrap();
+        let error =
+            apply_synced_dashboard(&mut document, ambiguous, &installed(&["fresh"])).unwrap_err();
+        assert!(error.contains("different dashboards"));
+        assert_eq!(serde_json::to_value(&document).unwrap(), before);
         let outcome =
             apply_synced_dashboard(&mut document, payload, &installed(&["fresh"])).unwrap();
 

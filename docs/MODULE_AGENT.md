@@ -184,13 +184,13 @@ card size, and `enabled`. Offline peers are omitted; per-node failures appear in
 ### `module.open` / `modules.open`
 
 `module.open` opens this module's own page. `modules.open` opens any installed
-module page on a machine: `{ module, node, node_name?, path }`. Both take a
+module page on a machine: `{ module, node, path, wake? }`. Both take a
 root-relative `path` and neither grants access to the other module's data.
-`modules.open` fails for an offline machine or a missing, disabled, or
-page-less target unless `wake: true` is passed; that runs the shell's standard
-cancellable wake flow before opening. Pass the displayed machine name as
-`node_name` for cards that may render from a peer; it is used only when `node`
-is unknown and the name is unique.
+`modules.open` fails for a missing, disabled, or page-less target. Pass
+`wake: true` to allow a cancellable wake for an offline machine. Use the ID
+from the module's own inventory. Peer links need a shared verified machine
+identity before Wake and live verification before opening. Display names
+are never a fallback. Offer manual selection if verification fails.
 
 ### `external.open`
 

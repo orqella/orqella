@@ -8,11 +8,41 @@ pub(super) struct AuditSetting {
 #[derive(Deserialize)]
 pub(super) struct ThemeSetting {
     theme: String,
+    theme_revision: Option<uuid::Uuid>,
 }
 
 #[derive(Deserialize)]
 pub(super) struct ThemeAgentRequest {
     prompt: String,
+    theme_revision: Option<uuid::Uuid>,
+}
+
+const THEME_CHANGED: &str = "The hub theme changed. Reload the picker and choose again.";
+
+fn theme_revision_required() -> Response {
+    (
+        StatusCode::PRECONDITION_REQUIRED,
+        Json(json!({"code": "review_required", "error": "Read the current theme before changing it."})),
+    )
+        .into_response()
+}
+
+fn select_theme(
+    state: &AppState,
+    theme: &str,
+    expected: uuid::Uuid,
+) -> anyhow::Result<Option<uuid::Uuid>> {
+    let saved = state.update_config_if(
+        |config| config.theme_revision == expected,
+        |config| {
+            config.theme = theme.to_owned();
+            config.theme_revision = uuid::Uuid::new_v4();
+        },
+    )?;
+    if saved.is_some() {
+        state.audit("theme.set", json!({ "theme": theme }));
+    }
+    Ok(saved.map(|config| config.theme_revision))
 }
 
 pub(super) async fn complete_onboarding(State(state): State<Arc<AppState>>) -> Response {
@@ -25,10 +55,27 @@ pub(super) async fn complete_onboarding(State(state): State<Arc<AppState>>) -> R
     Json(json!({ "ok": true })).into_response()
 }
 
+pub(super) async fn theme_status(State(state): State<Arc<AppState>>) -> Response {
+    let config = state.config();
+    let selected = theme::resolve(&state.paths.config_dir, &config.theme);
+    (
+        [(header::CACHE_CONTROL, "no-store")],
+        Json(json!({
+            "theme": selected.id,
+            "theme_revision": config.theme_revision,
+            "theme_stamp": selected.stamp(),
+        })),
+    )
+        .into_response()
+}
+
 pub(super) async fn set_theme(
     State(state): State<Arc<AppState>>,
     Json(body): Json<ThemeSetting>,
 ) -> Response {
+    let Some(expected) = body.theme_revision else {
+        return theme_revision_required();
+    };
     let requested = body.theme.trim().to_string();
     let theme_id = if let Some(canonical) = theme::canonical(&requested) {
         canonical.to_string()
@@ -37,19 +84,28 @@ pub(super) async fn set_theme(
     } else {
         return (StatusCode::BAD_REQUEST, "unknown theme").into_response();
     };
-    if let Err(error) = state.update_config(|config| {
-        config.theme = theme_id.clone();
-    }) {
-        return (StatusCode::INTERNAL_SERVER_ERROR, error.to_string()).into_response();
+    match select_theme(&state, &theme_id, expected) {
+        Ok(Some(revision)) => Json(
+            json!({ "ok": true, "theme": theme_id, "theme_revision": revision,
+                "theme_stamp": theme::resolve(&state.paths.config_dir, &theme_id).stamp() }),
+        )
+        .into_response(),
+        Ok(None) => api_error(StatusCode::CONFLICT, "stale_revision", THEME_CHANGED),
+        Err(_) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "Could not save the theme selection",
+        )
+            .into_response(),
     }
-    state.audit("theme.set", json!({ "theme": theme_id }));
-    Json(json!({ "ok": true, "theme": theme_id })).into_response()
 }
 
 pub(super) async fn start_theme_agent(
     State(state): State<Arc<AppState>>,
     Json(body): Json<ThemeAgentRequest>,
 ) -> Response {
+    let Some(revision) = body.theme_revision else {
+        return theme_revision_required();
+    };
     let prompt = body.prompt.trim().to_string();
     if prompt.is_empty() {
         return (StatusCode::BAD_REQUEST, "describe the theme you want").into_response();
@@ -58,32 +114,35 @@ pub(super) async fn start_theme_agent(
         return (StatusCode::BAD_REQUEST, "theme prompt is too long").into_response();
     }
     let config = state.config();
-    let base_theme = config.theme.clone();
-    let base_css = theme::custom_css(&state.paths.config_dir, &base_theme)
-        .or_else(|| {
-            let selected = theme::normalize(&base_theme);
-            let path = theme::asset_path(selected);
-            crate::shells::read_asset(&state.paths, &config, &path)
-                .or_else(|| crate::shells::read_asset(&state.paths, &config, "theme.css"))
-                .map(|bytes| String::from_utf8_lossy(&bytes).to_string())
-        })
-        .unwrap_or_default();
-    if base_css.is_empty() {
-        return (StatusCode::INTERNAL_SERVER_ERROR, "base theme is missing").into_response();
+    if config.theme_revision != revision {
+        return api_error(StatusCode::CONFLICT, "stale_revision", THEME_CHANGED);
     }
+    let selected = theme::resolve(&state.paths.config_dir, &config.theme);
+    let base_theme = selected.id;
     let fallback_name = theme::suggest_name(&prompt);
     let fallback_description = prompt.chars().take(200).collect::<String>();
     let theme_id = theme::new_custom_id(&fallback_name);
     let request = crate::agent::ThemeJobRequest {
         base_theme: base_theme.clone(),
-        base_css,
-        base_scheme: theme::selected_color_scheme(&state.paths.config_dir, &base_theme),
+        base_css: selected.css,
+        base_scheme: selected.scheme,
         theme_id: theme_id.clone(),
         fallback_name: fallback_name.clone(),
         fallback_description,
         prompt: prompt.clone(),
     };
-    match state.builder.clone().start_theme(request) {
+    let hub = Arc::clone(&state);
+    match state.builder.start_theme(request, move |id| {
+        use crate::agent::ThemeSelection;
+        match select_theme(&hub, id, revision) {
+            Ok(Some(_)) => ThemeSelection::Applied,
+            Ok(None) => ThemeSelection::Superseded,
+            Err(error) => {
+                tracing::warn!(%error, theme = id, "generated theme saved but not selected");
+                ThemeSelection::SaveFailed
+            }
+        }
+    }) {
         Ok(job) => {
             state.audit(
                 "theme.agent",
@@ -111,10 +170,100 @@ pub(super) async fn theme_agent_status(
     }
 }
 
-pub(super) async fn set_agent(
+pub(super) async fn unchecked_agent() -> Response {
+    (
+        StatusCode::PRECONDITION_REQUIRED,
+        "Refresh Build settings and use the checked agent settings endpoint.",
+    )
+        .into_response()
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct AgentEdit {
+    revision: String,
+    changes: serde_json::Map<String, Value>,
+}
+
+const AGENT_CHANGED: &str = "Build settings changed. Refresh and review again.";
+const REPLACE_CREDENTIALS: &str =
+    "Replace or remove hidden arguments and environment values before switching agents.";
+
+pub(super) async fn edit_agent(
     State(state): State<Arc<AppState>>,
-    Json(mut body): Json<AgentConfig>,
+    Json(edit): Json<AgentEdit>,
 ) -> Response {
+    let current = state.config();
+    if edit.revision != current.agent_revision() {
+        return api_error(StatusCode::CONFLICT, "stale_revision", AGENT_CHANGED);
+    }
+    // Omitted fields, including individual viewer properties, are untouched.
+    // Arrays and environment maps are replaced as units; {} clears the map.
+    let mut merged = json!(current.agent.known_settings());
+    for (key, value) in &edit.changes {
+        if key == "viewer" {
+            let Some(fields) = value.as_object() else {
+                return (StatusCode::BAD_REQUEST, "expected viewer settings").into_response();
+            };
+            for (field, value) in fields {
+                if merged["viewer"].get(field).is_none() {
+                    return (StatusCode::BAD_REQUEST, "unknown viewer setting").into_response();
+                }
+                merged["viewer"][field] = value.clone();
+            }
+        } else if merged.get(key).is_some() {
+            merged[key] = value.clone();
+        } else {
+            return (StatusCode::BAD_REQUEST, "unknown agent setting").into_response();
+        }
+    }
+    let Ok(mut next) = serde_json::from_value::<AgentConfig>(merged) else {
+        return (StatusCode::BAD_REQUEST, "invalid Build settings").into_response();
+    };
+    next.extra.clone_from(&current.agent.extra);
+    next.viewer.extra.clone_from(&current.agent.viewer.extra);
+    if next.timeout_secs > 86400 {
+        return (
+            StatusCode::BAD_REQUEST,
+            "timeout must be 0 to 86400 seconds",
+        )
+            .into_response();
+    }
+    next.command = next.command.trim().to_string();
+    let changed = next.command != current.agent.command
+        || next.effective_preset() != current.agent.effective_preset();
+    if changed
+        && ((current.agent_has_protected_args() && !edit.changes.contains_key("args"))
+            || (!current.agent.env.is_empty() && !edit.changes.contains_key("env")))
+    {
+        return (StatusCode::BAD_REQUEST, REPLACE_CREDENTIALS).into_response();
+    }
+    if !changed {
+        // Never substitute by position in an edited argv: a moved token
+        // might otherwise become a visible argument to an unrelated flag.
+        if next.args == current.redacted_agent_args() {
+            next.args.clone_from(&current.agent.args);
+        }
+        for (key, value) in &mut next.env {
+            if value == "[redacted]"
+                && let Some(saved) = current.agent.env.get(key)
+            {
+                value.clone_from(saved);
+            }
+        }
+    }
+    save_agent(&state, next, &edit.revision)
+}
+
+fn save_agent(state: &AppState, mut body: AgentConfig, revision: &str) -> Response {
+    if body
+        .args
+        .iter()
+        .chain(body.env.values())
+        .any(|value| value.contains("[redacted]"))
+    {
+        return (StatusCode::BAD_REQUEST, "Replace or remove [redacted] values. Leave the entire argument list unchanged to preserve hidden arguments for the same program.").into_response();
+    }
     let preset = body.effective_preset();
     if !matches!(
         preset.as_str(),
@@ -124,32 +273,26 @@ pub(super) async fn set_agent(
     }
     body.preset = preset.clone();
     body.command = body.command.trim().to_string();
-    if body.command.is_empty() {
+    if body.command.is_empty() || body.command.contains('\0') {
         return (StatusCode::BAD_REQUEST, "agent command is required").into_response();
     }
-    if body.args.len() > 64 || body.args.iter().any(|arg| arg.len() > 4096) {
+    if body.args.len() > 64
+        || body
+            .args
+            .iter()
+            .any(|arg| arg.len() > 4096 || arg.contains('\0'))
+    {
         return (StatusCode::BAD_REQUEST, "agent args are too large").into_response();
     }
     if body.env.len() > 64
-        || body
-            .env
-            .iter()
-            .any(|(key, value)| key.is_empty() || key.contains('=') || value.len() > 8192)
+        || body.env.iter().any(|(key, value)| {
+            key.is_empty()
+                || key.contains(['=', '\0'])
+                || value.contains('\0')
+                || value.len() > 8192
+        })
     {
         return (StatusCode::BAD_REQUEST, "invalid agent environment").into_response();
-    }
-    // The API returns literal environment values as `[redacted]`. Preserve the
-    // existing value when the settings form saves that unchanged marker.
-    let previous_env = state.config().agent.env.clone();
-    for (key, value) in &mut body.env {
-        if value == "[redacted]"
-            && let Some(previous) = previous_env.get(key)
-        {
-            *value = previous.clone();
-        }
-    }
-    if body.timeout_secs > 86_400 {
-        body.timeout_secs = 86_400;
     }
     body.viewer.kind = body.viewer.kind.trim().to_ascii_lowercase();
     body.viewer.module = body.viewer.module.trim().to_string();
@@ -177,27 +320,48 @@ pub(super) async fn set_agent(
         )
             .into_response();
     }
-    if body.viewer.kind == "url"
-        && !(body.viewer.url.starts_with("http://") || body.viewer.url.starts_with("https://"))
-    {
+    if let Some(viewer) = body.resolved_viewer() {
+        if viewer.kind == "url" && !valid_viewer_url(&viewer.url) {
+            return (
+                StatusCode::BAD_REQUEST,
+                "Use an HTTP(S) viewer URL with a fixed host and no credentials.",
+            )
+                .into_response();
+        }
+        if viewer.kind == "module" && util::validate_module_id(&viewer.module).is_err() {
+            return (StatusCode::BAD_REQUEST, "invalid viewer module ID").into_response();
+        }
+        if viewer.kind != "url" && launches::checked_path(Some(&viewer.path)).is_err() {
+            return (StatusCode::BAD_REQUEST, "Use a root-relative viewer path.").into_response();
+        }
+    } else if body.viewer.kind == "url" {
         return (
             StatusCode::BAD_REQUEST,
-            "conversation viewer URL must start with http:// or https://",
+            "conversation viewer URL is required",
         )
             .into_response();
     }
 
-    if let Err(error) = state.update_config(|config| {
-        config.agent = body.clone();
-    }) {
-        return (StatusCode::INTERNAL_SERVER_ERROR, error.to_string()).into_response();
-    }
-    state.builder.set_agent(body.clone());
+    let config = match state.update_config_if(
+        |config| config.agent_revision() == revision,
+        |config| {
+            config.agent = body.clone();
+        },
+    ) {
+        Ok(Some(saved)) => saved,
+        Ok(None) => return api_error(StatusCode::CONFLICT, "stale_revision", AGENT_CHANGED),
+        Err(_) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "Could not save Build settings",
+            )
+                .into_response();
+        }
+    };
     state.audit(
         "agent.set",
         json!({ "preset": preset, "command": body.command }),
     );
-    let config = state.config();
     Json(json!({
         "ok": true,
         "agent": config.config_summary()["agent"],

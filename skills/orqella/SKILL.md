@@ -179,8 +179,9 @@ Platform installers build, install, restart the service, and check health:
 ```
 
 The macOS installer does not edit `/etc/hosts`; Safari host entries are an
-optional `orqella hosts install` step. `orqella update apply` downloads the
-latest published GitHub release for this platform, verifies its checksum,
+optional `orqella hosts install` step. Review `orqella update check` and pass
+its `review` ID to `orqella update apply --review <review-id>`. The updater
+downloads the exact reviewed GitHub release, verifies its signed archive hash,
 replaces the binary, refreshes the agent skill, and restarts the daemon. It
 does not use a git checkout.
 
@@ -207,16 +208,22 @@ orqella service status
 orqella service uninstall
 orqella doctor
 orqella shell status           # active shell bundle, source, last check
-orqella shell update           # install the latest signed shell bundle
-orqella shell install <path>   # install a local bundle directory or .tar.gz
+orqella shell list             # installed choices, background policy and last checks
+orqella shell check            # review the default's signed update
+orqella shell update --review ID  # install that exact bundle
+orqella shell install <path>   # review a local bundle; repeat with --approve DIGEST
+orqella shell repair KEY --revision REV --generation UUID  # exact signed copy
+orqella shell reset            # embedded default, disable overrides; works offline
 ```
 
-The dashboard shell is a static application from the
-[`orqella-shell`](https://github.com/orqella/orqella-shell) repository. It is
-embedded in the daemon as a fallback and can be replaced by a signed, versioned
-bundle under `<data>/shell/` without rebuilding or restarting the daemon. A
-bundle that does not support the daemon's `api_version` is ignored and the
-embedded shell is served. See `docs/SHELL.md`.
+The official [`orqella-shell`](https://github.com/orqella/orqella-shell)
+is embedded for recovery. Independent dashboard products can be installed
+under `<data>/shell/` without a restart. Each one has full dashboard access.
+Use `/__orqella/recovery` to choose, repair or revoke a product. Add
+`--activate` to both local install commands to change the hub default.
+**Shells and recovery** can enable background checks
+for signed shells other than the hub default. Automatic installation is a
+separate opt-in for each installation. See `docs/SHELL.md`.
 
 `orqella setup` updates the module store and config on disk. It stops and
 restarts a managed per-user service automatically; stop a manual `orqella
@@ -274,7 +281,7 @@ orqella backup restore <file>   # restore a backup zip
 orqella backup                  # print backup help
 orqella support                 # redacted troubleshooting bundle
 orqella update check
-orqella update apply
+orqella update apply --review <review-id>
 orqella rotate-peer
 orqella uninstall
 orqella uninstall --purge       # also deletes config and data
@@ -290,6 +297,17 @@ restart it afterwards. If the path is omitted, the newest
 and redacts credentials; share that when asking for help. `orqella uninstall`
 removes the service but keeps local state; `--purge` also deletes config and
 data.
+
+Restore checks shell files and publisher proofs offline. The destination's
+trust, pins and newer releases take precedence. Use `orqella shell list`
+and **Shells and recovery** to inspect conflicts and approve or explicitly
+roll back restored releases. A fresh hub opens the embedded dashboard.
+Repair a damaged active or retained release first. If the original is
+unavailable, `backup create FILE --omit-damaged-shells` explicitly writes
+a partial ZIP with an omission list. For damaged destination releases,
+review the restore output before using `--quarantine-damaged-shells`.
+Active, pinned and known-good copies also require the current
+`--confirm-protected-shells REVIEW_ID`. See `docs/RECOVERY.md`.
 
 ## Module commands
 
@@ -563,7 +581,7 @@ Host APIs:
 | `proxy.configure` | `node.proxy:<mount>` + `node.proxy.manage:<mount>` | Create or update this module's own proxy mount; applies without a daemon restart. |
 | `app.open` | `app.open` | Open a full app surface; accepts optional `path` and `handoff`. |
 | `module.open` | none | Open this module's own page at a root-relative path. |
-| `modules.open` | none | Open another installed module's page on a named machine (`{ module, node, node_name?, path, wake? }`); navigation only. `wake: true` uses the cancellable wake flow for an offline machine. |
+| `modules.open` | none | Open an installed module page by caller-relative machine ID (`{ module, node, path, wake? }`); navigation only. Peer links need verified identity before Wake and live verification before opening. Never use a display name. |
 | `shell.fullscreen` | none | Desktop shell only: enter or leave native window fullscreen. |
 | `external.open` | none | Open an HTTP(S) URL in a new tab; the SDK routes `target="_blank"` links with `noopener`/`noreferrer` through it. |
 | `system.pick_directory` | `fs.pick` | Trusted-shell folder picker; returns the chosen path. |
@@ -625,7 +643,9 @@ ready_timeout_ms = 15000
   outside the module directory.
 - `backend.network` is reserved; sidecars currently share the host network.
 - `backend.platforms` is an optional allow-list (`linux`, `macos`, `windows`).
-  On other hosts the sidecar is not started and non-backend surfaces still run.
+  A supported sidecar also needs a command or matching artifact. Unsupported
+  hosts refuse restart and backend/MCP grants, remove these grants on restore
+  or scan, and keep non-backend surfaces available. Review again when supported.
 - Python requirements create a managed venv under the daemon data directory at
   `sidecar-venvs/<module-id>` and refresh when the requirements file changes.
 - Sidecar logs are in the daemon data directory. Use **Show log** in
@@ -724,8 +744,9 @@ and selectors. The Theme card in Settings shows the resolved path and has a
 
 Custom themes are standalone files under `<config>/themes/<id>.css` with a
 `<id>.json` metadata sidecar; they appear in the same picker. The Theme card's
-prompt uses the configured default agent to create a complete new theme and
-select it. Generating a theme does not modify the personal override, and each
+prompt uses the configured default agent to create a complete new theme. The
+hub selects it even if the tab closes, unless someone made a newer choice.
+Generating a theme does not modify the personal override, and each
 generation creates a separate theme rather than editing an existing one.
 
 ### Revising a custom theme

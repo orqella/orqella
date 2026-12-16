@@ -1,7 +1,7 @@
 ; Orqella combined Windows installer.
 ;
-; Installs the daemon/CLI and, when DESKTOP_SETUP is provided, the latest
-; Orqella Desktop NSIS installer. Per-user only: no administrator prompt.
+; Bundles the daemon/CLI and the reviewed Orqella Desktop NSIS installer.
+; Per-user only: no administrator prompt.
 ;
 ; AI and remote access are optional first-launch choices. Automation can
 ; explicitly request OpenCode with ORQELLA_OPENCODE=install (or 1/yes/true).
@@ -23,6 +23,9 @@ Unicode true
 !endif
 !ifndef DAEMON_EXE
   !error "DAEMON_EXE is required"
+!endif
+!ifndef DESKTOP_SETUP
+  !error "DESKTOP_SETUP is required"
 !endif
 !ifndef OUTFILE
   !error "OUTFILE is required"
@@ -115,7 +118,6 @@ Section "Orqella daemon and CLI" SEC_DAEMON
   WriteRegDWORD HKCU "${UNINST_KEY}" "NoRepair" 1
 SectionEnd
 
-!ifdef DESKTOP_SETUP
 Section "Orqella Desktop app" SEC_DESKTOP
   ; The desktop setup cannot replace a running desktop client either.
   nsExec::Exec 'taskkill /IM orqella-desktop.exe /F'
@@ -132,7 +134,6 @@ Section "Orqella Desktop app" SEC_DESKTOP
     MessageBox MB_ICONEXCLAMATION "The Orqella Desktop installer returned exit code $2. You can install it later from https://orqella.io/#download."
   ${EndIf}
 SectionEnd
-!endif
 
 Section "-Start Orqella"
   ; Legacy automation only. Never infer consent from the machine's PATH.
@@ -161,9 +162,7 @@ SectionEnd
 
 !insertmacro MUI_FUNCTION_DESCRIPTION_BEGIN
   !insertmacro MUI_DESCRIPTION_TEXT ${SEC_DAEMON} "The Orqella daemon, command-line tools, per-user service, and dashboard."
-  !ifdef DESKTOP_SETUP
-    !insertmacro MUI_DESCRIPTION_TEXT ${SEC_DESKTOP} "The native Orqella Desktop app."
-  !endif
+  !insertmacro MUI_DESCRIPTION_TEXT ${SEC_DESKTOP} "The native Orqella Desktop app."
 !insertmacro MUI_FUNCTION_DESCRIPTION_END
 
 Function .onInit

@@ -85,7 +85,7 @@ pub(super) async fn node_list_dirs(
     if node == "local" {
         return list_dirs(Query(query)).await;
     }
-    let peer = match peer_by_id(&state, &node).await {
+    let peer = match peer_by_id(&state, &node) {
         Ok(peer) => peer,
         Err(error) => return (StatusCode::NOT_FOUND, error.to_string()).into_response(),
     };
@@ -100,6 +100,7 @@ pub(super) async fn node_list_dirs(
     match state
         .client
         .get(target)
+        .header("X-Orqella", "1")
         .header("X-Orqella-Peer-Token", &peer.token)
         .timeout(std::time::Duration::from_secs(15))
         .send()

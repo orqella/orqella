@@ -18,6 +18,37 @@ they cover the signed bytes. Every signature is timestamped with
 `http://timestamp.acs.microsoft.com`; Artifact Signing certificates are valid
 for only three days, so the timestamp is what keeps old releases verifiable.
 
+## Review the Desktop pair
+
+Each daemon release requires one tested Windows Desktop installer. First
+publish the reviewed stable Desktop release. Test its signed x64 NSIS setup
+with the candidate daemon on a clean Windows machine, including Atlas,
+official and offline recovery. Verify the signer and timestamp as below and
+compare the installer's SHA-256 with the tested build and `SHA256SUMS.txt`.
+
+Commit **one** checksum line in `release/windows-desktop/<daemon-version>.sha256`
+before tagging the daemon. Use the daemon version without `v` for the file
+and the independent Desktop version in the asset name. From a directory
+containing the exact tested setup, for example:
+
+```bash
+mkdir -p "$CORE/release/windows-desktop"
+sha256sum "Orqella.Desktop_${DESKTOP_VERSION}_x64-setup.exe" \
+  > "$CORE/release/windows-desktop/${DAEMON_VERSION}.sha256"
+```
+
+Review that change alongside the Windows test record. A newer Desktop
+release never changes the pair. From the core root, `pwsh -File
+scripts/windows-desktop.ps1 -Version "$DAEMON_VERSION" -Check` validates
+the pin format. Run `pwsh -File tests/windows-desktop.ps1` for an offline
+rehearsal with synthetic assets and signature results.
+
+The Windows job downloads only that stable tag's named setup and checksums.
+It requires one matching checksum, the committed digest and valid timestamped
+Authenticode before compiling. The publish job checks the combined installer's
+digest against the Windows signing job. Missing, changed or unverifiable
+inputs block the daemon release on **every** platform.
+
 ## Azure setup
 
 1. Create the Artifact Signing account, complete identity validation, and create

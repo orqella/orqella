@@ -5,6 +5,64 @@ use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
 pub const DEFAULT_THEME: &str = "nocturne";
+#[derive(rust_embed::RustEmbed)]
+#[folder = "src/assets/platform"]
+struct PlatformAssets;
+
+/// Reserved public URLs cannot be supplied or shadowed by a selected shell.
+pub(crate) fn platform_path(path: &str) -> bool {
+    matches!(path, "module.css" | "logo.png" | "theme.css") || path.starts_with("themes/")
+}
+
+pub(crate) fn platform_asset(path: &str) -> Option<Vec<u8>> {
+    let name = match path {
+        "module.css" | "logo.png" | "theme.css" => path.to_owned(),
+        _ => asset_path(canonical(
+            path.strip_prefix("themes/")?.strip_suffix(".css")?,
+        )?),
+    };
+    PlatformAssets::get(&name).map(|asset| asset.data.into_owned())
+}
+
+pub(crate) struct ResolvedTheme {
+    pub id: String,
+    pub css: String,
+    pub scheme: String,
+}
+
+impl ResolvedTheme {
+    // This value can reach module contexts. Never hash the personal override.
+    pub fn stamp(&self) -> String {
+        use sha2::{Digest, Sha256};
+        hex::encode(
+            Sha256::new()
+                .chain_update(&self.scheme)
+                .chain_update(&self.css)
+                .finalize(),
+        )
+    }
+}
+
+/// The same public selection drives the picker, module styles and generation.
+pub(crate) fn resolve(config_dir: &Path, selected: &str) -> ResolvedTheme {
+    let id = selected.trim();
+    if let Some(css) = custom_css(config_dir, id) {
+        return ResolvedTheme {
+            id: id.into(),
+            css,
+            scheme: custom_metadata(config_dir, id).color_scheme,
+        };
+    }
+    let id = normalize(id);
+    ResolvedTheme {
+        id: id.into(),
+        css: platform_asset(&asset_path(id))
+            .and_then(|bytes| String::from_utf8(bytes).ok())
+            .unwrap_or_else(|| include_str!("assets/platform/theme.css").to_owned()),
+        scheme: color_scheme(id).into(),
+    }
+}
+
 const CUSTOM_THEMES_DIR: &str = "themes";
 const MAX_NAME_CHARS: usize = 48;
 const MAX_DESCRIPTION_CHARS: usize = 200;
@@ -151,10 +209,7 @@ fn custom_meta(config_dir: &Path, id: &str) -> Option<CustomThemeMeta> {
     serde_json::from_str(&raw).ok()
 }
 
-fn custom_option(config_dir: &Path, id: &str) -> Option<ThemeOption> {
-    if !valid_custom_id(id) || custom_css(config_dir, id).is_none() {
-        return None;
-    }
+fn custom_metadata(config_dir: &Path, id: &str) -> ThemeOption {
     let meta = custom_meta(config_dir, id).unwrap_or_default();
     let name = meta.name.split_whitespace().collect::<Vec<_>>().join(" ");
     let name = if name.is_empty() {
@@ -168,7 +223,7 @@ fn custom_option(config_dir: &Path, id: &str) -> Option<ThemeOption> {
     } else {
         "dark".into()
     };
-    Some(ThemeOption {
+    ThemeOption {
         id: id.to_string(),
         name,
         description: meta
@@ -178,7 +233,7 @@ fn custom_option(config_dir: &Path, id: &str) -> Option<ThemeOption> {
             .join(" "),
         color_scheme,
         custom: true,
-    })
+    }
 }
 
 /// Built-in themes followed by installed custom themes.
@@ -194,8 +249,8 @@ pub fn catalog(config_dir: &Path) -> Vec<ThemeOption> {
             let Some(id) = path.file_stem().and_then(|stem| stem.to_str()) else {
                 continue;
             };
-            if let Some(option) = custom_option(config_dir, id) {
-                custom.push(option);
+            if custom_css(config_dir, id).is_some() {
+                custom.push(custom_metadata(config_dir, id));
             }
         }
     }
@@ -211,16 +266,37 @@ pub fn custom_css(config_dir: &Path, id: &str) -> Option<String> {
     let path = custom_dir(config_dir).join(format!("{id}.css"));
     std::fs::read_to_string(path)
         .ok()
-        .filter(|css| !css.trim().is_empty())
+        .filter(|css| usable_css(css))
 }
 
-pub fn selected_color_scheme(config_dir: &Path, id: &str) -> String {
-    if let Some(scheme) = canonical(id).map(color_scheme) {
-        return scheme.to_string();
+fn usable_css(css: &str) -> bool {
+    if css.contains('\0') {
+        return false;
     }
-    custom_option(config_dir, id)
-        .map(|theme| theme.color_scheme)
-        .unwrap_or_else(|| color_scheme(DEFAULT_THEME).to_string())
+    let mut rest = css;
+    let mut rules = String::new();
+    while let Some((prefix, comment)) = rest.split_once("/*") {
+        rules.push_str(prefix);
+        let Some((_, suffix)) = comment.split_once("*/") else {
+            return false;
+        };
+        rest = suffix;
+    }
+    rules.push_str(rest);
+    // Check the minimum shared token without confusing --bg-soft with --bg.
+    rules.split_inclusive('}').any(|block| {
+        let Some((selector, declarations)) =
+            block.strip_suffix('}').and_then(|s| s.rsplit_once('{'))
+        else {
+            return false;
+        };
+        selector.contains(":root")
+            && declarations.split(';').any(|declaration| {
+                declaration
+                    .split_once(':')
+                    .is_some_and(|(name, value)| name.trim() == "--bg" && !value.trim().is_empty())
+            })
+    })
 }
 
 fn slugify(value: &str) -> String {
@@ -298,8 +374,8 @@ pub fn install_custom(
     if !matches!(color_scheme, "light" | "dark") {
         bail!("theme color scheme must be light or dark");
     }
-    if css.trim().is_empty() {
-        bail!("theme CSS is empty");
+    if !usable_css(css) {
+        bail!("theme CSS requires :root and a background token");
     }
     let dir = custom_dir(config_dir);
     std::fs::create_dir_all(&dir)?;
@@ -383,19 +459,17 @@ mod tests {
     #[test]
     fn every_theme_has_a_shipped_stylesheet_and_unique_id() {
         let mut ids = std::collections::HashSet::new();
-        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("web");
         for theme in THEMES {
             assert!(ids.insert(theme.id), "duplicate theme id {}", theme.id);
             assert!(!theme.name.trim().is_empty());
             assert!(!theme.description.trim().is_empty());
             assert!(matches!(theme.color_scheme, "dark" | "light"));
-            let path = root.join(asset_path(theme.id));
-            assert!(path.is_file(), "{} is missing", path.display());
-            let css = std::fs::read_to_string(&path).unwrap();
+            let path = asset_path(theme.id);
+            let css = String::from_utf8(platform_asset(&path).unwrap()).unwrap();
+            assert!(usable_css(&css), "{path} cannot be used for generation");
             assert!(
-                css.contains(":root"),
-                "{} has no root tokens",
-                path.display()
+                css.contains(":root") && css.contains("--bg:"),
+                "{path} has no root tokens"
             );
         }
         assert_eq!(asset_path(DEFAULT_THEME), "theme.css");
@@ -403,8 +477,7 @@ mod tests {
 
     #[test]
     fn cyber_theme_freezes_ambient_motion_for_the_desktop_shell() {
-        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("web");
-        let css = std::fs::read_to_string(root.join("themes/cyber.css")).unwrap();
+        let css = String::from_utf8(platform_asset("themes/cyber.css").unwrap()).unwrap();
         assert!(css.contains("html[data-orqella-motion=\"reduce\"]::after"));
         assert!(css.contains("animation: none;"));
     }
@@ -442,9 +515,40 @@ mod tests {
         assert_eq!(custom.description, "A dark garden palette.");
         assert!(custom.custom);
         assert!(custom_css(dir.path(), &id).is_some());
-        assert_eq!(selected_color_scheme(dir.path(), &id), "dark");
+        assert_eq!(resolve(dir.path(), &id).scheme, "dark");
         assert!(custom_css(dir.path(), "custom-missing").is_none());
         assert!(custom_css(dir.path(), "custom-../escape").is_none());
+    }
+
+    #[test]
+    fn broken_theme_files_fall_back_consistently_without_exposing_overrides() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::create_dir(custom_dir(root)).unwrap();
+        let path = custom_dir(root).join("custom-test.css");
+        let default = resolve(root, DEFAULT_THEME);
+        std::fs::write(root.join("theme.css"), ":root { --private: secret; }").unwrap();
+        for css in [
+            "",
+            "not CSS",
+            ":root { --bg-soft: red; }",
+            ":root { --bg: ; }",
+            ":root { --bg: red;",
+        ] {
+            std::fs::write(&path, css).unwrap();
+            let selected = resolve(root, "custom-test");
+            assert_eq!(selected.id, DEFAULT_THEME);
+            assert_eq!(selected.stamp(), default.stamp());
+            assert_eq!(selected.css, default.css);
+            assert_eq!(catalog(root).len(), THEMES.len());
+        }
+        std::fs::write(path, ":root { --bg : #eee; }").unwrap();
+        std::fs::write(custom_dir(root).join("custom-test.json"), "{").unwrap();
+        let custom = resolve(root, "custom-test");
+        assert_eq!(custom.scheme, "dark");
+        assert_ne!(custom.stamp(), default.stamp());
+        assert_eq!(catalog(root).last().unwrap().name, custom.id);
+        assert_eq!(resolve(root, "catppuccin-latte").id, "daybreak");
     }
 
     #[test]

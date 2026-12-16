@@ -2,23 +2,25 @@
 
 ## Release workflows
 
-The repository has two tag-driven release workflows:
+Release tags are independent:
 
 | Product | Tag | Workflow | Assets |
 | --- | --- | --- | --- |
 | Daemon / CLI | `v0.8.0` | `.github/workflows/release.yml` | Linux x86_64, macOS Intel/Apple Silicon, Windows x86_64, Windows combined setup, `install.sh` |
 | Desktop | `desktop-v0.2.1` | `.github/workflows/release-desktop.yml` | Tauri bundles for Linux, macOS, Windows |
-| Shell | `shell-v0.2.0` | `orqella-shell` `.github/workflows/release.yml` | Signed shell bundle, checksum, `ORQELLA_SHELL_UPDATE.json` |
+| Shell | `shell-v0.2.0` | `orqella-shell` `.github/workflows/release.yml` | Signed shell bundle, checksum, `ORQELLA_SHELL_V2.json` |
+| Shell Kit and runner | `shell-kit-v0.1.0` | `.github/workflows/release-shell-kit.yml` | Versioned tarball, `.sha256` and `.sha256.minisig` |
 
-Both workflows can also be dispatched manually with an existing tag. The version
+Daemon and Desktop workflows can also be dispatched manually with an existing tag. The version
 in `Cargo.toml` (daemon) or `client/Cargo.toml` (desktop) must match the tag.
 The daemon workflow publishes `SHA256SUMS.txt`; the desktop workflow adds
 `SHA256SUMS.txt` after all matrix jobs finish. The daemon workflow can sign the
 update manifest itself: when `MINISIGN_PRIVATE_KEY` is configured it signs a
-fresh `ORQELLA_UPDATE.json` for the tagged commit, verifies it, and attaches it
-to the release. Without that secret it verifies a manifest committed in the
-tagged revision. When `ORQELLA_UPDATE_PUBLIC_KEY` is configured, a tag without
-a signed manifest fails the release; otherwise it publishes binary assets only.
+fresh `ORQELLA_UPDATE.json` for the tagged commit **after** building all
+four archives. It verifies these hashes again before publishing. A manifest
+committed before the builds is never used. When `ORQELLA_UPDATE_PUBLIC_KEY`
+is configured, a missing CI signature fails publication; if neither signing
+secret is configured, binary assets can be published for offline signing.
 
 Desktop releases sign macOS with a Developer ID certificate and notarize with
 Apple. Windows desktop bundles and the daemon/CLI Windows assets are signed
@@ -26,13 +28,28 @@ with Azure Artifact Signing; see `docs/WINDOWS_SIGNING.md` for the required
 release environment secrets and variables. Tauri updater signing is separate
 and uses `TAURI_SIGNING_PRIVATE_KEY` and `TAURI_SIGNING_PRIVATE_KEY_PASSWORD`.
 
-The shell repository runs its own release workflow. It verifies the tag against
-`package.json`, builds the deterministic bundle, signs
-`ORQELLA_SHELL_UPDATE.json` with minisign, and publishes the archive, checksum,
-and signature. The daemon verifies the signature against `[shell] public_key`
-(falling back to `[update] public_key`, then the official key compiled in from
-`release/orqella-update.pub`) before installing. The built-in key means users
-never configure shell signing themselves. See [`SHELL.md`](SHELL.md).
+The shell repository runs its own release workflow. Pin an independently
+buildable core commit with its existing embedded recovery copy and a Connect
+commit. Use the daemon and SDK from that core revision. Verify the signed kit
+and compare its runtime to the vendored files. The workflow verifies the tag
+against `package.json`, builds the deterministic bundle, checks all browser
+claims including Connect and simulates native clients. It signs
+`ORQELLA_SHELL_V2.json` with minisign and publishes the archive, checksum,
+and signature. Installed dashboards use their own approved product ID,
+repository and key. The embedded update path requires the official binding;
+review a fork or a changed binding separately. See [`SHELL.md`](SHELL.md).
+
+The kit workflow checks the version in `shell-kit/package.json`, verifies
+the previous stable kit **before extraction**, checks contract migrations,
+and runs the no-checkout author job. The publishing job checks the tested
+archive digest and signs its exact `sha256sum` line with the official
+update key. It requires `MINISIGN_PRIVATE_KEY` and, for an encrypted key,
+`MINISIGN_PASSWORD`. Verification uses `release/orqella-update.pub`.
+There is no unsigned kit publication path. Run `bash tests/shell-kit-release.sh`
+for an offline rehearsal with disposable keys. For a reviewed local build,
+`MINISIGN_SECRET_KEY=/absolute/path/to/key bash scripts/shell-kit-sign.sh 0.1.0 target/shell-kit`
+signs the same checksum once. Follow the [verification instructions](../shell-kit/README.md#verify-a-release)
+against the three downloaded files before advancing any runtime pins.
 
 Expected secrets:
 
@@ -52,9 +69,9 @@ Expected secrets:
 
 Windows signing also uses the `ARTIFACT_SIGNING_ENDPOINT`,
 `ARTIFACT_SIGNING_ACCOUNT`, and `ARTIFACT_SIGNING_PROFILE` environment
-variables. CI can sign the update manifest from repository secrets, or verify a
-manifest signed offline; the offline path never gives CI the minisign secret
-key. Run `windows-signing-check.yml` after changing Azure credentials or roles.
+variables. Sign final builds in CI or offline. The offline path never gives
+CI the minisign secret key. Run `windows-signing-check.yml` after changing
+Azure credentials or roles.
 
 ## Local checks
 
@@ -75,16 +92,50 @@ macOS and Windows run workspace checks; platform-specific service behavior still
 must be exercised on real machines before a release. Mobile release workflows
 live in the private mobile repository.
 
+## Dashboard release stop conditions
+
+Before tagging, the release lead records the candidate commits (including
+the embedded pin), artifact hashes, trusted public key fingerprints, supported
+protocol ranges, suite version, device results, known limits and recovery
+build. Keep a private pre-upgrade backup for each rehearsal hub. Run offline
+with the update service unavailable as well as with signed releases. Record
+the actual client and transport; a simulator cannot sign off a device.
+
+| Stop promotion on | Owner responsible for correction and retest |
+| --- | --- |
+| Lost edits, changed grants, crossed publisher bindings, failed restore or rollback | Daemon storage and authorization maintainers |
+| Credential disclosure, wrong destination, invalid signature or unverified archive | Security and release maintainers |
+| Unreachable recovery, broken required client or lost connectivity on resume | Affected client or Connect maintainer and daemon recovery maintainer |
+| Undocumented protocol change, missing required scenario, unsupported regression or stale generated file | Contract and Shell Kit maintainers |
+| Startup or resource budget exceeded, or growing resources after disposal | Affected dashboard, kit and client maintainers |
+
+Freeze promotion of affected artifacts and notify downstream maintainers.
+Record only sanitized reproduction steps and the failing build identifiers.
+Pause automatic application on rehearsal hubs, pin a working release or use
+[embedded recovery](RECOVERY.md). For a broken client or gateway, return to
+the last verified compatible build and reconnect explicitly. For a daemon
+failure, stop the service, verify the recovery binary and restore a compatible
+pre-upgrade backup on a disposable home first. Never replace the bytes at
+an existing version. Re-run the failing case and affected matrix against the
+replacement builds, including published-download verification after release.
+The release lead records the results and obtains explicit sign-off before
+resuming promotion.
+
 ## Cutting a release
 
-```bash
-# Daemon / CLI
-git tag v0.8.0
-git push origin v0.8.0
+For a new Windows pair, release Desktop first, [review and commit the
+installer pin](WINDOWS_SIGNING.md#review-the-desktop-pair), then tag the
+daemon. When reusing an existing Desktop release, test it against the new
+daemon and commit a pin for that daemon version. Example tag formats:
 
+```bash
 # Desktop
 git tag desktop-v0.2.1
 git push origin desktop-v0.2.1
+
+# Daemon / CLI, after Windows pair review
+git tag v0.8.0
+git push origin v0.8.0
 ```
 
 The website reads published GitHub releases through
@@ -97,17 +148,22 @@ Installed daemons update from GitHub Releases. `orqella update check` queries
 non-prerelease `v<version>` release, selects the archive for the current
 platform, and compares its version to the running binary.
 
-`orqella update apply` downloads that archive, verifies the matching entry in
-`SHA256SUMS.txt`, extracts the binary, replaces the running executable, and
+Review the machine, repository, version, signer and archive checksum. Pass
+the returned `review` to `orqella update apply --review <review-id>`. It
+rechecks that release, verifies the downloaded archive against the signed
+hash, extracts the binary, replaces the running executable, and
 restarts the per-user service. When no managed service is installed it starts
 the updated daemon. It does not use git, Cargo, a checkout, or an installer
 script.
 
-If `[update] public_key` is set (or `ORQELLA_UPDATE_PUBLIC_KEY` was baked into
-the build), the release must also include a valid minisign-signed
-`ORQELLA_UPDATE.json` and `ORQELLA_UPDATE.json.minisig`. The manifest version
-must match the release tag. Without a configured key, the updater verifies the
-SHA-256 checksum only.
+Every update requires `ORQELLA_UPDATE.json` (schema 2) and
+`ORQELLA_UPDATE.json.minisig`. The version must match the tag. `archives`
+contains one `{name,sha256}` per final daemon archive. A version-only
+signature or standalone `SHA256SUMS.txt` cannot authorize installation.
+`[update] public_key` overrides `ORQELLA_UPDATE_PUBLIC_KEY` (environment,
+then build); the official repository defaults to the embedded key.
+Unmanaged daemons may require a manual restart followed by bare
+`orqella update apply` to confirm health and finish the pending update.
 
 Set `ORQELLA_GITHUB_TOKEN` in the daemon environment when GitHub API rate
 limits are a concern.
@@ -125,10 +181,10 @@ SHA256SUMS.txt
 ```
 
 The Windows setup is a per-user NSIS installer that bundles the daemon with the
-latest published Orqella Desktop NSIS setup. It installs both apps, adds the
-CLI to the user PATH, and registers the startup entry. If no published desktop
-release is available, the workflow does not attach a combined setup and the
-Windows archive remains the fallback. The Windows archive binary and the
+reviewed, checksum-pinned Desktop setup. It installs both apps, adds the
+CLI to the user PATH, and registers the startup entry. If the exact pair
+cannot be verified and bundled, stop publication of the entire daemon
+release. The Windows archive binary and the
 combined setup are Authenticode-signed with Azure Artifact Signing.
 
 `install.sh` is the Linux/macOS one-command installer served at
@@ -139,9 +195,7 @@ first authorized dashboard session. Publish the script as a
 release asset and copy it into the website build with
 `website/scripts/vendor_install.py`.
 
-The signed manifest is optional, but required when a public key is configured.
-The release workflow fails closed when `ORQELLA_UPDATE_PUBLIC_KEY` is configured
-but it cannot sign or verify one.
+Unsigned releases are ineligible for daemon updates.
 
 ### CI signing
 
@@ -168,39 +222,31 @@ needs an approval gate.
 
 ### Offline signing
 
-When CI signing is not configured, the key stays offline and the manifest is
-committed in the tag:
+Transfer the four reviewed final archives from the tagged build to the
+signing machine. Use a checkout of that tag. Keep the private key offline.
+Do not substitute checksums downloaded from a release page for the builds.
 
 ```bash
 # One-time, offline. Back up the secret key and commit/publish only the .pub.
 minisign -G -p orqella-update.pub -s orqella-update.key
 
-# After committing the release code, before committing the manifest:
-# scripts/release-sign.sh prompts for the key passphrase. Set
-# MINISIGN_PASSWORD instead to sign non-interactively.
-VERSION=0.8.0 scripts/release-sign.sh orqella-update.key
-
-git add ORQELLA_UPDATE.json ORQELLA_UPDATE.json.minisig
-git commit -m "release: v0.8.0"
-git tag v0.8.0
-git push origin v0.8.0
-
-# Anyone can verify before publishing:
+export ARCHIVE_DIR=/path/to/reviewed-builds
+scripts/release-sign.sh orqella-update.key
 ORQELLA_UPDATE_PUBLIC_KEY=orqella-update.pub scripts/release-verify.sh
 ```
 
-To add a manifest to an already-published release (for example, to repair a
-checksum-only release), use the offline key and upload the two assets without
-changing the tag:
+Transfer only the manifest and signature back. Verify against the final
+archives again and attach both files to the same release. For a signing
+host with publication access, the combined command is:
 
 ```bash
-scripts/attach-update-manifest.sh v0.6.0 ~/.config/orqella/orqella-update.key
+ORQELLA_UPDATE_PUBLIC_KEY=orqella-update.pub scripts/attach-update-manifest.sh v0.8.0 orqella-update.key
 ```
 
-Shell bundles always verify the official key: `build.rs` embeds the base64 key
+For the official shell channel, `build.rs` embeds the base64 key
 from `release/orqella-update.pub` as `ORQELLA_BUILTIN_UPDATE_PUBLIC_KEY`.
-Override it with `[shell] public_key`, `[update] public_key`, the environment,
-or that build variable when releasing a fork. Official daemon builds can embed
+Configuration cannot silently switch an installation to a fork. Approve
+the fork as its own product, key and source. Official daemon builds can embed
 the daemon update key with `ORQELLA_UPDATE_PUBLIC_KEY=<base64>` at build time.
 When a key is configured, a release without a valid manifest is refused.
 
@@ -250,6 +296,13 @@ updater keys stay outside the repository.
     Windows services. On a host without Python, verify metrics stay live and
     the advanced sections stay hidden. On macOS, verify Network Universe reads
     `netstat` connections and System services lists user launchd jobs.
+14. Install two schema 2 dashboards with distinct bindings, switch client
+    preferences, update only one, then roll it back. Check shared dashboard
+    layouts and module grants. With networking unavailable, break its entry
+    script, open recovery and verify the compiled official UI. Repeat with
+    a stopped daemon and `orqella shell reset`. Exercise a corrupt registry
+    only in a disposable home; verify quarantine survives restore and that
+    acknowledgement alone does not approve a publisher.
 15. On macOS, verify the shell at `http://127.0.0.1:9477/` and a configured
     app host in Chrome/Firefox with no `/etc/hosts` entries. Optionally run
     `orqella hosts install`, then open the canonical shell, a configured app
@@ -265,10 +318,9 @@ updater keys stay outside the repository.
     checkout from its configured origin.
 19. Run `orqella update check` against a published release newer than the
     running build. Confirm it selects the platform archive and reports the
-    version. Run `orqella update apply`, confirm the checksum verifies, the
+    version. Run `orqella update apply --review <review-id>`, confirm the checksum verifies, the
     binary is replaced, the service restarts, and `/healthz` returns the new
-    version. On a machine with `[update] public_key` set, also verify a release
-    without a signed manifest is refused.
+    version. Verify a release without signed archive hashes is refused.
 20. On a clean Linux or macOS VM, run `install.sh --dry-run`, then run the
     installer. Confirm it verifies both checksums, installs the daemon and
     desktop app, installs the per-user service and reaches `/healthz`.

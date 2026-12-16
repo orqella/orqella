@@ -20,6 +20,8 @@ console layer:
   `refresh_token`/`ws_token`/`device_code`/`user_code`, `password`, `secret`,
   and `api_key` values.
 - Bare `Bearer` tokens.
+- Native adapter proofs, tunnel and socket query values, download and media
+  paths, and one-time `/auth/connect/` links.
 - PEM private-key blocks, including multiline blocks held in the writer state.
 - Multi-value cookie headers are redacted as a whole line.
 
@@ -43,6 +45,11 @@ The summary includes:
 - the log-file path.
 
 The exported bundle also contains the most recent 5,000 log lines, redacted.
+
+Native download events and history contain only an opaque request ID, status
+and byte count. Only the WebView can confirm completion. If no completion
+event arrives within five minutes, progress tracking stops at `unconfirmed`;
+a later completion event can still report success or failure.
 
 ## Verification
 

@@ -94,6 +94,7 @@ pub(crate) fn raw_proxy_rest(path: &str, mount: &str) -> Option<String> {
 }
 
 const SESSION_COOKIE: &str = "orqella_session";
+const APP_COOKIE: &str = "orqella_app_access";
 
 /// Remove the dashboard session cookie from an upstream request while leaving
 /// application cookies intact. The shell cookie is authority over the local
@@ -118,7 +119,7 @@ pub(crate) fn strip_session_cookie(headers: &mut HeaderMap) {
             .filter(|part| !part.is_empty())
             .filter(|part| {
                 let name = part.split('=').next().unwrap_or_default().trim();
-                !name.eq_ignore_ascii_case(SESSION_COOKIE)
+                !name.eq_ignore_ascii_case(SESSION_COOKIE) && !name.eq_ignore_ascii_case(APP_COOKIE)
             })
             .collect::<Vec<_>>();
         if !kept.is_empty()
@@ -134,7 +135,7 @@ pub(crate) fn strip_session_cookie(headers: &mut HeaderMap) {
 pub(crate) fn set_cookie_allowed(value: &HeaderValue) -> bool {
     value.to_str().ok().is_none_or(|text| {
         let name = text.split('=').next().unwrap_or_default().trim();
-        !name.eq_ignore_ascii_case(SESSION_COOKIE)
+        !name.eq_ignore_ascii_case(SESSION_COOKIE) && !name.eq_ignore_ascii_case(APP_COOKIE)
     })
 }
 
@@ -302,10 +303,7 @@ async fn proxy_http(
     {
         Ok(response) => response,
         Err(error) => {
-            tracing::warn!(
-                error = %crate::config::redact_url_userinfo(&format!("{error}")),
-                "proxy upstream request failed"
-            );
+            tracing::warn!(error = %error.without_url(), "proxy upstream request failed");
             return (
                 StatusCode::BAD_GATEWAY,
                 axum::Json(serde_json::json!({ "error": "upstream application is unavailable" })),
@@ -397,7 +395,7 @@ async fn proxy_websocket(
         .and_then(|value| value.to_str().ok())
         .map(str::to_string);
     let origin = forwarded_origin(&config, browser_origin.as_deref());
-    ws.on_upgrade(move |socket| async move {
+    crate::http::guarded_upgrade(ws, None, None, move |socket| async move {
         let mut request = match ws_url.as_str().into_client_request() {
             Ok(request) => request,
             Err(error) => {

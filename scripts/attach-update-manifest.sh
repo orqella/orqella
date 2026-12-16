@@ -5,7 +5,7 @@
 # ORQELLA_UPDATE.json, or for adding the manifest after an offline signing
 # ceremony. The key stays outside the repository.
 #
-#   scripts/attach-update-manifest.sh v0.6.0 ~/.config/orqella/orqella-update.key
+#   ARCHIVE_DIR=/reviewed/builds scripts/attach-update-manifest.sh v0.6.0 ~/.config/orqella/orqella-update.key
 #
 # The manifest is generated for the tag's commit, verified locally, and then
 # uploaded to the GitHub release. It is not committed to the repository.
@@ -30,10 +30,11 @@ public_key="${ORQELLA_UPDATE_PUBLIC_KEY:-}"
   exit 1
 }
 
-cd "$ROOT"
-VERSION="$version" COMMIT="$commit" scripts/release-sign.sh "$key"
-ORQELLA_UPDATE_PUBLIC_KEY="$public_key" scripts/release-verify.sh
-gh release upload "$tag" ORQELLA_UPDATE.json ORQELLA_UPDATE.json.minisig --clobber
+export ARCHIVE_DIR="${ARCHIVE_DIR:?provide the reviewed release builds}"
+export VERSION="$version" COMMIT="$commit"
+"$ROOT/scripts/release-sign.sh" "$key"
+ORQELLA_UPDATE_PUBLIC_KEY="$public_key" "$ROOT/scripts/release-verify.sh"
+gh release upload "$tag" "$ARCHIVE_DIR/ORQELLA_UPDATE.json" "$ARCHIVE_DIR/ORQELLA_UPDATE.json.minisig" --clobber
 
 cat <<EOF
 Uploaded signed update manifest for $tag ($commit).

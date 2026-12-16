@@ -126,7 +126,15 @@ commit or verified archive and use `index:<id>` as their source (a custom
 index also records its URL). **Settings → General → Install module** offers
 **Update** only for a newer compatible version from the same source.
 **Switch source** and **Customized — compare** require individual review.
-Fleet skips these changes. An installation with no recorded baseline is
+Fleet bulk updates skip these changes, unfamiliar or unsigned releases and
+signer changes. The dashboard checks each preview again before grouping it
+for confirmation. Each machine reports its own outcome. An installed version
+with a startup error counts as installed; inspect the sidecar log there.
+For an unconfirmed write, inspect the inventory and history before retrying.
+At the same Git source a change between signing keys, signed and unsigned,
+or an unknown baseline keeps data and settings but clears every permission.
+See [release review](SIGNING.md#git-installs-and-updates).
+An installation with no recorded baseline is
 treated as customized until reviewed.
 
 Settings → Modules shows the selected machine's installed modules and the
@@ -156,6 +164,12 @@ failure after publication needs attention; check its log. **Restore code**
 does not undo data migrations. Export is code only. Use `orqella backup create`
 before updating if you need a full backup including live module data.
 
+With the serving hub selected, use **Settings → General → Install module →
+Import a signed ZIP on this hub**. The dashboard accepts up to 64 MiB. The
+hub checks the signature and publisher trust, rejects an existing module ID,
+and installs only code, with no inherited settings, grants or runtime data.
+To update an existing installation, use its reviewed update workflow.
+
 With the daemon running, use `--preview` on `module install` or `module update`
 and pass the returned `confirmation` to `--confirm` on the same command. Use
 the exact snapshot IDs and sources listed on the target machine:
@@ -178,6 +192,18 @@ The privileged `POST /api/v1/modules/lifecycle` (also under
   `preview: true`, then repeat without preview with `confirmation` from
   `plan.confirmation`. The daemon recomputes the plan under lock and rejects
   stale confirmations. The response includes `module` and `sidecar_error`.
+- For a dashboard check target feature `modules.lifecycle.release-review`
+  before preview. Send `review_git: true` for Git installs and all updates.
+  Git plans include `git_revision`, `publisher` (`signed`, `trusted`, verified
+  `public_key` and `fingerprint`, null for unsigned), `git_signer`,
+  `previous_signer` and `signer_changed`. Only after individual approval
+  send `approve_once` on apply: the exact fingerprint for an unfamiliar
+  signer or `"unsigned"` for unsigned code. Omit it for trusted releases.
+  Never combine this with `allow_unsigned`. A different machine, daemon restart,
+  revision, signing identity, trust status, tree or installation invalidates
+  the review. Never retry through `/install` or `/update`.
+- Include the selected module's `config_revision` for `remove` and `restore_data`
+  to reject intervening reinstallation or settings changes.
 - `remove` with `id` retains data, as does `DELETE /api/v1/modules/{id}`.
 - `history` returns `code` and `retained` arrays with `id`, `snapshot`,
   `source`, `version` and `at`.

@@ -36,9 +36,8 @@
 
   async function registerWorker() {
     if (!("serviceWorker" in navigator)) return false;
-    if (navigator.serviceWorker.controller) return true;
     try {
-      const registration = await Promise.race([
+      await Promise.race([
         navigator.serviceWorker.register("/module-sw.js", {
           scope: "/",
           updateViaCache: "none",
@@ -64,18 +63,9 @@
           setTimeout(done, 1000);
         });
       }
-      const controller = navigator.serviceWorker.controller;
-      if (controller) {
-        controller.postMessage({
-          type: "orqella-module-register",
-          module: moduleId,
-          nonce,
-          surface,
-          path: requestedPath,
-        });
-        return true;
-      }
-      return Boolean(registration.active && navigator.serviceWorker.controller);
+      // Only the installed bridge can serve requests. Never register this
+      // bootstrap document as a relay before its private port exists.
+      return Boolean(navigator.serviceWorker.controller);
     } catch (_) {
       return false;
     }
@@ -99,26 +89,20 @@
       );
       out = out.replace(remote, `/m/${encodeURIComponent(moduleId)}/`);
     }
-    const base = `<base href="/m/${encodeURIComponent(moduleId)}/">`;
-    if (!/<base\s/i.test(out)) {
-      if (/<head(\s[^>]*)?>/i.test(out)) {
-        out = out.replace(/<head(\s[^>]*)?>/i, (match) => `${match}${base}`);
-      } else {
-        out = `${base}${out}`;
-      }
-    }
+    // A fragment can start with the daemon SDK. A literal <head> in a
+    // script is not a place to inject the bridge.
+    const prefix = out.split(/<script\b/i, 1)[0];
+    const base = /<base\s/i.test(prefix) ? "" : `<base href="/m/${encodeURIComponent(moduleId)}/">`;
     // The marker makes the injected SDK skip its same-origin WebSocket token
     // wrapper; the bridge below owns module WebSockets on this origin.
     const surfaceJson = JSON.stringify(surface).replace(/</g, "\\u003c");
-    const marker = `<script>window.__ORQELLA_MODULE_ORIGIN=true;window.__ORQELLA_MODULE_INLINE=${inlineMode ? "true" : "false"};window.__ORQELLA_MODULE_SURFACE=${surfaceJson};</script>`;
+    const nodeJson = JSON.stringify(node).replace(/</g, "\\u003c");
+    const marker = `<script>window.__ORQELLA_MODULE_ORIGIN=true;window.__ORQELLA_MODULE_INLINE=${inlineMode ? "true" : "false"};window.__ORQELLA_MODULE_SURFACE=${surfaceJson};window.__ORQELLA_MODULE_NODE=${nodeJson};</script>`;
     const bridge = '<script src="/module-bridge.js"></script>';
-    const injected = `${marker}${bridge}`;
-    if (/<head(\s[^>]*)?>/i.test(out)) {
-      out = out.replace(/<head(\s[^>]*)?>/i, (match) => `${match}${injected}`);
-    } else {
-      out = `${injected}${out}`;
-    }
-    return out;
+    const injected = `${marker}${bridge}${base}`;
+    const head = /<head(\s[^>]*)?>/i.exec(prefix);
+    const at = head ? head.index + head[0].length : 0;
+    return out.slice(0, at) + injected + out.slice(at);
   }
 
   function install(html) {

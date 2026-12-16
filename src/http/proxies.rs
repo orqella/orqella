@@ -108,12 +108,15 @@ pub(super) async fn remote_proxy(
     if node == "local" {
         return proxy::handle(State(state), Path((mount, rest)), request).await;
     }
-    let peer = match peer_by_id(&state, &node).await {
+    let peer = match peer_by_id(&state, &node) {
         Ok(peer) => peer,
         Err(error) => return (StatusCode::NOT_FOUND, error.to_string()).into_response(),
     };
     let Some(peer_url) = state.peer_url(&peer) else {
         return (StatusCode::BAD_GATEWAY, "peer has no reachable URL").into_response();
+    };
+    let Ok(destination) = state.destination_lease(&peer) else {
+        return StatusCode::FORBIDDEN.into_response();
     };
     if request.headers().contains_key(header::UPGRADE) {
         let (mut parts, _body) = request.into_parts();
@@ -140,24 +143,23 @@ pub(super) async fn remote_proxy(
             query
         );
         let token = peer.token.clone();
-        return ws
-            .on_upgrade(move |socket| async move {
-                let mut request = match target.as_str().into_client_request() {
-                    Ok(request) => request,
-                    Err(_) => return,
-                };
-                if let Ok(value) = axum::http::HeaderValue::from_str(&token) {
-                    request.headers_mut().insert("X-Orqella-Peer-Token", value);
-                }
-                request.headers_mut().insert(
-                    "X-Orqella-App-Mode",
-                    axum::http::HeaderValue::from_static("1"),
-                );
-                if let Ok((upstream, _)) = tokio_tungstenite::connect_async(request).await {
-                    proxy::bridge(socket, upstream).await;
-                }
-            })
-            .into_response();
+        return guarded_upgrade(ws, None, destination, move |socket| async move {
+            let mut request = match target.as_str().into_client_request() {
+                Ok(request) => request,
+                Err(_) => return,
+            };
+            if let Ok(value) = axum::http::HeaderValue::from_str(&token) {
+                request.headers_mut().insert("X-Orqella-Peer-Token", value);
+            }
+            request.headers_mut().insert(
+                "X-Orqella-App-Mode",
+                axum::http::HeaderValue::from_static("1"),
+            );
+            if let Ok((upstream, _)) = tokio_tungstenite::connect_async(request).await {
+                proxy::bridge(socket, upstream).await;
+            }
+        })
+        .into_response();
     }
     let query = request
         .uri()
@@ -192,6 +194,8 @@ pub(super) async fn remote_proxy(
                 | "upgrade"
                 | "transfer-encoding"
                 | "x-orqella-admin-token"
+                | "x-orqella-bootstrap"
+                | "x-orqella-bridge-token"
                 | "x-orqella-peer-token"
                 | "x-orqella-app-mode"
         ) {
@@ -208,13 +212,7 @@ pub(super) async fn remote_proxy(
         .await
     {
         Ok(response) => response,
-        Err(error) => {
-            return (
-                StatusCode::BAD_GATEWAY,
-                format!("remote proxy failed: {error}"),
-            )
-                .into_response();
-        }
+        Err(_) => return (StatusCode::BAD_GATEWAY, "remote proxy failed").into_response(),
     };
     let status = upstream.status();
     let headers = upstream.headers().clone();
@@ -234,7 +232,12 @@ pub(super) async fn remote_proxy(
         }
         response = response.header(name, value);
     }
-    response
-        .body(Body::from_stream(stream))
-        .unwrap_or_else(|_| (StatusCode::BAD_GATEWAY, "could not build response").into_response())
+    guard_stream(
+        response
+            .body(Body::from_stream(stream))
+            .unwrap_or_else(|_| {
+                (StatusCode::BAD_GATEWAY, "could not build response").into_response()
+            }),
+        destination.map(AccessLease::Peer),
+    )
 }

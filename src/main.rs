@@ -166,8 +166,11 @@ enum BackupCommand {
     Create {
         /// Destination zip path. Defaults to ~/orqella-backup-<timestamp>.zip.
         output: Option<PathBuf>,
+        /// Write a partial backup and list unverifiable dashboard releases.
+        #[arg(long)]
+        omit_damaged_shells: bool,
     },
-    /// Restore config, themes, modules, and module data from a backup zip.
+    /// Restore config, themes, shells, modules and module data from a backup zip.
     Restore {
         /// Backup zip to restore. Defaults to the newest backup in the home directory.
         path: Option<PathBuf>,
@@ -177,6 +180,12 @@ enum BackupCommand {
         /// Skip writing a safety backup of the current state first.
         #[arg(long)]
         no_safety_backup: bool,
+        /// Keep damaged dashboard files outside the restored store and omit them from the safety backup.
+        #[arg(long)]
+        quarantine_damaged_shells: bool,
+        /// Confirm the reviewed list of active, pinned or known-good copies to set aside.
+        #[arg(long, requires = "quarantine_damaged_shells")]
+        confirm_protected_shells: Option<String>,
     },
 }
 
@@ -235,7 +244,7 @@ enum MachinesCommand {
         #[arg(long)]
         json: bool,
     },
-    /// Remove a paired Direct machine.
+    /// Remove the current Direct pairing; stop if it changes during removal.
     Remove { id: String },
 }
 
@@ -343,22 +352,94 @@ enum ServiceCommand {
 
 #[derive(Subcommand)]
 enum ShellCommand {
+    /// Create an independent shell project with a static web/ folder.
+    Init {
+        path: PathBuf,
+        #[arg(long)]
+        id: String,
+        #[arg(long)]
+        name: String,
+    },
+    /// Validate shell.json and print the complete public asset inventory.
+    Inspect { path: PathBuf },
+    /// Build a deterministic archive, checksum and signable manifest.
+    Pack {
+        path: PathBuf,
+        #[arg(long)]
+        output: Option<PathBuf>,
+        /// Bind a passing shared-origin Connect report to this exact release.
+        #[arg(long)]
+        connect_report: Option<PathBuf>,
+    },
+    /// Verify the contents of an archive or bundle directory without installing it.
+    Verify { path: PathBuf },
     /// Show the active shell version, source, and last update check.
     Status,
     /// Check the shell release repository for a newer bundle.
     Check,
-    /// Download, verify, and install the latest compatible shell bundle.
-    Update,
-    /// Install a local bundle directory or `.tar.gz` archive.
-    Install { path: PathBuf },
+    /// Verify and install the exact default shell release from `shell check`.
+    Update {
+        #[arg(long)]
+        review: String,
+    },
+    /// Review a local package, then install the approved digest.
+    Install {
+        path: PathBuf,
+        #[arg(long)]
+        approve: Option<String>,
+        /// Confirm the tested tree SHA-256 after reviewing an unsigned Connect report.
+        #[arg(long, requires = "approve")]
+        reviewed_connect: Option<String>,
+        /// Also make this product the hub default.
+        #[arg(long)]
+        activate: bool,
+    },
+    /// Reinstall the exact signed generation and revision from `shell list`.
+    Repair {
+        key: String,
+        #[arg(long)]
+        revision: uuid::Uuid,
+        #[arg(long)]
+        generation: uuid::Uuid,
+    },
+    /// Convert a schema 1 archive or directory, defaulting to the old current pointer.
+    Import {
+        path: Option<PathBuf>,
+        #[arg(long)]
+        id: String,
+        #[arg(long)]
+        name: String,
+        #[arg(long)]
+        approve: Option<String>,
+    },
+    /// List installation keys, versions, and the registry revision.
+    List,
+    /// Review a signed publisher. Repeat with --approve DIGEST to install.
+    Publisher {
+        product: String,
+        repository: String,
+        key: String,
+        #[arg(long)]
+        approve: Option<String>,
+    },
+    /// Apply a reviewed management action as JSON, using the revision from list.
+    Change {
+        revision: uuid::Uuid,
+        action: String,
+    },
+    /// Restore the embedded default and disable client overrides offline.
+    Reset,
 }
 
 #[derive(Subcommand)]
 enum UpdateCommand {
     /// Check the latest GitHub release for this platform.
     Check,
-    /// Download, verify, install, and restart from the latest GitHub release.
+    /// Install the reviewed signed release, or finish a pending restart.
     Apply {
+        /// Exact release review ID printed by `orqella update check`.
+        #[arg(long)]
+        review: Option<String>,
         #[arg(long)]
         parent_pid: Option<u32>,
     },
@@ -389,8 +470,59 @@ async fn main() -> Result<()> {
         print_backup_help()?;
         return Ok(());
     }
+    // Author tooling must work without creating, migrating or opening a hub.
+    if let Some(Command::Shell { command }) = &cli.command {
+        use orqella::shells::package;
+        let manifest = match command {
+            ShellCommand::Init { path, id, name } => return package::init(path, id, name),
+            ShellCommand::Inspect { path } => Some(package::build(path, None)?),
+            ShellCommand::Pack {
+                path,
+                output,
+                connect_report,
+            } => Some(package::pack(
+                path,
+                Some(output.as_deref().unwrap_or(&if path.is_dir() {
+                    path.join("dist")
+                } else {
+                    path.with_file_name("dist")
+                })),
+                connect_report.as_deref(),
+            )?),
+            ShellCommand::Verify { path } => Some(package::verify(path)?),
+            _ => None,
+        };
+        if let Some(manifest) = manifest {
+            println!("{}", serde_json::to_string_pretty(&manifest)?);
+            return Ok(());
+        }
+    }
     let paths = Paths::discover()?;
     backup::recover_interrupted_restore(&paths)?;
+    if let Some(Command::Shell { command }) = &cli.command {
+        use orqella::shells::store;
+        let state = match command {
+            ShellCommand::Reset => Some(store::reset(&paths)?),
+            ShellCommand::List => Some(store::Registry::read(&paths)?),
+            ShellCommand::Change { revision, action } => Some(store::change(
+                &paths,
+                *revision,
+                serde_json::from_str(action)?,
+            )?),
+            _ => None,
+        };
+        if let Some(registry) = state {
+            let summary = registry.summary(&paths);
+            if summary["history_state"] == "pending" {
+                eprintln!(
+                    "Signed dashboard history is unavailable. Earlier downgrades or reuse of a version with different content may go undetected. Quarantined files remain in data/shell-quarantine, outside backups. To acknowledge this loss without approving any publisher: orqella shell change {} '{{\"action\":\"acknowledge_history_loss\"}}'",
+                    registry.revision
+                );
+            }
+            println!("{}", serde_json::to_string_pretty(&summary)?);
+            return Ok(());
+        }
+    }
     if let Some(Command::Backup {
         command: Some(command),
     }) = &cli.command
@@ -398,17 +530,22 @@ async fn main() -> Result<()> {
         // Backup create and restore do not depend on a healthy config.
         // Restore in particular must work when config.toml is corrupt.
         match command {
-            BackupCommand::Create { output } => {
+            BackupCommand::Create {
+                output,
+                omit_damaged_shells,
+            } => {
                 if !paths.config_file.is_file() {
                     Config::load_or_create(&paths)
                         .context("could not create the initial Orqella config for the backup")?;
                 }
-                backup_create(&paths, output.clone())?;
+                backup_create(&paths, output.clone(), *omit_damaged_shells)?;
             }
             BackupCommand::Restore {
                 path,
                 yes,
                 no_safety_backup,
+                quarantine_damaged_shells,
+                confirm_protected_shells,
             } => {
                 // Read the current config without migrating or rewriting it:
                 // the restore should preserve exactly what is on disk until the
@@ -423,7 +560,16 @@ async fn main() -> Result<()> {
                         }
                     })
                     .unwrap_or_default();
-                backup_restore(&paths, &config, path.clone(), *yes, *no_safety_backup).await?;
+                backup_restore(
+                    &paths,
+                    &config,
+                    path.clone(),
+                    *yes,
+                    *no_safety_backup,
+                    *quarantine_damaged_shells,
+                    confirm_protected_shells.as_deref(),
+                )
+                .await?;
             }
         }
         return Ok(());
@@ -432,7 +578,13 @@ async fn main() -> Result<()> {
     if let Ok(command) = std::env::var("ORQELLA_AGENT_COMMAND")
         && !command.trim().is_empty()
     {
-        config.agent.command = command;
+        if command != config.agent.command && config.agent_has_credentials() {
+            eprintln!(
+                "Ignoring ORQELLA_AGENT_COMMAND: replace or remove saved Build credentials in Settings → Agents first."
+            );
+        } else {
+            config.agent.command = command;
+        }
     }
     match cli.command.unwrap_or(Command::Serve {
         port: None,
@@ -532,11 +684,11 @@ async fn main() -> Result<()> {
                         .context("update check task failed")??;
                 println!("{}", serde_json::to_string_pretty(&value)?);
             }
-            UpdateCommand::Apply { parent_pid } => {
+            UpdateCommand::Apply { parent_pid, review } => {
                 let config = config.clone();
                 let paths = paths.clone();
                 tokio::task::spawn_blocking(move || {
-                    orqella::update::apply(&config, &paths, parent_pid)
+                    orqella::update::apply(&config, &paths, parent_pid, review.as_deref())
                 })
                 .await
                 .context("update task failed")??;
@@ -915,14 +1067,35 @@ async fn machines_command(paths: &Paths, config: &Config, command: MachinesComma
             }
         }
         MachinesCommand::Remove { id } => {
-            daemon_json(
+            let devices =
+                daemon_json(paths, config, reqwest::Method::GET, "/api/v1/pairing", None).await?;
+            let mut matches = devices["devices"]
+                .as_array()
+                .context("invalid paired device list")?
+                .iter()
+                .filter(|device| device["machine_id"] == id && device["revoked"] == false);
+            let device = matches.next().context("no active pairing for this ID")?;
+            if matches.next().is_some() {
+                bail!("ambiguous pairing; review paired devices on the hub");
+            }
+            let revision = device["revision"]
+                .as_str()
+                .and_then(|s| s.parse::<uuid::Uuid>().ok())
+                .context("update the daemon before removing paired devices")?;
+            let result = daemon_json(
                 paths,
                 config,
                 reqwest::Method::POST,
                 "/api/v1/pairing/revoke",
-                Some(serde_json::json!({ "machine_id": id })),
+                Some(serde_json::json!({ "machine_id": id, "revision": revision })),
             )
             .await?;
+            if result["ok"] != true
+                || result["machine_id"] != id
+                || result["revision"] != device["revision"]
+            {
+                bail!("removal unconfirmed; review paired devices on the hub");
+            }
             println!("removed     {id}");
         }
     }
@@ -1574,10 +1747,7 @@ fn run_status(command: &mut std::process::Command) -> Result<()> {
 }
 
 async fn peer_rotate(paths: Paths, mut config: Config) -> Result<()> {
-    let token = uuid::Uuid::new_v4().simple().to_string();
-    config.peer_token = Some(token);
-    config.save(&paths)?;
-    let url = format!("{}/api/v1/pairing/revoke-all", config.origin());
+    let url = format!("{}/api/v1/pairing/revoke-all?rotate=true", config.origin());
     let response = local_client()
         .post(url)
         .header("X-Orqella", "1")
@@ -1585,10 +1755,14 @@ async fn peer_rotate(paths: Paths, mut config: Config) -> Result<()> {
         .send()
         .await;
     let revoked = match response {
-        Ok(response) if response.status().is_success() => {
-            response.json::<serde_json::Value>().await.ok()
-        }
-        _ => None,
+        Ok(response) => Some(
+            response
+                .error_for_status()?
+                .json::<serde_json::Value>()
+                .await?,
+        ),
+        Err(error) if error.is_connect() => None,
+        Err(error) => return Err(error.into()),
     };
     if let Some(value) = revoked {
         println!(
@@ -1598,14 +1772,13 @@ async fn peer_rotate(paths: Paths, mut config: Config) -> Result<()> {
     } else {
         let store =
             orqella::pairing::PairingStore::load(paths.data_dir.join("paired-devices.json"));
-        match store.revoke_all() {
-            Ok(count) => println!(
-                "peer secret rotated; revoked {count} paired device token(s) in the saved store; restart running daemons"
-            ),
-            Err(error) => println!(
-                "peer secret rotated; could not revoke paired device tokens: {error:#}; restart running daemons and re-pair peers"
-            ),
-        }
+        let count = store.revoke_all()?;
+        config.peer_token = Some(uuid::Uuid::new_v4().simple().to_string());
+        config.peers.retain(|peer| !peer.is_pair_route());
+        config.save(&paths)?;
+        println!(
+            "peer secret rotated; revoked {count} paired device token(s) in the saved store; restart running daemons"
+        );
     }
     Ok(())
 }
@@ -1701,7 +1874,7 @@ async fn setup_command(
         }
     );
     if !report.default_harness.is_empty() {
-        println!("    Default         {}", report.default_harness);
+        println!("    Setup choice    {}", report.default_harness);
     }
     if report.opencode.installed {
         let mut detail = if report.opencode.service_running {
@@ -1737,56 +1910,123 @@ async fn setup_command(
     Ok(())
 }
 
-async fn shell_command(command: ShellCommand, paths: &Paths, config: &Config) -> Result<()> {
-    match command {
-        ShellCommand::Status => {
-            let shell = orqella::shells::resolve(paths, config);
-            let update = orqella::shells::read_update_status(paths);
-            println!(
-                "{}",
-                serde_json::to_string_pretty(&serde_json::json!({
-                    "active": shell.to_json(),
-                    "update": update,
-                }))?
+fn print_local_review(review: orqella::shells::package::LocalReview) -> Result<()> {
+    println!("{}", serde_json::to_string_pretty(&review)?);
+    if !review.installed {
+        eprintln!("Review only. This unsigned shell will have full dashboard privileges.");
+        if review.activate {
+            eprintln!("This also changes the hub default.");
+        }
+        if let Some(report) = &review.manifest.connect_report {
+            eprintln!(
+                "Review the unsigned Connect report (suite {}, {}). Shared-origin Connect requires trusting this dashboard alongside other hubs. Include --reviewed-connect {}",
+                report.suite, report.status, report.tree_sha256
             );
         }
-        ShellCommand::Check => {
-            let client = shell_client()?;
-            let update = orqella::shells::check_remote(&client, config, paths).await?;
-            println!("{}", serde_json::to_string_pretty(&update)?);
-        }
-        ShellCommand::Update => {
-            let client = shell_client()?;
-            let manifest = orqella::shells::apply_remote(&client, config, paths).await?;
-            println!(
-                "installed shell {} ({} bytes digest); no daemon restart required",
-                manifest.version,
-                manifest.tree_sha256.len()
-            );
-        }
-        ShellCommand::Install { path } => {
-            let manifest = if path.is_dir() {
-                orqella::shells::install_bundle_dir(paths, &path)?
-            } else {
-                let bytes = std::fs::read(&path)
-                    .with_context(|| format!("could not read {}", path.display()))?;
-                orqella::shells::install_archive_bytes(paths, &bytes)?
-            };
-            println!(
-                "installed shell {}; the running daemon will serve it on the next request",
-                manifest.version
-            );
-        }
+        eprintln!(
+            "Review the inventory and repeat with --approve {}",
+            review.digest
+        );
     }
     Ok(())
 }
 
-fn shell_client() -> Result<reqwest::Client> {
-    reqwest::Client::builder()
-        .redirect(reqwest::redirect::Policy::limited(5))
-        .timeout(std::time::Duration::from_secs(120))
-        .build()
-        .context("could not build the shell download client")
+async fn shell_command(command: ShellCommand, paths: &Paths, config: &Config) -> Result<()> {
+    match command {
+        ShellCommand::Init { .. }
+        | ShellCommand::List
+        | ShellCommand::Reset
+        | ShellCommand::Change { .. }
+        | ShellCommand::Inspect { .. }
+        | ShellCommand::Pack { .. }
+        | ShellCommand::Verify { .. } => unreachable!("offline author commands precede hub setup"),
+        ShellCommand::Status => {
+            let status = orqella::shells::update_report(paths, config)?;
+            println!("{}", serde_json::to_string_pretty(&status)?);
+        }
+        ShellCommand::Check => {
+            let client = orqella::shells::FeedClients::new()?;
+            let update = orqella::shells::review_default(&client, config, paths).await?;
+            println!("{}", serde_json::to_string_pretty(&update)?);
+        }
+        ShellCommand::Publisher {
+            product,
+            repository,
+            key,
+            approve,
+        } => {
+            let channel = orqella::shells::Channel {
+                product,
+                repository,
+                key,
+            };
+            let result = orqella::shells::publisher(
+                &orqella::shells::FeedClients::new()?,
+                paths,
+                channel,
+                approve.as_deref(),
+            )
+            .await?;
+            println!("{}", serde_json::to_string_pretty(&result)?);
+        }
+        ShellCommand::Update { review } => {
+            let client = orqella::shells::FeedClients::new()?;
+            let outcome = orqella::shells::update_default(&client, config, paths, &review).await?;
+            if outcome["action"] != "installed" {
+                bail!(
+                    "shell update skipped: {}; run `orqella shell check` again",
+                    outcome["reason"].as_str().unwrap_or("no installation")
+                );
+            }
+            println!("{}", serde_json::to_string_pretty(&outcome)?);
+        }
+        ShellCommand::Repair {
+            key,
+            revision,
+            generation,
+        } => {
+            let feeds = orqella::shells::FeedClients::new()?;
+            let manifest =
+                orqella::shells::repair(&feeds, paths, &key, revision, generation).await?;
+            println!("{}", serde_json::to_string_pretty(&manifest)?);
+        }
+        ShellCommand::Install {
+            path,
+            approve,
+            activate,
+            reviewed_connect,
+        } => {
+            print_local_review(orqella::shells::package::install_local(
+                paths,
+                &path,
+                None,
+                approve.as_deref(),
+                activate,
+                reviewed_connect.as_deref(),
+            )?)?;
+        }
+        ShellCommand::Import {
+            path,
+            id,
+            name,
+            approve,
+        } => {
+            use orqella::shells::package;
+            let source = match path {
+                Some(path) => path,
+                None => package::legacy_current(paths)?,
+            };
+            print_local_review(package::install_local(
+                paths,
+                &source,
+                Some((&id, &name)),
+                approve.as_deref(),
+                false,
+                None,
+            )?)?;
+        }
+    }
+    Ok(())
 }
 
 async fn doctor(paths: Paths, config: Config) -> Result<()> {
@@ -1799,6 +2039,24 @@ async fn doctor(paths: Paths, config: Config) -> Result<()> {
         "shell       v{} ({:?}) · embedded v{}",
         shell.version, shell.source, shell.bundled_version
     );
+    match orqella::shells::update_report(&paths, &config) {
+        Ok(report) => println!(
+            "shell policy {} · {} · automatic installation {}",
+            report["product"]["id"]
+                .as_str()
+                .unwrap_or("official embedded"),
+            report["config"]["blocked"]
+                .as_str()
+                .or_else(|| report["config"]["repository"].as_str())
+                .unwrap_or("unknown"),
+            if report["config"]["auto_apply"] == true {
+                "on"
+            } else {
+                "off"
+            }
+        ),
+        Err(_) => println!("shell registry unreadable; run orqella shell reset to recover"),
+    }
     println!(
         "dashboard   {}",
         if config.server.dashboard {
@@ -1949,9 +2207,12 @@ async fn doctor(paths: Paths, config: Config) -> Result<()> {
 }
 
 fn uninstall(paths: Paths, config: &Config, purge: bool, yes: bool) -> Result<()> {
+    if purge {
+        validate_purge_paths(&paths)?;
+    }
     if purge && !yes {
         print!(
-            "Delete Orqella config, data, modules, and service state under {} and {}? [y/N] ",
+            "Delete Orqella config, dashboard releases and approvals, modules, data and service state under {} and {}? [y/N] ",
             paths.config_dir.display(),
             paths.data_dir.display()
         );
@@ -1969,19 +2230,29 @@ fn uninstall(paths: Paths, config: &Config, purge: bool, yes: bool) -> Result<()
         remove_local_state(&paths)?;
     } else {
         println!("kept config and data at {}", paths.config_dir.display());
-        println!("kept module data at {}", paths.data_dir.display());
+        println!(
+            "kept dashboard releases, approvals and module data at {}",
+            paths.data_dir.display()
+        );
         println!("run `orqella uninstall --purge` to delete them");
     }
     Ok(())
 }
 
-fn remove_local_state(paths: &Paths) -> Result<()> {
+fn validate_purge_paths(paths: &Paths) -> Result<()> {
     for dir in [&paths.config_dir, &paths.data_dir, &paths.runtime_dir] {
         // Refuse to remove anything that is not clearly an Orqella-owned
         // directory. This protects against a malformed Paths value.
         if dir.file_name().and_then(|name| name.to_str()) != Some("orqella") {
             bail!("refusing to remove unexpected directory {}", dir.display());
         }
+    }
+    Ok(())
+}
+
+fn remove_local_state(paths: &Paths) -> Result<()> {
+    validate_purge_paths(paths)?;
+    for dir in [&paths.config_dir, &paths.data_dir, &paths.runtime_dir] {
         match std::fs::remove_dir_all(dir) {
             Ok(()) => println!("removed {}", dir.display()),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
@@ -1993,9 +2264,13 @@ fn remove_local_state(paths: &Paths) -> Result<()> {
     Ok(())
 }
 
-fn backup_create(paths: &Paths, output: Option<PathBuf>) -> Result<()> {
+fn backup_create(paths: &Paths, output: Option<PathBuf>, omit_damaged_shells: bool) -> Result<()> {
     let destination = output.unwrap_or_else(|| default_archive_path("backup"));
-    let written = backup::create_backup(paths, &destination)?;
+    let (written, omissions) =
+        backup::create_backup_reviewed(paths, &destination, omit_damaged_shells)?;
+    for release in omissions {
+        eprintln!("partial backup · omitted {release}");
+    }
     println!("backup written to {}", written.display());
     println!(
         "warning: this archive contains live peer credentials, identity keys, and module data; store it like a password."
@@ -2017,6 +2292,8 @@ async fn backup_restore(
     path: Option<PathBuf>,
     yes: bool,
     no_safety_backup: bool,
+    quarantine_damaged_shells: bool,
+    confirm_protected_shells: Option<&str>,
 ) -> Result<()> {
     let source = match path {
         Some(path) => path,
@@ -2038,10 +2315,37 @@ async fn backup_restore(
     if !summary.modules.is_empty() {
         println!("modules     {}", summary.modules.join(", "));
     }
+    println!(
+        "shells      {}; destination approvals, pins and newer releases are protected",
+        count_label(summary.shell_releases, "release", "releases")
+    );
     if !summary.has_state || !summary.has_dashboards {
         println!(
             "note        this archive does not include every current Orqella data file; missing items are reset"
         );
+    }
+    for release in &summary.shell_omissions {
+        eprintln!("partial backup · missing {release}");
+    }
+    let damage = backup::review_shell_damage(paths)?;
+    if !damage.releases.is_empty() {
+        for release in &damage.releases {
+            eprintln!("damaged destination dashboard · {release}");
+        }
+        eprintln!(
+            "Repair these copies first, or use --quarantine-damaged-shells to set them aside outside backups. The safety backup will omit these copies. Affected active products will require fresh approval; a damaged default will reset to embedded."
+        );
+        if let Some(id) = &damage.protected_review {
+            eprintln!(
+                "To also set aside the listed active, pinned or known-good copies, add --confirm-protected-shells {id}"
+            );
+        }
+        if !quarantine_damaged_shells {
+            bail!("restore stopped before making changes");
+        }
+    }
+    if confirm_protected_shells != damage.protected_review.as_deref() {
+        bail!("missing or stale protected dashboard confirmation; review the current list");
     }
 
     let health_url = format!("{}healthz", config.loopback_origin());
@@ -2059,7 +2363,7 @@ async fn backup_restore(
 
     if !yes && existing_local_state(paths) {
         print!(
-            "Replace the current Orqella config, themes, modules, and module data with this backup? [y/N] "
+            "Restore shell choices and replace the current Orqella config, themes, modules, and module data with this backup? [y/N] "
         );
         std::io::Write::flush(&mut std::io::stdout())?;
         let mut answer = String::new();
@@ -2071,8 +2375,13 @@ async fn backup_restore(
 
     if !no_safety_backup && existing_local_state(paths) {
         let destination = default_archive_path("backup-pre-restore");
-        match backup::create_backup(paths, &destination) {
-            Ok(written) => println!("safety backup written to {}", written.display()),
+        match backup::create_backup_reviewed(paths, &destination, quarantine_damaged_shells) {
+            Ok((written, omissions)) => {
+                for release in omissions {
+                    eprintln!("partial safety backup · omitted {release}");
+                }
+                println!("safety backup written to {}", written.display());
+            }
             Err(error) => {
                 return Err(error).context(
                     "could not write a safety backup; pass --no-safety-backup to restore anyway",
@@ -2081,7 +2390,11 @@ async fn backup_restore(
         }
     }
 
-    let report = backup::restore_backup(paths, &source)?;
+    let report = backup::restore_backup_reviewed(
+        paths,
+        &source,
+        quarantine_damaged_shells.then_some((&damage, confirm_protected_shells)),
+    )?;
     println!(
         "restored    {} files from {}",
         report.files,
@@ -2089,6 +2402,14 @@ async fn backup_restore(
     );
     if !report.modules.is_empty() {
         println!("modules     {}", report.modules.join(", "));
+    }
+    if !report.shell_notes.is_empty() {
+        for note in report.shell_notes {
+            println!("shell       {note}");
+        }
+        println!(
+            "Review releases in Shells and recovery. Unpin if needed, then choose Restore to roll back explicitly."
+        );
     }
     println!("restart the daemon to load the restored state");
     Ok(())
@@ -2111,6 +2432,7 @@ fn existing_local_state(paths: &Paths) -> bool {
         &paths.config_dir.join("themes"),
         &paths.data_dir.join("module-data"),
         &paths.data_dir.join("retained-modules"),
+        &paths.shell_dir(),
     ] {
         if std::fs::read_dir(dir).is_ok_and(|mut entries| entries.next().is_some()) {
             return true;
@@ -2311,6 +2633,12 @@ mod tests {
 
     #[test]
     fn cli_parses_core_commands_and_defaults() {
+        assert!(Cli::try_parse_from(["orqella", "shell", "update"]).is_err());
+        let review = "a".repeat(64);
+        let cli = Cli::try_parse_from(["orqella", "shell", "update", "--review", &review]).unwrap();
+        assert!(matches!(cli.command, Some(Command::Shell {
+            command: ShellCommand::Update { review: value }
+        }) if value == review));
         let cli = Cli::try_parse_from(["orqella"]).unwrap();
         assert!(cli.command.is_none());
 
@@ -2362,7 +2690,7 @@ mod tests {
         let cli = Cli::try_parse_from(["orqella", "backup", "create", "./demo.zip"]).unwrap();
         match cli.command {
             Some(Command::Backup {
-                command: Some(BackupCommand::Create { output }),
+                command: Some(BackupCommand::Create { output, .. }),
             }) => assert_eq!(output, Some(PathBuf::from("./demo.zip"))),
             _ => panic!("unexpected backup create command"),
         }
@@ -2383,6 +2711,7 @@ mod tests {
                         path,
                         yes,
                         no_safety_backup,
+                        ..
                     }),
             }) => {
                 assert_eq!(path, Some(PathBuf::from("./demo.zip")));
@@ -2579,7 +2908,18 @@ mod tests {
         for dir in [&paths.config_dir, &paths.data_dir, &paths.runtime_dir] {
             std::fs::create_dir_all(dir).unwrap();
         }
+        std::fs::create_dir_all(paths.shell_dir()).unwrap();
+        let registry = paths.shell_dir().join("registry-v2.json");
+        std::fs::write(&registry, "installation history").unwrap();
+        let mut invalid = paths.clone();
+        invalid.runtime_dir = root.path().join("run");
+        assert!(remove_local_state(&invalid).is_err());
+        assert!(paths.config_dir.exists() && registry.exists());
+        let portable = Paths::from_root(&root.path().join("portable")).unwrap();
+        assert!(remove_local_state(&portable).is_err());
+        assert!(portable.data_dir.exists());
         remove_local_state(&paths).unwrap();
+        assert!(!registry.exists());
         for dir in [&paths.config_dir, &paths.data_dir, &paths.runtime_dir] {
             assert!(!dir.exists(), "{} should be removed", dir.display());
         }

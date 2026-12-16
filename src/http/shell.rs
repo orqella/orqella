@@ -41,16 +41,78 @@ pub(super) async fn shell(State(state): State<Arc<AppState>>, headers: HeaderMap
         return Json(json!({
             "name": "Orqella",
             "mode": "node-only",
+            "code": "dashboard_disabled",
             "message": "Dashboard serving is disabled on this machine.",
             "api": "/api/v1/info",
         }))
         .into_response();
     }
-    let Some(index) = crate::shells::read_index(&state.paths, &state.config()) else {
+    let Ok(registry) = crate::shells::store::Registry::read(&state.paths) else {
+        return shell_control::controller(true);
+    };
+    if let Some(index) = crate::shells::development_index(&state.paths, &state.config(), &registry)
+    {
+        if headers
+            .get("x-orqella-shell-client")
+            .is_some_and(|h| h == "connect-shared-origin")
+        {
+            return shell_control::controller(true);
+        }
+        return document(&state, &headers, index);
+    }
+    if !registry.revision.is_nil() || !registry.products.is_empty() {
+        return shell_control::controller(false);
+    }
+    let Some(index) = crate::shells::embedded_index(&state.paths) else {
         return (StatusCode::INTERNAL_SERVER_ERROR, "shell missing").into_response();
     };
+    document(&state, &headers, index)
+}
+
+pub(super) fn document(
+    state: &AppState,
+    headers: &HeaderMap,
+    page: crate::shells::ShellPage,
+) -> Response {
+    let mut index = page.html;
+    // Install the independent recovery shortcut before arbitrary shell code.
+    let offset = if index
+        .trim_start()
+        .get(..9)
+        .is_some_and(|s| s.eq_ignore_ascii_case("<!doctype"))
+    {
+        index.find('>').map_or(0, |i| i + 1)
+    } else {
+        0
+    };
+    // Restrict identifiers to registry hashes and SemVer. The descriptor
+    // includes publisher-controlled display text: escape as an HTML attribute.
+    if !page.installation.bytes().all(|b| b.is_ascii_alphanumeric())
+        || !page
+            .version
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b".+-".contains(&b))
+    {
+        return shell_control::controller(true);
+    }
+    let marker = match page.generation {
+        Some(id) => format!(" data-generation='{id}'"),
+        None if page.source == crate::shells::ShellSource::Directory => " data-development".into(),
+        None => String::new(),
+    };
+    let descriptor = page
+        .descriptor
+        .to_string()
+        .replace('&', "&amp;")
+        .replace('\'', "&#39;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;");
+    index.insert_str(
+        offset,
+        &format!(r#"<script src='/__orqella/shortcut.js'{marker} data-installation='{}' data-version='{}' data-descriptor='{descriptor}'></script>"#, page.installation, page.version),
+    );
     let mut response = Html(index).into_response();
-    let shell_port = request_port(&headers, state.config().server.port);
+    let shell_port = request_port(headers, state.config().server.port);
     response.headers_mut().insert(
         header::CONTENT_SECURITY_POLICY,
         HeaderValue::from_str(&shell_csp(shell_port))
@@ -115,7 +177,7 @@ mod tests {
             ..Default::default()
         };
         let state = crate::state::AppState::new(paths, config).await.unwrap();
-        let css = theme_css_for(&state, "", false);
+        let css = theme_css_for(&state, false);
         assert!(
             css.contains("Foundry"),
             "expected the selected theme, got {}",
@@ -140,11 +202,21 @@ pub(super) async fn bootstrap(State(state): State<Arc<AppState>>, headers: Heade
         )
             .into_response();
     }
-    session_response(&state, &headers, json!({ "ok": true, "privileged": true }))
+    session_response(
+        &state,
+        &headers,
+        None,
+        json!({ "ok": true, "privileged": true }),
+    )
 }
 
-fn session_response(state: &AppState, headers: &HeaderMap, body: Value) -> Response {
-    let session = state.issue_session();
+fn session_response(
+    state: &AppState,
+    headers: &HeaderMap,
+    pair: Option<crate::pairing::PairLease>,
+    body: Value,
+) -> Response {
+    let session = state.issue_session(pair);
     let secure = request_is_https(headers);
     let cookie = format!(
         "orqella_session={session}; Path=/; HttpOnly; SameSite=Strict; Max-Age=86400{}",
@@ -184,23 +256,45 @@ pub(super) async fn native_session(
     if code.is_empty() {
         return (StatusCode::BAD_REQUEST, "an activation code is required").into_response();
     }
-    let Some(machine_id) = state.pairing.claim_native(code) else {
+    let Some(lease) = state.pairing.claim_native(code) else {
         return (
             StatusCode::UNAUTHORIZED,
             "native activation code is invalid or expired",
         )
             .into_response();
     };
+    let machine_id = lease.machine_id.clone();
     state.audit("session.native_unlock", json!({ "machine_id": machine_id }));
     session_response(
         &state,
         &headers,
+        Some(lease),
         json!({ "ok": true, "machine_id": machine_id, "privileged": true }),
     )
 }
 
 fn serve_host(state: &AppState, headers: &HeaderMap) -> bool {
     host_name(headers).is_some_and(|host| !host.is_empty() && state.tailnet_host_allowed(host))
+}
+
+pub(super) fn reconnect_challenge(state: &AppState, headers: &HeaderMap) -> Option<uuid::Uuid> {
+    let cookie = cookie_value(headers, "orqella_session")?;
+    if !serve_host(state, headers) {
+        return None;
+    }
+    state.reconnect_challenge(cookie)
+}
+
+fn reconnect_required() -> Response {
+    (
+        StatusCode::UNAUTHORIZED,
+        [(header::CACHE_CONTROL, "no-store")],
+        Json(json!({
+            "code": "reconnect_required",
+            "error": "Close affected tabs, then reopen the dashboard and choose Reconnect.",
+        })),
+    )
+        .into_response()
 }
 
 /// Exchange a Tailscale Serve identity for a privileged Orqella session.
@@ -237,6 +331,14 @@ pub(super) async fn tailnet_session(
             })),
         )
             .into_response();
+    }
+    let cookie = cookie_value(&headers, "orqella_session");
+    let challenge = headers
+        .get("x-orqella-reconnect")
+        .and_then(|value| value.to_str().ok());
+    let expected = reconnect_challenge(&state, &headers).map(|id| id.to_string());
+    if challenge != expected.as_deref() {
+        return reconnect_required();
     }
     let config = state.config();
     if !config.tailnet.enabled {
@@ -357,6 +459,10 @@ pub(super) async fn tailnet_session(
         )
             .into_response();
     }
+    state.refresh_shell_sessions();
+    if !state.confirm_serve(cookie, challenge) {
+        return reconnect_required();
+    }
     state.audit(
         "session.tailnet_unlock",
         json!({
@@ -368,6 +474,7 @@ pub(super) async fn tailnet_session(
     session_response(
         &state,
         &headers,
+        None,
         json!({
             "ok": true,
             "privileged": true,
@@ -379,42 +486,46 @@ pub(super) async fn tailnet_session(
     )
 }
 
+// A comparison value only. Never accept it in place of a cookie, or expose
+// the internal lease identifier used to bind other grants.
+pub(super) fn session_revision(state: &AppState, lease: &AccessLease) -> String {
+    use sha2::{Digest, Sha256};
+    hex::encode(
+        Sha256::new()
+            .chain_update(b"orqella.dashboard.session.v1\0")
+            .chain_update(lease.id().as_bytes())
+            .chain_update(state.config().machine_id.as_bytes())
+            .finalize(),
+    )
+}
+
 pub(super) async fn session_status(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
 ) -> Response {
-    let authorized = api_auth_level(&state, &headers) == AuthLevel::Privileged;
+    let (auth, _, lease) = request_auth(&state, &headers);
+    let authorized = auth == AuthLevel::Privileged;
     (
         [(header::CACHE_CONTROL, "no-store")],
         Json(json!({
             "authenticated": authorized,
             "privileged": authorized,
+            "dashboard": state.config().server.dashboard,
+            "session_revision": lease.as_ref().map(|lease| session_revision(&state, lease)),
             "tailnet": serve_host(&state, &headers),
+            "reconnect_required": reconnect_challenge(&state, &headers).is_some(),
         })),
     )
         .into_response()
 }
 
 pub(super) async fn theme_css(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
-    theme_response(state, headers, "")
+    let private = api_auth_level(&state, &headers) == AuthLevel::Privileged;
+    theme_response(&state, private)
 }
 
-fn theme_css_for(state: &AppState, prefix: &str, private: bool) -> String {
-    let config = state.config();
-    let read =
-        |path: &str| crate::shells::read_asset(&state.paths, &config, &format!("{prefix}{path}"));
-    let selected = config.theme.trim();
-    let mut css = if theme::is_known(selected) {
-        let path = theme::asset_path(theme::normalize(selected));
-        read(&path)
-            .or_else(|| read("theme.css"))
-            .map(|bytes| String::from_utf8_lossy(&bytes).to_string())
-            .unwrap_or_default()
-    } else {
-        theme::custom_css(&state.paths.config_dir, selected)
-            .or_else(|| read("theme.css").map(|bytes| String::from_utf8_lossy(&bytes).to_string()))
-            .unwrap_or_default()
-    };
+fn theme_css_for(state: &AppState, private: bool) -> String {
+    let mut css = theme::resolve(&state.paths.config_dir, &state.config().theme).css;
     // The user override is private to the authenticated shell. Sandboxed module
     // frames still receive the selected theme, but not the personal override.
     if private {
@@ -427,9 +538,8 @@ fn theme_css_for(state: &AppState, prefix: &str, private: bool) -> String {
     css
 }
 
-fn theme_response(state: Arc<AppState>, headers: HeaderMap, prefix: &str) -> Response {
-    let private = api_auth_level(&state, &headers) == AuthLevel::Privileged;
-    let css = theme_css_for(&state, prefix, private);
+fn theme_response(state: &AppState, private: bool) -> Response {
+    let css = theme_css_for(state, private);
     (
         [
             (header::CONTENT_TYPE, "text/css; charset=utf-8"),
@@ -443,23 +553,44 @@ fn theme_response(state: Arc<AppState>, headers: HeaderMap, prefix: &str) -> Res
 pub(super) async fn asset(
     State(state): State<Arc<AppState>>,
     Path(path): Path<String>,
+    OriginalUri(uri): OriginalUri,
     headers: HeaderMap,
 ) -> Response {
+    if uri
+        .path()
+        .as_bytes()
+        .windows(3)
+        .any(|part| part.eq_ignore_ascii_case(b"%2f"))
+    {
+        return StatusCode::BAD_REQUEST.into_response();
+    }
+    // Dedicated workers are ordinary assets. A persistent service worker
+    // must not intercept later launches, including recovery or other shells.
+    if headers.contains_key("service-worker")
+        || headers
+            .get("sec-fetch-dest")
+            .is_some_and(|value| value == "serviceworker")
+    {
+        return StatusCode::FORBIDDEN.into_response();
+    }
+    // A broker may fetch on behalf of a module using its own privileged
+    // transport. This URL must be public even when a session is present.
+    if path == "themes/current.css" {
+        return theme_response(&state, false);
+    }
     let (bytes, cache) = if path.starts_with("_shell/") {
         let Some(bytes) = crate::shells::pinned_asset(&state.paths, &path) else {
-            return StatusCode::NOT_FOUND.into_response();
+            return (
+                StatusCode::NOT_FOUND,
+                [
+                    (header::CACHE_CONTROL, "no-store"),
+                    (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
+                ],
+                "Dashboard snapshot unavailable. Reload the dashboard.",
+            )
+                .into_response();
         };
-        if let Some(prefix) = path.strip_suffix("/theme.css") {
-            return theme_response(state, headers, &format!("{prefix}/"));
-        }
-        // Only immutable snapshot bytes, never the session-dependent theme
-        // or a document, can bypass the daemon on subsequent launches.
-        let cache = if path.ends_with("/index.html") {
-            "no-cache"
-        } else {
-            "private, max-age=31536000, immutable"
-        };
-        (bytes, cache)
+        (bytes, "private, max-age=31536000, immutable")
     } else {
         let Some(bytes) = crate::shells::read_asset(&state.paths, &state.config(), &path) else {
             return StatusCode::NOT_FOUND.into_response();
@@ -467,11 +598,36 @@ pub(super) async fn asset(
         (bytes.into(), "no-cache")
     };
     let mime = mime_guess::from_path(&path).first_or_octet_stream();
+    // Only document() can deliver active dashboard markup. Enforce this
+    // on the bytes themselves: a cached fetch can become a navigation, and
+    // not every client sends Sec-Fetch-Dest. Preserve SVG image rendering
+    // and let dedicated workers import other scripts from this origin.
+    let kind = mime.as_ref();
+    let (content_type, policy) = match kind {
+        "application/javascript" | "text/javascript" => (
+            kind,
+            "default-src 'self'; script-src 'self'; connect-src 'self' ws: wss:; frame-ancestors 'none'",
+        ),
+        _ => {
+            let markup = matches!(kind, "text/html" | "text/xml" | "application/xml")
+                || (kind.ends_with("+xml") && kind != "image/svg+xml");
+            (
+                if markup {
+                    "text/plain; charset=utf-8"
+                } else {
+                    kind
+                },
+                "sandbox; default-src 'none'; style-src 'unsafe-inline'; img-src data:; base-uri 'none'; frame-ancestors 'none'",
+            )
+        }
+    };
     (
         [
-            (header::CONTENT_TYPE, mime.as_ref()),
+            (header::CONTENT_TYPE, content_type),
+            (header::CONTENT_SECURITY_POLICY, policy),
             (header::CACHE_CONTROL, cache),
             (header::VARY, "Origin"),
+            (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
         ],
         bytes,
     )
@@ -527,14 +683,37 @@ fn module_origin_asset(
     (headers, body).into_response()
 }
 
+#[derive(Deserialize, Default)]
+pub(super) struct BootstrapTarget {
+    #[serde(default)]
+    node: String,
+    #[serde(default)]
+    module: String,
+}
+
 pub(super) async fn module_bootstrap(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
+    Query(target): Query<BootstrapTarget>,
 ) -> Response {
     let frame_sources = host_name(&headers)
         .and_then(|host| host.split('.').next())
-        .and_then(|label| state.modules.for_browser_origin_label(label))
-        .map(|module| module.manifest.ui.frame_sources())
+        .and_then(|label| {
+            if target.node.is_empty() {
+                return state
+                    .modules
+                    .for_browser_origin_label(label)
+                    .filter(|module| module.state.enabled && module.manifest.id == target.module)
+                    .map(|module| module.manifest.ui.frame_sources());
+            }
+            state
+                .peer_frames
+                .read()
+                .expect("peer frame policies")
+                .get(label.get(..18)?)
+                .filter(|p| p.node == target.node && p.module == target.module)
+                .map(|p| p.sources.clone())
+        })
         .unwrap_or_default();
     module_origin_asset(
         include_str!("../../web-client/module-bootstrap.html"),
@@ -567,9 +746,11 @@ pub(super) async fn module_bridge() -> Response {
     )
 }
 
-pub(super) async fn health(State(state): State<Arc<AppState>>) -> Response {
-    let shell = crate::shells::resolve(&state.paths, &state.config());
-    Json(json!({
+pub(super) async fn health(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
+    // Public diagnostics describe only the copy shipped with this daemon.
+    let shell = (api_auth_level(&state, &headers) == AuthLevel::Privileged)
+        .then(|| crate::shells::resolve(&state.paths, &state.config()));
+    ([(header::CACHE_CONTROL, "no-store")], Json(json!({
         "ok": true,
         "name": "Orqella",
         "version": env!("CARGO_PKG_VERSION"),
@@ -577,9 +758,9 @@ pub(super) async fn health(State(state): State<Arc<AppState>>) -> Response {
         "uptime_secs": state.started.elapsed().as_secs(),
         "dashboard": state.config().server.dashboard,
         "api_version": crate::shells::API_VERSION,
-        "shell_version": shell.version,
-        "shell_source": shell.source,
-    }))
+        "shell_version": shell.as_ref().map_or(crate::shells::embedded_version(), |s| s.version.as_str()),
+        "shell_source": shell.as_ref().map_or(crate::shells::ShellSource::Embedded, |s| s.source),
+    })))
     .into_response()
 }
 
@@ -587,6 +768,8 @@ pub(super) async fn info(State(state): State<Arc<AppState>>) -> Response {
     let config = state.config();
     let shell = crate::shells::resolve(&state.paths, &config);
     let mut summary = config.config_summary();
+    let selected = theme::resolve(&state.paths.config_dir, &config.theme);
+    summary["theme"] = json!(selected.id);
     if (!config.onboarding.completed || config.agent.command.is_empty())
         && let Some(presets) = summary["agent_presets"].as_array_mut()
     {
@@ -602,6 +785,7 @@ pub(super) async fn info(State(state): State<Arc<AppState>>) -> Response {
             "min": crate::shells::API_FLOOR,
         },
         "shell": shell.to_json(),
+        "platform": capabilities::platform(),
         "sdk_protocol": crate::shells::SDK_PROTOCOL,
         "broker_protocol": crate::shells::BROKER_PROTOCOL,
         "dashboard_document": {
@@ -624,10 +808,15 @@ pub(super) async fn info(State(state): State<Arc<AppState>>) -> Response {
             "hooks",
             "shell.bundles",
             "shell.remote",
+            "shell.products",
+            "shell.recovery",
+            "dashboards.sync",
         ],
-        "onboarding": config.onboarding,
+        "onboarding": { "completed": config.onboarding.completed },
         "agent_available": crate::setup::find_binary(&config.agent.command).is_some(),
         "themes": theme::catalog(&state.paths.config_dir),
+        "theme_revision": config.theme_revision,
+        "theme_stamp": selected.stamp(),
         "theme_path": state.paths.config_dir.join("theme.css").display().to_string(),
         "config": summary,
     }))

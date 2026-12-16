@@ -33,16 +33,35 @@ olive, violet, and rose box colors with tinted surfaces and matching headings.
 The first-party Catppuccin themes were retired because their palettes
 overlapped Nocturne and Daybreak. `catppuccin-mocha` and `catppuccin-latte`
 remain accepted ids that resolve to Nocturne and Daybreak, so existing
-`config.toml` selections keep working.
+`config.toml` selections keep working. `tokyo-night` maps to Signal and
+`vscode-dark-modern` to Foundry. The same aliases work in named CSS URLs.
 
+The daemon owns the platform assets, independently of the installed UI.
 Theme files live in:
 
 ```text
-web/themes/<id>.css
+src/assets/platform/themes/<id>.css
 ```
 
-The default is `web/theme.css`, which is also what `/assets/theme.css` serves
-when `nocturne` is selected. 
+The default is `src/assets/platform/theme.css`. `/assets/theme.css` serves
+the current selection. Module brokers map this to `/assets/themes/current.css`,
+which excludes personal overrides even on an authenticated transport. Both
+URLs use `no-store`. `/assets/themes/<id>.css` serves a named built-in
+(including aliases). `/assets/module.css` and `/assets/logo.png` also come
+from the daemon. Local and peer modules use the same hub styles. A shell
+may style its chrome differently under its own asset names. Named built-ins,
+module CSS and the logo revalidate (`no-cache`); only digest-pinned shell
+assets under `/assets/_shell/` are immutable. Never pin the current palette.
+Before the schema 2 cutover, pinned pages could include a `theme.css` URL
+under a shell digest. Retired snapshot URLs return 404. Reload the dashboard
+to obtain the current document and the canonical, unpinned stylesheet.
+
+The CSS routes return `text/css`; the shared Orqella mark is `image/png`.
+`/favicon.ico` has no image. A module supplies its own optional manifest
+icon, addressed relative to its module root. Shell artwork, app icons and
+navigation styles belong in that shell's package under distinct names.
+Built-ins use local font stacks with system and monospace fallbacks. No
+font download, icon library or shell stylesheet is a module dependency.
 
 ## Ambient motion
 
@@ -72,7 +91,8 @@ Typical locations:
 The server appends that file after the selected theme, with
 `Cache-Control: no-store`. It can override tokens and selectors, not just
 colors. The Theme card in Settings shows the resolved path and has a **Reload**
-button.
+button. Only an authenticated dashboard receives this file. Reload refreshes
+the stylesheet in place, preserving an unfinished theme prompt.
 
 ## Custom themes
 
@@ -109,25 +129,48 @@ contract as `THEME.md`. It writes:
 
 Orqella validates the CSS against the core token contract and rejects remote or
 non-CSS additions (`@import`, `@font-face`, `url()`). It installs the result
-under the custom themes directory, refreshes the picker, and selects the new
-theme. It does not modify the personal override. Installed files are the
+under the custom themes directory. The hub selects the result even if you
+close the tab, unless someone selected a theme after the job started. A switch
+away and back counts as a new choice. The agent receives only the public base.
+Installed files are the
 source of truth. There is no in-UI editor yet; to revise a generated theme,
 edit its installed `<id>.css` and `<id>.json` and reload the dashboard, keeping
 the id stable so the current selection keeps working. Generating again creates
 another theme.
 
+### Shell protocol
+
+`GET /api/v1/info` supplies `themes`, `config.theme` (the effective ID),
+`theme_path`, `theme_revision` and `theme_stamp`. Unavailable or unreadable
+theme files and files missing a root or usable `--bg` declaration fall back
+to Nocturne. Missing or malformed custom metadata falls back to the ID and
+a dark scheme. `GET /api/v1/config/theme` returns just `theme`, `theme_revision`
+and `theme_stamp` for live checks. The stamp covers the public CSS and scheme;
+same-ID edits can therefore refresh mounted modules without remounting them.
+
+With `config.theme.checked`, submit `theme_revision` from the original picker
+alongside `theme` to `POST /api/v1/config/theme` or `prompt` (1–8000 trimmed
+UTF-8 bytes) to `POST /api/v1/config/theme/agent`. A stale revision returns
+409 without starting a job or changing the choice. Revisions also expire on
+daemon restart. A missing revision returns 428 `review_required`. Require
+`config.theme.checked` before writing: older hubs can ignore the revision.
+The job response includes `job.id`.
+`GET /api/v1/config/theme/agent/{id}` returns the job with `theme.id` and,
+on success, `theme.selection`: `applied`, `superseded` or `save_failed`.
+Always read back the current selection rather than applying the job again.
+
 ## Adding a built-in theme
 
-1. Copy `web/theme.css` to `web/themes/<id>.css` and edit the variable block.
+1. Copy `src/assets/platform/theme.css` to `src/assets/platform/themes/<id>.css` and edit the variable block.
 2. Register the theme in `src/theme.rs` in `THEMES` with an id, display name,
    description, and `color_scheme` (`dark` or `light`).
-3. Keep the default id `nocturne` pointing at `web/theme.css`.
+3. Keep the default id `nocturne` pointing at `src/assets/platform/theme.css`.
 4. Run `cargo test --workspace` and select the new theme in Settings.
 5. Check the shell, System, VM Lab, OpenCode, and Voice Assistant on desktop and
    narrow widths.
 
 The token contract is intentionally broad enough for each theme to own the
-entire surface without selector forks. Use the variables in `web/theme.css`;
+entire surface without selector forks. Use the variables in `src/assets/platform/theme.css`;
 do not hard-code palette values in `web/styles.css`.
 
 Key tokens include:
@@ -161,9 +204,15 @@ shell's rail or page layout:
 <link rel="stylesheet" href="style.css">
 ```
 
-- Use the core primitives before writing new ones: `.card`, `.button`,
-  `.field`, `.chip`, `.empty`, `.eyebrow`, `.lede`, `.row`, `.spread`, `.wrap`,
-  `.muted`, `.small`, `.mono`, `.grid-2`, `.metric`, and `.icon-button`.
+- Layout: `.page-head`, `.stack`, `.stack-sm`, `.grid-2`, `.grid-3`, `.row`,
+  `.spread`, `.wrap`, `.separator`. Text: `.eyebrow`, `.lede`, `.muted`,
+  `.small`, `.mono`.
+- Panels: `.card` (optional `.flat`), `.card-title`, `.card-link`, `.empty`,
+  `.chip` (`.ok`, `.warn`, `.bad`), `.metric-grid`, `.metric`, `.metric-label`,
+  `.metric-value`, `.metric-sub`, `.bar` (optional `.amber`, child `i`).
+- Controls: `.button` (`.ghost`, `.danger`, `.small-button`), `.icon-button`,
+  `.field` on inputs, selects and textareas, `.form-grid`, `.form-row`,
+  `.form-label`, `.config-check`, `.config-help`.
 - Use theme tokens (`var(--panel)`, `var(--ink)`, `var(--mint)`, `var(--line)`,
   `var(--radius)`, `var(--font-sans)`, `var(--font-mono)`) instead of
   hard-coded palette values.
@@ -172,6 +221,11 @@ shell's rail or page layout:
 - Prefer token overrides and `color-mix` over restyling shell selectors.
 - Use `context.theme` (`dark` or `light`) and `context.theme_id` when the
   module needs to make a non-CSS styling decision.
+- The SDK refreshes current styles in their original cascade position.
+  Worker-backed frames reload their links. Inline documents refresh the
+  corresponding style blocks through the module broker. This includes
+  directly embedded same-origin module documents. Named theme links stay
+  fixed. Listen for `orqella:theme-loaded` before sampling computed colors.
 
 This is a soft default. A user may explicitly request a different visual
 direction, and a module may override a primitive when the core layer does not

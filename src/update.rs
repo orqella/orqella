@@ -14,8 +14,7 @@ use url::Url;
 
 pub const UPDATE_MANIFEST: &str = "ORQELLA_UPDATE.json";
 pub const UPDATE_SIGNATURE: &str = "ORQELLA_UPDATE.json.minisig";
-pub const CHECKSUMS: &str = "SHA256SUMS.txt";
-const UPDATE_MANIFEST_SCHEMA: u32 = 1;
+const UPDATE_MANIFEST_SCHEMA: u32 = 2;
 const UPDATE_STATE_FILE: &str = "update-state.json";
 const GITHUB_API: &str = "https://api.github.com";
 const DEFAULT_REPOSITORY: &str = "orqella/orqella";
@@ -27,6 +26,7 @@ const HEALTH_TIMEOUT: Duration = Duration::from_secs(45);
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct UpdateManifest {
     pub schema: u32,
+    pub archives: Vec<ArchiveHash>,
     #[serde(default)]
     pub version: String,
     #[serde(default)]
@@ -37,6 +37,12 @@ pub struct UpdateManifest {
     pub published_at: String,
     #[serde(default)]
     pub notes: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ArchiveHash {
+    pub name: String,
+    pub sha256: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -87,8 +93,9 @@ struct ReleaseCandidate {
 struct ResolvedRelease {
     release: ReleaseCandidate,
     asset: GithubAsset,
-    checksum: GithubAsset,
-    signed: bool,
+    sha256: String,
+    manifest_sha256: String,
+    signer: String,
     platform: &'static str,
 }
 
@@ -246,71 +253,67 @@ fn find_asset(assets: &[GithubAsset], name: &str) -> Option<GithubAsset> {
     assets.iter().find(|asset| asset.name == name).cloned()
 }
 
-fn platform_asset(assets: &[GithubAsset], platform: &str, extension: &str) -> Option<GithubAsset> {
-    let suffix = format!("-{platform}{extension}");
-    assets
-        .iter()
-        .find(|asset| {
-            is_safe_asset_name(&asset.name)
-                && asset.name.starts_with("orqella-")
-                && asset.name.ends_with(&suffix)
-        })
-        .cloned()
+impl ResolvedRelease {
+    fn review(&self, config: &Config) -> Result<String> {
+        if config.machine_id.trim().is_empty() {
+            bail!("missing destination machine ID");
+        }
+        let binding = (
+            "orqella.daemon.review.v1",
+            &config.machine_id,
+            current_version().to_string(),
+            normalize_repository(&config.update.repository)?,
+            &self.release.tag,
+            &self.asset.name,
+            self.asset.size,
+            &self.sha256,
+            &self.manifest_sha256,
+            &self.signer,
+        );
+        Ok(hex::encode(Sha256::digest(serde_json::to_vec(&binding)?)))
+    }
+
+    fn require_review(&self, config: &Config, review: &str) -> Result<()> {
+        if self.review(config)? != review {
+            bail!("machine, source or release changed; run `orqella update check` again");
+        }
+        Ok(())
+    }
 }
 
-fn is_safe_asset_name(name: &str) -> bool {
-    !name.is_empty() && name != "." && name != ".." && !name.contains('/') && !name.contains('\\')
-}
-
-fn checksum_asset(assets: &[GithubAsset], archive: &GithubAsset) -> Option<GithubAsset> {
-    find_asset(assets, CHECKSUMS)
-        .or_else(|| find_asset(assets, &format!("{}.sha256", archive.name)))
-}
-
-fn resolve_release(
-    config: &Config,
-    client: &reqwest::blocking::Client,
-    release: ReleaseCandidate,
-) -> Result<ResolvedRelease> {
+fn resolve_release(config: &Config, release: ReleaseCandidate) -> Result<ResolvedRelease> {
     let (platform, extension) = platform()?;
-    let asset = platform_asset(&release.assets, platform, extension).with_context(|| {
+    let name = format!("orqella-{}-{platform}{extension}", release.version);
+    let asset = find_asset(&release.assets, &name).with_context(|| {
         format!(
             "release {} has no {platform} archive ({extension})",
             release.tag
         )
     })?;
-    let checksum = checksum_asset(&release.assets, &asset).with_context(|| {
-        format!(
-            "release {} has no {CHECKSUMS} or {}.sha256 asset",
-            release.tag, asset.name
-        )
-    })?;
-    let mut signed = false;
-    if !config.update.public_key.trim().is_empty()
-        || option_env!("ORQELLA_UPDATE_PUBLIC_KEY").is_some_and(|key| !key.trim().is_empty())
-    {
-        let manifest_asset = find_asset(&release.assets, UPDATE_MANIFEST).with_context(|| {
+    let metadata = |name| {
+        find_asset(&release.assets, name).with_context(|| {
             format!(
-                "release {} is not signed because it has no {UPDATE_MANIFEST}",
+                "release {} lacks {name}; wait for signed archive hashes",
                 release.tag
             )
-        })?;
-        let signature_asset = find_asset(&release.assets, UPDATE_SIGNATURE).with_context(|| {
-            format!(
-                "release {} is not signed because it has no {UPDATE_SIGNATURE}",
-                release.tag
-            )
-        })?;
-        let manifest = download_bytes(client, &manifest_asset, MAX_METADATA_BYTES)?;
-        let signature = download_bytes(client, &signature_asset, MAX_METADATA_BYTES)?;
-        verify_release_manifest(config, &release, &manifest, &signature)?;
-        signed = true;
-    }
+        })
+    };
+    let manifest_asset = metadata(UPDATE_MANIFEST)?;
+    let signature_asset = metadata(UPDATE_SIGNATURE)?;
+    // Release asset URLs must never receive the GitHub API token.
+    let client = reqwest::blocking::Client::builder()
+        .timeout(Duration::from_secs(20))
+        .build()?;
+    let manifest = download_bytes(&client, &manifest_asset, MAX_METADATA_BYTES)?;
+    let signature = download_bytes(&client, &signature_asset, MAX_METADATA_BYTES)?;
+    let (proof, signer) = verify_release_manifest(config, &release, &manifest, &signature)?;
+    let sha256 = proof.archive_hash(&name)?;
     Ok(ResolvedRelease {
         release,
         asset,
-        checksum,
-        signed,
+        sha256,
+        manifest_sha256: hex::encode(Sha256::digest(&manifest)),
+        signer,
         platform,
     })
 }
@@ -326,27 +329,41 @@ fn configured_public_key(config: &Config) -> String {
         return value.trim().to_string();
     }
     option_env!("ORQELLA_UPDATE_PUBLIC_KEY")
+        .filter(|v| !v.trim().is_empty())
+        .or_else(|| {
+            (normalize_repository(&config.update.repository)
+                .as_deref()
+                .ok()
+                == Some(DEFAULT_REPOSITORY))
+            .then_some(option_env!("ORQELLA_BUILTIN_UPDATE_PUBLIC_KEY"))
+            .flatten()
+        })
         .unwrap_or_default()
         .trim()
         .to_string()
 }
 
-fn update_public_key(config: &Config) -> Result<PublicKey> {
-    let value = configured_public_key(config);
+fn update_public_key(config: &Config) -> Result<(PublicKey, String)> {
+    let mut value = configured_public_key(config);
     if value.is_empty() {
         bail!(
             "no update signing key is configured; set [update] public_key or build with ORQELLA_UPDATE_PUBLIC_KEY"
         );
     }
     let path = Path::new(&value);
-    let key = if value.starts_with("untrusted comment:") {
-        PublicKey::decode(&value)
-    } else if value.contains(std::path::MAIN_SEPARATOR) && path.is_file() {
-        PublicKey::from_file(path)
+    if !value.starts_with("untrusted comment:")
+        && value.contains(std::path::MAIN_SEPARATOR)
+        && path.is_file()
+    {
+        value = std::fs::read_to_string(path).context("cannot read update signing public key")?;
+    }
+    let encoded = if value.starts_with("untrusted comment:") {
+        value.lines().nth(1).unwrap_or_default().trim()
     } else {
-        PublicKey::from_base64(&value)
+        value.trim()
     };
-    key.context("invalid update signing public key")
+    let key = PublicKey::from_base64(encoded).context("invalid update signing public key")?;
+    Ok((key, hex::encode(Sha256::digest(encoded.as_bytes()))))
 }
 
 fn verify_release_manifest(
@@ -354,12 +371,12 @@ fn verify_release_manifest(
     release: &ReleaseCandidate,
     manifest_bytes: &[u8],
     signature_bytes: &[u8],
-) -> Result<()> {
+) -> Result<(UpdateManifest, String)> {
     if manifest_bytes.len() as u64 > MAX_METADATA_BYTES {
         bail!("update manifest is too large");
     }
-    let manifest: UpdateManifest =
-        serde_json::from_slice(manifest_bytes).context("update manifest is not valid JSON")?;
+    let manifest: UpdateManifest = serde_json::from_slice(manifest_bytes)
+        .context("a signed schema 2 manifest with archive hashes is required")?;
     if manifest.schema != UPDATE_MANIFEST_SCHEMA {
         bail!(
             "unsupported update manifest schema {}; expected {UPDATE_MANIFEST_SCHEMA}",
@@ -379,13 +396,37 @@ fn verify_release_manifest(
     let signature =
         Signature::decode(signature_text).context("update manifest signature is malformed")?;
     let trusted = signature.trusted_comment();
-    if !trusted.contains(&format!("version:{}", manifest.version)) {
+    if !trusted
+        .split_whitespace()
+        .any(|part| part == format!("version:{}", manifest.version))
+    {
         bail!("update manifest signature does not cover its version");
     }
-    update_public_key(config)?
-        .verify(manifest_bytes, &signature, false)
+    let (key, signer) = update_public_key(config)?;
+    key.verify(manifest_bytes, &signature, false)
         .context("update manifest signature did not verify")?;
-    Ok(())
+    Ok((manifest, signer))
+}
+
+impl UpdateManifest {
+    fn archive_hash(&self, name: &str) -> Result<String> {
+        let mut entries = self.archives.iter().filter(|a| a.name == name);
+        let hash = &entries
+            .next()
+            .with_context(|| format!("no signed checksum for {name}"))?
+            .sha256;
+        if entries.next().is_some() || !valid_digest(hash) {
+            bail!("invalid or duplicate signed checksum for {name}");
+        }
+        Ok(hash.clone())
+    }
+}
+
+pub(crate) fn valid_digest(value: &str) -> bool {
+    value.len() == 64
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
 }
 
 fn current_version() -> Version {
@@ -463,12 +504,17 @@ pub fn check(config: &Config, paths: &Paths) -> Result<Value> {
         return Ok(value);
     }
     enforce_forward_update(paths, &release.version)?;
-    let resolved = resolve_release(config, &client, release)?;
+    let resolved = resolve_release(config, release)?;
+    value["review"] = json!(resolved.review(config)?);
+    value["machine_id"] = json!(config.machine_id);
+    value["sha256"] = json!(resolved.sha256);
+    value["manifest_sha256"] = json!(resolved.manifest_sha256);
+    value["signer"] = json!(resolved.signer);
     value["available"] = json!(true);
     value["asset"] = json!(resolved.asset.name);
     value["asset_size"] = json!(resolved.asset.size);
     value["platform"] = json!(resolved.platform);
-    value["signed"] = json!(resolved.signed);
+    value["signed"] = json!(true);
     value["release_url"] = json!(format!(
         "https://github.com/{}/releases/tag/{}",
         normalize_repository(&config.update.repository)?,
@@ -580,24 +626,6 @@ fn sha256_file(path: &Path) -> Result<String> {
         hasher.update(&buffer[..read]);
     }
     Ok(hex::encode(hasher.finalize()))
-}
-
-fn parse_checksum(checksums: &str, asset_name: &str) -> Result<String> {
-    for line in checksums.lines() {
-        let mut parts = line.split_whitespace();
-        let Some(hash) = parts.next() else {
-            continue;
-        };
-        let name = parts.next().unwrap_or(asset_name).trim_start_matches('*');
-        if name != asset_name {
-            continue;
-        }
-        if hash.len() != 64 || !hash.chars().all(|c| c.is_ascii_hexdigit()) {
-            bail!("checksum for {asset_name} is not a SHA-256 digest");
-        }
-        return Ok(hash.to_ascii_lowercase());
-    }
-    bail!("checksum file does not contain {asset_name}")
 }
 
 fn is_binary_name(path: &Path) -> bool {
@@ -1112,7 +1140,12 @@ fn confirm_pending(config: &Config, paths: &Paths) -> Result<Option<Value>> {
     Ok(None)
 }
 
-pub fn apply(config: &Config, paths: &Paths, parent_pid: Option<u32>) -> Result<()> {
+pub fn apply(
+    config: &Config,
+    paths: &Paths,
+    parent_pid: Option<u32>,
+    review: Option<&str>,
+) -> Result<()> {
     if status(paths)["status"] == "pending_restart" {
         if confirm_pending(config, paths)?.is_some() {
             eprintln!(
@@ -1121,11 +1154,18 @@ pub fn apply(config: &Config, paths: &Paths, parent_pid: Option<u32>) -> Result<
         }
         return Ok(());
     }
+    let review = review
+        .filter(|id| valid_digest(id))
+        .context("run `orqella update check`, then `orqella update apply --review <review-id>`")?;
     let _lock = update_lock(paths)?;
+    if status(paths)["status"] == "pending_restart" {
+        bail!("finish the pending daemon restart first");
+    }
     let mut state = status_value("running", "checking", "");
+    state["review"] = json!(review);
     write_status(paths, &state);
 
-    let result = apply_inner(config, paths, parent_pid, &mut state);
+    let result = apply_inner(config, paths, parent_pid, review, &mut state);
     match result {
         Ok(()) => {
             if state["status"] != "running" {
@@ -1154,34 +1194,20 @@ fn apply_inner(
     config: &Config,
     paths: &Paths,
     parent_pid: Option<u32>,
+    review: &str,
     state: &mut Value,
 ) -> Result<()> {
     let repository = normalize_repository(&config.update.repository)?;
     let client = github_client()?;
     *state = log_line(paths, state, &format!("Checking {repository} releases…"));
     let release = latest_release(fetch_releases(&client, &repository)?)?;
-    if release.version <= current_version() {
-        *state = log_line(
-            paths,
-            state,
-            &format!("Already running {}.", current_version()),
-        );
-        return Ok(());
-    }
     enforce_forward_update(paths, &release.version)?;
-    let resolved = resolve_release(config, &client, release)?;
+    let resolved = resolve_release(config, release)?;
+    resolved.require_review(config, review)?;
     *state = log_line(
         paths,
         state,
-        &format!(
-            "Downloading {} ({})…",
-            resolved.release.tag,
-            if resolved.signed {
-                "signed"
-            } else {
-                "checksum verified"
-            }
-        ),
+        &format!("Downloading {} (signed)…", resolved.release.tag),
     );
 
     let updates_dir = paths.data_dir.join("updates");
@@ -1201,11 +1227,9 @@ fn apply_inner(
     )?;
 
     *state = log_line(paths, state, "Verifying the release checksum…");
-    let checksums = download_bytes(&download_client, &resolved.checksum, MAX_METADATA_BYTES)?;
-    let checksums = std::str::from_utf8(&checksums).context("checksum file is not UTF-8")?;
-    let expected = parse_checksum(checksums, &resolved.asset.name)?;
+    let expected = &resolved.sha256;
     let actual = sha256_file(&archive_path)?;
-    if actual != expected {
+    if &actual != expected {
         bail!(
             "checksum mismatch for {}: expected {expected}, got {actual}",
             resolved.asset.name
@@ -1214,12 +1238,21 @@ fn apply_inner(
     state["version"] = json!(resolved.release.version.to_string());
     state["tag"] = json!(resolved.release.tag);
     state["asset"] = json!(resolved.asset.name);
-    state["signed"] = json!(resolved.signed);
+    state["signed"] = json!(true);
+    state["sha256"] = json!(expected);
 
     *state = log_line(paths, state, "Extracting the new binary…");
     let extracted = staging.path().join("orqella-new");
     extract_binary(&archive_path, &resolved.asset.name, &extracted)?;
 
+    // Downloads can take minutes. Re-read machine and key policy before
+    // replacing anything, including a key file rotated in place.
+    let live: Config = toml::from_str(&std::fs::read_to_string(&paths.config_file)?)
+        .map_err(|_| anyhow::anyhow!("cannot verify current update policy"))?;
+    resolved.require_review(&live, review)?;
+    if update_public_key(&live)?.1 != resolved.signer {
+        bail!("update signer changed; run `orqella update check` again");
+    }
     *state = log_line(paths, state, "Installing the new binary…");
     let executable = current_exe_path()?;
     let backup = install_binary(&extracted, &executable)?;
@@ -1298,14 +1331,27 @@ fn activate_binary(
     Ok(())
 }
 
-pub fn spawn(config: &Config, paths: &Paths, parent_pid: u32) -> Result<()> {
+pub fn spawn(config: &Config, paths: &Paths, parent_pid: u32, review: &str) -> Result<()> {
+    if !valid_digest(review) {
+        bail!("invalid daemon update review");
+    }
     if status(paths)["status"] == "pending_restart" {
         bail!("restart the manual daemon and run `orqella update apply` to confirm");
     }
     let _ = normalize_repository(&config.update.repository)?;
-    write_status(paths, &status_value("queued", "starting", ""));
+    let mut queued = status_value("queued", "starting", "");
+    queued["review"] = json!(review);
+    write_status(paths, &queued);
     let exe = std::env::current_exe().context("could not locate the orqella binary")?;
     let parent = parent_pid.to_string();
+    let args = [
+        "update",
+        "apply",
+        "--parent-pid",
+        &parent,
+        "--review",
+        review,
+    ];
     #[cfg(target_os = "linux")]
     {
         if let Some(systemd_run) = std::env::var_os("PATH").and_then(|path| {
@@ -1316,11 +1362,23 @@ pub fn spawn(config: &Config, paths: &Paths, parent_pid: u32) -> Result<()> {
             let unit = format!("orqella-update-{}", parent_pid);
             let path =
                 std::env::var("PATH").unwrap_or_else(|_| "/usr/local/bin:/usr/bin:/bin".into());
-            let status = Command::new(systemd_run)
+            let mut runner = Command::new(systemd_run);
+            runner
                 .args(["--user", "--collect", "--quiet", "--unit", &unit])
-                .arg(format!("--setenv=PATH={path}"))
+                .arg(format!("--setenv=PATH={path}"));
+            for name in [
+                "ORQELLA_HOME",
+                "ORQELLA_UPDATE_PUBLIC_KEY",
+                "XDG_CONFIG_HOME",
+                "XDG_DATA_HOME",
+            ] {
+                if std::env::var_os(name).is_some() {
+                    runner.arg(format!("--setenv={name}"));
+                }
+            }
+            let status = runner
                 .arg(&exe)
-                .args(["update", "apply", "--parent-pid", &parent])
+                .args(args)
                 .stdin(Stdio::null())
                 .stdout(Stdio::null())
                 .stderr(Stdio::null())
@@ -1332,7 +1390,7 @@ pub fn spawn(config: &Config, paths: &Paths, parent_pid: u32) -> Result<()> {
     }
     let mut command = Command::new(exe);
     command
-        .args(["update", "apply", "--parent-pid", &parent])
+        .args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
@@ -1533,34 +1591,59 @@ mod coverage_tests {
     }
 
     #[test]
-    fn platform_and_checksum_assets_are_selected() {
-        let assets = vec![
-            asset("orqella-../evil-linux-x86_64.tar.gz"),
-            asset("orqella-9.9.9-linux-x86_64.tar.gz"),
-            asset("orqella-9.9.9-macos-arm64.tar.gz"),
-            asset("orqella-9.9.9-windows-x86_64.zip"),
-            asset("SHA256SUMS.txt"),
-        ];
-        let linux = platform_asset(&assets, "linux-x86_64", ".tar.gz").unwrap();
-        assert_eq!(linux.name, "orqella-9.9.9-linux-x86_64.tar.gz");
-        assert_eq!(
-            checksum_asset(&assets, &linux).unwrap().name,
-            "SHA256SUMS.txt"
-        );
-        assert!(platform_asset(&assets, "linux-aarch64", ".tar.gz").is_none());
+    fn no_install_without_exact_signed_archive() {
+        let root = tempfile::tempdir().unwrap();
+        let paths = paths(root.path());
+        paths.ensure().unwrap();
+        let config = Config::default();
+        assert!(apply(&config, &paths, None, None).is_err());
+        assert!(apply(&config, &paths, None, Some("latest")).is_err());
+        assert_eq!(status(&paths)["status"], "idle");
+        let release = latest_release(vec![release("v9.9.9", false, false)]).unwrap();
+        assert!(resolve_release(&config, release).is_err());
     }
 
     #[test]
-    fn checksum_parser_matches_the_archive_name() {
-        let sums = "\
-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa  other.tar.gz
-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb  *orqella-9.9.9-linux-x86_64.tar.gz
-";
-        assert_eq!(
-            parse_checksum(sums, "orqella-9.9.9-linux-x86_64.tar.gz").unwrap(),
-            "b".repeat(64)
-        );
-        assert!(parse_checksum(sums, "missing.tar.gz").is_err());
+    fn review_is_bound_to_machine_source_key_and_release_bytes() {
+        let mut config = Config {
+            machine_id: "one".into(),
+            ..Config::default()
+        };
+        let release = latest_release(vec![release("v9.9.9", false, false)]).unwrap();
+        let resolved = ResolvedRelease {
+            asset: release.assets[0].clone(),
+            release,
+            platform: "linux-x86_64",
+            sha256: "a".repeat(64),
+            manifest_sha256: "b".repeat(64),
+            signer: "c".repeat(64),
+        };
+        let review = resolved.review(&config).unwrap();
+        resolved.require_review(&config, &review).unwrap();
+        for changed in [
+            ResolvedRelease {
+                sha256: "d".repeat(64),
+                ..resolved.clone()
+            },
+            ResolvedRelease {
+                signer: "d".repeat(64),
+                ..resolved.clone()
+            },
+            ResolvedRelease {
+                manifest_sha256: "d".repeat(64),
+                ..resolved.clone()
+            },
+        ] {
+            assert!(changed.require_review(&config, &review).is_err());
+        }
+        let mut changed = resolved.clone();
+        changed.release.tag = "v10.0.0".into();
+        assert!(changed.require_review(&config, &review).is_err());
+        config.machine_id = "two".into();
+        assert!(resolved.require_review(&config, &review).is_err());
+        config.machine_id = "one".into();
+        config.update.repository = "fork/orqella".into();
+        assert!(resolved.require_review(&config, &review).is_err());
     }
 
     #[test]
@@ -1575,15 +1658,31 @@ bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb  *orqella-9.9.9
             assets: Vec::new(),
         };
         let manifest = serde_json::to_vec_pretty(&json!({
-            "schema": 1,
+            "schema": 2,
             "version": "9.9.9",
             "commit": "a".repeat(40),
+            "archives":[{"name":"release.zip","sha256":"b".repeat(64)}],
         }))
         .unwrap();
         let signature = sign_manifest(&manifest, &key, key_id, "version:9.9.9");
         let mut config = Config::default();
         config.update.public_key = public_key_base64(&key, key_id);
-        verify_release_manifest(&config, &release, &manifest, signature.as_bytes()).unwrap();
+        let (mut proof, _) =
+            verify_release_manifest(&config, &release, &manifest, signature.as_bytes()).unwrap();
+        assert_eq!(proof.archive_hash("release.zip").unwrap(), "b".repeat(64));
+        assert!(proof.archive_hash("other.zip").is_err());
+        proof.archives.push(proof.archives[0].clone());
+        assert!(proof.archive_hash("release.zip").is_err());
+        let bad = String::from_utf8(manifest.clone())
+            .unwrap()
+            .replace(&"b".repeat(64), &"d".repeat(64));
+        assert!(
+            verify_release_manifest(&config, &release, bad.as_bytes(), signature.as_bytes())
+                .is_err()
+        );
+        let old = br#"{"schema":1,"version":"9.9.9"}"#;
+        let old_sig = sign_manifest(old, &key, key_id, "version:9.9.9");
+        assert!(verify_release_manifest(&config, &release, old, old_sig.as_bytes()).is_err());
 
         let mut wrong = release.clone();
         wrong.version = Version::new(9, 9, 10);
@@ -1777,7 +1876,7 @@ bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb  *orqella-9.9.9
         let backup = install_binary(&new_binary, &target).unwrap();
         let mut state = json!({"status":"pending_restart", "version":"9.8.7", "tag":"v9.8.7", "asset":"test", "previous_binary":backup});
         write_status(&paths, &state);
-        apply(&Config::default(), &paths, None).unwrap();
+        apply(&Config::default(), &paths, None, None).unwrap();
         assert_eq!(status(&paths)["status"], "pending_restart");
         assert!(applied_update(&paths).is_none());
         assert!(backup.exists());

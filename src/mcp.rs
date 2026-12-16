@@ -501,23 +501,32 @@ impl OrqellaMcp {
     }
 
     async fn fetch_module(&self, node: &str, id: &str) -> Result<Value, String> {
+        crate::util::validate_module_id(node).map_err(|_| "invalid machine ID".to_string())?;
+        crate::util::validate_module_id(id).map_err(|error| error.to_string())?;
         if node == "local" {
             let value = self.client.get(&format!("/api/v1/modules/{id}")).await?;
-            return Ok(normalize_module(value));
+            let module = normalize_module(value);
+            if module["id"] != id {
+                return Err("unexpected module in local response".into());
+            }
+            return Ok(module);
         }
         let modules = self
             .client
             .get(&format!("/api/v1/nodes/{node}/modules"))
             .await?;
-        modules
+        let mut matches = modules
             .as_array()
-            .and_then(|modules| {
-                modules
-                    .iter()
-                    .find(|module| module["id"].as_str() == Some(id))
-                    .cloned()
-            })
-            .ok_or_else(|| format!("module `{id}` is not installed on {node}"))
+            .ok_or("invalid module inventory")?
+            .iter()
+            .filter(|module| module["id"] == id);
+        let module = matches
+            .next()
+            .ok_or_else(|| format!("module `{id}` is not installed on {node}"))?;
+        if matches.next().is_some() {
+            return Err(format!("ambiguous module `{id}` on {node}"));
+        }
+        Ok(module.clone())
     }
 
     async fn module_log(&self, args: Value) -> Result<Value, String> {
@@ -689,15 +698,42 @@ impl OrqellaMcp {
     async fn module_configure(&self, args: Value) -> Result<Value, String> {
         let args: ConfigureArgs = parse_args(args)?;
         let node = args.node.unwrap_or_else(|| "local".into());
-        let path = if node == "local" {
-            format!("/api/v1/modules/{}/config", args.id)
-        } else {
-            format!("/api/v1/nodes/{node}/modules/{}/config", args.id)
-        };
+        crate::util::validate_module_id(&node).map_err(|_| "invalid machine ID".to_string())?;
+        if args.values.is_empty() {
+            return Err("supply at least one setting to change".into());
+        }
+        let target = format!("/api/v1/nodes/{node}");
+        let capabilities = self.client.get(&format!("{target}/capabilities")).await?;
+        let unsupported = "Update Orqella on the hub and target to edit module settings safely.";
+        if capabilities["node"] != node
+            || capabilities["state"] != "known"
+            || !capabilities["support"]["features"]
+                .as_array()
+                .is_some_and(|features| features.iter().any(|f| f == "modules.config.checked"))
+        {
+            return Err(unsupported.into());
+        }
+        // One tool call, one fresh read and one conditional patch. A race
+        // after the read must surface to the caller, not trigger a retry.
+        let module = self.fetch_module(&node, &args.id).await?;
+        if node != "local" && module["remote_node"] != node {
+            return Err("unexpected machine in module inventory".into());
+        }
+        let revision = module["config_revision"]
+            .as_str()
+            .and_then(|s| s.parse::<uuid::Uuid>().ok())
+            .ok_or(unsupported)?;
+        let path = format!("{target}/modules/{}/config/checked", args.id);
         let response = self
             .client
-            .post(&path, json!({ "values": args.values }))
+            .post(
+                &path,
+                json!({ "config_revision": revision, "changes": args.values }),
+            )
             .await?;
+        if response["ok"] != true || response["module"]["id"] != args.id {
+            return Err("Settings save unconfirmed. Read the module before trying again.".into());
+        }
         Ok(sanitize_module_response(response, &node))
     }
 
@@ -757,12 +793,17 @@ impl OrqellaMcp {
     }
 
     async fn update(&self, args: Value) -> Result<Value, String> {
+        self.reviewed_update("update", args).await
+    }
+
+    async fn reviewed_update(&self, product: &str, args: Value) -> Result<Value, String> {
         let args: UpdateArgs = parse_args(args)?;
         let action = args.action.trim().to_ascii_lowercase();
         let node = args.node.unwrap_or_else(|| "local".into());
+        crate::util::validate_module_id(&node).map_err(|_| "invalid machine ID".to_string())?;
         match action.as_str() {
             "check" => {
-                let path = format!("/api/v1/update/check/{node}");
+                let path = format!("/api/v1/{product}/check/{node}");
                 self.client
                     .get_timeout(&path, Duration::from_secs(90))
                     .await
@@ -774,8 +815,14 @@ impl OrqellaMcp {
                             .into(),
                     );
                 }
-                let path = format!("/api/v1/update/apply/{node}");
-                self.client.post(&path, json!({})).await
+                let review = args
+                    .review
+                    .filter(|r| crate::update::valid_digest(r))
+                    .ok_or("pass the exact `review` returned by check for this machine")?;
+                let path = format!("/api/v1/{product}/reviewed/{node}");
+                self.client
+                    .post_timeout(&path, json!({"review": review}), Duration::from_secs(190))
+                    .await
             }
             other => Err(format!(
                 "unknown update action `{other}`; use check or apply"
@@ -802,33 +849,7 @@ impl OrqellaMcp {
     }
 
     async fn shell_update(&self, args: Value) -> Result<Value, String> {
-        let args: UpdateArgs = parse_args(args)?;
-        let action = args.action.trim().to_ascii_lowercase();
-        let node = args.node.unwrap_or_else(|| "local".into());
-        match action.as_str() {
-            "check" => {
-                if node != "local" {
-                    return Err(
-                        "shell checks run on the local daemon; use action `apply` with a node to install"
-                            .into(),
-                    );
-                }
-                self.client.post("/api/v1/shell/check", json!({})).await
-            }
-            "apply" => {
-                if args.confirm != Some(true) {
-                    return Err(
-                        "set `confirm: true` after reviewing orqella_shell before installing"
-                            .into(),
-                    );
-                }
-                let path = format!("/api/v1/shell/apply/{node}");
-                self.client.post(&path, json!({})).await
-            }
-            other => Err(format!(
-                "unknown shell action `{other}`; use check or apply"
-            )),
-        }
+        self.reviewed_update("shell", args).await
     }
 }
 
@@ -1264,6 +1285,7 @@ struct ShellStatusArgs {
 #[derive(Debug, Deserialize)]
 struct UpdateArgs {
     action: String,
+    review: Option<String>,
     #[serde(default)]
     node: Option<String>,
     #[serde(default)]
@@ -1364,6 +1386,7 @@ fn normalize_module(value: Value) -> Value {
         "granted_permissions",
         "pending_permissions",
         "config",
+        "config_revision",
         "config_schema",
         "sidecar",
         "sidecar_running",
@@ -2156,16 +2179,16 @@ fn tool_specs() -> Vec<ToolSpec> {
         ToolSpec {
             name: "orqella_module_configure".into(),
             title: "Configure a module".into(),
-            description: "Save declared module settings. Values are validated against the module's config schema by the daemon; config is visible to the browser, not a secret store.".into(),
+            description: "Patch only the supplied module settings. Reads the current revision at call time. On conflict inspect the module before trying again. Config is browser-visible, not a secret store.".into(),
             profile: McpProfile::Dev,
             schema: schema(json!({
                 "id": { "type": "string" },
-                "values": { "type": "object", "description": "Map of declared config keys to values." },
+                "values": { "type": "object", "minProperties": 1, "description": "Only declared settings to change. Omitted keys are preserved." },
                 "node": { "type": "string" }
             }), &["id", "values"]),
             read_only: false,
             destructive: false,
-            idempotent: true,
+            idempotent: false,
             open_world: false,
         },
         ToolSpec {
@@ -2232,7 +2255,7 @@ fn tool_specs() -> Vec<ToolSpec> {
         ToolSpec {
             name: "orqella_shell".into(),
             title: "Read the dashboard shell status".into(),
-            description: "Show the active dashboard shell version, source (embedded, installed bundle, or development directory), supported API range, bundled fallback version, peer status, and last update check. Use before updating the shell.".into(),
+            description: "Show the destination's default shell, effective version and source, embedded fallback, update policy and last check. A client's own selection may differ. Use before updating the shell.".into(),
             profile: McpProfile::Read,
             schema: schema(json!({
                 "node": { "type": "string", "description": "Node id; defaults to `local`." }
@@ -2245,10 +2268,11 @@ fn tool_specs() -> Vec<ToolSpec> {
         ToolSpec {
             name: "orqella_shell_update".into(),
             title: "Check or install dashboard shell bundles".into(),
-            description: "Check the shell release repository, or install the newest compatible signed bundle with `action: \"apply\"` and `confirm: true`. The shell is served from the daemon origin and updates do not restart the daemon.".into(),
+            description: "Check the target's default shell, show the release and any below_previous_high warning, then apply that exact signed release with `review` from check and `confirm: true` after manual approval. Inspect installed, skipped, failed or unconfirmed. Never retry unconfirmed writes automatically.".into(),
             profile: McpProfile::Dev,
             schema: schema(json!({
                 "action": { "type": "string", "enum": ["check", "apply"] },
+                "review": { "type": "string", "pattern": "^[0-9a-f]{64}$" },
                 "node": { "type": "string", "description": "Node id; defaults to `local`." },
                 "confirm": { "type": "boolean", "description": "Required true for apply." }
             }), &["action"]),
@@ -2260,10 +2284,11 @@ fn tool_specs() -> Vec<ToolSpec> {
         ToolSpec {
             name: "orqella_update".into(),
             title: "Check or apply daemon updates".into(),
-            description: "Check for a newer Orqella release, or apply one after `confirm: true`. Applying replaces the running binary and restarts the service; use only on explicit request.".into(),
+            description: "Check the target for a signed daemon release. Apply requires its exact `review` and `confirm: true` after explicit user approval. Accepted means queued; restart and installation may still fail.".into(),
             profile: McpProfile::Admin,
             schema: schema(json!({
                 "action": { "type": "string", "enum": ["check", "apply"] },
+                "review": { "type": "string", "pattern": "^[0-9a-f]{64}$" },
                 "node": { "type": "string", "description": "Node id; defaults to `local`." },
                 "confirm": { "type": "boolean", "description": "Required true for apply." }
             }), &["action"]),
@@ -2344,7 +2369,8 @@ mod tests {
         uri: axum::http::Uri,
         headers: axum::http::HeaderMap,
         body: axum::body::Bytes,
-    ) -> axum::Json<Value> {
+    ) -> (axum::http::StatusCode, axum::Json<Value>) {
+        use axum::http::StatusCode;
         let path = uri.path().to_string();
         records.lock().unwrap().push(Recorded {
             method: method.to_string(),
@@ -2373,7 +2399,26 @@ mod tests {
                 "capabilities": ["system", "modules"]
             }),
             ("GET", "/api/v1/modules") => json!([module_fixture()]),
-            ("GET", "/api/v1/modules/demo") => json!({"manifest": module_fixture()}),
+            ("GET", "/api/v1/modules/demo") => json!({
+                "manifest": module_fixture(), "config_revision": "12345678-0000-4000-8000-000000000001"
+            }),
+            ("GET", path) if path.ends_with("/capabilities") => {
+                let node = path.split('/').nth(4).unwrap();
+                if node == "legacy" {
+                    json!({"node":node,"state":"unknown","support":null})
+                } else {
+                    json!({"node":node,"state":"known","support":{"features":["modules.config.checked"]}})
+                }
+            }
+            ("GET", "/api/v1/nodes/peer/modules") => json!([{
+                "id":"demo", "remote_node":"peer", "config_revision":"12345678-0000-4000-8000-000000000002"
+            }]),
+            ("POST", "/api/v1/nodes/local/modules/demo/config/checked") => json!({
+                "ok":true, "module":module_fixture(), "sidecar_error":"Settings saved, restart failed"
+            }),
+            ("POST", "/api/v1/nodes/peer/modules/demo/config/checked") => {
+                return (StatusCode::CONFLICT, axum::Json(json!({"error":"changed"})));
+            }
             ("GET", "/api/v1/modules/demo/log") => {
                 json!({"module": "demo", "text": "line 1\nline 2\nline 3"})
             }
@@ -2436,7 +2481,59 @@ mod tests {
             }),
             _ => json!({"error": "not found", "method": method.as_str(), "path": path}),
         };
-        axum::Json(payload)
+        (StatusCode::OK, axum::Json(payload))
+    }
+
+    #[tokio::test]
+    async fn configure_reads_target_revision_and_never_replays_a_stale_patch() {
+        let records = MockRecords::default();
+        let app = axum::Router::new()
+            .fallback(mock_daemon)
+            .with_state(records.clone());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let task = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        let client = OrqellaMcp::new(
+            DaemonClient::new(format!("http://{addr}"), "test-token".into()),
+            McpProfile::Dev,
+        );
+        let edit = |node: &str| {
+            client.dispatch(
+                "orqella_module_configure",
+                json!({"id":"demo", "node":node, "values":{"compact":false}}),
+            )
+        };
+        let saved = edit("local").await.unwrap();
+        assert_eq!(saved["sidecar_error"], "Settings saved, restart failed");
+        assert!(!saved.to_string().contains("secret-ws-token"));
+        assert!(edit("peer").await.unwrap_err().contains("409"));
+        assert!(edit("legacy").await.unwrap_err().contains("Update"));
+        assert!(edit("../local").await.is_err());
+        let recorded = records.lock().unwrap();
+        assert_eq!(
+            recorded.iter().map(|r| r.path.as_str()).collect::<Vec<_>>(),
+            [
+                "/api/v1/nodes/local/capabilities",
+                "/api/v1/modules/demo",
+                "/api/v1/nodes/local/modules/demo/config/checked",
+                "/api/v1/nodes/peer/capabilities",
+                "/api/v1/nodes/peer/modules",
+                "/api/v1/nodes/peer/modules/demo/config/checked",
+                "/api/v1/nodes/legacy/capabilities",
+            ]
+        );
+        for (index, suffix) in [(2, 1), (5, 2)] {
+            assert_eq!(
+                recorded[index].body,
+                Some(json!({
+                    "config_revision":format!("12345678-0000-4000-8000-00000000000{suffix}"),
+                    "changes":{"compact":false}
+                }))
+            );
+        }
+        task.abort();
     }
 
     #[tokio::test]

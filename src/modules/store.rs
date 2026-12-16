@@ -20,15 +20,85 @@ pub struct ModuleState {
     pub pending_permissions: Vec<String>,
     #[serde(default)]
     pub config: BTreeMap<String, serde_json::Value>,
+    #[serde(skip, default = "uuid::Uuid::new_v4")]
+    pub(crate) config_revision: uuid::Uuid,
+    // Persist only across same-source changes, never across reinstallation.
+    #[serde(default = "uuid::Uuid::new_v4")]
+    config_lineage: uuid::Uuid,
+    // Separate from settings: changing the signer keeps configuration, but
+    // must never transfer access to historical agent prompts or workspaces.
+    #[serde(default)]
+    pub(crate) agent_lineage: uuid::Uuid,
+    // Continuity across daemon restarts only, never across code publication,
+    // restore, or a disable/enable cycle. This is not a grant or RPC token.
+    #[serde(default)]
+    document_epoch: uuid::Uuid,
+    #[serde(skip)]
+    code_digest: Arc<std::sync::OnceLock<Option<String>>>,
+    #[serde(default)]
+    pub config_changes: ConfigChanges,
     #[serde(default)]
     pub source: String,
+    // Last Git distribution, not the signature file in a mutable checkout.
+    // "unsigned" is distinct from an unknown (pre-review) identity.
+    #[serde(default)]
+    git_signer: Option<String>,
     #[serde(default)]
     pub installed_at: String,
     /// Hash of the backend policy that was reviewed when sensitive grants were
     /// approved. A changed policy forces re-consent even after a restart.
     #[serde(default)]
     pub policy_fingerprint: String,
+    // Never restore a live review from disk, a backup, or another daemon.
+    #[serde(skip, default = "uuid::Uuid::new_v4")]
+    review: uuid::Uuid,
+    #[serde(default)]
+    permission_changes: PermissionChanges,
 }
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ConfigChanges {
+    pub removed: Vec<String>,
+    pub reset: Vec<String>,
+    pub restored: Vec<String>,
+}
+
+type Settings = BTreeMap<String, serde_json::Value>;
+
+// Stored beside the code snapshot, never in the module tree or public history.
+#[derive(Serialize, Deserialize)]
+struct DisplacedSettings {
+    lineage: uuid::Uuid,
+    values: Settings,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct PermissionChanges {
+    pub added: Vec<String>,
+    pub removed: Vec<String>,
+    pub backend_policy_changed: bool,
+}
+
+#[derive(Debug)]
+pub struct StalePermissionReview;
+
+#[derive(Debug)]
+pub(crate) struct StalePlan(pub &'static str);
+
+impl std::fmt::Display for StalePlan {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.0)
+    }
+}
+impl std::error::Error for StalePlan {}
+
+impl std::fmt::Display for StalePermissionReview {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Module or permissions changed. Refresh and review again.")
+    }
+}
+
+impl std::error::Error for StalePermissionReview {}
 
 fn default_true() -> bool {
     true
@@ -41,9 +111,18 @@ impl Default for ModuleState {
             granted_permissions: Vec::new(),
             pending_permissions: Vec::new(),
             config: BTreeMap::new(),
+            config_revision: uuid::Uuid::new_v4(),
+            config_lineage: uuid::Uuid::new_v4(),
+            agent_lineage: uuid::Uuid::new_v4(),
+            document_epoch: uuid::Uuid::new_v4(),
+            code_digest: Default::default(),
+            config_changes: ConfigChanges::default(),
             source: "local".into(),
+            git_signer: None,
             installed_at: util::now_iso(),
             policy_fingerprint: String::new(),
+            review: uuid::Uuid::new_v4(),
+            permission_changes: PermissionChanges::default(),
         }
     }
 }
@@ -62,6 +141,11 @@ pub struct PersistedState {
 
 #[derive(Debug, Serialize)]
 pub struct ChangePlan {
+    pub previous_signer: Option<String>,
+    pub git_signer: Option<String>,
+    pub signer_changed: bool,
+    pub publisher: Option<super::signing::TrustReport>,
+    pub git_revision: Option<String>,
     pub id: String,
     pub action: &'static str,
     pub source: String,
@@ -70,6 +154,7 @@ pub struct ChangePlan {
     pub previous_version: Option<String>,
     pub customized: bool,
     pub source_changed: bool,
+    pub config_changes: ConfigChanges,
     pub added_permissions: Vec<String>,
     pub removed_permissions: Vec<String>,
     pub changed_files: Vec<String>,
@@ -80,11 +165,30 @@ pub struct ChangePlan {
 }
 
 pub struct PreparedChange {
+    git_policy: Option<GitPolicy>,
     staging: tempfile::TempDir,
     manifest: Manifest,
     source: String,
     restricted: bool,
     mode: ChangeMode,
+    restore_settings: Option<DisplacedSettings>,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+pub(crate) enum GitPolicy {
+    Trusted,
+    AllowUnsigned,
+    ReviewRelease,
+}
+
+impl GitPolicy {
+    pub(crate) fn traditional(allow_unsigned: bool) -> Self {
+        if allow_unsigned {
+            Self::AllowUnsigned
+        } else {
+            Self::Trusted
+        }
+    }
 }
 
 enum ChangeMode {
@@ -105,6 +209,8 @@ impl PreparedChange {
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct Snapshot {
+    #[serde(default)]
+    pub git_signer: Option<String>,
     pub id: String,
     pub snapshot: String,
     pub at: String,
@@ -141,9 +247,235 @@ pub struct InstalledModule {
     pub manifest: Manifest,
     pub root: PathBuf,
     pub state: ModuleState,
+    pub(crate) access: LiveGrants,
+}
+
+// Never serialize these into module state. A permission review changes on
+// every save; a live grant changes only if that authority actually ends.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct LiveGrants(BTreeMap<String, Grant>);
+
+#[derive(Debug, Clone)]
+struct Grant {
+    id: uuid::Uuid,
+    end: tokio::sync::watch::Sender<()>,
+    original: tokio::sync::watch::Receiver<()>,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct ModuleLease(Vec<tokio::sync::watch::Receiver<()>>);
+
+impl ModuleLease {
+    #[cfg(test)]
+    pub(crate) fn fixture() -> (tokio::sync::watch::Sender<()>, Self) {
+        let (end, rx) = tokio::sync::watch::channel(());
+        (end, Self(vec![rx]))
+    }
+
+    pub fn valid(&self) -> bool {
+        self.0
+            .iter()
+            .all(|rx| matches!(rx.has_changed(), Ok(false)))
+    }
+
+    pub async fn revoked(self) {
+        use futures_util::{StreamExt, stream};
+        let count = self.0.len();
+        stream::iter(self.0.into_iter().map(|mut rx| async move {
+            let _ = rx.changed().await;
+        }))
+        .buffer_unordered(count)
+        .next()
+        .await;
+    }
+}
+
+impl LiveGrants {
+    fn retire(&self) {
+        for grant in self.0.values() {
+            let _ = grant.end.send(());
+        }
+    }
+
+    fn publish(&mut self, state: &ModuleState) {
+        self.0.retain(|name, grant| {
+            if state.enabled && (name.is_empty() || state.granted_permissions.contains(name)) {
+                return true;
+            }
+            let _ = grant.end.send(());
+            false
+        });
+        if state.enabled {
+            // The empty key is the lifetime of the enabled installation.
+            for name in
+                std::iter::once("").chain(state.granted_permissions.iter().map(String::as_str))
+            {
+                self.0.entry(name.to_owned()).or_insert_with(|| {
+                    let (end, original) = tokio::sync::watch::channel(());
+                    Grant {
+                        id: uuid::Uuid::new_v4(),
+                        end,
+                        original,
+                    }
+                });
+            }
+        }
+    }
+}
+
+fn needs_sidecar(permission: &str) -> bool {
+    matches!(permission, "backend" | "mcp")
+}
+
+impl ModuleState {
+    fn drop_unsupported_grants(&mut self, manifest: &Manifest) -> bool {
+        if manifest.backend.supported_here() {
+            return false;
+        }
+        let before = self.granted_permissions.len();
+        self.granted_permissions
+            .retain(|grant| !needs_sidecar(grant));
+        if self.granted_permissions.len() == before {
+            return false;
+        }
+        self.pending_permissions = manifest
+            .permissions
+            .iter()
+            .filter(|p| !self.granted_permissions.contains(p))
+            .cloned()
+            .collect();
+        true
+    }
+}
+
+// Reconcile before publishing the restore, even if this machine never starts
+// the daemon before the next backup. Do not initialize repos or run sidecars.
+pub(crate) fn reconcile_restored_grants(state_file: &Path, modules: &Path) -> Result<()> {
+    if !state_file.is_file() || !modules.is_dir() {
+        return Ok(());
+    }
+    let mut document: serde_json::Value = serde_json::from_slice(&std::fs::read(state_file)?)?;
+    let mut changed = false;
+    if let Some(records) = document["modules"].as_object_mut() {
+        for record in records.values_mut() {
+            if let Some(fields) = record.as_object_mut() {
+                changed |= fields.remove("document_epoch").is_some();
+            }
+        }
+    }
+    for entry in std::fs::read_dir(modules)? {
+        let entry = entry?;
+        if !entry.file_type()?.is_dir() {
+            continue;
+        }
+        let Ok(manifest) = Manifest::load(&entry.path()) else {
+            continue;
+        };
+        let Some(record) = document
+            .get_mut("modules")
+            .and_then(|m| m.get_mut(&manifest.id))
+        else {
+            continue;
+        };
+        let mut state: ModuleState = serde_json::from_value(record.clone())?;
+        if state.drop_unsupported_grants(&manifest) {
+            record["granted_permissions"] = serde_json::to_value(state.granted_permissions)?;
+            record["pending_permissions"] = serde_json::to_value(state.pending_permissions)?;
+            changed = true;
+        }
+    }
+    if changed {
+        util::write_atomic(state_file, &serde_json::to_vec_pretty(&document)?)?;
+    }
+    Ok(())
 }
 
 impl InstalledModule {
+    fn resume_id(&self, machine: &str) -> Option<String> {
+        use sha2::{Digest, Sha256};
+        if !self.state.enabled
+            || self.state.document_epoch.is_nil()
+            || machine.is_empty()
+            || machine == "local"
+        {
+            return None;
+        }
+        // A peer inventory runs off the executor. Hash once per installation
+        // per process, never on a local startup, poll or configuration save.
+        let digest = self
+            .state
+            .code_digest
+            .get_or_init(|| super::signing::resume_digest(&self.root).ok())
+            .as_ref()?;
+        let bytes = serde_json::to_vec(&(
+            "orqella.module.resume.v1",
+            machine,
+            &self.manifest.id,
+            self.state.document_epoch,
+            &self.state.source,
+            &self.state.git_signer,
+            digest,
+        ))
+        .ok()?;
+        Some(hex::encode(Sha256::digest(bytes)))
+    }
+
+    pub(crate) fn grant_ids(&self) -> BTreeMap<String, uuid::Uuid> {
+        self.access
+            .0
+            .iter()
+            .filter(|(key, _)| !key.is_empty())
+            .map(|(key, grant)| (key.clone(), grant.id))
+            .collect()
+    }
+
+    pub(crate) fn grant_id(&self, name: &str) -> Option<uuid::Uuid> {
+        self.access.0.get(name).map(|grant| grant.id)
+    }
+
+    pub(crate) fn media_scope(&self) -> Option<String> {
+        Some(format!(
+            "media/{}/{}",
+            self.manifest.id,
+            self.grant_id("backend")?
+        ))
+    }
+
+    pub(crate) fn lease(&self, permissions: &[&str]) -> Result<ModuleLease> {
+        let mut receivers = Vec::new();
+        let id = &self.manifest.id;
+        for &name in if permissions.is_empty() {
+            &[""][..]
+        } else {
+            permissions
+        } {
+            if !name.is_empty() && !self.manifest.permissions.iter().any(|p| p == name) {
+                bail!("module `{id}` does not declare permission `{name}`");
+            }
+            let Some(grant) = self.access.0.get(name) else {
+                bail!("module `{id}` has not been granted permission `{name}`");
+            };
+            // Subscribe from the snapshot, never from the current sender:
+            // a delayed caller must observe a revoke that already happened.
+            receivers.push(grant.original.clone());
+        }
+        let lease = ModuleLease(receivers);
+        if !lease.valid() {
+            bail!("module access revoked");
+        }
+        Ok(lease)
+    }
+
+    fn permission_revision(&self, sandbox: bool) -> String {
+        use sha2::{Digest, Sha256};
+        let mut hash = Sha256::new();
+        hash.update(self.state.review.as_bytes());
+        hash.update([u8::from(sandbox)]);
+        hash.update(self.state.policy_fingerprint.as_bytes());
+        hash.update(self.manifest.id.as_bytes());
+        hex::encode(hash.finalize())
+    }
+
     pub fn grants(&self, permission: &str) -> bool {
         self.state
             .granted_permissions
@@ -154,6 +486,7 @@ impl InstalledModule {
 
 #[derive(Debug, Clone, Serialize)]
 pub struct ModuleView {
+    pub git_signer: Option<String>,
     #[serde(flatten)]
     pub manifest: ManifestSummary,
     /// Stable host label for the browser module origin. It contains no module
@@ -162,7 +495,15 @@ pub struct ModuleView {
     pub enabled: bool,
     pub granted_permissions: Vec<String>,
     pub pending_permissions: Vec<String>,
+    pub grant_ids: BTreeMap<String, uuid::Uuid>,
+    pub instance_id: Option<uuid::Uuid>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub resume_id: Option<String>,
+    pub permission_revision: String,
+    pub permission_changes: PermissionChanges,
     pub config_schema: crate::modules::manifest::ModuleConfigSchema,
+    pub config_revision: uuid::Uuid,
+    pub config_changes: ConfigChanges,
     pub config: BTreeMap<String, serde_json::Value>,
     pub source: String,
     pub installed_at: String,
@@ -189,7 +530,7 @@ pub struct ModuleGitView {
 /// A stable, hostname-safe label for the per-module browser origin. The
 /// module ID never appears in the host, so IDs with dots or long names cannot
 /// create ambiguous DNS labels.
-fn browser_origin_id(id: &str) -> String {
+pub(crate) fn browser_origin_id(id: &str) -> String {
     use sha2::{Digest, Sha256};
     let digest = Sha256::digest(id.as_bytes());
     let mut label = String::with_capacity(18);
@@ -222,21 +563,27 @@ impl From<git::RepoStatus> for ModuleGitView {
 }
 
 impl ModuleView {
-    fn from_module(module: &InstalledModule, status: git::RepoStatus) -> Self {
+    fn from_module(module: &InstalledModule, status: git::RepoStatus, sandbox: bool) -> Self {
         let git: ModuleGitView = status.into();
         Self {
             browser_origin_id: browser_origin_id(&module.manifest.id),
+            git_signer: module.state.git_signer.clone(),
             manifest: module.manifest.summary(),
             enabled: module.state.enabled,
             granted_permissions: module.state.granted_permissions.clone(),
+            grant_ids: module.grant_ids(),
+            instance_id: module.grant_id(""),
+            resume_id: None,
             pending_permissions: module.state.pending_permissions.clone(),
+            permission_revision: module.permission_revision(sandbox),
+            permission_changes: module.state.permission_changes.clone(),
             config_schema: module.manifest.config.clone(),
+            config_revision: module.state.config_revision,
+            config_changes: module.state.config_changes.clone(),
             config: module.state.config.clone(),
             source: safe_source(&module.state.source),
             installed_at: module.state.installed_at.clone(),
-            backend_sandbox_effective: crate::modules::sidecar::effective_sandbox_for_manifest(
-                &module.manifest,
-            ),
+            backend_sandbox_effective: sandbox,
             git,
         }
     }
@@ -252,8 +599,12 @@ struct CachedGitStatus {
 type GitSlot = Arc<Mutex<Option<CachedGitStatus>>>;
 
 pub struct ModuleStore {
+    // A confirmation for an empty destination must not work on another
+    // machine (or after the reviewed daemon has restarted).
+    review_scope: Mutex<uuid::Uuid>,
     paths: Paths,
     modules: RwLock<BTreeMap<String, InstalledModule>>,
+    access_revision: tokio::sync::watch::Sender<uuid::Uuid>,
     state: RwLock<PersistedState>,
     /// Publisher keys used to verify git installs and updates.
     trusted_keys: RwLock<Vec<crate::config::TrustedKey>>,
@@ -292,8 +643,10 @@ impl ModuleStore {
             let _ = crate::util::restrict_file(&paths.state_file);
         }
         let store = Self {
+            review_scope: Mutex::new(uuid::Uuid::new_v4()),
             paths,
             modules: RwLock::new(BTreeMap::new()),
+            access_revision: tokio::sync::watch::channel(uuid::Uuid::new_v4()).0,
             state: RwLock::new(state),
             trusted_keys: RwLock::new(Vec::new()),
             git_cache: Mutex::new(HashMap::new()),
@@ -330,26 +683,26 @@ impl ModuleStore {
             || live.state.source != module.state.source
             || !live.state.enabled
             || !live.grants("storage")
+            || live.grant_id("storage") != module.grant_id("storage")
         {
             bail!("module changed; reopen it before accessing storage");
         }
         Ok(guard)
     }
 
-    fn verify_tree(&self, root: &Path, allow_unsigned: bool) -> Result<()> {
-        let keys = self.trusted_keys.read().expect("trusted keys lock").clone();
-        crate::modules::signing::verify_tree(root, &keys, allow_unsigned, false)
-            .map(|_| ())
-            .with_context(|| {
-                format!(
-                    "module at {} is not signed by a trusted publisher",
-                    root.display()
-                )
-            })
+    fn verify_tree(&self, root: &Path, policy: GitPolicy) -> Result<super::signing::TrustReport> {
+        let keys = self.trusted_keys.read().expect("trusted keys lock");
+        super::signing::verify_tree(
+            root,
+            &keys,
+            policy != GitPolicy::Trusted,
+            policy == GitPolicy::ReviewRelease,
+        )
     }
 
     fn scan(&self) -> Result<()> {
         let mut modules = BTreeMap::new();
+        let mut reconciled = Vec::new();
         let mut git_available = None;
         if !self.paths.modules_dir.exists() {
             std::fs::create_dir_all(&self.paths.modules_dir)?;
@@ -392,9 +745,28 @@ impl ModuleStore {
                 .get(&manifest.id)
                 .cloned()
                 .unwrap_or_else(|| conservative_module_state(&manifest));
-            state.config = merge_config(state.config.clone(), &manifest);
+            let (values, changes) = merge_config(state.config, &manifest, None);
+            state.config = values;
+            if !changes.removed.is_empty() || !changes.reset.is_empty() {
+                state.config_changes = changes;
+            }
+            state.config_revision = uuid::Uuid::new_v4();
+            state.review = uuid::Uuid::new_v4();
+            state.code_digest = Default::default();
+            let missing_epoch = state.document_epoch.is_nil();
+            if missing_epoch {
+                state.document_epoch = uuid::Uuid::new_v4();
+            }
+            let missing_owner = state.agent_lineage.is_nil();
+            if missing_owner {
+                state.agent_lineage = uuid::Uuid::new_v4();
+            }
+            if state.drop_unsupported_grants(&manifest) || missing_owner || missing_epoch {
+                reconciled.push(manifest.id.clone());
+            }
             let policy = backend_policy_fingerprint(&manifest);
             if !state.policy_fingerprint.is_empty() && state.policy_fingerprint != policy {
+                state.permission_changes.backend_policy_changed = true;
                 // The backend policy changed outside the update path (manual
                 // checkout, crash, or restored files). Sensitive grants must be
                 // reviewed again before they are usable.
@@ -412,17 +784,35 @@ impl ModuleStore {
                 .filter(|permission| !state.granted_permissions.contains(permission))
                 .cloned()
                 .collect();
+            let mut access = LiveGrants::default();
+            access.publish(&state);
             modules.insert(
                 manifest.id.clone(),
                 InstalledModule {
+                    access,
                     manifest,
                     root,
                     state,
                 },
             );
         }
+        // A later rescan on a supported machine must not revive old approvals.
+        if !reconciled.is_empty() {
+            let mut candidate = self.state.read().expect("state lock").clone();
+            for id in reconciled {
+                candidate
+                    .modules
+                    .insert(id.clone(), modules[&id].state.clone());
+            }
+            self.persist(&candidate)?;
+            *self.state.write().expect("state lock") = candidate;
+        }
         let mut live = self.modules.write().expect("module lock");
+        for module in live.values() {
+            module.access.retire();
+        }
         *live = modules;
+        self.access_changed();
         self.git_cache.lock().expect("git cache lock").clear();
         Ok(())
     }
@@ -485,10 +875,21 @@ impl ModuleStore {
     }
 
     fn view(&self, module: &InstalledModule) -> ModuleView {
-        Self::cached_view(module, self.git_slot(&module.manifest.id))
+        self.cached_view(module, self.git_slot(&module.manifest.id))
     }
 
-    fn cached_view(module: &InstalledModule, slot: GitSlot) -> ModuleView {
+    fn effective_sandbox(&self, module: &InstalledModule) -> bool {
+        self.sidecars
+            .read()
+            .expect("sidecar manager lock")
+            .upgrade()
+            .map_or_else(
+                || crate::modules::sidecar::effective_sandbox_for_manifest(&module.manifest),
+                |manager| manager.effective_sandbox(module),
+            )
+    }
+
+    fn cached_view(&self, module: &InstalledModule, slot: GitSlot) -> ModuleView {
         const TTL: Duration = Duration::from_secs(2);
         let mut cached = slot.lock().expect("git status lock");
         let now = Instant::now();
@@ -504,10 +905,22 @@ impl ModuleStore {
             status
         };
         drop(cached);
-        ModuleView::from_module(module, status)
+        ModuleView::from_module(module, status, self.effective_sandbox(module))
+    }
+
+    fn access_changed(&self) {
+        self.access_revision.send_replace(uuid::Uuid::new_v4());
+    }
+
+    pub(crate) fn watch_access(&self) -> tokio::sync::watch::Receiver<uuid::Uuid> {
+        self.access_revision.subscribe()
     }
 
     pub fn list(&self) -> Vec<ModuleView> {
+        self.inventory(None)
+    }
+
+    pub(crate) fn inventory(&self, peer_machine: Option<&str>) -> Vec<ModuleView> {
         // Snapshot the slots with their modules, then release both map locks
         // before running Git or waiting for another reader's probe.
         let modules = self
@@ -519,7 +932,11 @@ impl ModuleStore {
             .collect::<Vec<_>>();
         modules
             .into_iter()
-            .map(|(module, slot)| Self::cached_view(&module, slot))
+            .map(|(module, slot)| {
+                let mut view = self.cached_view(&module, slot);
+                view.resume_id = peer_machine.and_then(|machine| module.resume_id(machine));
+                view
+            })
             .collect()
     }
 
@@ -563,20 +980,44 @@ impl ModuleStore {
     pub fn set_enabled(&self, id: &str, enabled: bool) -> Result<()> {
         let _operation = self.operation_lock.lock().expect("module operation lock");
         let mut module = self.get(id).context("module not found")?;
-        module.state.enabled = enabled;
-        self.save_module(module)
+        if module.state.enabled != enabled {
+            module.state.document_epoch = uuid::Uuid::new_v4();
+            module.state.code_digest = Default::default();
+            module.state.enabled = enabled;
+        }
+        self.save_module(&mut module)
     }
 
-    fn save_module(&self, module: InstalledModule) -> Result<()> {
+    fn save_module(&self, module: &mut InstalledModule) -> Result<()> {
         let id = module.manifest.id.clone();
         let mut candidate = self.state.read().expect("state lock").clone();
         candidate.modules.insert(id.clone(), module.state.clone());
         self.persist(&candidate)?;
         *self.state.write().expect("state lock") = candidate;
-        self.modules
-            .write()
-            .expect("module lock")
-            .insert(id, module);
+        let mut live = self.modules.write().expect("module lock");
+        let had_backend = module.grant_id("backend").is_some();
+        module.access.publish(&module.state);
+        if had_backend
+            && module.grant_id("backend").is_none()
+            && let Some(manager) = self
+                .sidecars
+                .read()
+                .expect("sidecar manager lock")
+                .upgrade()
+        {
+            // Stop in the same publication as revocation: an HTTP handler
+            // racing a later reapproval must never stop the new process.
+            manager.stop(&id);
+        }
+        let changed = live.get(&id).is_none_or(|old| {
+            old.state.enabled != module.state.enabled
+                || old.state.review != module.state.review
+                || old.state.config_revision != module.state.config_revision
+        });
+        live.insert(id, module.clone());
+        if changed {
+            self.access_changed();
+        }
         Ok(())
     }
 
@@ -626,14 +1067,17 @@ impl ModuleStore {
         branch: Option<&str>,
         allow_unsigned: bool,
     ) -> Result<ModuleView> {
-        self.apply(self.prepare_remote(source, branch, allow_unsigned)?, None)
+        self.apply(
+            self.prepare_remote(source, branch, GitPolicy::traditional(allow_unsigned))?,
+            None,
+        )
     }
 
-    pub fn prepare_remote(
+    pub(crate) fn prepare_remote(
         &self,
         source: &str,
         branch: Option<&str>,
-        allow_unsigned: bool,
+        policy: GitPolicy,
     ) -> Result<PreparedChange> {
         let source = source.trim();
         if !git::is_remote(source) {
@@ -642,12 +1086,14 @@ impl ModuleStore {
         let temp = tempfile::tempdir().context("could not create a module checkout")?;
         let checkout = temp.path().join("checkout");
         git::clone(source, branch, &checkout)?;
-        self.verify_tree(&checkout, allow_unsigned)?;
+        self.verify_tree(&checkout, policy)?;
         let label = match branch {
             Some(branch) => format!("git:{source}#{branch}"),
             None => format!("git:{source}"),
         };
-        self.stage(&checkout, true, safe_source(&label))
+        let mut change = self.stage(&checkout, true, safe_source(&label))?;
+        change.git_policy = Some(policy);
+        Ok(change)
     }
 
     /// Install a tree prepared from the module index after checking the
@@ -731,11 +1177,13 @@ impl ModuleStore {
             bail!("module changed during staging or contains unsupported files");
         }
         Ok(PreparedChange {
+            git_policy: None,
             staging,
             manifest,
             source: label,
             restricted: false,
             mode: ChangeMode::Distribution,
+            restore_settings: None,
         })
     }
 
@@ -743,13 +1191,14 @@ impl ModuleStore {
         change: &PreparedChange,
         previous: Option<&InstalledModule>,
         source_changed: bool,
+        git_signer: Option<String>,
+        signer_changed: bool,
     ) -> ModuleState {
         let installed = &change.manifest;
         let (mut granted_permissions, mut pending_permissions) = if let Some(previous) = previous {
-            if source_changed {
-                // A different source replacing an existing module is a new
-                // trust decision. Never carry a previous backend/agent grant
-                // across that boundary without a fresh review.
+            if source_changed || signer_changed {
+                // A new Git signer keeps same-source data and settings, but
+                // never inherits permissions from the previous distribution.
                 (Vec::new(), installed.permissions.clone())
             } else {
                 let mut granted = previous.state.granted_permissions.clone();
@@ -779,10 +1228,9 @@ impl ModuleStore {
         } else {
             (Vec::new(), installed.permissions.clone())
         };
-        if let Some(previous) = previous
-            && installed.permissions.iter().any(|p| p == "backend")
-            && backend_policy_changed(&previous.manifest, installed)
-        {
+        let policy_changed =
+            previous.is_some_and(|old| backend_policy_changed(&old.manifest, installed));
+        if policy_changed && installed.permissions.iter().any(|p| p == "backend") {
             // Sandbox policy is a security control, not ordinary metadata.
             // A source update that relaxes it must go back through the
             // permission review instead of silently running with more access.
@@ -794,22 +1242,61 @@ impl ModuleStore {
                 pending_permissions.push("backend".into());
             }
         }
-        let previous_config = previous
-            .filter(|_| !source_changed)
+        let same_installation = previous.filter(|_| !source_changed);
+        let previous_config = same_installation
             .map(|module| module.state.config.clone())
             .unwrap_or_default();
-        ModuleState {
+        let config_lineage = same_installation
+            .map(|module| module.state.config_lineage)
+            .unwrap_or_else(uuid::Uuid::new_v4);
+        let restore = change
+            .restore_settings
+            .as_ref()
+            .filter(|saved| saved.lineage == config_lineage)
+            .map(|saved| &saved.values);
+        let (config, config_changes) = merge_config(previous_config, installed, restore);
+        let old = previous
+            .map(|m| m.manifest.permissions.as_slice())
+            .unwrap_or_default();
+        let mut state = ModuleState {
             enabled: previous
                 .as_ref()
                 .map(|module| module.state.enabled)
                 .unwrap_or(true),
             granted_permissions,
             pending_permissions,
-            config: merge_config(previous_config, installed),
+            config,
+            config_revision: uuid::Uuid::new_v4(),
+            config_lineage,
+            agent_lineage: same_installation
+                .filter(|_| !signer_changed)
+                .map(|module| module.state.agent_lineage)
+                .unwrap_or_else(uuid::Uuid::new_v4),
+            document_epoch: uuid::Uuid::new_v4(),
+            code_digest: Default::default(),
+            config_changes,
             source: change.source.clone(),
+            git_signer,
             installed_at: util::now_iso(),
             policy_fingerprint: backend_policy_fingerprint(installed),
-        }
+            review: uuid::Uuid::new_v4(),
+            permission_changes: PermissionChanges {
+                added: installed
+                    .permissions
+                    .iter()
+                    .filter(|p| !old.contains(p))
+                    .cloned()
+                    .collect(),
+                removed: old
+                    .iter()
+                    .filter(|p| !installed.permissions.contains(p))
+                    .cloned()
+                    .collect(),
+                backend_policy_changed: policy_changed,
+            },
+        };
+        state.drop_unsupported_grants(installed);
+        state
     }
 
     pub fn customized(&self, module: &InstalledModule) -> Result<bool> {
@@ -903,7 +1390,43 @@ impl ModuleStore {
             .map(|m| m.manifest.permissions.as_slice())
             .unwrap_or_default();
         let new = &change.manifest.permissions;
+        let staged = change.staging.path();
+        let publisher = change
+            .git_policy
+            .map(|policy| self.verify_tree(staged, policy))
+            .transpose()?;
+        let git_revision = change
+            .git_policy
+            .map(|_| git::run(staged, &["rev-parse", "HEAD"]))
+            .transpose()?;
+        let previous_signer = previous.and_then(|m| m.state.git_signer.clone());
+        let git_signer = match &change.mode {
+            ChangeMode::Restore(record) => record.git_signer.clone(),
+            ChangeMode::Edit(_) => previous_signer.clone(),
+            _ => publisher.as_ref().map(|p| {
+                p.fingerprint
+                    .clone()
+                    .unwrap_or_else(|| "unsigned".to_owned())
+            }),
+        };
+        let signer_changed = previous.is_some()
+            && !source_changed
+            && change.source.starts_with("git:")
+            && !matches!(change.mode, ChangeMode::Edit(_))
+            && (git_signer.is_none() || previous_signer != git_signer);
+        let next = Self::next_state(
+            change,
+            previous,
+            source_changed,
+            git_signer.clone(),
+            signer_changed,
+        );
         let mut plan = ChangePlan {
+            previous_signer,
+            git_signer,
+            signer_changed,
+            publisher,
+            git_revision,
             id: id.clone(),
             action: Self::change_action(previous.is_some(), source_changed, customized),
             source: change.source.clone(),
@@ -914,15 +1437,19 @@ impl ModuleStore {
             source_changed,
             added_permissions: new.iter().filter(|p| !old.contains(p)).cloned().collect(),
             removed_permissions: old.iter().filter(|p| !new.contains(p)).cloned().collect(),
-            changed_files: if customized || source_changed {
+            changed_files: if customized
+                || source_changed
+                || signer_changed
+                || change.git_policy == Some(GitPolicy::ReviewRelease)
+            {
                 let mut files = Vec::new();
                 compare_files(&root, change.staging.path(), Path::new(""), &mut files)?;
                 files
             } else {
                 Vec::new()
             },
-            pending_permissions: Self::next_state(change, previous, source_changed)
-                .pending_permissions,
+            pending_permissions: next.pending_permissions,
+            config_changes: next.config_changes,
             rollback,
             digest: digest_tree(change.staging.path())?,
             confirmation: String::new(),
@@ -931,7 +1458,17 @@ impl ModuleStore {
             ChangeMode::Restore(record) => Some(&record.snapshot),
             _ => None,
         };
-        let input = serde_json::to_vec(&(&plan, previous.map(|m| &m.state), git.commit, restore))?;
+        let input = serde_json::to_vec(&(
+            previous
+                .map(|m| m.state.review)
+                .unwrap_or_else(|| *self.review_scope.lock().expect("review scope")),
+            change.git_policy == Some(GitPolicy::ReviewRelease),
+            &plan,
+            previous.map(|m| &m.state),
+            git.commit,
+            restore,
+            &change.restore_settings,
+        ))?;
         plan.confirmation = hex::encode(Sha256::digest(input));
         Ok(plan)
     }
@@ -1020,8 +1557,14 @@ impl ModuleStore {
         let plan = self.plan(&change, previous.as_ref())?;
         if let Some(token) = confirmation {
             if token != plan.confirmation {
-                bail!("change plan expired; compare the current versions again");
+                bail!(StalePlan(
+                    "change plan expired; compare the current versions again"
+                ));
             }
+        } else if change.git_policy == Some(GitPolicy::ReviewRelease) {
+            bail!("reviewed Git releases require confirmation");
+        } else if plan.signer_changed {
+            bail!("Git signer changed; review this release individually before resetting grants");
         } else if matches!(
             change.mode,
             ChangeMode::Distribution | ChangeMode::IndexUpdate(_)
@@ -1045,7 +1588,13 @@ impl ModuleStore {
                 }
             );
         }
-        let state = Self::next_state(&change, previous.as_ref(), plan.source_changed);
+        let state = Self::next_state(
+            &change,
+            previous.as_ref(),
+            plan.source_changed,
+            plan.git_signer.clone(),
+            plan.signer_changed,
+        );
         let mut candidate = self.state.read().expect("state lock").clone();
         candidate.modules.insert(id.clone(), state.clone());
         match &change.mode {
@@ -1060,7 +1609,10 @@ impl ModuleStore {
                 candidate.upstream.insert(id.clone(), plan.digest.clone());
             }
         }
+        let mut access = LiveGrants::default();
+        access.publish(&state);
         let installed = InstalledModule {
+            access,
             root: destination.clone(),
             manifest: change.manifest.clone(),
             state,
@@ -1069,7 +1621,9 @@ impl ModuleStore {
             // Recheck after stopping: the sidecar or an outside editor could
             // have touched the live checkout while building the candidate.
             if self.plan(&change, previous.as_ref())?.confirmation != plan.confirmation {
-                bail!("module changed before publication; review it again");
+                bail!(StalePlan(
+                    "module changed before publication; review it again"
+                ));
             }
             Moves::run(|moves| {
                 let mut preserve = None;
@@ -1078,9 +1632,28 @@ impl ModuleStore {
                         old,
                         plan.rollback.clone().context("missing rollback digest")?,
                     );
-                    let backup = self
-                        .new_snapshot(moves, CODE_HISTORY, &record)?
-                        .join("code");
+                    let point = self.new_snapshot(moves, CODE_HISTORY, &record)?;
+                    let changes = &plan.config_changes;
+                    let values: Settings = changes
+                        .removed
+                        .iter()
+                        .chain(&changes.reset)
+                        .chain(&changes.restored)
+                        .filter_map(|key| {
+                            old.state.config.get(key).map(|v| (key.clone(), v.clone()))
+                        })
+                        .collect();
+                    if !plan.source_changed && !values.is_empty() {
+                        let displaced = DisplacedSettings {
+                            lineage: old.state.config_lineage,
+                            values,
+                        };
+                        util::write_atomic(
+                            &point.join("settings.json"),
+                            &serde_json::to_vec(&displaced)?,
+                        )?;
+                    }
+                    let backup = point.join("code");
                     moves.rename(&destination, &backup)?;
                     let data = backup.join("data");
                     if plan.source_changed {
@@ -1105,7 +1678,10 @@ impl ModuleStore {
                 self.persist(&candidate)
             })?;
             *self.state.write().expect("state lock") = candidate;
-            modules.insert(id.clone(), installed.clone());
+            if let Some(old) = modules.insert(id.clone(), installed.clone()) {
+                old.access.retire();
+            }
+            self.access_changed();
             self.invalidate_git(&id);
             Ok(())
         })?;
@@ -1116,8 +1692,15 @@ impl ModuleStore {
     }
 
     pub fn remove(&self, id: &str) -> Result<()> {
+        self.remove_checked(id, None)
+    }
+
+    pub(crate) fn remove_checked(&self, id: &str, expected: Option<uuid::Uuid>) -> Result<()> {
         let _op = self.operation_lock.lock().expect("module operation lock");
         let module = self.get(id).context("module not found")?;
+        if expected.is_some_and(|revision| revision != module.state.config_revision) {
+            bail!("module changed; review it again before removing it");
+        }
         let mut candidate = self.state.read().expect("state lock").clone();
         candidate.modules.remove(id);
         candidate.upstream.remove(id);
@@ -1132,7 +1715,12 @@ impl ModuleStore {
                 self.persist(&candidate)
             })?;
             *self.state.write().expect("state lock") = candidate;
-            modules.remove(id);
+            if let Some(old) = modules.remove(id) {
+                old.access.retire();
+            }
+            self.access_changed();
+            // Returning to an empty slot cannot revive an old install approval.
+            *self.review_scope.lock().expect("review scope") = uuid::Uuid::new_v4();
             self.invalidate_git(id);
             Ok(())
         })?;
@@ -1169,10 +1757,13 @@ impl ModuleStore {
         id: &str,
         allow_unsigned: bool,
     ) -> Result<ModuleView> {
-        self.apply(self.prepare_git(id, allow_unsigned)?, None)
+        self.apply(
+            self.prepare_git(id, GitPolicy::traditional(allow_unsigned))?,
+            None,
+        )
     }
 
-    pub fn prepare_git(&self, id: &str, allow_unsigned: bool) -> Result<PreparedChange> {
+    pub(crate) fn prepare_git(&self, id: &str, policy: GitPolicy) -> Result<PreparedChange> {
         let module = self.get(id).context("module not found")?;
         if !module.state.source.starts_with("git:") {
             bail!("not a Git-managed module; install from the intended source instead");
@@ -1196,7 +1787,7 @@ impl ModuleStore {
             // A clean upstream clone makes a comparison possible even when
             // the local checkout has diverged. Only an explicit, current
             // confirmation can replace those edits.
-            let mut change = self.prepare_remote(&origin, Some(branch), allow_unsigned)?;
+            let mut change = self.prepare_remote(&origin, Some(branch), policy)?;
             if change.manifest.id != id {
                 bail!("upstream changed the module ID");
             }
@@ -1214,7 +1805,8 @@ impl ModuleStore {
         if git::run(staged, &["rev-parse", "HEAD"])? != target {
             bail!("module has local commits; cannot fast-forward");
         }
-        self.verify_tree(staged, allow_unsigned)?;
+        self.verify_tree(staged, policy)?;
+        change.git_policy = Some(policy);
         change.manifest = Manifest::load(staged)?;
         change.manifest.validate(staged)?;
         if change.manifest.id != id || staged.join("data").try_exists()? {
@@ -1225,13 +1817,39 @@ impl ModuleStore {
     }
 
     pub fn set_permissions(&self, id: &str, permissions: Vec<String>) -> Result<ModuleView> {
+        self.set_permissions_checked(id, permissions, None, true)
+    }
+
+    pub(crate) fn set_permissions_checked(
+        &self,
+        id: &str,
+        permissions: Vec<String>,
+        revision: Option<&str>,
+        sandbox_acknowledged: bool,
+    ) -> Result<ModuleView> {
         let _operation = self.operation_lock.lock().expect("module operation lock");
         let mut module = self.get(id).context("module not found")?;
-        for permission in &permissions {
+        let sandbox = self.effective_sandbox(&module);
+        if revision.is_some_and(|expected| expected != module.permission_revision(sandbox)) {
+            return Err(StalePermissionReview.into());
+        }
+        if !module.manifest.backend.supported_here() && permissions.iter().any(|p| needs_sidecar(p))
+        {
+            bail!("backend and MCP access require a supported sidecar on this platform");
+        }
+        if !sandbox && !sandbox_acknowledged && permissions.iter().any(|p| p == "backend") {
+            bail!("confirm that this module's sidecar runs unsandboxed before granting backend");
+        }
+        for (index, permission) in permissions.iter().enumerate() {
+            if permissions[..index].contains(permission) {
+                bail!("duplicate permission");
+            }
             if !module.manifest.permissions.contains(permission) {
                 bail!("module does not declare permission {permission}");
             }
         }
+        module.state.review = uuid::Uuid::new_v4();
+        module.state.permission_changes = PermissionChanges::default();
         module.state.granted_permissions = permissions.clone();
         module.state.policy_fingerprint = backend_policy_fingerprint(&module.manifest);
         module.state.pending_permissions = module
@@ -1241,7 +1859,7 @@ impl ModuleStore {
             .filter(|permission| !permissions.contains(permission))
             .cloned()
             .collect();
-        self.save_module(module.clone())?;
+        self.save_module(&mut module)?;
         Ok(self.view(&module))
     }
 }
@@ -1320,6 +1938,7 @@ impl Moves {
                 })?;
             }
             for path in moves.created {
+                let _ = std::fs::remove_file(path.join("settings.json"));
                 let _ = std::fs::remove_file(path.join("snapshot.json"));
                 let _ = std::fs::remove_dir(path);
             }
@@ -1372,6 +1991,7 @@ impl ModuleStore {
     fn snapshot(&self, module: &InstalledModule, digest: String) -> Snapshot {
         let id = &module.manifest.id;
         Snapshot {
+            git_signer: module.state.git_signer.clone(),
             id: id.clone(),
             snapshot: uuid::Uuid::new_v4().simple().to_string(),
             at: util::now_iso(),
@@ -1497,6 +2117,12 @@ impl ModuleStore {
         if change.manifest.id != id || digest_tree(change.staging.path())? != record.digest {
             bail!("saved code does not match the rollback point");
         }
+        let settings = path.join("settings.json");
+        if exists(&settings)? {
+            change.restore_settings = Some(serde_json::from_reader(util::open_read_no_follow(
+                &settings,
+            )?)?);
+        }
         change.mode = ChangeMode::Restore(record);
         Ok(change)
     }
@@ -1526,12 +2152,24 @@ impl ModuleStore {
         source: &str,
         target_source: &str,
     ) -> Result<ModuleView> {
+        self.restore_data_checked(id, snapshot, source, target_source, None)
+    }
+
+    pub(crate) fn restore_data_checked(
+        &self,
+        id: &str,
+        snapshot: &str,
+        source: &str,
+        target_source: &str,
+        expected: Option<uuid::Uuid>,
+    ) -> Result<ModuleView> {
         let _op = self.operation_lock.lock().expect("module operation lock");
         let (path, record) = self.read_snapshot(RETAINED, id, snapshot)?;
         let module = self
             .get(id)
             .context("install the module before restoring data")?;
-        if record.source != source
+        if expected.is_some_and(|revision| revision != module.state.config_revision)
+            || record.source != source
             || safe_source(&module.state.source) != target_source
             || source.is_empty()
             || target_source.is_empty()
@@ -1604,11 +2242,29 @@ impl ModuleStore {
         id: &str,
         values: BTreeMap<String, serde_json::Value>,
     ) -> Result<ModuleView> {
+        self.set_config_checked(id, values, None)
+    }
+
+    pub(crate) fn set_config_checked(
+        &self,
+        id: &str,
+        values: Settings,
+        revision: Option<uuid::Uuid>,
+    ) -> Result<ModuleView> {
         let _operation = self.operation_lock.lock().expect("module operation lock");
         let mut module = self.get(id).context("module not found")?;
+        if revision.is_some_and(|expected| expected != module.state.config_revision) {
+            return Err(StaleConfig.into());
+        }
+        if revision.is_some() && values.is_empty() {
+            bail!("no settings supplied");
+        }
         let mut next = module.state.config.clone();
         for field in &module.manifest.config.fields {
             let Some(value) = values.get(&field.key) else {
+                if revision.is_some() {
+                    continue;
+                }
                 bail!("missing config value {}", field.key);
             };
             validate_config_value(field, value)?;
@@ -1625,25 +2281,53 @@ impl ModuleStore {
             bail!("unknown config field");
         }
         module.state.config = next;
-        self.save_module(module.clone())?;
+        module.state.config_revision = uuid::Uuid::new_v4();
+        self.save_module(&mut module)?;
         Ok(self.view(&module))
     }
 }
 
-fn merge_config(
-    existing: BTreeMap<String, serde_json::Value>,
-    manifest: &Manifest,
-) -> BTreeMap<String, serde_json::Value> {
-    let mut values = existing;
-    values.retain(|key, _| manifest.config.fields.iter().any(|field| &field.key == key));
-    for field in &manifest.config.fields {
-        if !values.contains_key(&field.key)
-            && let Ok(value) = serde_json::to_value(&field.default)
-        {
-            values.insert(field.key.clone(), value);
-        }
+#[derive(Debug)]
+pub struct StaleConfig;
+
+impl std::fmt::Display for StaleConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Module or settings changed. Refresh and review again.")
     }
-    values
+}
+
+impl std::error::Error for StaleConfig {}
+
+fn merge_config(
+    mut existing: Settings,
+    manifest: &Manifest,
+    restore: Option<&Settings>,
+) -> (Settings, ConfigChanges) {
+    let mut values = Settings::new();
+    let mut changes = ConfigChanges::default();
+    for field in &manifest.config.fields {
+        let key = &field.key;
+        let current = existing.remove(key);
+        let value = if let Some(saved) = restore.and_then(|settings| settings.get(key))
+            && validate_config_value(field, saved).is_ok()
+        {
+            changes.restored.push(key.clone());
+            saved.clone()
+        } else if let Some(value) = current
+            .as_ref()
+            .filter(|v| validate_config_value(field, v).is_ok())
+        {
+            value.clone()
+        } else {
+            if current.is_some() {
+                changes.reset.push(key.clone());
+            }
+            serde_json::json!(field.default)
+        };
+        values.insert(key.clone(), value);
+    }
+    changes.removed = existing.into_keys().collect();
+    (values, changes)
 }
 
 fn validate_config_value(
@@ -2138,6 +2822,7 @@ sandbox = true
         store
             .set_permissions("test.sandbox", vec!["backend".into()])
             .unwrap();
+        let reviewed = store.list().remove(0).permission_revision;
 
         std::fs::write(
             source.path().join("module.toml"),
@@ -2158,6 +2843,35 @@ sandbox = false
         let updated = store.install_from_path(source.path()).unwrap();
         assert!(!updated.granted_permissions.contains(&"backend".to_string()));
         assert!(updated.pending_permissions.contains(&"backend".to_string()));
+        assert!(updated.permission_changes.backend_policy_changed);
+        let grant = |revision: &str, acknowledged| {
+            store.set_permissions_checked(
+                "test.sandbox",
+                vec!["backend".into()],
+                Some(revision),
+                acknowledged,
+            )
+        };
+        assert!(
+            grant(&reviewed, true)
+                .unwrap_err()
+                .is::<StalePermissionReview>()
+        );
+        assert!(grant(&updated.permission_revision, false).is_err());
+        assert!(!store.get("test.sandbox").unwrap().grants("backend"));
+        let saved = grant(&updated.permission_revision, true).unwrap();
+        assert!(!saved.permission_changes.backend_policy_changed);
+        assert!(
+            grant(&updated.permission_revision, true)
+                .unwrap_err()
+                .is::<StalePermissionReview>()
+        );
+        store.install_from_path(source.path()).unwrap();
+        assert!(
+            grant(&saved.permission_revision, true)
+                .unwrap_err()
+                .is::<StalePermissionReview>()
+        );
     }
 
     #[tokio::test]
@@ -2595,6 +3309,137 @@ options = [
             "runtime"
         );
         assert!(store.prepare_restore(id, "../").is_err());
+    }
+
+    #[tokio::test]
+    async fn checked_settings_follow_one_installation_through_schema_changes_and_rollback() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths::from_root(dir.path()).unwrap();
+        let source = tempfile::tempdir().unwrap();
+        write_config_source(source.path());
+        let spec = source.path().join("module.toml");
+        let initial = std::fs::read_to_string(&spec).unwrap()
+            + r#"
+[[config.fields]]
+key = "title"
+label = "Title"
+type = "text"
+default = "Example"
+"#;
+        std::fs::write(&spec, &initial).unwrap();
+        let id = "test.config";
+        let store = ModuleStore::load(paths.clone()).await.unwrap();
+        let first = store.install_from_path(source.path()).unwrap();
+        let values = BTreeMap::from([
+            ("mode".into(), serde_json::json!("full")),
+            ("refresh_ms".into(), serde_json::json!(5000)),
+        ]);
+        let changed = store
+            .set_config_checked(id, values.clone(), Some(first.config_revision))
+            .unwrap();
+        assert_eq!(changed.config["title"], "Example");
+        assert!(
+            store
+                .set_config_checked(id, values.clone(), Some(first.config_revision))
+                .unwrap_err()
+                .is::<StaleConfig>()
+        );
+        let updated_spec = initial
+            .replace("max = 60000", "max = 4000")
+            .replace("key = \"mode\"", "key = \"appearance\"");
+        std::fs::write(&spec, updated_spec).unwrap();
+        let change = store.prepare_local(source.path()).unwrap();
+        let plan = store.preview(&change).unwrap();
+        assert_eq!(plan.config_changes.removed, ["mode"]);
+        assert_eq!(plan.config_changes.reset, ["refresh_ms"]);
+        let updated = store.apply(change, Some(&plan.confirmation)).unwrap();
+        assert_eq!(updated.config["refresh_ms"], 3000);
+        assert_eq!(updated.config["appearance"], "compact");
+        assert!(!updated.config.contains_key("mode"));
+        assert!(
+            store
+                .set_config_checked(id, values, Some(changed.config_revision))
+                .unwrap_err()
+                .is::<StaleConfig>()
+        );
+        let edits = BTreeMap::from([("title".into(), serde_json::json!("Edited"))]);
+        store
+            .set_config_checked(id, edits, Some(updated.config_revision))
+            .unwrap();
+        drop(store);
+        let store = ModuleStore::load(paths).await.unwrap();
+        let history = store.history().unwrap();
+        let public = serde_json::to_string(&history).unwrap();
+        assert!(!public.contains("\"refresh_ms\"") && !public.contains("\"full\""));
+        let key = &history.code[0].snapshot;
+        let restore = store.prepare_restore(id, key).unwrap();
+        let plan = store.preview(&restore).unwrap();
+        assert_eq!(plan.config_changes.restored, ["refresh_ms", "mode"]);
+        let restored = store.apply(restore, Some(&plan.confirmation)).unwrap();
+        assert_eq!(restored.config["refresh_ms"], 5000);
+        assert_eq!(restored.config["mode"], "full");
+        assert_eq!(restored.config["title"], "Edited");
+        store.remove(id).unwrap();
+        store.install_from_path(source.path()).unwrap();
+        let restore = store.prepare_restore(id, key).unwrap();
+        let plan = store.preview(&restore).unwrap();
+        assert!(plan.config_changes.restored.is_empty());
+        let clean = store.apply(restore, Some(&plan.confirmation)).unwrap();
+        assert_eq!(clean.config["refresh_ms"], 3000);
+        assert_eq!(clean.config["mode"], "compact");
+    }
+
+    #[tokio::test]
+    async fn resume_requires_the_same_machine_enabled_installation_and_verified_files() {
+        let paths = temp_paths();
+        paths.ensure().unwrap();
+        let source = tempfile::tempdir().unwrap();
+        write_config_source(source.path());
+        let store = ModuleStore::load(paths.clone()).await.unwrap();
+        let id = "test.config";
+        let root = paths.module_dir(id);
+        store.install_from_path(source.path()).unwrap();
+        let key = |store: &ModuleStore| {
+            store.inventory(Some("machine"))[0]
+                .resume_id
+                .clone()
+                .unwrap()
+        };
+        let first = key(&store);
+        let instance = store.get(id).unwrap().grant_id("");
+        assert!(store.list()[0].resume_id.is_none());
+        assert_ne!(
+            store.inventory(Some("other"))[0].resume_id.as_ref(),
+            Some(&first)
+        );
+        std::fs::create_dir_all(root.join("data")).unwrap();
+        std::fs::write(root.join("data/app.json"), "runtime").unwrap();
+        drop(store);
+        let store = ModuleStore::load(paths.clone()).await.unwrap();
+        assert_eq!(key(&store), first);
+        assert_ne!(store.get(id).unwrap().grant_id(""), instance);
+        store.install_from_path(source.path()).unwrap();
+        let published = key(&store);
+        assert_ne!(published, first);
+        store.set_enabled(id, false).unwrap();
+        assert!(store.inventory(Some("machine"))[0].resume_id.is_none());
+        store.set_enabled(id, true).unwrap();
+        let enabled = key(&store);
+        assert_ne!(enabled, published);
+        drop(store);
+        std::fs::write(root.join("ui/index.html"), "edit").unwrap();
+        let store = ModuleStore::load(paths.clone()).await.unwrap();
+        let edited = key(&store);
+        assert_ne!(edited, enabled);
+        drop(store);
+        reconcile_restored_grants(&paths.state_file, &paths.modules_dir).unwrap();
+        let restored = ModuleStore::load(paths.clone()).await.unwrap();
+        assert_ne!(key(&restored), edited);
+        drop(restored);
+        let file = std::fs::File::create(root.join("huge.asset")).unwrap();
+        file.set_len(257 * 1024 * 1024).unwrap();
+        let store = ModuleStore::load(paths).await.unwrap();
+        assert!(store.inventory(Some("machine"))[0].resume_id.is_none());
     }
 
     #[tokio::test]

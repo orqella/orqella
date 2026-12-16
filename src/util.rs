@@ -7,6 +7,12 @@ pub fn now_iso() -> String {
     chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
 }
 
+pub(crate) fn sync_dir(_directory: &Path) -> Result<()> {
+    #[cfg(unix)]
+    std::fs::File::open(_directory)?.sync_all()?;
+    Ok(())
+}
+
 /// Percent-encode a single URL path segment or RFC 5987 value.
 /// `form_urlencoded` is designed for query strings and writes spaces as `+`;
 /// path segments and `filename*` values need `%20`.

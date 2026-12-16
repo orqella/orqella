@@ -13,17 +13,127 @@ window.orqella.ready(async (context) => {
 The init context contains `module`, `node`, `nodes`, `surface`, `config`, `theme`,
 `theme_id`, `client`, `origin`, and `ws_token`. `theme` is `dark` or `light`;
 `theme_id` is the selected theme id (built-in or custom); `client` is
-`desktop`, `mobile`, or `browser`; `ws_token` is the per-module token required
-by `/m/<id>/ws/...`; the SDK adds it automatically, but modules that create
-sockets in a Worker must append it as `__orqella_ws`. Use the other fields for
-non-CSS visual decisions.
+`desktop`, `mobile`, or `browser`. `node` describes the module's own
+machine with `id: "local"`, `name`, optional `online` and, on a peer,
+`remote: true`. `nodes` always contains just that one entry, including when
+`nodes.read` is granted. Call `nodes.list` for discovery on this machine.
+
+`module` contains `id`, `name`, `version`, `api_version`, `description`,
+`node_scope`, `permissions`, `granted_permissions` and `pending_permissions`.
+On peers `module.remote_node` identifies the current route segment for media
+and WebSocket URLs; encode it before use in `/n/<node>/m/<id>/…`. Use
+`node.id` for calls relative to the current machine. `config` contains only
+this module's settings.
+
+In an opaque frame `ws_token` is the scoped socket credential. The SDK adds
+it automatically after `ready`; Workers opening sockets must append it as
+`__orqella_ws`. In an isolated frame `ws_token` is empty and the broker
+attaches credentials. Context and RPC responses travel over a private port.
 
 Use `ready` for one-time setup. `const unsubscribe = window.orqella.onContext(fn)`
 listens for subsequent context deliveries, including the initial one if
 registered before `ready` fires. Call `unsubscribe?.()` to stop listening.
-The SDK reloads the theme stylesheet when `theme_id` changes. Listen for
+The SDK reloads the theme stylesheet when `theme_id` or the optional public
+`theme_stamp` changes, including edits under the same custom ID. Listen for
 `orqella:theme-loaded` on `document` to refresh canvas or terminal colors
 after the new CSS loads.
+
+One failing callback does not block other listeners, queued calls or
+readiness. The SDK announces the document before receiving private context.
+After 15 seconds without a receipt, hosts can offer Retry; a late receipt
+keeps the same document and its edits. Retry opens a new document at the
+entry page. Only Ctrl/⌘+Shift+Period is reserved inside a focused SDK page;
+the dashboard confirms recovery and returns focus on Cancel. Ordinary
+typing, Search and Escape stay inside the module.
+
+### Presentation events
+
+The SDK reports page scroll position (`orqella:scroll` with `atTop` and
+the frame nonce) for pull-to-refresh, and focus through the private port.
+These are hints, not navigation or permission requests. A custom settings
+document can ask the host to resize its slot:
+
+```js
+parent.postMessage({ type: "orqella:frame-height", height: document.body.scrollHeight }, "*");
+```
+
+Send only the numeric height. The host checks the originating settings
+window and origin and clamps finite values to 200–20,000 CSS pixels.
+The host may instead provide a scrolling viewport. Do not send module
+calls over this channel; use `window.orqella.call`.
+
+### Nested HTML pages
+
+For static child documents use `<iframe data-orqella-src="details.html"></iframe>`.
+For a dynamic view, after `ready` call
+`await window.orqella.loadFrame(frame, "details.html?tab=logs", { signal })`.
+Use a connected iframe and a path relative to the page's injected base.
+The promise means navigation was issued, not that the child initialized.
+Abort the signal when closing the view. A new load supersedes a pending
+load of the same frame. Only this module's static HTML is eligible; provider
+frames use normal `src` and require declared HTTPS origins.
+
+Opaque views load child HTML through their host channel, without sharing the
+dashboard cookie. Existing static `iframe[src]` is recognized at startup
+but may first request the document anonymously; `data-orqella-src` avoids
+that request. The child can be a `srcdoc`; use `window.__ORQELLA_MODULE_URL`
+when present instead of assuming `location` is the asset URL. As before,
+the parent module owns any child context or RPC relay. Never forward a
+credential or RPC to a provider frame.
+
+### Interrupted hub access
+
+If a dashboard loses contact while checking its hub session, your document
+can stay visible. A current SDK reports `context.paused === true` to
+`onContext` listeners and clears `ws_token`. Host calls fail while paused.
+Keep drafts, stop background work, and never automatically repeat a
+submission. On verified reconnection `onContext` receives fresh grants and
+credentials without `paused`. `ready` callbacks are not repeated.
+
+### Permission changes during a call
+
+The context describes access at the time it was sent. The module’s machine
+checks current permissions for each call. If a required permission is
+withdrawn, pending calls can fail and active transfers can break. Discard
+partial data. With `modules.permissions.watch`, open copies receive new
+grants through `onContext` without reloading. Check the latest context
+before starting a new request; create new sockets after reapproval.
+On peers supporting `modules.surfaces.resume`, an unchanged open document
+can receive fresh access after a daemon restart. The host never resends
+outstanding requests. Discard old tickets and open new streams explicitly.
+Replacing the code disconnects old documents, even at the same version.
+Users can copy unsaved work before reopening. Disable or removal closes them.
+Removing `downloads` ends file downloads but does not stop playback that
+requires only `backend`. Removing `backend` ends both and closes sidecar
+sockets. An old ticket, media prefix or socket credential cannot be reused
+after reapproval on a machine supporting `modules.permissions.live`.
+
+An accepted agent job continues even if the caller loses `agent`. Its
+waiting call receives no job result or viewer link. Check job status or
+the agent’s workspace before starting another job; never retry a submission
+automatically. Revocation cannot recall data already received or undo
+changes that have already been committed.
+
+The SDK allows 64 outstanding calls, waits up to 30 seconds for initial
+context and stops waiting 320 seconds after sending a call. The kit bounds
+dispatch at 310 seconds; individual operations can finish or time out sooner.
+A timeout is not proof a write failed. Late results are ignored.
+
+### Results and audit
+
+The SDK unwraps the RPC result and rejects errors. The shell consumes app
+launch details and download tickets privately, returning `{ok: true}` for a
+successful app launch and only file metadata for a download handoff. A
+failed conversation launch can return the accepted job with `open_error`.
+No action is submitted a second time to recover a missing response.
+
+When auditing is enabled, the owning daemon records agent acceptance and
+hook execution (module, job and hook identifiers as applicable), media
+issuance (module and lifetime), download preparation (module and size)
+and proxy configuration (mount and routing settings). Those events do not
+record agent prompts, workspace paths, conversation links, media tokens
+or download tickets. Read-only queries, storage calls, backend requests
+and shell-only UI actions do not add generic per-call audit events.
 
 ## `module.info`
 
@@ -159,6 +269,17 @@ Requires `backend` and a running sidecar.
 The daemon adds the sidecar module token and forwards to `127.0.0.1:<sidecar-port>`.
 Use `media.capability` for binary or streamed responses.
 
+### Sidecar sockets
+
+Open `/m/<id>/ws/<path>` on the current host with `ws:` or `wss:` matching
+the document scheme. For a peer prepend `/n/<context.module.remote_node>`.
+The direct SDK adds the scoped credential; isolated views use a private
+broker and receive an empty `ws_token`. Wait for `open` before sending.
+The sidecar chooses the WebSocket subprotocol from the requested list;
+both hub and peer complete the upstream handshake before accepting the
+browser upgrade. A failed handshake is not retried. Treat connection loss
+as an interruption, never as confirmation that a write succeeded.
+
 ## `media.capability`
 
 Requires `backend` and a running sidecar. Mints a short-lived, module-scoped
@@ -196,6 +317,10 @@ peer verifies its own capability; the hub never sees the sidecar port or token.
 
 Use a long enough `ttl_secs` for long playback (max six hours). Capabilities
 are signed with an in-memory key and become invalid when the daemon restarts.
+After reconnecting, request a new prefix and seek using the saved playback
+position. A retired backend grant cannot be revived by reapproving it.
+Only representation and range headers pass through the daemon. Media and
+download endpoints cannot set cookies or redirect the dashboard.
 
 ## `download.prepare`
 
@@ -218,7 +343,6 @@ Returns:
 
 ```json
 {
-  "id": "…",
   "filename": "photo.jpg",
   "size": 481203,
   "content_type": "image/jpeg"
@@ -228,9 +352,14 @@ Returns:
 The daemon probes the sidecar with `HEAD` first so a missing file fails before
 the browser download starts. The minted ticket is bound to the requesting
 module, expires after five minutes, and requires the same module to keep its
-`backend` and `downloads` grants. The shell starts the download as a top-level
-link; the URL supports `Range` when the sidecar does. The daemon also returns a
-short-lived URL to the shell; module code never receives it.
+`backend` and `downloads` grants. Size and content type can be `null` when
+the sidecar cannot supply them. Only the trusted host receives the URL. It
+uses a hidden browser frame, Desktop's top-level attachment handler or the
+mobile adapter. Unsupported delivery fails before preparation; a refusal or
+error never retries through another route. Success means delivery started,
+not that the user saved the file. `Range` can resume a transfer during the
+ticket lifetime if supported by the sidecar. After expiry or revocation
+request a new download explicitly.
 
 The browser download is one file at a time. A module that wants to save a
 folder or a multi-file selection should stream a zip from its sidecar through
@@ -291,6 +420,11 @@ returns an error for a mount without a host; use `proxy.configure` or add a
 host such as `myapp.orqella.localhost` to `config.toml` and restart. The
 path-only fallback is intentionally not supported for full apps.
 
+Every app, including a direct bookmark, requires authorized access. The
+trusted host exchanges a short-lived launch code for app-scoped access.
+Modules never receive that code, an app cookie or the dashboard session.
+`__orqella_access` is reserved. See [full application access](SHELL.md#full-application-access).
+
 Optional `path` and `handoff` values are validated same-origin paths. The
 shell loads `handoff` first, then `path`; a module can use this for a one-time
 app login or pairing hop without any host-specific routing in Orqella. A path
@@ -298,19 +432,30 @@ may contain `{server_key}`, which the daemon replaces with the URL-safe base64
 of the final app origin; this keeps app routes that encode their origin correct
 when the app is opened on a peer.
 
-Native clients may define `window.__ORQELLA_NATIVE_APP_OPEN`. When present, the
-shell passes `{url, handoff, title}` after resolving the app origin and skips
-the `appFrame` iframe. Returning `false` falls back to the iframe. The mobile
-shells use this to open full apps in a top-level WebView on an isolated
-loopback origin, which preserves first-party app cookies and avoids frame
-restrictions. Both mobile platforms use a unique `localhost` port allocated by
-their Tailscale bridge: only `127.0.0.1` is available on iOS `lo0`, and iOS 26
-WebKit stalls WebSockets on literal IP origins. The app surface is separate
-from the shell origin, so app cookies do not mix with the dashboard session. This hook is optional; browser
-and desktop clients do not need it.
+For a peer module, `local` means that peer. To address another machine,
+use an ID from that peer's inventory. The hub verifies the same stable
+machine ID on both authenticated routes before forwarding the launch.
+An unavailable, ambiguous or mismatched route fails; display names are never
+used. This also applies to `conversation.open` and `agent.prompt` with
+`open: true`. The agent job itself runs on the originating machine.
 
-The browser client uses a separate origin per app and maps that origin’s HTTP,
-WebSocket, and SSE traffic through one authenticated Tailscale transport. Apps must be
+The shell receives the canonical URL and unexpanded `path_template`. It
+expands the server key again for the final transport origin. Adapter 1 may
+resolve an isolated app origin and optionally take ownership of opening
+`{url, handoff, title}` in a native view. A failed native open must not
+trigger a duplicate browser launch. The module receives `{ok: true}` on
+success if its document is still active.
+
+The handoff must load and the hub must confirm successful delivery through
+the app proxy within 15 seconds. On failure or timeout, close it without
+loading the destination. Retry reopens the originating module to get a
+fresh link. No handoff URL is saved or replayed. Delivery confirmation
+does not establish whether the app accepted the login.
+
+Isolated Connect maps each app origin's HTTP, WebSocket and SSE traffic
+through Tailscale. Public shared-origin Connect requires a mutually trusted
+shell and apps, with separate transport cookie jars but shared browser storage.
+Apps must be
 root-relative and same-origin on their app origin; apps requiring their own
 service worker are not currently supported. App origin assignment is deployment
 configuration (`__ORQELLA_APP_ORIGINS` or `__ORQELLA_APP_ORIGIN_SUFFIX`), not
@@ -335,11 +480,11 @@ to any other module or to shell settings.
 No permission. Asks the shell to open any installed module page on a machine:
 
 ```json
-{ "module": "system", "node": "studio", "node_name": "studio", "path": "/", "wake": true }
+{ "module": "system", "node": "studio", "path": "/", "wake": true }
 ```
 
-The shell switches the machine selector first when needed, then opens the
-module page. `module` must be an installed module ID, `node` defaults to
+The shell checks the target inventory before switching machines or opening
+the page. `module` must be an installed module ID, `node` defaults to
 `local`, and `path` is an optional root-relative path inside that module. The
 call fails when the machine is offline, the module is not installed there, the
 module is disabled, the module has no page, or the path is unsafe.
@@ -349,12 +494,12 @@ cancellable wake flow. The call waits for the machine to come online, then
 switches to it and opens the module. Cancelling the wake prompt or failing to
 wake rejects the call without changing the selected machine.
 
-`node_name` is an optional fallback for cross-machine cards. Inventory fetched
-from a peer describes that peer as `local` and the shell's machine as a peer
-ID, so a card rendered from a peer can pass the display name it shows. When
-`node` is unknown, the shell falls back to the name when exactly one known
-machine matches. A card
-installed on a peer is also translated to that peer when it asks for `local`.
+Use the ID from the caller's inventory. `local` in a peer card means the
+peer. A different destination must resolve to the same verified machine
+from both the caller and the hub. Display names (`node_name`) are ignored.
+For a sleeping destination both machines must have previously verified it
+on their current routes. These records authorize Wake only. Live checks
+must match again before opening. Otherwise let the user select a machine.
 
 This is a navigation action only: it does not grant the calling module access to
 the target module's data, settings, sidecar, or storage. It is intended for
@@ -363,15 +508,17 @@ an `unknown module API method` error as unsupported and keep the card usable.
 
 ## `shell.fullscreen`
 
-Desktop shell only. Asks the trusted shell to enter or leave native window
-fullscreen. This is a shell transition; it does not call the daemon.
+Asks the trusted shell to enter or leave fullscreen for the calling
+document. This is a shell transition; it does not call the daemon.
 
 ```json
 { "enabled": true }
 ```
 
-Returns `{ "ok": true }` when the desktop shell changed the window, and
-`{ "ok": false }` when the client has no native fullscreen bridge. Modules
+Returns `{ "ok": true }` when the native client or browser accepted the
+transition. A different document cannot exit another module's fullscreen.
+Closing the owner releases it. Unsupported or denied transitions return
+`{ "ok": false }`. Modules
 should fall back to `requestFullscreen()` / `webkitEnterFullscreen()` on the
 media element when `ok` is false.
 
@@ -383,16 +530,18 @@ No permission. Asks the shell to open an HTTP(S) URL in a new browser tab:
 { "url": "https://example.com/article" }
 ```
 
-The URL must use `http:` or `https:` and must not contain credentials. The
-shell opens it with `noopener` from the trusted top-level page, so it is not
-subject to the module frame's sandbox. This is the supported way for a module
-to open an external link.
+The URL must use `http:` or `https:` and must not contain credentials.
+After a user action in the requesting frame, the shell can open a browser
+tab without an opener or referrer, or hand off to the native client.
+`{ "ok": true }` means the request was accepted, not that the site loaded.
+Without recent user interaction or if a popup is blocked, the shell shows
+the destination host with **Open** and **Dismiss** and returns
+`{ "ok": false, "pending": true }`. Leaving the source cancels the offer.
+Never retry the request automatically.
 
 The SDK exposes the same call as `window.orqella.openExternal(url)` and routes
 `target="_blank"` links that declare `rel="noopener"` or `rel="noreferrer"`
-through the shell automatically. Older shells do not implement the method;
-treat an `unknown module API method` error as unsupported and keep a direct
-`window.open(url, "_blank", "noopener")` fallback.
+through the shell automatically. Treat an unsupported action as unavailable.
 
 ## `system.pick_directory`
 
@@ -410,9 +559,11 @@ Result:
 ```
 
 The user can cancel; the result is then `{ "cancelled": true }`. The shell browses
-directories only, hides dot-directories, and never exposes file contents. For a
-module installed on a peer, pass that node's id; the shell browses the peer's
-filesystem through the peer API. A module never receives a directory listing,
+directories only, hides dot-directories, and never exposes file contents.
+A hub module can request a connected peer by ID. For a module installed
+on a peer, the picker always browses that peer, including for `"local"`.
+The picker shows the target machine. The module must declare and retain
+`fs.pick` on its own machine through selection. A module never receives a directory listing,
 only the one path the user selected. Older shells do not implement this method;
 fall back to a text field in that case.
 
@@ -463,7 +614,7 @@ Requires `agent`.
 { "job": "agent-job-id", "node": "local" }
 ```
 
-or pass a known conversation id:
+or pass a known conversation id without looking up a job:
 
 ```json
 { "session": "ses_…", "node": "local" }
@@ -515,9 +666,18 @@ Requires `agent`. Starts the configured default agent in the background:
 ```
 
 Returns a job with `id`. Poll `agent.status` with `{ "id": "…" }` for `status`,
-`log`, `error`, `workspace`, `session_id`, and timestamps. This runs the
+`error`, `workspace`, `session_id`, and timestamps. This runs the
 configured agent command with write access to `root`; it is not sandboxed like
 a sidecar. For conversation-aware flows, prefer the `agent.prompt` hook.
+
+Only the installation that submitted an `agent.start` or `agent.prompt`
+job can use its ID for `agent.status` or `conversation.open`. A job lookup
+with a session must match both. Missing, unowned, Build, theme and other
+modules' jobs all return `agent job not found`. Same-source updates under
+the same signer and reapproval retain ownership. Reinstallation or a
+source or signer change starts fresh, including rollback across that change.
+Explicit session-only links do not read a job. For a peer, lookup by ID
+requires `modules.agent.owned-jobs` on the owning machine.
 
 Agent jobs are persisted, so `agent.status` still returns the last known state
 after a daemon restart. A job that was queued or running during the restart is
@@ -534,6 +694,13 @@ Requires `media.record`. These calls are intercepted by the trusted shell, not t
 ```
 
 Module iframes must use this bridge because their opaque origin cannot call `getUserMedia` itself.
+
+Only the document that started a recording can collect it. A reload, a
+different card or a surface on another machine cannot stop and receive
+that clip. Navigation cancels recording. At five minutes or 20 MiB,
+whichever comes first, the host stops the microphone and discards the
+recording. `stop` reports the limit as an error, never a partial clip.
+If permission is revoked before disclosure, `stop` also fails.
 
 ## Permissions and node context
 

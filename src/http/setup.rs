@@ -17,7 +17,6 @@ pub(super) async fn install_opencode(State(state): State<Arc<AppState>>) -> Resp
     }) {
         return (StatusCode::INTERNAL_SERVER_ERROR, error.to_string()).into_response();
     }
-    state.builder.set_agent(state.config().agent.clone());
     state.audit(
         "setup.opencode",
         json!({

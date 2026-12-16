@@ -193,11 +193,11 @@ fn fake_peer_router(peer: FakePeer) -> axum::Router {
             axum::routing::post(fake_peer_manage),
         )
         .route(
-            "/api/v1/peer/modules/{id}/permissions",
+            "/api/v1/peer/modules/{id}/permissions/reviewed",
             axum::routing::post(fake_peer_manage),
         )
         .route(
-            "/api/v1/peer/modules/{id}/config",
+            "/api/v1/peer/modules/{id}/config/checked",
             axum::routing::post(fake_peer_manage),
         )
         .route(
@@ -388,6 +388,65 @@ fn tailnet_headers(harness: &Harness) -> HeaderMap {
 }
 
 #[tokio::test]
+async fn node_only_mode_bypasses_the_chooser_and_dev_override_but_keeps_platform_assets() {
+    let harness = Harness::new().await;
+    let web = harness.paths.config_dir.join("web");
+    std::fs::create_dir(&web).unwrap();
+    std::fs::write(web.join("index.html"), "<h1>Live dashboard</h1>").unwrap();
+    harness
+        .state
+        .update_config(|config| {
+            config.server.dashboard = false;
+            config.server.web_dir = Some("web".into());
+        })
+        .unwrap();
+    let get = async |uri: &str| {
+        harness
+            .request(Method::GET, uri, harness.admin_headers(), None)
+            .await
+    };
+    let root: Value = serde_json::from_str(&body_text(get("/").await).await).unwrap();
+    assert_eq!(root["mode"], "node-only");
+    assert_eq!(root["code"], "dashboard_disabled");
+    let public = async |uri: &str| {
+        let mut headers = HeaderMap::new();
+        headers.insert(header::HOST, HeaderValue::from_static(HOST));
+        let response = harness.request(Method::GET, uri, headers, None).await;
+        assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
+        body_json(response).await
+    };
+    let status = public("/__orqella/session").await;
+    assert_eq!(
+        status,
+        json!({"privileged":false, "authenticated":false, "dashboard":false,
+            "session_revision":null, "reconnect_required":false, "tailnet":false})
+    );
+    let health = public("/healthz").await;
+    assert_eq!(health["dashboard"], false);
+    assert_eq!(health["shell_source"], "embedded");
+    assert!(health.as_object().unwrap().keys().all(|key| matches!(
+        key.as_str(),
+        "ok" | "name"
+            | "version"
+            | "commit"
+            | "uptime_secs"
+            | "dashboard"
+            | "api_version"
+            | "shell_version"
+            | "shell_source"
+    )));
+    for path in [
+        "/__orqella/recovery",
+        "/__orqella/ui/embedded",
+        "/assets/index.html",
+    ] {
+        assert_eq!(get(path).await.status(), StatusCode::NOT_FOUND);
+    }
+    assert_eq!(get("/assets/module.css").await.status(), StatusCode::OK);
+    assert_eq!(get("/api/v1/info").await.status(), StatusCode::OK);
+}
+
+#[tokio::test]
 async fn only_pinned_static_shell_bytes_are_reusable_across_launches() {
     let harness = Harness::new().await;
     let web = harness.paths.config_dir.join("web");
@@ -398,7 +457,11 @@ async fn only_pinned_static_shell_bytes_are_reusable_across_launches() {
     )
     .unwrap();
     std::fs::write(web.join("app.js"), "first").unwrap();
-    std::fs::write(web.join("theme.css"), "base").unwrap();
+    std::fs::create_dir(web.join("nested")).unwrap();
+    for name in ["page.HTML", "page.xhtml", "page.xml", "page.svg"] {
+        std::fs::write(web.join("nested").join(name), "asset bytes").unwrap();
+    }
+    std::fs::write(web.join("module.css"), "shadow").unwrap();
     let custom = harness.paths.config_dir.join("theme.css");
     harness
         .state
@@ -413,9 +476,59 @@ async fn only_pinned_static_shell_bytes_are_reusable_across_launches() {
     let document = get("/").await;
     assert_eq!(document.headers()[header::CACHE_CONTROL], "no-cache");
     let html = body_text(document).await;
-    let script = html.split('"').nth(1).unwrap();
-    let theme = html.split('"').nth(3).unwrap();
+    fn attribute<'a>(document: &'a str, start: &str) -> &'a str {
+        document
+            .split_once(start)
+            .unwrap()
+            .1
+            .split_once('"')
+            .unwrap()
+            .0
+    }
+    let script = attribute(&html, "<script src=\"");
+    let theme = attribute(&html, "<link href=\"");
+    assert_eq!(theme, "/assets/theme.css");
+    assert!(
+        body_text(get("/assets/module.css").await)
+            .await
+            .contains(".card")
+    );
+    assert_eq!(
+        get("/assets/themes/unknown.css").await.status(),
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(
+        body_text(get("/assets/themes/tokyo-night.css").await).await,
+        body_text(get("/assets/themes/signal.css").await).await
+    );
     assert!(script.starts_with("/assets/_shell/"));
+    let snapshot = script.strip_suffix("app.js?v=1").unwrap();
+    for prefix in [snapshot, "/assets/"] {
+        for name in ["page.HTML", "page.xhtml", "page.xml", "page.svg"] {
+            let asset = get(&format!("{prefix}nested/{name}")).await;
+            assert_eq!(asset.status(), StatusCode::OK);
+            assert_eq!(asset.headers()[header::X_CONTENT_TYPE_OPTIONS], "nosniff");
+            assert_eq!(
+                asset.headers()[header::CONTENT_TYPE],
+                if name.ends_with(".svg") {
+                    "image/svg+xml"
+                } else {
+                    "text/plain; charset=utf-8"
+                }
+            );
+            assert!(
+                asset.headers()[header::CONTENT_SECURITY_POLICY]
+                    .to_str()
+                    .unwrap()
+                    .starts_with("sandbox;")
+            );
+            assert_eq!(body_text(asset).await, "asset bytes");
+        }
+        assert_eq!(
+            get(&format!("{prefix}nested%2fpage.xml")).await.status(),
+            StatusCode::BAD_REQUEST
+        );
+    }
     assert_eq!(body_text(get("/").await).await, html);
     for headers in [anonymous.clone(), harness.admin_headers()] {
         let response = harness.request(Method::GET, script, headers, None).await;
@@ -448,7 +561,19 @@ async fn only_pinned_static_shell_bytes_are_reusable_across_launches() {
         assert!(body_text(privileged).await.contains(value));
         let public = get(theme).await;
         assert_eq!(public.headers()[header::CACHE_CONTROL], "no-store");
-        assert_eq!(body_text(public).await, "base");
+        let base = body_text(public).await;
+        assert!(base.contains("--bg:"));
+        assert!(!base.contains("/* user theme */"));
+        let broker = harness
+            .request(
+                Method::GET,
+                "/assets/themes/current.css",
+                harness.admin_headers(),
+                None,
+            )
+            .await;
+        assert_eq!(broker.headers()[header::CACHE_CONTROL], "no-store");
+        assert_eq!(body_text(broker).await, base);
     }
     std::fs::write(web.join("app.js"), "other").unwrap();
     let mutable = get("/assets/app.js?v=1").await;
@@ -458,13 +583,38 @@ async fn only_pinned_static_shell_bytes_are_reusable_across_launches() {
     assert!(!updated.contains(script));
     assert_eq!(body_text(get(script).await).await, "first");
     assert_eq!(
-        body_text(get(updated.split('"').nth(1).unwrap()).await).await,
+        body_text(get(attribute(&updated, "<script src=\"")).await).await,
         "other"
     );
     assert_eq!(
         get("/assets/_shell/missing/app.js").await.status(),
         StatusCode::NOT_FOUND
     );
+    assert_eq!(
+        get("/assets/index.html").await.status(),
+        StatusCode::NOT_FOUND
+    );
+    let mut worker = anonymous.clone();
+    worker.insert("service-worker", HeaderValue::from_static("script"));
+    assert_eq!(
+        harness
+            .request(Method::GET, script, worker, None)
+            .await
+            .status(),
+        StatusCode::FORBIDDEN
+    );
+    for i in 0..7 {
+        std::fs::write(web.join("app.js"), format!("generation {i}")).unwrap();
+        let next = body_text(get("/").await).await;
+        assert_eq!(
+            body_text(get(attribute(&next, "<script src=\"")).await).await,
+            format!("generation {i}")
+        );
+    }
+    let evicted = get(script).await;
+    assert_eq!(evicted.status(), StatusCode::NOT_FOUND);
+    assert_eq!(evicted.headers()[header::CACHE_CONTROL], "no-store");
+    assert!(body_text(evicted).await.contains("Reload"));
 }
 
 #[tokio::test]
@@ -507,6 +657,7 @@ async fn shell_requires_bootstrap_for_a_privileged_session_and_csrf_for_mutation
             (Method::GET, "/api/v1/dashboards"),
             (Method::PUT, "/api/v1/dashboards"),
             (Method::PUT, "/api/v1/ecosystem/pins"),
+            (Method::PUT, "/api/v1/ecosystem/pins/checked"),
             (Method::POST, "/api/v1/onboarding/complete"),
             (Method::POST, "/api/v1/modules/lifecycle"),
             (Method::GET, "/m/demo/"),
@@ -696,7 +847,7 @@ async fn theme_and_agent_settings_validate_input() {
         .json(
             Method::POST,
             "/api/v1/config/theme",
-            json!({"theme": "nope"}),
+            json!({"theme": "nope", "theme_revision": harness.state.config().theme_revision}),
         )
         .await;
     assert_eq!(response.status(), StatusCode::BAD_REQUEST);
@@ -705,7 +856,7 @@ async fn theme_and_agent_settings_validate_input() {
         .json(
             Method::POST,
             "/api/v1/config/theme",
-            json!({"theme": "signal"}),
+            json!({"theme": "signal", "theme_revision": harness.state.config().theme_revision}),
         )
         .await;
     assert_eq!(response.status(), StatusCode::OK);
@@ -725,26 +876,149 @@ async fn theme_and_agent_settings_validate_input() {
             }),
         )
         .await;
-    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(response.status(), StatusCode::PRECONDITION_REQUIRED);
 
+    let current = harness.state.config().config_summary();
     let response = harness
         .json(
             Method::POST,
-            "/api/v1/config/agent",
-            json!({
+            "/api/v1/config/agent/checked",
+            json!({"revision": current["agent"]["revision"], "changes":{
                 "preset": "custom",
                 "command": "my-agent",
                 "args": ["--json"],
-                "env": {"TOKEN": "[redacted]"},
-                "timeout_secs": 999999,
+                "env": {"TOKEN": "fixture-secret"},
+                "timeout_secs": 86400,
                 "viewer": {"kind": "url", "url": "https://example.com/{session}"}
-            }),
+            }}),
         )
         .await;
     assert_eq!(response.status(), StatusCode::OK);
     let value = body_json(response).await;
     assert_eq!(value["agent"]["timeout_secs"], 86400);
     assert_eq!(value["agent"]["viewer"]["kind"], "url");
+    assert_eq!(value["agent"]["env"]["TOKEN"], "[redacted]");
+}
+
+#[tokio::test]
+async fn checked_build_settings_preserve_masks_and_bind_them_to_the_program() {
+    let hub = Harness::new().await;
+    let path = "/api/v1/config/agent/checked";
+    hub.state
+        .update_config(|config| {
+            config.agent = toml::from_str(
+                r#"
+                future_agent_field = "fixture-opaque"
+                [viewer]
+                future_viewer_field = { option = "fixture-viewer" }
+            "#,
+            )
+            .unwrap();
+            config.agent.command = "original".into();
+            config.agent.preset = "custom".into();
+            config.agent.args = vec![
+                "--token".into(),
+                "fixture-secret".into(),
+                "--password=fixture-password".into(),
+            ];
+            config.agent.env.insert("KEY".into(), "fixture-key".into());
+            config.agent.viewer.kind = "none".into();
+            config.agent.viewer.title = "Keep me".into();
+        })
+        .unwrap();
+    let info = body_json(
+        hub.request(Method::GET, "/api/v1/info", hub.admin_headers(), None)
+            .await,
+    )
+    .await;
+    let original = &info["config"]["agent"];
+    assert!(!original.to_string().contains("fixture-"));
+    let edit = |changes: Value| json!({"revision":original["revision"],"changes":changes});
+    for change in [
+        json!({"command":"other"}),
+        json!({"preset":"codex","args":[]}),
+        json!({"command":"other","args":original["args"],"env":{}}),
+        json!({"command":"other","args":[],"env":original["env"]}),
+        json!({"args":["--visible","[redacted]"]}),
+        json!({"viewer":{"unknown":false}}),
+        json!({"viewer":{"kind":"module","module":"example","path":"//other"}}),
+        json!({"viewer":{"kind":"url","url":"https://{session}.example/"}}),
+        json!({"viewer":{"kind":"","url":"https://user:pass@example.com/"}}),
+        json!({"timeout_secs":86401}),
+    ] {
+        assert_eq!(
+            hub.json(Method::POST, path, edit(change)).await.status(),
+            StatusCode::BAD_REQUEST
+        );
+    }
+    assert_eq!(
+        hub.json(
+            Method::POST,
+            "/api/v1/config/agent",
+            json!({"command":"other"})
+        )
+        .await
+        .status(),
+        StatusCode::PRECONDITION_REQUIRED
+    );
+    let response = hub
+        .json(
+            Method::POST,
+            path,
+            edit(json!({
+                "args":original["args"],"env":original["env"],"timeout_secs":81
+            })),
+        )
+        .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let saved = body_json(response).await;
+    assert!(!saved.to_string().contains("fixture-"));
+    let config = hub.state.config();
+    assert_eq!(config.agent.viewer.kind, "none");
+    assert_eq!(config.agent.viewer.title, "Keep me");
+    assert_eq!(config.agent.timeout_secs, 81);
+    assert_eq!(config.agent.env["KEY"], "fixture-key");
+    assert_eq!(config.agent.args[1], "fixture-secret");
+    assert_eq!(config.agent.args[2], "--password=fixture-password");
+    let next = json!({"revision":saved["agent"]["revision"], "changes":{"timeout_secs":5}});
+    hub.state
+        .update_config(|cfg| {
+            cfg.agent.env.insert("KEY".into(), "rotated".into());
+        })
+        .unwrap();
+    assert_eq!(
+        hub.json(Method::POST, path, next).await.status(),
+        StatusCode::CONFLICT
+    );
+    let revision = hub.state.config().config_summary()["agent"]["revision"].clone();
+    let change = |command: &str| {
+        json!({"revision":revision,"changes":{
+            "command":command, "args":[], "env":{"NEW_KEY":"replacement"}, "viewer":{"title":"New"}
+        }})
+    };
+    let (first, second) = tokio::join!(
+        hub.json(Method::POST, path, change("second")),
+        hub.json(Method::POST, path, change("third"))
+    );
+    let mut codes = [first.status(), second.status()];
+    codes.sort();
+    assert_eq!(codes, [StatusCode::OK, StatusCode::CONFLICT]);
+    let config = hub.state.config();
+    assert!(config.agent.args.is_empty());
+    assert!(!config.agent.env.contains_key("KEY"));
+    assert_eq!(config.agent.env["NEW_KEY"], "replacement");
+    assert_eq!(config.agent.viewer.kind, "none");
+    assert_eq!(config.agent.viewer.title, "New");
+    let file: toml::Value =
+        toml::from_str(&std::fs::read_to_string(&hub.paths.config_file).unwrap()).unwrap();
+    assert_eq!(
+        file["agent"]["future_agent_field"].as_str(),
+        Some("fixture-opaque")
+    );
+    assert_eq!(
+        file["agent"]["viewer"]["future_viewer_field"]["option"].as_str(),
+        Some("fixture-viewer")
+    );
 }
 
 #[tokio::test]
@@ -854,10 +1128,19 @@ async fn module_lifecycle_serves_assets_enforces_permissions_and_config() {
         .request(Method::GET, "/api/v1/peer/modules", peer, None)
         .await;
     assert_eq!(response.status(), StatusCode::OK);
-    let peer_modules = body_json(response).await;
+    let mut peer_modules = body_json(response).await;
     assert_eq!(peer_modules[0]["id"], "test.http");
     assert!(peer_modules[0].get("ws_token").is_none());
+    let resume = peer_modules[0]
+        .as_object_mut()
+        .unwrap()
+        .remove("resume_id")
+        .unwrap();
+    assert_eq!(hex::decode(resume.as_str().unwrap()).unwrap().len(), 32);
+    assert!(modules[0].get("resume_id").is_none());
     let mut expected = serde_json::to_value(&harness.state.modules.list()[0]).unwrap();
+    let cursor = modules[0]["access_revision"].as_str().unwrap();
+    expected["access_revision"] = json!(cursor);
     expected["sidecar"] = json!(harness.state.sidecars.status("test.http"));
     assert_eq!(peer_modules[0], expected);
     expected["ws_token"] = json!(harness.state.ws_token("test.http"));
@@ -873,6 +1156,7 @@ async fn module_lifecycle_serves_assets_enforces_permissions_and_config() {
         .await;
     let detail = body_json(response).await;
     assert_eq!(detail["manifest"]["id"], "test.http");
+    assert_eq!(detail["instance_id"], modules[0]["instance_id"]);
     assert_eq!(detail["config"]["refresh_ms"], 3000);
 
     // Module pages are injected with the SDK and a relative base.
@@ -916,14 +1200,32 @@ async fn module_lifecycle_serves_assets_enforces_permissions_and_config() {
         .await;
     assert_eq!(response.status(), StatusCode::OK);
 
+    for path in [
+        "/api/v1/modules/test.http/permissions",
+        "/api/v1/nodes/local/modules/test.http/permissions",
+        "/api/v1/modules/test.http/config",
+        "/api/v1/nodes/local/modules/test.http/config",
+    ] {
+        let response = harness
+            .json(
+                Method::POST,
+                path,
+                json!({"permissions":[],"values":{"mode":"full","refresh_ms":5000}}),
+            )
+            .await;
+        assert_eq!(response.status(), StatusCode::PRECONDITION_REQUIRED);
+        assert_eq!(body_json(response).await["code"], "review_required");
+    }
+    let reviewed = "/api/v1/nodes/local/modules/test.http/permissions/reviewed";
     let response = harness
         .json(
             Method::POST,
-            "/api/v1/modules/test.http/permissions",
-            json!({"permissions": []}),
+            reviewed,
+            json!({"permissions": [],"permission_revision":modules[0]["permission_revision"]}),
         )
         .await;
     assert_eq!(response.status(), StatusCode::OK);
+    let revoked = body_json(response).await;
     let response = harness
         .json(
             Method::POST,
@@ -936,8 +1238,8 @@ async fn module_lifecycle_serves_assets_enforces_permissions_and_config() {
     let response = harness
         .json(
             Method::POST,
-            "/api/v1/modules/test.http/permissions",
-            json!({"permissions": ["node.info"]}),
+            reviewed,
+            json!({"permissions": ["node.info"],"permission_revision":revoked["module"]["permission_revision"]}),
         )
         .await;
     assert_eq!(response.status(), StatusCode::OK);
@@ -952,26 +1254,60 @@ async fn module_lifecycle_serves_assets_enforces_permissions_and_config() {
     let value = body_json(response).await;
     assert_eq!(value["result"]["local"], true);
 
+    // Even if the permission list is identical again, old credentials
+    // must stay retired and the live view must see a new cursor.
+    let path = format!("/api/v1/nodes/local/module-access?after={cursor}");
+    let mut headers = harness.admin_headers();
+    headers.insert("x-orqella", HeaderValue::from_static("1"));
+    let changed = body_json(harness.request(Method::GET, &path, headers, None).await).await;
+    let fresh = body_json(
+        harness
+            .request(
+                Method::GET,
+                "/api/v1/modules",
+                harness.admin_headers(),
+                None,
+            )
+            .await,
+    )
+    .await;
+    assert_eq!(changed["revision"], fresh[0]["access_revision"]);
+    assert_ne!(changed["revision"], cursor);
+    assert_eq!(fresh[0]["instance_id"], detail["instance_id"]);
+    assert_ne!(fresh[0]["grant_ids"], modules[0]["grant_ids"]);
+    let stale = harness
+        .json(
+            Method::POST,
+            "/api/v1/modules/test.http/rpc",
+            json!({"method": "system.info", "grant_ids": modules[0]["grant_ids"]}),
+        )
+        .await;
+    assert_eq!(stale.status(), StatusCode::FORBIDDEN);
+
     // Config updates validate types and bounds.
     let response = harness
         .json(
             Method::POST,
-            "/api/v1/modules/test.http/config",
-            json!({"values": {"refresh_ms": 10, "mode": "compact"}}),
+            "/api/v1/nodes/local/modules/test.http/config/checked",
+            json!({"config_revision":fresh[0]["config_revision"],"changes": {"refresh_ms": 10, "mode": "compact"}}),
         )
         .await;
     assert_eq!(response.status(), StatusCode::BAD_REQUEST);
     let response = harness
         .json(
             Method::POST,
-            "/api/v1/modules/test.http/config",
-            json!({"values": {"refresh_ms": 5000, "mode": "full"}}),
+            "/api/v1/nodes/local/modules/test.http/config/checked",
+            json!({"config_revision":fresh[0]["config_revision"],"changes": {"mode": "full"}}),
         )
         .await;
     assert_eq!(response.status(), StatusCode::OK);
     assert_eq!(
         harness.state.modules.get("test.http").unwrap().state.config["mode"],
         "full"
+    );
+    assert_eq!(
+        harness.state.modules.get("test.http").unwrap().state.config["refresh_ms"],
+        3000
     );
 
     // Disabling hides both pages and RPC.
@@ -1207,8 +1543,9 @@ async fn module_management_follows_the_selected_machine() {
     let response = harness
         .json(
             Method::POST,
-            "/api/v1/nodes/local/modules/test.http/permissions",
-            json!({"permissions": ["node.info"], "sandbox_acknowledged": false}),
+            "/api/v1/nodes/local/modules/test.http/permissions/reviewed",
+            json!({"permissions": ["node.info"], "sandbox_acknowledged": false,
+                "permission_revision":harness.state.modules.list()[0].permission_revision}),
         )
         .await;
     assert_eq!(response.status(), StatusCode::OK);
@@ -1262,11 +1599,17 @@ async fn module_management_follows_the_selected_machine() {
         .await;
     assert_eq!(response.status(), StatusCode::OK);
 
+    for action in ["permissions", "config"] {
+        let path = format!("/api/v1/nodes/peer1/modules/remote.mod/{action}");
+        let response = harness.json(Method::POST, &path, json!({})).await;
+        assert_eq!(response.status(), StatusCode::PRECONDITION_REQUIRED);
+    }
     let response = harness
         .json(
             Method::POST,
-            "/api/v1/nodes/peer1/modules/remote.mod/permissions",
-            json!({"permissions": ["node.info"], "sandbox_acknowledged": false}),
+            "/api/v1/nodes/peer1/modules/remote.mod/permissions/reviewed",
+            json!({"permissions": ["node.info"], "sandbox_acknowledged": false,
+                "permission_revision":"peer-review"}),
         )
         .await;
     assert_eq!(response.status(), StatusCode::OK);
@@ -1311,7 +1654,8 @@ async fn module_management_follows_the_selected_machine() {
     }));
     assert!(manage.iter().any(|entry| {
         entry["method"] == "POST"
-            && entry["path"] == "/api/v1/peer/modules/remote.mod/permissions"
+            && entry["path"] == "/api/v1/peer/modules/remote.mod/permissions/reviewed"
+            && entry["body"]["permission_revision"] == "peer-review"
             && entry["body"]["permissions"][0] == "node.info"
     }));
     assert!(manage.iter().any(|entry| {
@@ -1566,10 +1910,12 @@ async fn dashboard_sync_fans_out_best_effort_and_omits_missing_peer_modules() {
                 "revision": 0,
                 "layout": {
                     "columns": 4,
-                    "order": ["missing.module", "test.http"],
+                    "order": ["missing.module", "test.http", "other:private", "target-machine:test.http"],
                     "sizes": {
                         "missing.module": { "width": 2, "height": 3 },
-                        "test.http": { "width": 4, "height": 2 }
+                        "test.http": { "width": 4, "height": 2 },
+                        "other:test.http": { "height": 9 },
+                        "target-machine:test.http": { "width": 1, "height": 5 }
                     },
                     "positions": {
                         "missing.module": { "x": 0, "y": 0 },
@@ -1595,8 +1941,21 @@ async fn dashboard_sync_fans_out_best_effort_and_omits_missing_peer_modules() {
         .await;
     assert_eq!(response.status(), StatusCode::OK);
 
+    let saved = body_json(response).await;
     let response = source
-        .json(Method::POST, "/api/v1/dashboards/ops/sync", json!({}))
+        .json(
+            Method::POST,
+            "/api/v1/dashboards/ops/sync",
+            json!({"revision":0}),
+        )
+        .await;
+    assert_eq!(response.status(), StatusCode::CONFLICT);
+    let response = source
+        .json(
+            Method::POST,
+            "/api/v1/dashboards/ops/sync",
+            json!({"revision":saved["revision"]}),
+        )
         .await;
     assert_eq!(
         response.status(),
@@ -1623,6 +1982,31 @@ async fn dashboard_sync_fans_out_best_effort_and_omits_missing_peer_modules() {
         offline_result["error"]
             .as_str()
             .is_some_and(|error| !error.is_empty())
+    );
+    let retry_path = "/api/v1/dashboards/ops/sync/retry";
+    assert_eq!(sync["revision"], saved["revision"]);
+    assert!(sync["retry"].is_string());
+    let receipt = json!({"revision":sync["revision"], "retry":sync["retry"]});
+    let wrong_revision = source
+        .json(
+            Method::POST,
+            retry_path,
+            json!({"revision":0,"retry":sync["retry"]}),
+        )
+        .await;
+    assert_eq!(wrong_revision.status(), StatusCode::CONFLICT);
+    let retried = source.json(Method::POST, retry_path, receipt.clone()).await;
+    assert_eq!(retried.status(), StatusCode::OK);
+    let retried = body_json(retried).await;
+    assert_eq!(retried["peers"].as_array().unwrap().len(), 1);
+    assert_eq!(retried["peers"][0]["id"], "offline-machine");
+    assert_ne!(retried["retry"], sync["retry"]);
+    assert_eq!(
+        source
+            .json(Method::POST, retry_path, receipt)
+            .await
+            .status(),
+        StatusCode::CONFLICT
     );
 
     let response = target
@@ -1654,13 +2038,82 @@ async fn dashboard_sync_fans_out_best_effort_and_omits_missing_peer_modules() {
     assert!(document["layouts"]["ops"]["desktop"]["sizes"]["missing.module"].is_null());
     assert_eq!(
         document["layouts"]["ops"]["desktop"]["sizes"]["test.http"]["height"],
-        2
+        5
+    );
+    assert_eq!(
+        document["layouts"]["ops"]["desktop"]["positions"]["test.http"]["y"],
+        3
+    );
+    assert_eq!(
+        document["layouts"]["ops"]["mobile"]["sizes"]["test.http"]["height"],
+        4
     );
     assert_eq!(
         document["layouts"]["ops"]["mobile"]["order"],
         json!(["test.http"])
     );
     assert!(document["layouts"]["ops"]["mobile"]["sizes"]["missing.module"].is_null());
+
+    // Sync replaces the matching dashboard at the instant the destination
+    // accepts it. A simultaneous local write either lands first or is stale.
+    let local_layout = json!({
+        "revision":document["layoutRevisions"]["ops"]["desktop"],
+        "layout":{"columns":9}
+    });
+    let (broadcast, edit) = tokio::join!(
+        source.json(
+            Method::POST,
+            "/api/v1/dashboards/ops/sync",
+            json!({"revision":saved["revision"]})
+        ),
+        target.json(
+            Method::PUT,
+            "/api/v1/dashboards/ops/layout/desktop",
+            local_layout
+        )
+    );
+    assert!(matches!(
+        edit.status(),
+        StatusCode::OK | StatusCode::CONFLICT
+    ));
+    assert!(
+        body_json(broadcast).await["peers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|peer| peer["id"] == "target-machine" && peer["ok"] == true)
+    );
+    let after = body_json(
+        target
+            .request(
+                Method::GET,
+                "/api/v1/dashboards",
+                target.admin_headers(),
+                None,
+            )
+            .await,
+    )
+    .await;
+    assert_eq!(after["layouts"], document["layouts"]);
+    assert_eq!(after["dashboards"], document["dashboards"]);
+    assert_eq!(
+        after["revision"],
+        document["revision"].as_u64().unwrap() + 1 + u64::from(edit.status().is_success())
+    );
+    let newer = target
+        .json(
+            Method::PUT,
+            "/api/v1/dashboards/ops/layout/desktop",
+            json!({
+                "revision":after["layoutRevisions"]["ops"]["desktop"], "layout":{"columns":9}
+            }),
+        )
+        .await;
+    assert_eq!(newer.status(), StatusCode::OK);
+    assert_eq!(
+        body_json(newer).await["layouts"]["ops"]["desktop"]["columns"],
+        9
+    );
     target_task.abort();
 }
 
@@ -1814,6 +2267,8 @@ async fn shared_dashboards_round_trip_validate_layouts() {
     for body in [
         json!({"dashboards": [{"id": "a", "name": "Same"}, {"id": "b", "name": "same"}]}),
         json!({"dashboards": [{"id": "bad id", "name": "Bad"}]}),
+        json!({"revision": 4, "dashboards": [{"id": ".", "name": "Here"}]}),
+        json!({"revision": 4, "dashboards": [{"id": " .. ", "name": "Parent"}]}),
         json!({"dashboards": [{"id": "a", "name": " "}]}),
     ] {
         let response = harness.json(Method::PUT, "/api/v1/dashboards", body).await;
@@ -1880,6 +2335,46 @@ async fn recent_destinations_are_bounded_clearable_and_do_not_invalidate_dashboa
 }
 
 #[tokio::test]
+async fn partial_dashboard_writers_keep_unknown_fields_but_can_reset_known_geometry() {
+    let harness = Harness::new().await;
+    let url = "/api/v1/dashboards";
+    let initial = json!({
+        "revision":0, "dashboards":[{"id":"desk","name":"Desk","visible":{"peer:app":false},
+            "extension":{"value":1},"defaultVisible":true}],
+        "initialLayouts":{"desk":{"desktop":{
+            "sizes":{"app":{"width":2,"height":1,"extra":true},"gone":{"extra":false}},
+            "positions":{"app":{"x":1,"y":2,"snap":"grid"}},"zoom":2
+        }, "mobile":{}}}
+    });
+    assert_eq!(
+        harness.json(Method::PUT, url, initial).await.status(),
+        StatusCode::OK
+    );
+    let renamed = json!({"revision":1,"dashboards":[{"id":"desk","name":"Office"}]});
+    let doc = body_json(harness.json(Method::PUT, url, renamed).await).await;
+    assert_eq!(
+        doc["dashboards"][0],
+        json!({"id":"desk","name":"Office","visible":{"peer:app":false},"extension":{"value":1}})
+    );
+    let edit = json!({"revision":1,"layout":{
+        "sizes":{"app":{"height":3}},"positions":{"app":{"x":2,"y":3}}
+    }});
+    let layout = "/api/v1/dashboards/desk/layout/desktop";
+    for _ in 0..2 {
+        let saved = body_json(harness.json(Method::PUT, layout, edit.clone()).await).await;
+        assert_eq!(saved["revision"], 3);
+        assert_eq!(
+            saved["layouts"]["desk"],
+            json!({"desktop":{"sizes":{"app":{"height":3,"extra":true}},
+                "positions":{"app":{"x":2,"y":3,"snap":"grid"}},"zoom":2},"mobile":{}})
+        );
+    }
+    let reset = json!({"revision":3,"dashboards":[{"id":"desk","name":"Office","visible":{}}]});
+    let saved = body_json(harness.json(Method::PUT, url, reset).await).await;
+    assert_eq!(saved["dashboards"][0]["visible"], json!({}));
+}
+
+#[tokio::test]
 async fn stale_clients_cannot_erase_remote_dashboards_layouts_or_pins() {
     let harness = Harness::new().await;
     let url = "/api/v1/dashboards";
@@ -1909,18 +2404,37 @@ async fn stale_clients_cannot_erase_remote_dashboards_layouts_or_pins() {
         StatusCode::CONFLICT
     );
     let pins = "/api/v1/ecosystem/pins";
+    assert_eq!(
+        harness
+            .json(Method::PUT, pins, json!({"changes":{"local\u{0}files":1}}))
+            .await
+            .status(),
+        StatusCode::PRECONDITION_REQUIRED
+    );
+    let mut snapshot = body_json(
+        harness
+            .request(Method::GET, pins, harness.admin_headers(), None)
+            .await,
+    )
+    .await;
     for change in [
         json!({"local\u{0}files":1}),
         json!({"studio\u{0}feed":2}),
         json!({"local\u{0}files":null}),
     ] {
-        assert_eq!(
-            harness
-                .json(Method::PUT, pins, json!({"changes":change}))
-                .await
-                .status(),
-            StatusCode::OK
-        );
+        let key = change.as_object().unwrap().keys().next().unwrap();
+        let response = harness
+            .json(
+                Method::PUT,
+                "/api/v1/ecosystem/pins/checked",
+                json!({
+                    "changes":change, "expected":{(key):snapshot["revision"]}
+                }),
+            )
+            .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        snapshot = body_json(response).await;
+        assert_eq!(snapshot["conflicts"], json!([]));
     }
     let saved = body_json(
         harness
@@ -2170,7 +2684,7 @@ async fn audit_endpoint_is_opt_in_and_returns_newest_first() {
         .json(
             Method::POST,
             "/api/v1/config/theme",
-            json!({"theme": "daybreak"}),
+            json!({"theme": "daybreak", "theme_revision": harness.state.config().theme_revision}),
         )
         .await;
     assert_eq!(response.status(), StatusCode::OK);
@@ -2178,7 +2692,7 @@ async fn audit_endpoint_is_opt_in_and_returns_newest_first() {
         .json(
             Method::POST,
             "/api/v1/config/theme",
-            json!({"theme": "foundry"}),
+            json!({"theme": "foundry", "theme_revision": harness.state.config().theme_revision}),
         )
         .await;
     assert_eq!(response.status(), StatusCode::OK);
@@ -2326,7 +2840,7 @@ async fn custom_themes_can_be_selected_listed_and_served() {
         .json(
             Method::POST,
             "/api/v1/config/theme",
-            json!({"theme": "custom-test"}),
+            json!({"theme": "custom-test", "theme_revision": harness.state.config().theme_revision}),
         )
         .await;
     assert_eq!(response.status(), StatusCode::OK);
@@ -2359,6 +2873,74 @@ async fn custom_themes_can_be_selected_listed_and_served() {
 }
 
 #[tokio::test]
+async fn theme_revision_tracks_choices_not_unrelated_config_or_theme_names() {
+    let harness = Harness::new().await;
+    let info = body_json(
+        harness
+            .request(Method::GET, "/api/v1/info", harness.admin_headers(), None)
+            .await,
+    )
+    .await;
+    let initial = &info["theme_revision"];
+    assert!(initial.is_string());
+    let original = &info["config"]["theme"];
+    harness
+        .state
+        .update_config(|config| config.audit.enabled = !config.audit.enabled)
+        .unwrap();
+    let result = harness
+        .json(
+            Method::POST,
+            "/api/v1/config/theme",
+            json!({"theme": "daybreak", "theme_revision": initial}),
+        )
+        .await;
+    assert_eq!(result.status(), StatusCode::OK);
+    let second = body_json(result).await;
+    assert_ne!(&second["theme_revision"], initial);
+    let reset = harness
+        .json(
+            Method::POST,
+            "/api/v1/config/theme",
+            json!({"theme": original, "theme_revision": second["theme_revision"]}),
+        )
+        .await;
+    assert_eq!(reset.status(), StatusCode::OK);
+    let current = body_json(reset).await;
+    assert_ne!(&current["theme_revision"], initial);
+    for (path, body) in [
+        ("/api/v1/config/theme", json!({"theme":"signal"})),
+        ("/api/v1/config/theme/agent", json!({"prompt":"unchecked"})),
+    ] {
+        let response = harness.json(Method::POST, path, body).await;
+        assert_eq!(response.status(), StatusCode::PRECONDITION_REQUIRED);
+        assert_eq!(body_json(response).await["code"], "review_required");
+    }
+    for (path, body) in [
+        (
+            "/api/v1/config/theme",
+            json!({"theme":"signal", "theme_revision":initial}),
+        ),
+        (
+            "/api/v1/config/theme/agent",
+            json!({"prompt":"stale", "theme_revision":initial}),
+        ),
+    ] {
+        assert_eq!(
+            harness.json(Method::POST, path, body).await.status(),
+            StatusCode::CONFLICT
+        );
+    }
+    assert!(harness.state.builder.list().is_empty());
+    assert_eq!(harness.state.config().theme, original.as_str().unwrap());
+    assert!(
+        !std::fs::read_to_string(&harness.paths.config_file)
+            .unwrap()
+            .contains("theme_revision")
+    );
+}
+
+#[tokio::test]
 async fn theme_agent_validates_prompts_and_job_ids() {
     let harness = Harness::new().await;
 
@@ -2366,7 +2948,7 @@ async fn theme_agent_validates_prompts_and_job_ids() {
         .json(
             Method::POST,
             "/api/v1/config/theme/agent",
-            json!({"prompt": "   "}),
+            json!({"prompt": "   ", "theme_revision": harness.state.config().theme_revision}),
         )
         .await;
     assert_eq!(response.status(), StatusCode::BAD_REQUEST);
@@ -2503,6 +3085,24 @@ async fn pairing_connect_adds_routes_on_both_machines() {
         Some(target.state.config().machine_id.as_str()),
         "the source must accept the reverse-route token"
     );
+    let before = source.state.config().peer_token().to_string();
+    let result = source
+        .json(
+            Method::POST,
+            "/api/v1/pairing/revoke-all?rotate=true",
+            json!({}),
+        )
+        .await;
+    assert_eq!(result.status(), StatusCode::OK);
+    assert!(source.state.config().peers.is_empty());
+    assert_ne!(before, source.state.config().peer_token());
+    assert!(
+        source
+            .state
+            .pairing
+            .verify_peer_token(&target_peers[0].token)
+            .is_none()
+    );
     target_task.abort();
 }
 
@@ -2636,11 +3236,73 @@ async fn pairing_code_authorizes_peer_and_native_session() {
     status_headers.insert(header::HOST, HeaderValue::from_static(HOST));
     status_headers.insert(header::COOKIE, HeaderValue::from_str(&cookie).unwrap());
     let status = harness
-        .request(Method::GET, "/__orqella/session", status_headers, None)
+        .request(
+            Method::GET,
+            "/__orqella/session",
+            status_headers.clone(),
+            None,
+        )
         .await;
     assert_eq!(status.status(), StatusCode::OK);
     let status = body_json(status).await;
     assert_eq!(status["privileged"], true);
+    let paired = body_json(
+        harness
+            .request(Method::GET, "/api/v1/pairing", status_headers.clone(), None)
+            .await,
+    )
+    .await;
+    let row = &paired["devices"][0];
+    assert_eq!(row["current"], true);
+    assert!(!paired.to_string().contains(&token));
+    let pending = harness.state.pairing.start_native(&token).unwrap();
+    let revoke = |revision: Value| {
+        harness.json(
+            Method::POST,
+            "/api/v1/pairing/revoke",
+            json!({"machine_id":"source-1","revision":revision}),
+        )
+    };
+    assert_eq!(
+        revoke(Value::Null).await.status(),
+        StatusCode::PRECONDITION_REQUIRED
+    );
+    assert_eq!(
+        revoke(json!(uuid::Uuid::new_v4())).await.status(),
+        StatusCode::CONFLICT
+    );
+    assert_eq!(
+        revoke(row["revision"].clone()).await.status(),
+        StatusCode::OK
+    );
+    assert!(harness.state.config().peers.is_empty());
+    assert!(harness.state.pairing.start_native(&token).is_none());
+    let session = harness
+        .json(
+            Method::POST,
+            "/__orqella/native-session",
+            json!({"code":pending.code}),
+        )
+        .await;
+    assert_eq!(session.status(), StatusCode::UNAUTHORIZED);
+    let denied = harness
+        .request(Method::GET, "/api/v1/info", status_headers.clone(), None)
+        .await;
+    assert_eq!(denied.status(), StatusCode::UNAUTHORIZED);
+    harness
+        .state
+        .pairing
+        .register_peer("source-1", "Source", "hub", "direct", "replacement", None)
+        .unwrap();
+    assert_eq!(
+        revoke(row["revision"].clone()).await.status(),
+        StatusCode::CONFLICT
+    );
+    assert!(harness.state.pairing.start_native("replacement").is_some());
+    let status = harness
+        .request(Method::GET, "/__orqella/session", status_headers, None)
+        .await;
+    assert_eq!(body_json(status).await["privileged"], false);
 }
 
 #[tokio::test]
@@ -3138,9 +3800,19 @@ async fn targeted_update_routes_reject_unknown_machines() {
     assert_eq!(response.status(), StatusCode::NOT_FOUND);
 
     let response = harness
+        .json(
+            Method::POST,
+            "/api/v1/update/reviewed/missing",
+            json!({"review": "a".repeat(64)}),
+        )
+        .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(body_json(response).await["reason"], "unknown_machine");
+
+    let response = harness
         .json(Method::POST, "/api/v1/update/apply/missing", json!({}))
         .await;
-    assert_eq!(response.status(), StatusCode::NOT_FOUND);
+    assert_eq!(response.status(), StatusCode::UNPROCESSABLE_ENTITY);
 }
 
 #[cfg(unix)]

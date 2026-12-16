@@ -50,6 +50,10 @@ pub struct Config {
     pub shell: ShellConfig,
     #[serde(default = "default_theme")]
     pub theme: String,
+    // Even selecting the same theme again supersedes in-flight generation.
+    // A restart invalidates stale picker snapshots without changing config.toml.
+    #[serde(skip, default = "uuid::Uuid::new_v4")]
+    pub theme_revision: uuid::Uuid,
     #[serde(default)]
     pub peer_token: Option<String>,
 }
@@ -75,7 +79,7 @@ pub struct ServerConfig {
     pub web_dir: Option<String>,
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct AgentViewerConfig {
     /// `module` for an Orqella module page, `app` for a configured proxy
     /// mount, `url` for an external conversation URL, or empty to infer.
@@ -95,6 +99,8 @@ pub struct AgentViewerConfig {
     pub url: String,
     #[serde(default)]
     pub title: String,
+    #[serde(flatten)]
+    pub(crate) extra: BTreeMap<String, toml::Value>,
 }
 
 impl AgentViewerConfig {
@@ -108,7 +114,7 @@ impl AgentViewerConfig {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct AgentConfig {
     /// Metadata for the Settings picker. Command and args remain authoritative.
     #[serde(default)]
@@ -129,9 +135,20 @@ pub struct AgentConfig {
     /// Where to open the conversation created by the agent.
     #[serde(default)]
     pub viewer: AgentViewerConfig,
+    // Preserve newer file settings, but never project unrecognized keys into
+    // the public API, module hook results, or a support bundle.
+    #[serde(flatten)]
+    pub(crate) extra: BTreeMap<String, toml::Value>,
 }
 
 impl AgentConfig {
+    pub(crate) fn known_settings(&self) -> Self {
+        let mut known = self.clone();
+        known.extra.clear();
+        known.viewer.extra.clear();
+        known
+    }
+
     pub fn effective_preset(&self) -> String {
         let preset = self.preset.trim();
         if !preset.is_empty() {
@@ -157,6 +174,7 @@ impl AgentConfig {
     pub fn resolved_viewer(&self) -> Option<AgentViewerConfig> {
         if !self.viewer.is_empty() {
             let mut viewer = self.viewer.clone();
+            viewer.extra.clear();
             viewer.kind = viewer.kind.trim().to_string();
             viewer.module = viewer.module.trim().to_string();
             viewer.mount = viewer.mount.trim().to_string();
@@ -246,6 +264,7 @@ impl AgentConfig {
             path,
             title: title.to_string(),
             url: String::new(),
+            extra: BTreeMap::new(),
         })
     }
 
@@ -430,9 +449,8 @@ pub struct UpdateConfig {
     /// GitHub repository that publishes daemon releases, as `owner/repo`.
     #[serde(default = "default_update_repository")]
     pub repository: String,
-    /// Optional minisign public key (base64 or a `.pub` path). When set, a
-    /// release must include a valid signed `ORQELLA_UPDATE.json`; otherwise
-    /// the updater verifies the release archive against `SHA256SUMS.txt`.
+    /// Trusted minisign public key (base64 or a `.pub` path). The official
+    /// repository defaults to the built-in key. Signed hashes are mandatory.
     #[serde(default)]
     pub public_key: String,
 }
@@ -638,6 +656,11 @@ pub struct PeerConfig {
 }
 
 impl PeerConfig {
+    pub fn is_pair_route(&self) -> bool {
+        !self.machine_id.is_empty()
+            && self.id.strip_prefix("pair-") == Some(self.machine_id.as_str())
+    }
+
     /// Backward-compatible machine identity for pre-v3 route records.
     pub fn effective_machine_id(&self) -> &str {
         if self.machine_id.trim().is_empty() {
@@ -683,6 +706,7 @@ impl Default for Config {
             update: UpdateConfig::default(),
             shell: ShellConfig::default(),
             theme: default_theme(),
+            theme_revision: uuid::Uuid::new_v4(),
             peer_token: None,
         }
     }
@@ -710,6 +734,7 @@ impl Default for AgentConfig {
             env: BTreeMap::new(),
             timeout_secs: default_agent_timeout(),
             viewer: AgentViewerConfig::default(),
+            extra: BTreeMap::new(),
         }
     }
 }
@@ -809,7 +834,7 @@ impl Paths {
         self.modules_dir.join(id)
     }
 
-    /// Installed shell bundles plus the active-bundle pointer.
+    /// Installed shell generations, product registry and per-installation checks.
     pub fn shell_dir(&self) -> PathBuf {
         self.data_dir.join("shell")
     }
@@ -997,7 +1022,7 @@ impl Config {
             .collect()
     }
 
-    fn redacted_agent_args(&self) -> Vec<String> {
+    pub(crate) fn redacted_agent_args(&self) -> Vec<String> {
         let mut redact_next = false;
         self.agent
             .args
@@ -1045,6 +1070,25 @@ impl Config {
             .collect()
     }
 
+    /// Bind even masked values without exposing a hash that can be used to
+    /// guess them offline. Restarting the daemon invalidates open editors.
+    pub(crate) fn agent_revision(&self) -> String {
+        use hmac::{Hmac, Mac};
+        static KEY: std::sync::OnceLock<[u8; 32]> = std::sync::OnceLock::new();
+        let mut mac =
+            Hmac::<sha2::Sha256>::new_from_slice(KEY.get_or_init(rand::random)).expect("HMAC key");
+        mac.update(&serde_json::to_vec(&(&self.machine_id, &self.agent)).expect("agent config"));
+        hex::encode(mac.finalize().into_bytes())
+    }
+
+    pub fn agent_has_protected_args(&self) -> bool {
+        self.redacted_agent_args() != self.agent.args
+    }
+
+    pub fn agent_has_credentials(&self) -> bool {
+        !self.agent.env.is_empty() || self.agent_has_protected_args()
+    }
+
     pub fn config_summary(&self) -> serde_json::Value {
         serde_json::json!({
             "port": self.server.port,
@@ -1057,11 +1101,12 @@ impl Config {
             "proxy": self
                 .proxy
                 .iter()
-                .map(|mount| {
-                    let mut mount = mount.clone();
-                    mount.base_url = redact_url_userinfo(&mount.base_url);
-                    mount
-                })
+                .map(|mount| serde_json::json!({
+                    "id": mount.id, "title": mount.title, "host": mount.host,
+                    "base_url": redact_url_userinfo(&mount.base_url),
+                    "websocket": mount.websocket, "frame": mount.frame,
+                    "rewrite_origin": mount.rewrite_origin,
+                }))
                 .collect::<Vec<_>>(),
             "peers": self.peers.iter().map(|p| serde_json::json!({
                 "id": p.id,
@@ -1070,11 +1115,14 @@ impl Config {
                 "transport": p.transport.as_str(),
                 "priority": p.priority,
             })).collect::<Vec<_>>(),
-            "audit": self.audit,
-            "sidecar": self.sidecar,
-            "onboarding": self.onboarding,
-            "update": self.update,
-            "shell": self.shell,
+            "audit": { "enabled": self.audit.enabled },
+            "sidecar": { "sandbox": self.sidecar.sandbox, "max_memory_mb": self.sidecar.max_memory_mb },
+            "onboarding": { "completed": self.onboarding.completed },
+            "update": { "repository": self.update.repository, "public_key": self.update.public_key },
+            "shell": {
+                "auto_check": self.shell.auto_check, "auto_apply": self.shell.auto_apply,
+                "repository": self.shell.repository, "public_key": self.shell.public_key,
+            },
             "theme": self.theme.clone(),
             "tailnet": {
                 "enabled": self.tailnet.enabled,
@@ -1089,12 +1137,13 @@ impl Config {
                 "profile": self.mcp.profile,
             },
             "agent": {
+                "revision": self.agent_revision(),
                 "preset": self.agent.effective_preset(),
                 "command": self.agent.command,
                 "args": self.redacted_agent_args(),
                 "env": self.redacted_agent_env(),
                 "timeout_secs": self.agent.timeout_secs,
-                "viewer": self.agent.viewer,
+                "viewer": self.agent.known_settings().viewer,
                 "resolved_viewer": self.agent.resolved_viewer(),
             },
             "agent_presets": agent_presets(),

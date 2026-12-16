@@ -1,6 +1,8 @@
 use crate::config::{AgentConfig, AgentViewerConfig, Config, Paths};
 use crate::metrics::{self};
 use crate::modules::manifest::BackendKind;
+use crate::modules::store::ModuleLease;
+use crate::pairing::AccessLease;
 use crate::peers;
 use crate::proxy;
 use crate::supervisors;
@@ -29,10 +31,13 @@ use tokio::net::TcpListener;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tower::{ServiceExt, make::Shared};
 
+pub(crate) mod app_access;
 mod build;
+mod capabilities;
 pub(crate) mod dashboards;
 mod downloads;
 mod history;
+mod launches;
 mod mcp;
 mod module_pages;
 mod modules;
@@ -46,7 +51,7 @@ mod rpc;
 mod settings;
 mod setup;
 mod shell;
-mod shell_updates;
+mod shell_control;
 mod tailnet;
 mod updates;
 
@@ -200,8 +205,29 @@ pub fn router(state: Arc<AppState>) -> Router {
         .merge(dashboards::product_routes())
         .merge(history::routes())
         .route("/", get(shell::shell))
+        .route("/__orqella/recovery", get(shell_control::recovery))
+        .route("/__orqella/control.js", get(shell_control::script))
+        .route(
+            "/__orqella/reconnect.js",
+            get(shell_control::reconnect_script),
+        )
+        .route("/__orqella/session.js", get(shell_control::session))
+        .route("/__orqella/shortcut.js", get(shell_control::shortcut))
+        .route("/__orqella/ui/{key}", get(shell_control::product))
+        .route(
+            "/api/v1/shell/products",
+            get(shell_control::products).post(shell_control::change),
+        )
+        .route("/api/v1/shell/package", post(shell_control::package))
+        .route("/api/v1/shell/publisher", post(shell_control::publisher))
+        .route(
+            "/api/v1/shell/products/{key}/update",
+            post(shell_control::update),
+        )
         .route("/__orqella/bootstrap", post(shell::bootstrap))
         .route("/__orqella/session", get(shell::session_status))
+        .route("/__orqella/open-app", get(app_access::bookmark))
+        .route("/__orqella/open-app.js", get(app_access::script))
         .route("/assets/theme.css", get(shell::theme_css))
         .route("/assets/{*path}", get(shell::asset))
         .route("/module-bootstrap.html", get(shell::module_bootstrap))
@@ -225,13 +251,32 @@ pub fn router(state: Arc<AppState>) -> Router {
             post(dashboards::sync_dashboard),
         )
         .route(
-            "/api/v1/ecosystem/pins",
-            get(dashboards::list_pins).put(dashboards::save_pins),
+            "/api/v1/dashboards/{id}/sync/retry",
+            post(dashboards::retry_dashboard_sync),
         )
+        .route(
+            "/api/v1/ecosystem/pins",
+            get(dashboards::list_pins).put(dashboards::unchecked_pins),
+        )
+        .route("/api/v1/ecosystem/pins/checked", put(dashboards::save_pins))
         .route("/api/v1/system", get(shell::system))
         .route("/api/v1/nodes", get(nodes))
         .route("/api/v1/nodes/refresh", post(refresh_nodes))
         .route("/api/v1/nodes/{node}/probe", post(probe_node))
+        .route(
+            "/api/v1/nodes/{node}/launch-target",
+            post(launches::module_target),
+        )
+        .route(
+            "/api/v1/nodes/{node}/capabilities",
+            get(capabilities::target),
+        )
+        .route("/api/v1/peer/capabilities", get(capabilities::peer))
+        .route(
+            "/api/v1/nodes/{node}/module-access",
+            get(module_pages::node_access),
+        )
+        .route("/api/v1/peer/module-access", get(module_pages::peer_access))
         .route("/api/v1/nodes/{node}/system", get(node_system))
         .route("/api/v1/fs/dirs", get(paths::list_dirs))
         .route("/api/v1/nodes/{node}/fs/dirs", get(paths::node_list_dirs))
@@ -263,11 +308,19 @@ pub fn router(state: Arc<AppState>) -> Router {
         )
         .route(
             "/api/v1/nodes/{node}/modules/{id}/permissions",
-            post(modules::node_module_permissions),
+            post(modules::unchecked_edit),
+        )
+        .route(
+            "/api/v1/nodes/{node}/modules/{id}/permissions/reviewed",
+            post(modules::node_reviewed_permissions),
+        )
+        .route(
+            "/api/v1/nodes/{node}/modules/{id}/config/checked",
+            post(modules::node_checked_config),
         )
         .route(
             "/api/v1/nodes/{node}/modules/{id}/config",
-            post(modules::node_module_config),
+            post(modules::unchecked_edit),
         )
         .route(
             "/api/v1/nodes/{node}/modules/{id}/log",
@@ -318,12 +371,9 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/api/v1/modules/{id}/rpc", post(rpc::module_rpc))
         .route(
             "/api/v1/modules/{id}/permissions",
-            post(modules::set_module_permissions),
+            post(modules::unchecked_edit),
         )
-        .route(
-            "/api/v1/modules/{id}/config",
-            post(modules::set_module_config),
-        )
+        .route("/api/v1/modules/{id}/config", post(modules::unchecked_edit))
         .route("/api/v1/modules/{id}/log", get(modules::module_log))
         .route(
             "/api/v1/modules/{id}/sidecar/restart",
@@ -388,20 +438,33 @@ pub fn router(state: Arc<AppState>) -> Router {
             "/api/v1/update/apply/{node}",
             post(updates::update_apply_node),
         )
+        .route("/api/v1/update/reviewed", post(updates::update_apply))
+        .route(
+            "/api/v1/update/reviewed/{node}",
+            post(updates::update_apply_node),
+        )
         .route("/api/v1/update/status", get(updates::update_status))
-        .route("/api/v1/shell/status", get(shell_updates::status))
-        .route("/api/v1/shell/peer-status", get(shell_updates::peer_status))
-        .route("/api/v1/shell/check", post(shell_updates::check))
-        .route("/api/v1/shell/apply", post(shell_updates::apply_all))
+        .route("/api/v1/shell/status", get(updates::shell_status))
+        .route("/api/v1/shell/peer-status", get(updates::shell_peer_status))
+        .route("/api/v1/shell/check", post(updates::shell_check))
+        .route("/api/v1/shell/check/{node}", get(updates::shell_check_node))
+        .route("/api/v1/shell/apply", post(updates::shell_apply))
         .route(
             "/api/v1/shell/apply/{node}",
-            post(shell_updates::apply_node),
+            post(updates::shell_apply_node),
+        )
+        .route("/api/v1/shell/reviewed", post(updates::shell_apply))
+        .route(
+            "/api/v1/shell/reviewed/{node}",
+            post(updates::shell_apply_node),
         )
         .route(
             "/api/v1/update/peer-status",
             get(updates::update_peer_status),
         )
         .route("/api/v1/proxy/{mount}", get(proxies::proxy_status))
+        .route("/api/v1/apps/access", post(app_access::issue))
+        .route("/api/v1/apps/handoff", post(app_access::confirm))
         .route(
             "/api/v1/downloads/{id}",
             get(downloads::local_download_bare),
@@ -426,8 +489,17 @@ pub fn router(state: Arc<AppState>) -> Router {
             "/api/v1/peer/dashboards/sync",
             post(dashboards::peer_sync_dashboard),
         )
+        .route(
+            "/api/v1/peer/dashboards/sync/checked",
+            post(dashboards::peer_sync_dashboard),
+        )
         .route("/api/v1/peer/ping", get(peer_routes::peer_ping))
         .route("/api/v1/peer/info", get(peer_routes::peer_info))
+        .route("/api/v1/peer/launch-target/{node}", get(launches::identity))
+        .route(
+            "/api/v1/peer/launch-target/{node}/cached",
+            get(launches::cached_identity),
+        )
         .route("/api/v1/peer/wake", get(peer_wake))
         .route("/api/v1/peer/system", get(peer_routes::peer_system))
         .route("/api/v1/peer/update/check", get(updates::peer_update_check))
@@ -436,14 +508,20 @@ pub fn router(state: Arc<AppState>) -> Router {
             post(updates::peer_update_apply),
         )
         .route(
+            "/api/v1/peer/update/reviewed",
+            post(updates::peer_update_apply),
+        )
+        .route(
             "/api/v1/peer/update/status",
             get(updates::peer_update_status),
         )
+        .route("/api/v1/peer/shell/status", get(updates::peer_shell_status))
+        .route("/api/v1/peer/shell/check", get(updates::peer_shell_check))
+        .route("/api/v1/peer/shell/apply", post(updates::peer_shell_apply))
         .route(
-            "/api/v1/peer/shell/status",
-            get(shell_updates::peer_status_endpoint),
+            "/api/v1/peer/shell/reviewed",
+            post(updates::peer_shell_apply),
         )
-        .route("/api/v1/peer/shell/apply", post(shell_updates::peer_apply))
         .route("/api/v1/peer/modules", get(module_pages::peer_modules))
         .route("/api/v1/peer/module-index", get(modules::peer_module_index))
         .route(
@@ -460,11 +538,19 @@ pub fn router(state: Arc<AppState>) -> Router {
         )
         .route(
             "/api/v1/peer/modules/{id}/permissions",
-            post(modules::peer_module_permissions),
+            post(modules::peer_unchecked_edit),
+        )
+        .route(
+            "/api/v1/peer/modules/{id}/permissions/reviewed",
+            post(modules::peer_reviewed_permissions),
+        )
+        .route(
+            "/api/v1/peer/modules/{id}/config/checked",
+            post(modules::peer_checked_config),
         )
         .route(
             "/api/v1/peer/modules/{id}/config",
-            post(modules::peer_module_config),
+            post(modules::peer_unchecked_edit),
         )
         .route(
             "/api/v1/peer/modules/{id}/log",
@@ -508,6 +594,10 @@ pub fn router(state: Arc<AppState>) -> Router {
         )
         .route("/api/v1/peer/build/{id}/changes", get(build::peer_changes))
         .route(
+            "/api/v1/peer/modules/{id}/rpc/owned-job",
+            post(module_pages::peer_module_rpc),
+        )
+        .route(
             "/api/v1/peer/modules/{id}/rpc",
             post(module_pages::peer_module_rpc),
         )
@@ -543,7 +633,10 @@ pub fn router(state: Arc<AppState>) -> Router {
         )
         .route("/api/v1/config", get(shell::config_view))
         .route("/api/v1/config/audit", post(settings::set_audit))
-        .route("/api/v1/config/theme", post(settings::set_theme))
+        .route(
+            "/api/v1/config/theme",
+            get(settings::theme_status).post(settings::set_theme),
+        )
         .route(
             "/api/v1/config/theme/agent",
             post(settings::start_theme_agent),
@@ -552,7 +645,8 @@ pub fn router(state: Arc<AppState>) -> Router {
             "/api/v1/config/theme/agent/{id}",
             get(settings::theme_agent_status),
         )
-        .route("/api/v1/config/agent", post(settings::set_agent))
+        .route("/api/v1/config/agent", post(settings::unchecked_agent))
+        .route("/api/v1/config/agent/checked", post(settings::edit_agent))
         .route("/api/v1/setup/opencode", post(setup::install_opencode))
         .route("/api/v1/pairing/start", post(pairing::pairing_start))
         .route("/api/v1/pairing/claim", post(pairing::pairing_claim))
@@ -642,6 +736,65 @@ pub fn router(state: Arc<AppState>) -> Router {
         .with_state(state)
 }
 
+// Keep existing text bodies readable by the CLI and earlier HTTP 1.1 clients.
+// Codes are protocol literals, never derived from an upstream error message.
+fn api_error(status: StatusCode, code: &'static str, message: impl Into<String>) -> Response {
+    (status, [("x-orqella-error", code)], message.into()).into_response()
+}
+
+fn target_error(error: reqwest::Error) -> Response {
+    if error.is_timeout() {
+        api_error(
+            StatusCode::BAD_GATEWAY,
+            "target_timeout",
+            "The machine did not respond in time.",
+        )
+    } else {
+        api_error(
+            StatusCode::BAD_GATEWAY,
+            "target_unavailable",
+            "Could not reach the machine.",
+        )
+    }
+}
+
+fn invalid_target_response() -> Response {
+    api_error(
+        StatusCode::BAD_GATEWAY,
+        "invalid_target_response",
+        "Invalid response from the machine.",
+    )
+}
+
+fn target_unauthorized() -> Response {
+    api_error(
+        StatusCode::BAD_GATEWAY,
+        "target_unauthorized",
+        "The machine denied access. Check its connection.",
+    )
+}
+
+fn requires_marker(method: &Method, path: &str) -> bool {
+    if matches!(
+        *method,
+        Method::POST | Method::PUT | Method::PATCH | Method::DELETE
+    ) {
+        return path.starts_with("/api/") && !path.starts_with("/api/v1/peer/");
+    }
+    // These reads perform network work or expose metadata. Require the
+    // marker to prevent cross-site requests from an image or frame.
+    matches!(*method, Method::GET | Method::HEAD)
+        && (matches!(
+            path,
+            "/api/v1/update/check" | "/api/v1/module-index" | "/api/v1/shell/peer-status"
+        ) || path.ends_with("/fs/dirs")
+            || (path.starts_with("/api/v1/nodes/")
+                && (path.ends_with("/capabilities")
+                    || path.ends_with("/module-index")
+                    || path.ends_with("/module-access")))
+            || path.starts_with("/api/v1/proxy/"))
+}
+
 async fn host_and_csrf(
     State(state): State<Arc<AppState>>,
     request: Request<Body>,
@@ -652,30 +805,7 @@ async fn host_and_csrf(
     if !host_allowed_state(&state, request.headers(), path) {
         return (StatusCode::MISDIRECTED_REQUEST, "unrecognized Host header").into_response();
     }
-    if matches!(
-        method,
-        Method::POST | Method::PUT | Method::PATCH | Method::DELETE
-    ) && path.starts_with("/api/")
-        && !path.starts_with("/api/v1/peer/")
-        && request
-            .headers()
-            .get("x-orqella")
-            .and_then(|v| v.to_str().ok())
-            != Some("1")
-    {
-        return (StatusCode::FORBIDDEN, "missing X-Orqella header").into_response();
-    }
-    // These GETs perform network work or expose metadata; require the same
-    // header as state-changing calls so an <img>/iframe cannot trigger them
-    // cross-site.
-    if method == Method::GET
-        && (path == "/api/v1/update/check"
-            || path == "/api/v1/fs/dirs"
-            || path.ends_with("/fs/dirs")
-            || path == "/api/v1/module-index"
-            || path == "/api/v1/shell/peer-status"
-            || (path.starts_with("/api/v1/nodes/") && path.ends_with("/module-index"))
-            || path.starts_with("/api/v1/proxy/"))
+    if requires_marker(&method, path)
         && request
             .headers()
             .get("x-orqella")
@@ -700,22 +830,47 @@ async fn host_and_csrf(
     // Peer routes and the two pairing exchanges authenticate independently.
     // Every other API route, including reads, requires full access.
     // X-Orqella is only CSRF protection.
-    let (auth, initiator) = request_auth(&state, request.headers());
+    state.refresh_shell_sessions();
+    if method == Method::GET
+        && (matches!(path, "/" | "/__orqella/recovery" | "/__orqella/open-app")
+            || path.starts_with("/__orqella/ui/"))
+        && state.config().server.dashboard
+        && let Some(challenge) = shell::reconnect_challenge(&state, request.headers())
+    {
+        return shell_control::reconnect(challenge);
+    }
+    let (auth, initiator, mut access) = request_auth(&state, request.headers());
     if auth == AuthLevel::None && privileged_api_path(path) {
         return (StatusCode::UNAUTHORIZED, "an Orqella session is required").into_response();
+    }
+    if privileged_api_path(path)
+        && let Some(expected) = request.headers().get("x-orqella-session-revision")
+        && !access
+            .as_ref()
+            .is_some_and(|lease| expected == shell::session_revision(&state, lease).as_str())
+    {
+        return api_error(
+            StatusCode::UNAUTHORIZED,
+            "session_changed",
+            "dashboard session changed",
+        );
     }
     // Module documents require a session. Module scripts are CORS requests
     // from an opaque sandboxed origin and cannot present the shell cookie, so
     // static assets (and the token/capability-checked WebSocket and media
-    // routes) are exempt. Local /p app surfaces are allowed only on their
-    // configured app host; the shell's app frame and the browser bridge use
-    // that path.
-    let app_host = app_route_for_state(&state, request.headers()).is_some();
+    // routes) are exempt. An app host is a routing hint, not authorization.
     let local_app_path =
         path.starts_with("/p/") || (path.starts_with("/n/") && path.split('/').nth(3) == Some("p"));
-    if auth != AuthLevel::Privileged
-        && (module_document_path(path) || (local_app_path && !app_host))
-    {
+    let mut handoff = None;
+    if local_app_path && let Some((mount, node)) = app_route_for_state(&state, request.headers()) {
+        match app_access::check(&state, &request, &mount, node.as_deref()) {
+            Ok((owner, delivery)) => {
+                access = Some(owner);
+                handoff = delivery;
+            }
+            Err(response) => return *response,
+        }
+    } else if auth != AuthLevel::Privileged && (module_document_path(path) || local_app_path) {
         return (
             StatusCode::UNAUTHORIZED,
             "a privileged local session is required for this surface",
@@ -727,13 +882,36 @@ async fn host_and_csrf(
     let anonymous_asset =
         auth == AuthLevel::None && module_sandbox_path(path) && !path.starts_with("/assets/");
     let initiator = if path.starts_with("/api/v1/peer/") {
+        access = request
+            .headers()
+            .get("x-orqella-peer-token")
+            .and_then(|v| v.to_str().ok())
+            .and_then(|token| state.pairing.peer_lease(token))
+            .map(AccessLease::Peer);
         Some("Peer")
     } else {
         initiator
     };
-    let response = crate::state::AUDIT_INITIATOR
-        .scope(initiator, next.run(request))
+    let revoking = matches!(
+        path,
+        "/api/v1/pairing/revoke" | "/api/v1/pairing/revoke-all"
+    );
+    let mut response = crate::pairing::REQUEST_ACCESS
+        .scope(
+            access.clone(),
+            crate::state::AUDIT_INITIATOR.scope(initiator, next.run(request)),
+        )
         .await;
+    if local_app_path {
+        if let Some(delivery) = handoff {
+            response = delivery.observe(response);
+        }
+        // Recheck the grant even for a previously fetched application.
+        response.headers_mut().insert(
+            header::CACHE_CONTROL,
+            HeaderValue::from_static("private, no-store"),
+        );
+    }
     if anonymous_asset
         && response
             .headers()
@@ -743,7 +921,82 @@ async fn host_and_csrf(
     {
         return (StatusCode::UNAUTHORIZED, "an Orqella session is required").into_response();
     }
-    response
+    if revoking
+        || response
+            .extensions()
+            .get::<shell_control::SignedOut>()
+            .is_some()
+    {
+        response
+    } else {
+        guard_stream(response, access)
+    }
+}
+
+pub(crate) fn guard_stream(response: Response, access: Option<AccessLease>) -> Response {
+    match access {
+        Some(lease) if response.status() != StatusCode::SWITCHING_PROTOCOLS => response
+            .map(|body| Body::from_stream(body.into_data_stream().take_until(lease.revoked()))),
+        _ => response,
+    }
+}
+
+// Guard both the wait for headers/results and the body. In particular, a
+// revoked chunked download must fail, not appear to have reached clean EOF.
+async fn module_response(lease: ModuleLease, work: impl Future<Output = Response>) -> Response {
+    let denied = || {
+        let error = "Module access revoked. Check the status of any submitted job before retrying.";
+        (
+            StatusCode::FORBIDDEN,
+            Json(json!({ "ok": false, "code": "access_revoked", "error": error })),
+        )
+            .into_response()
+    };
+    let response = tokio::select! {
+        biased;
+        _ = lease.clone().revoked() => return denied(),
+        response = work => response,
+    };
+    if !lease.valid() {
+        return denied();
+    }
+    response.map(|body| {
+        let state = (body.into_data_stream(), Box::pin(lease.revoked()));
+        Body::from_stream(stream::unfold(Some(state), |state| async move {
+            let (mut body, mut revoked) = state?;
+            tokio::select! {
+                biased;
+                _ = &mut revoked => Some((Err(std::io::Error::other("module access revoked")), None)),
+                chunk = body.next() => Some((chunk?.map_err(std::io::Error::other), Some((body, revoked)))),
+            }
+        }))
+    })
+}
+
+async fn access_revoked(access: Option<AccessLease>) {
+    match access {
+        Some(lease) => lease.revoked().await,
+        None => std::future::pending().await,
+    }
+}
+
+/// Capture the authorizing generation before Axum detaches the upgraded task.
+pub(crate) fn guarded_upgrade<F: Future<Output = ()> + Send + 'static>(
+    ws: WebSocketUpgrade,
+    grant: Option<AccessLease>,
+    destination: Option<crate::pairing::PairLease>,
+    run: impl FnOnce(axum::extract::ws::WebSocket) -> F + Send + 'static,
+) -> Response {
+    let caller = crate::pairing::current_access();
+    ws.on_upgrade(move |socket| async move {
+        tokio::select! {
+            biased;
+            _ = access_revoked(caller) => {},
+            _ = access_revoked(grant) => {},
+            _ = access_revoked(destination.map(AccessLease::Peer)) => {},
+            _ = run(socket) => {},
+        }
+    })
 }
 
 /// Authorize a peer API request from the tailnet fleet. Pair-token requests
@@ -839,7 +1092,10 @@ pub(super) fn api_auth_level(state: &AppState, headers: &HeaderMap) -> AuthLevel
     request_auth(state, headers).0
 }
 
-fn request_auth(state: &AppState, headers: &HeaderMap) -> (AuthLevel, Option<&'static str>) {
+fn request_auth(
+    state: &AppState,
+    headers: &HeaderMap,
+) -> (AuthLevel, Option<&'static str>, Option<AccessLease>) {
     let bootstrap = headers
         .get("x-orqella-bootstrap")
         .and_then(|value| value.to_str().ok())
@@ -847,32 +1103,37 @@ fn request_auth(state: &AppState, headers: &HeaderMap) -> (AuthLevel, Option<&'s
     if !bootstrap.is_empty()
         && constant_time_eq(bootstrap.as_bytes(), state.bootstrap_token.as_bytes())
     {
-        return (AuthLevel::Privileged, Some("Local client"));
+        return (AuthLevel::Privileged, Some("Local client"), None);
     }
     let admin = headers
         .get("x-orqella-admin-token")
         .and_then(|value| value.to_str().ok())
         .unwrap_or_default();
     if !admin.is_empty() && constant_time_eq(admin.as_bytes(), state.admin_token.as_bytes()) {
-        return (AuthLevel::Privileged, Some("Admin client"));
+        return (AuthLevel::Privileged, Some("Admin client"), None);
     }
-    let Some(cookie) = headers
-        .get(header::COOKIE)
-        .and_then(|value| value.to_str().ok())
-    else {
-        return (AuthLevel::None, None);
-    };
-    for part in cookie.split(';') {
-        let Some(token) = part.trim().strip_prefix("orqella_session=") else {
-            continue;
-        };
-        return if state.session_valid(token) {
-            (AuthLevel::Privileged, Some("Dashboard session"))
+    if let Some(token) = cookie_value(headers, "orqella_session") {
+        return if let Some(lease) = state.session_grant(token) {
+            (
+                AuthLevel::Privileged,
+                Some("Dashboard session"),
+                Some(lease),
+            )
         } else {
-            (AuthLevel::None, None)
+            (AuthLevel::None, None, None)
         };
     }
-    (AuthLevel::None, None)
+    (AuthLevel::None, None, None)
+}
+
+fn cookie_value<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
+    headers
+        .get_all(header::COOKIE)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .flat_map(|value| value.split(';'))
+        .filter_map(|pair| pair.trim().split_once('='))
+        .find_map(|(key, value)| (key == name).then_some(value))
 }
 
 fn privileged_api_path(path: &str) -> bool {
@@ -1143,7 +1404,6 @@ async fn probe_node(State(state): State<Arc<AppState>>, Path(node): Path<String>
 
 async fn nodes(State(state): State<Arc<AppState>>) -> Response {
     let local = crate::wake::local_interfaces();
-    let cache = state.wake_cache.read().expect("wake cache lock");
     let mut nodes = vec![json!({
         "id": "local",
         "name": local_name(),
@@ -1152,9 +1412,14 @@ async fn nodes(State(state): State<Arc<AppState>>) -> Response {
         "latency_ms": 0,
     })];
     for machine in state.machine_views() {
-        let wake =
-            !crate::wake::matching_targets(&cache.interfaces(&machine.id, &machine.name), &local)
-                .is_empty();
+        let denied = machine.error.as_deref() == Some(peers::DENIED);
+        let wake = !denied
+            && state
+                .resolve_peer(&machine.id)
+                .and_then(|peer| state.verified_interfaces(&peer))
+                .is_some_and(|interfaces| {
+                    !crate::wake::matching_targets(&interfaces, &local).is_empty()
+                });
         nodes.push(json!({
             "id": machine.id,
             "name": machine.name,
@@ -1165,6 +1430,7 @@ async fn nodes(State(state): State<Arc<AppState>>) -> Response {
             "checked_at": machine.checked_at,
             "transports": machine.transports,
             "active_transport": machine.active_transport,
+            "access_denied": denied,
             "wake": wake,
         }));
     }
@@ -1177,7 +1443,7 @@ async fn node_system(State(state): State<Arc<AppState>>, Path(node): Path<String
     if node == "local" {
         return shell::system(State(state)).await;
     }
-    let peer = match peer_by_id(&state, &node).await {
+    let peer = match peer_by_id(&state, &node) {
         Ok(peer) => peer,
         Err(error) => return (StatusCode::NOT_FOUND, error.to_string()).into_response(),
     };
@@ -1196,7 +1462,30 @@ async fn wake_node(State(state): State<Arc<AppState>>, Path(node): Path<String>)
     let Some(peer) = state.resolve_peer(&node) else {
         return (StatusCode::NOT_FOUND, format!("unknown machine: {node}")).into_response();
     };
-    let targets = state.wake_targets(&peer.id, &peer.name);
+    if peer.id != node || state.verified_interfaces(&peer).is_none() {
+        return (
+            StatusCode::CONFLICT,
+            "No verified wake route for this machine.",
+        )
+            .into_response();
+    }
+    match launches::wake_destination(&state, &node).await {
+        Ok((peer, false)) => wake_route(state, peer).await,
+        Ok((peer, true)) => Json(json!({
+            "ok": true, "node": peer.id, "name": peer.name, "online": true,
+            "sent": 0, "tcp_targets": 0, "tcp_connected": 0,
+        }))
+        .into_response(),
+        Err(_) => (
+            StatusCode::CONFLICT,
+            "Cannot verify this machine. Check access and select it again.",
+        )
+            .into_response(),
+    }
+}
+
+async fn wake_route(state: Arc<AppState>, peer: crate::config::PeerConfig) -> Response {
+    let targets = state.wake_targets(&peer);
     if targets.is_empty() {
         return (
             StatusCode::NOT_FOUND,
@@ -1215,7 +1504,7 @@ async fn wake_node(State(state): State<Arc<AppState>>, Path(node): Path<String>)
     }
     // A sleeping Mac needs a few seconds to wake and re-announce itself. Probe
     // the peer here so the explicit wake flow gets a definitive answer; the
-    // dashboard also keeps polling while the modal is open. Keep the total wait
+    // dashboard waits for verified identity before switching. Keep the total wait
     // bounded even when each probe runs into its own request timeout.
     let mut online = false;
     let deadline = tokio::time::Instant::now() + Duration::from_secs(WAKE_RETRY_SECS);
@@ -1236,9 +1525,18 @@ async fn wake_node(State(state): State<Arc<AppState>>, Path(node): Path<String>)
         .await
         {
             Ok(Some(health)) if health.online => {
+                if !launches::verified_after_wake(&state, &peer).await {
+                    return (
+                        StatusCode::CONFLICT,
+                        "Machine identity changed during wake.",
+                    )
+                        .into_response();
+                }
                 online = true;
                 break;
             }
+            Ok(Some(health)) if health.error.as_deref() == Some(peers::DENIED) => break,
+            Ok(None) => break,
             _ => {}
         }
     }
@@ -1270,7 +1568,7 @@ async fn peer_wake(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Re
     if !peer_authorized(&state, &headers) {
         return (StatusCode::UNAUTHORIZED, "invalid peer token").into_response();
     }
-    Json(json!({"interfaces": crate::wake::local_interfaces()})).into_response()
+    Json(json!({"machine_id": state.config().machine_id, "interfaces": crate::wake::local_interfaces()})).into_response()
 }
 
 async fn services(State(state): State<Arc<AppState>>) -> Response {
@@ -1305,13 +1603,22 @@ fn app_url_for_node(state: &AppState, mount: &str, node: &str) -> Option<String>
             .as_ref()
             .map(|host| format!("http://{host}:{}/", config.server.port));
     }
+    if !valid_host_label(mount) || !valid_host_label(node) {
+        return None;
+    }
     state.resolve_peer(node)?;
     let canonical = config.canonical_host();
-    let hostname = config
-        .proxy(mount)
-        .and_then(|mount_cfg| mount_cfg.host.as_ref())
-        .map(|host| host.replace(&format!(".{canonical}"), &format!(".{node}.{canonical}")))
-        .unwrap_or_else(|| format!("{mount}.{node}.{canonical}"));
+    // The peer route is keyed by mount ID, never by a same-ID local
+    // proxy's custom hostname. Reject collisions with local app hosts.
+    let hostname = format!("{mount}.{node}.{canonical}");
+    if config.proxy.iter().any(|proxy| {
+        proxy
+            .host
+            .as_deref()
+            .is_some_and(|host| host.trim_end_matches('.').eq_ignore_ascii_case(&hostname))
+    }) {
+        return None;
+    }
     Some(format!("http://{hostname}:{}/", config.server.port))
 }
 
@@ -1364,7 +1671,8 @@ fn app_open_payload(
         });
     let server_key =
         base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(url.trim_end_matches('/'));
-    let path = safe_app_path(path).replace("{server_key}", &server_key);
+    let path_template = launches::checked_path(path)?;
+    let path = path_template.replace("{server_key}", &server_key);
     Ok(json!({
         "mount": config.id,
         "title": title,
@@ -1372,17 +1680,35 @@ fn app_open_payload(
         "host": host,
         "url": url,
         "path": path,
-        "handoff": safe_app_path(handoff),
+        "path_template": path_template,
+        "handoff": launches::checked_path(handoff)?,
     }))
 }
 
 fn expand_viewer_path(template: &str, session: &str, root: Option<&str>) -> String {
     let encoded_root: String =
         url::form_urlencoded::byte_serialize(root.unwrap_or_default().as_bytes()).collect();
+    let encoded_session: String =
+        url::form_urlencoded::byte_serialize(session.as_bytes()).collect();
     template
-        .replace("{session}", session)
-        .replace("{session_id}", session)
+        .replace("{session}", &encoded_session)
+        .replace("{session_id}", &encoded_session)
         .replace("{root}", &encoded_root)
+}
+
+fn valid_viewer_url(value: &str) -> bool {
+    let Some(rest) = value
+        .strip_prefix("https://")
+        .or_else(|| value.strip_prefix("http://"))
+    else {
+        return false;
+    };
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
+    !authority.is_empty()
+        && !authority.contains(['{', '}', '@'])
+        && !value.contains('\\')
+        && !value.chars().any(char::is_control)
+        && url::Url::parse(value).is_ok_and(|url| url.host_str().is_some())
 }
 
 fn conversation_open_payload(
@@ -1407,7 +1733,7 @@ fn conversation_open_payload(
             Ok(json!({
                 "module": viewer.module,
                 "node": node,
-                "path": safe_app_path(Some(&path)),
+                "path": launches::checked_path(Some(&path))?,
                 "title": viewer.title,
             }))
         }
@@ -1429,8 +1755,8 @@ fn conversation_open_payload(
         }
         "url" => {
             let url = expand(&viewer.url);
-            if !(url.starts_with("http://") || url.starts_with("https://")) {
-                bail!("conversation viewer URL must start with http:// or https://");
+            if !valid_viewer_url(&viewer.url) || !valid_viewer_url(&url) {
+                bail!("invalid conversation viewer URL");
             }
             Ok(json!({ "external": true, "url": url }))
         }
@@ -1447,15 +1773,12 @@ fn node_from_params(params: &Value) -> String {
         .to_string()
 }
 
-async fn peer_by_id(state: &AppState, id: &str) -> Result<crate::config::PeerConfig> {
-    let peer = state
+// Reads, background monitors, restored tabs and module traffic all use this
+// lookup. Only an explicit wake operation is allowed to send a wake packet.
+fn peer_by_id(state: &AppState, id: &str) -> Result<crate::config::PeerConfig> {
+    state
         .resolve_peer(id)
-        .with_context(|| format!("unknown node {id}"))?;
-    // A user-visible request for an offline machine is a good moment to wake
-    // it. This is best-effort: the request does not wait for the machine to come
-    // online, and the client's next poll sees it once it is awake.
-    state.wake_peer_best_effort(&peer).await;
-    Ok(peer)
+        .with_context(|| format!("unknown node {id}"))
 }
 
 fn local_name() -> String {

@@ -121,7 +121,7 @@ pub fn verify_tree(
 ) -> Result<TrustReport> {
     reject_tracked_runtime_files(root)?;
     let path = root.join(SIGNATURE_FILE);
-    if !path.is_file() {
+    if !path.try_exists()? && !path.is_symlink() {
         if allow_unsigned {
             return Ok(TrustReport {
                 signed: false,
@@ -131,6 +131,9 @@ pub fn verify_tree(
             });
         }
         bail!("module package is unsigned; pass --allow-unsigned only for trusted local packages");
+    }
+    if !path.symlink_metadata()?.is_file() {
+        bail!("invalid package signature file");
     }
     let raw = std::fs::read_to_string(&path)?;
     let record: PackageSignature =
@@ -156,6 +159,10 @@ pub fn verify_tree(
     verifying
         .verify_strict(record.digest.as_bytes(), &signature)
         .context("package signature verification failed")?;
+    let public_key = hex::encode(public_bytes);
+    if record.fingerprint != fingerprint(&public_key) {
+        bail!("package fingerprint does not match its signing key");
+    }
     let trusted_match = trusted
         .iter()
         .any(|key| key.public_key.eq_ignore_ascii_case(&record.public_key));
@@ -170,7 +177,7 @@ pub fn verify_tree(
         signed: true,
         trusted: trusted_match,
         fingerprint: Some(record.fingerprint),
-        public_key: Some(record.public_key),
+        public_key: Some(public_key),
     })
 }
 
@@ -180,6 +187,70 @@ pub fn read_signature(root: &Path) -> Result<Option<PackageSignature>> {
         return Ok(None);
     }
     Ok(Some(serde_json::from_str(&std::fs::read_to_string(path)?)?))
+}
+
+/// Unlike a distribution signature, a live document can depend on generated
+/// files such as target/ or node_modules/. Include those too. If verification
+/// is too expensive or ambiguous the document must be reopened instead.
+pub(super) fn resume_digest(root: &Path) -> Result<String> {
+    use std::io::Read;
+    let mut entries = 16_384usize;
+    let mut budget = 256 * 1024 * 1024u64;
+    let mut todo = vec![root.to_owned()];
+    let mut files = Vec::new();
+    while let Some(dir) = todo.pop() {
+        for item in std::fs::read_dir(&dir)? {
+            let item = item?;
+            let path = item.path();
+            let relative = path.strip_prefix(root)?;
+            let name = item.file_name();
+            if name == ".git" || (dir == root && name.eq_ignore_ascii_case("data")) {
+                continue;
+            }
+            entries = entries.checked_sub(1).context("too many module entries")?;
+            let kind = item.file_type()?;
+            if kind.is_dir() {
+                todo.push(path);
+            } else if kind.is_file() {
+                files.push(relative.to_owned());
+            } else {
+                bail!("cannot verify module file type");
+            }
+        }
+    }
+    files.sort();
+    let mut hash = Sha256::new();
+    let mut buffer = [0u8; 65536];
+    for relative in files {
+        let name = relative.to_str().context("invalid module filename")?;
+        let mut file = crate::util::open_read_beneath(root, &relative)?;
+        let metadata = file.metadata()?;
+        let size = metadata.len();
+        budget = budget
+            .checked_sub(size)
+            .context("module too large to resume")?;
+        hash.update((name.len() as u64).to_le_bytes());
+        hash.update(name.as_bytes());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            hash.update([u8::from(metadata.permissions().mode() & 0o111 != 0)]);
+        }
+        hash.update(size.to_le_bytes());
+        let mut remaining = size;
+        while remaining != 0 {
+            let count = remaining.min(buffer.len() as u64) as usize;
+            file.read_exact(&mut buffer[..count])?;
+            hash.update(&buffer[..count]);
+            remaining -= count as u64;
+        }
+        if file.read(&mut buffer[..1])? != 0
+            || file.metadata()?.modified()? != metadata.modified()?
+        {
+            bail!("module changed during verification");
+        }
+    }
+    Ok(hex::encode(hash.finalize()))
 }
 
 pub fn digest_tree(root: &Path) -> Result<String> {
@@ -407,6 +478,14 @@ mod tests {
         let key = SigningKey::generate(&mut OsRng);
         sign_tree(root.path(), &key).unwrap();
         let raw = std::fs::read_to_string(root.path().join(SIGNATURE_FILE)).unwrap();
+        let mut value: serde_json::Value = serde_json::from_str(&raw).unwrap();
+        value["fingerprint"] = serde_json::json!("ed25519:misleading");
+        std::fs::write(
+            root.path().join(SIGNATURE_FILE),
+            serde_json::to_vec(&value).unwrap(),
+        )
+        .unwrap();
+        assert!(verify_tree(root.path(), &[], true, true).is_err());
         let mut value: serde_json::Value = serde_json::from_str(&raw).unwrap();
         value["algorithm"] = serde_json::json!("rsa");
         std::fs::write(

@@ -561,18 +561,20 @@ async fn provision(
                         outcome.granted.join(", ")
                     ));
                 }
-                let selected = preferred_harness(config, &report.harnesses).cloned();
-                let harnesses = report.harnesses.clone();
-                if let Some(selected) = selected {
-                    apply_module_config(
-                        paths,
+                // The module consumes its seed on first launch. A subsequent
+                // setup cannot infer the user's choice from PATH.
+                if outcome.installed
+                    && let Some(selected) = preferred_harness(config, &report.harnesses)
+                    && let Err(error) = seed_module_config(
                         &outcome.store,
                         &outcome.view,
-                        &selected,
-                        &harnesses,
-                        outcome.installed,
-                        &mut report,
-                    );
+                        selected,
+                        &report.harnesses,
+                    )
+                {
+                    report.warnings.push(format!(
+                        "Could not initialize Agent Harness settings: {error:#}"
+                    ));
                 }
             }
             Err(error) => report
@@ -724,102 +726,29 @@ async fn ensure_agent_harness(
     })
 }
 
-fn apply_module_config(
-    paths: &Paths,
+fn seed_module_config(
     store: &ModuleStore,
     view: &ModuleView,
     selected: &HarnessReport,
     harnesses: &[HarnessReport],
-    installed_this_run: bool,
-    report: &mut SetupReport,
-) {
+) -> Result<()> {
     let mut values = view.config.clone();
-    let current_default = values
-        .get("default_harness")
-        .and_then(Value::as_str)
-        .unwrap_or_default();
-    let current_is_usable = harnesses
-        .iter()
-        .any(|harness| harness.id == current_default && harness.usable);
-    let set_default = installed_this_run || current_default.is_empty() || !current_is_usable;
-    if set_default {
+    if values.contains_key("default_harness") {
         values.insert("default_harness".into(), json!(selected.id));
     }
     let needs_fallback = harnesses
         .iter()
         .any(|harness| harness.usable && harness.source == "npx");
-    if needs_fallback {
+    if needs_fallback && values.contains_key("allow_adapter_install") {
         values.insert("allow_adapter_install".into(), json!(true));
     }
     if values != view.config {
-        match store.set_config(
+        store.set_config(
             AGENT_HARNESS_ID,
             values.into_iter().collect::<BTreeMap<_, _>>(),
-        ) {
-            Ok(updated) => {
-                report.agent_harness = agent_harness_report(&updated, "installed");
-            }
-            Err(error) => report
-                .warnings
-                .push(format!("Could not save Agent Harness settings: {error:#}")),
-        }
+        )?;
     }
-
-    // An older install already has harnesses.json. Its stored default is the
-    // registry's source of truth, so update it only when that harness is no
-    // longer usable. A valid user choice is never replaced.
-    let registry_path = paths
-        .module_dir(AGENT_HARNESS_ID)
-        .join("data/harnesses.json");
-    let Ok(raw) = std::fs::read_to_string(&registry_path) else {
-        return;
-    };
-    let Ok(mut registry) = serde_json::from_str::<Value>(&raw) else {
-        return;
-    };
-    let stored_default = registry
-        .get("default")
-        .and_then(Value::as_str)
-        .unwrap_or_default();
-    let stored_usable = harnesses
-        .iter()
-        .any(|harness| harness.id == stored_default && harness.usable);
-    // A registry can contain user-defined exec harnesses. Their ids are not in
-    // HARNESSES, so the built-in detection above cannot prove they are
-    // unusable. Preserve an enabled custom entry when its command still
-    // resolves. The built-in `custom` entry is handled the same way.
-    let builtin = HARNESSES.iter().any(|harness| harness.id == stored_default);
-    let stored_custom_usable = registry
-        .get("harnesses")
-        .and_then(Value::as_array)
-        .and_then(|rows| {
-            rows.iter()
-                .find(|row| row.get("id").and_then(Value::as_str) == Some(stored_default))
-        })
-        .filter(|row| row.get("enabled").and_then(Value::as_bool) != Some(false))
-        .and_then(|row| row.get("command").and_then(Value::as_str))
-        .filter(|command| !command.is_empty())
-        .is_some_and(|command| find_binary(command).is_some());
-    if stored_usable
-        || stored_default == selected.id
-        || (stored_custom_usable && (!builtin || stored_default == "custom"))
-    {
-        return;
-    }
-    if let Some(object) = registry.as_object_mut() {
-        object.insert("default".into(), json!(selected.id));
-        let mut bytes = serde_json::to_vec_pretty(&registry).unwrap_or_default();
-        bytes.push(b'\n');
-        if let Err(error) = crate::util::write_atomic(&registry_path, &bytes) {
-            report.warnings.push(format!(
-                "Could not update the Agent Harness default: {error:#}"
-            ));
-        } else {
-            report
-                .actions
-                .push(format!("Default agent set to {}", selected.label));
-        }
-    }
+    Ok(())
 }
 
 fn ensure_opencode_proxy(
@@ -881,6 +810,10 @@ fn apply_daemon_config(
         return;
     }
     let (command, args) = launch_command(selected.headless_path.clone(), args);
+    if config.agent_has_credentials() {
+        report.warnings.push("Build settings preserved. Replace or remove saved arguments and environment values in Settings → Agents before switching agents.".into());
+        return;
+    }
     config.agent.preset = selected.id.clone();
     config.agent.command = command.clone();
     config.agent.args = args;
@@ -1415,6 +1348,13 @@ async fn configure_opencode((path, installed): (PathBuf, bool)) -> OpencodeSetup
 /// user's Build choice or a proxy added while setup was in progress.
 pub(crate) fn apply_opencode_integration(config: &mut Config, setup: &mut OpencodeSetup) {
     ensure_opencode_proxy(config, setup.opencode.service_port(), &mut setup.actions);
+    if (config.agent.command.is_empty() || config.agent.command == "opencode")
+        && config.agent.command != setup.opencode.path
+        && config.agent_has_credentials()
+    {
+        setup.warnings.push("OpenCode installed. Review saved arguments and environment values in Settings → Agents before changing the Build command.".into());
+        return;
+    }
     if config.agent.command.is_empty() {
         let defaults = crate::config::AgentConfig::default();
         config.agent.preset = defaults.preset;
@@ -1683,6 +1623,30 @@ async fn run_command(path: &Path, args: &[&str], timeout: Duration) -> Result<Co
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn setup_cannot_transfer_credentials_to_a_detected_executable() {
+        let mut config = Config::default();
+        config.agent.command = "opencode".into();
+        config.agent.args = vec!["--token=fixture".into()];
+        let mut setup = OpencodeSetup::default();
+        setup.opencode.path = "/tools/opencode".into();
+        apply_opencode_integration(&mut config, &mut setup);
+        assert_eq!(config.agent.command, "opencode");
+        assert!(!setup.warnings.is_empty());
+        config.agent.command = "missing-test-agent".into();
+        config.agent.args.clear();
+        config.agent.env.insert("TOKEN".into(), "${EXAMPLE}".into());
+        let mut report = SetupReport::default();
+        let detected = HarnessReport {
+            id: "gemini".into(),
+            headless_path: "/tools/gemini".into(),
+            ..Default::default()
+        };
+        apply_daemon_config(&mut config, &detected, None, &mut report);
+        assert_eq!(config.agent.command, "missing-test-agent");
+        assert!(!report.warnings.is_empty());
+    }
 
     #[test]
     fn explicit_install_selects_opencode_only_when_build_is_unconfigured() {

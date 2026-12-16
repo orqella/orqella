@@ -6,30 +6,28 @@ Signing does **not** gate local module creation.
 
 - `orqella module new`, `orqella module dev`, the AI builder, and local folder
   installs work immediately. They are local authoring actions.
-- Installing or updating from a git URL verifies the checkout against a trusted
-  publisher before it is accepted. The repository therefore needs a trusted
-  `ORQELLA_SIGNATURE.json`, or the user must explicitly acknowledge an unsigned
-  checkout with `--allow-unsigned`.
+- Git installs and updates require a trusted signature by default. A privileged
+  dashboard can approve a verified but unfamiliar key for one exact release,
+  or explicitly acknowledge an unsigned tree. Invalid signatures always fail.
 - Signing also applies when a module becomes a **portable package**: export,
   import, peer sync, or sharing with another person.
-- A daemon automatically trusts its own signing key. Another machine must
-  explicitly trust the publisher before accepting code signed with that key.
+- A daemon automatically trusts its own signing key. Portable ZIP import and
+  peer copy always require publisher trust on the receiving machine.
 
 This keeps the "ask AI, get a page" loop instant while making code that moves
 between machines attributable and tamper-evident.
 
 Modules normally move as git repositories (see
-[`MODULE_REPOS.md`](MODULE_REPOS.md)). The same trusted-signature check covers
-git installs, git updates, and portable zip packages (export/import and peer
-sync). Local folder installs are an authoring/development action and do not
+[`MODULE_REPOS.md`](MODULE_REPOS.md)). Local folder installs are an authoring/development action and do not
 require a package signature.
 
 ## Git installs and updates
 
 A git URL install clones the repository, then verifies its tree before the
 module is installed. An update performs the same check after the fast-forward
-pull. If the checkout is unsigned or signed by an untrusted key, the install or
-update fails.
+pull. A missing signature and a valid signature from an unfamiliar key are
+distinct review cases. Neither exception permits a malformed, mismatched or
+invalid signature. `--allow-unsigned` only applies to a missing signature.
 
 For local development against a repository that is not signed yet, pass
 `--allow-unsigned`:
@@ -39,9 +37,17 @@ orqella module install https://github.com/acme/orqella-weather --allow-unsigned
 orqella module update weather --allow-unsigned
 ```
 
-The dashboard asks for confirmation before retrying an unsigned install or
-update. Use this only for code you trust; it bypasses publisher trust for that
-operation.
+Review the selected machine, source, verified key and fingerprint (if signed),
+commit, tree digest and changes. Approving a release adds no trusted keys.
+Future releases require fresh review. For persistent trust use `module trust`
+on that machine. This decision is separate from shell trust and module grants.
+
+A signer change at the same Git source, including gaining or losing a signature,
+keeps settings, runtime data and host storage. New code can immediately see
+the settings. All grants reset before the new code can start a sidecar.
+Review permissions again. The same rule applies to code rollback. Unknown
+prior signing identity requires review on the next Git release. Switching
+sources instead starts fresh and retains old data separately.
 
 ## Keys
 

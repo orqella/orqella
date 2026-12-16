@@ -1,0 +1,15 @@
+{
+  "product": {
+    "id": "io.orqella.examples.atlas",
+    "name": "Atlas",
+    "profiles": ["core", "modules", "overview", "settings", "apps", "remote", "workspace", "build", "administration", "connect-shared-origin"],
+    "clients": ["browser", "connect", "desktop", "android", "ios"],
+    "adapter": 1,
+    "sdk": 1,
+    "broker": 1
+  },
+  "version": "0.1.0",
+  "build": { "builder": "Atlas build.sh", "kit": "0.1.0" },
+  "api_min": "1.1",
+  "api_max": "1.1"
+}

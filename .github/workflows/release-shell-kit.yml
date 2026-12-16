@@ -1,0 +1,80 @@
+name: Release Shell Kit
+on:
+  push:
+    tags: ["shell-kit-v*"]
+permissions:
+  contents: read
+jobs:
+  platform-checks:
+    uses: ./.github/workflows/check-platform.yml
+    with:
+      commit: ${{ github.sha }}
+  archive:
+    runs-on: ubuntu-24.04
+    outputs:
+      digest: ${{ steps.build.outputs.digest }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          submodules: recursive
+      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
+      - id: build
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y minisign
+          bash tests/shell-kit-release.sh
+          test "shell-kit-v$(node -p 'require("./shell-kit/package.json").version')" = "$GITHUB_REF_NAME"
+          node --test shell-kit/conformance/session.test.mjs
+          sh shell-kit/archive.sh
+          (cd target/shell-kit && sha256sum -c *.tar.gz.sha256)
+          echo "digest=$(sha256sum target/shell-kit/*.tar.gz | cut -d ' ' -f1)" >> "$GITHUB_OUTPUT"
+          mkdir "$RUNNER_TEMP/public-kit"
+          tar -xzf target/shell-kit/*.tar.gz -C "$RUNNER_TEMP/public-kit"
+          GH_TOKEN="${{ github.token }}" bash contracts/shell/released.sh "$RUNNER_TEMP/public-kit"
+          cargo build --release --locked
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: shell-author-inputs
+          retention-days: 1
+          if-no-files-found: error
+          path: |
+            target/release/orqella
+            target/shell-kit/*.tar.gz*
+  independent-author:
+    needs: archive
+    uses: ./.github/workflows/kit-author.yml
+  publish:
+    needs: [archive, independent-author, platform-checks]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: shell-author-inputs
+          path: inputs
+      - name: Check tested artifact
+        env:
+          EXPECTED: ${{ needs.archive.outputs.digest }}
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y minisign
+          test "$EXPECTED" = "$(sha256sum inputs/shell-kit/*.tar.gz | cut -d ' ' -f1)"
+      - name: Sign with the official update key
+        env:
+          MINISIGN_PRIVATE_KEY: ${{ secrets.MINISIGN_PRIVATE_KEY }}
+          MINISIGN_PASSWORD: ${{ secrets.MINISIGN_PASSWORD }}
+        run: bash scripts/shell-kit-sign.sh "${GITHUB_REF_NAME#shell-kit-v}" inputs/shell-kit
+      - env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        working-directory: inputs/shell-kit
+        run: |
+          archive="orqella-shell-kit-${GITHUB_REF_NAME#shell-kit-v}.tar.gz"
+          minisign -Vm "$archive.sha256" -p ../../release/orqella-update.pub
+          sha256sum "$archive" | cmp - "$archive.sha256"
+          gh release create "$GITHUB_REF_NAME" --verify-tag --latest=false --generate-notes \
+            "$archive" "$archive.sha256" "$archive.sha256.minisig"

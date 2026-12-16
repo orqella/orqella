@@ -32,11 +32,14 @@ browser / native WebView
   one-time app handoff.
 - Remote full app: `http://<mount>.<node>.orqella.localhost:<port>`.
 
-`GET /` delivers a static locked shell; it never mints credentials. The shell
+`GET /` delivers the shell or daemon chooser; it never mints credentials. The shell
 checks `GET /__orqella/session` before booting. Local users run `orqella open`
 to exchange a fragment at `POST /__orqella/bootstrap`. Paired native clients
 can exchange a one-time code at `/__orqella/native-session`. The Serve path
-uses `/__orqella/tailnet-session` without a prior cookie. Only after session
+uses `/__orqella/tailnet-session` without requiring a prior cookie. If a shell
+approval was withdrawn, a browser presenting an affected cookie must first
+choose **Reconnect** on the daemon page. The hub checks the page challenge
+and verifies the Serve identity again. Only after session
 status confirms full authorization does the shell load `/api/v1/info`, shared
 state and module inventory. Expiry or a daemon restart requires fresh proof.
 The CLI, trusted local socket, pairing exchanges and peer requests keep
@@ -46,29 +49,35 @@ The top-level host rewrite maps an app host to `/p/<mount>/...` or `/n/<node>/p/
 
 ## Shell bundles
 
-The dashboard shell is a static browser application. It is compiled into the
-daemon from the `web/` git submodule ([`orqella-shell`](https://github.com/orqella/orqella-shell))
-as a pinned fallback, and it can also be installed as a signed, versioned
-bundle at runtime:
+Dashboard shells are privileged static applications. The daemon embeds the
+official [`orqella-shell`](https://github.com/orqella/orqella-shell) from the
+`web/` submodule for recovery. Independently released products coexist:
 
 ```text
 <data>/shell/
-├── current.json                     # {"version": "0.2.0"}
-├── update-status.json               # last remote check
-└── bundles/<version>/
+├── registry-v2.json                 # installation identity, policy and selection
+├── checks/<installation>.json       # results scoped to an installed generation
+└── generations/<uuid>/
     ├── manifest.json
-    └── web/                         # index.html, app.js, js/, css, themes
+    ├── proof.json                   # signed installations only
+    └── web/                         # static build including index.html
 ```
 
-Resolution order, evaluated per request so a CLI-installed bundle is picked up
-without a restart:
+`/__orqella/recovery` and the embedded recovery link bypass all choices.
+A valid `ORQELLA_WEB_DIR` or `[server] web_dir` takes precedence on ordinary
+launches. For installed products the daemon's chooser verifies the session
+before fetching the inventory. It resolves an allowed, hub-scoped client
+preference or the hub default. Launch checks the registry revision, approval
+and verified snapshot. A CLI install is visible without restarting the daemon;
+an already open document retains its own content-addressed assets.
 
-1. `ORQELLA_WEB_DIR` or `[server] web_dir` (development / hotfix directory).
-2. The bundle named by `current.json`, if its manifest is compatible.
-3. The embedded copy pinned at build time.
-
-The daemon always serves the shell from its own origin. Bundles never change
-the browser origin, cookies, CSP, module broker, downloads, or app framing.
+The daemon serves every product on the same listener and controls sessions,
+grants, routing, verified files, platform assets and durable data. A dashboard
+is privileged code. It owns presentation and uses the [public wire contract](shell/WIRE.md)
+directly or via a pinned Shell Kit. The kit implements browser-side session,
+frame, broker, workspace and host-action mechanics. [Client adapter 1](shell/WIRE.md#client-adapter-1)
+supplies transport and native capabilities before product code runs. Clients
+do not depend on a particular dashboard's markup.
 
 ### Version contract
 
@@ -76,8 +85,11 @@ the browser origin, cookies, CSP, module broker, downloads, or app framing.
 (`version`/`source`/`api_min`/`api_max`/`bundled_version`/`compatible`),
 `sdk_protocol`, `broker_protocol`, `dashboard_document`, and `config_version`.
 `GET /healthz` also reports `api_version`, `shell_version`, and `shell_source`.
-A bundle declares `api_min`/`api_max`; an incompatible bundle is refused and the
-daemon keeps serving the embedded shell.
+A bundle declares `api_min`/`api_max`, client support and protocol requirements.
+An incompatible release cannot launch. The embedded copy remains available.
+Read `window.OrqellaShell.descriptor` for the document actually running.
+The hub selection reported by `/api/v1/info` can be different following
+an update, an override or a recovery launch.
 
 `/api/v1` is additive-only within a major. Breaking changes go to a new major
 served alongside the old one during transition. The shell also refuses to run
@@ -85,16 +97,17 @@ when the daemon's API major falls outside its own declared range.
 
 ### Distribution
 
-`orqella shell status|check|update|install <path>` manages bundles locally.
-`GET/POST /api/v1/shell/{status,peer-status,check,apply,apply/{node}}` exposes
-the same operations to the shell and to peers; the fleet path fans out over
-`/api/v1/peer/shell/{status,apply}`. Background checking is controlled by
-`[shell] auto_check` (default on); `[shell] auto_apply` is off by default
-because the shell runs with the privileged session.
+`orqella shell check` returns a review for `orqella shell update --review ID`.
+Dashboard and Fleet use `/api/v1/shell/check/{node}` and `/api/v1/shell/reviewed`
+or `/api/v1/shell/reviewed/{node}`. Each peer verifies its own selection and
+signed release. `[shell] auto_check` (default on) checks the hub default and
+explicitly opted-in signed installations. Automatic installation is a separate
+per-installation choice, off by default.
 
-A remote bundle must be minisign-signed (`[shell] public_key`, falling back to
-`[update] public_key`) and its archive checksum and `tree_sha256` are both
-verified before activation. See [`SHELL.md`](SHELL.md).
+Each remote installation binds a product ID, minisign public key and release
+source. Verify the signature, archive checksum, exact inventory and tree digest
+before publishing. A local installation requires approval of the specific
+package and has no update source. See [`SHELL.md`](SHELL.md).
 
 ## Tailscale browser gateway
 
@@ -108,15 +121,17 @@ served from the website at <https://orqella.io/connect/> (source in the
 WASM client from `gateway-wasm/`. No Orqella cloud, relay, or account is
 involved.
 On the static public gateway, module frames share the gateway origin so the
-root service worker can proxy their assets, APIs, SSE, and WebSockets. The
-public page keeps no Tailscale node state, IPN, or auth key.
+root service worker can proxy their assets, APIs, SSE, and WebSockets. A
+controller owns the in-memory connection for one tab. Binding loss requires
+an explicit reconnect. Installed products need opt-in and a matching
+[Connect report](SHELL.md#connect-attestation) for this mode.
 
 The hub checks the published Serve host and verifies the last forwarded IP
 with `tailscale whois`. An authorized node and matching nonempty Serve login
 are required. With `[tailnet] browser_control` on (the default), the Serve
 ACL grants verified users full access. A nonempty `browser_users` restricts
-this to the listed logins, with no owner exception. Native clients use isolated
-`*.orqella.localhost` app origins and the same tailnet transport. The public
+this to the listed logins, with no owner exception. Native clients map the
+canonical app host to a dedicated local origin. The public
 browser gateway loads forwarded apps on the gateway origin and maps their
 document, assets, APIs, navigations, and WebSockets to the hub app host.
 
@@ -125,8 +140,8 @@ document, assets, APIs, navigations, and WebSockets to the hub app host.
 Installed daemons update from GitHub Releases, not from a git checkout. The
 updater queries `[update] repository` for the newest published stable
 `v<version>` release, selects the archive for the host platform, and verifies
-the matching `SHA256SUMS.txt` entry. When a public key is configured it also
-verifies a signed `ORQELLA_UPDATE.json` manifest. It replaces the running
+the matching hash in the signed schema 2 `ORQELLA_UPDATE.json` manifest.
+Installation requires the exact machine and release reviewed at check time. It replaces the running
 binary, restarts the per-user service (or starts the daemon when none is
 installed), and records the applied version in `update-state.json` so rollbacks
 are refused. No Cargo, installer script, or checkout is required.
@@ -174,7 +189,7 @@ equivalents. They do not change module protocol 1.
 - `POST /workshop` with `action: "start"`, `prompt`, `review` (boolean),
   optional `module_id` (edit) and optional `from_job` (repair or revision)
   returns the queued job. A repair copies a retained workshop, preserving
-  the original target and edit base. An edit must still match the installed
+  the original target, review requirement and edit base. An edit must still match the installed
   source at the store's final locked check.
 - `GET /{id}/changes` compares an inactive, uninstalled workshop with current
   source. It returns a digest, manifest summary, previous permissions and
@@ -185,14 +200,23 @@ equivalents. They do not change module protocol 1.
 - Review builds stop at `status: "review"`. `POST /workshop` with
   `action: "apply"`, `id` and `digest` validates a fresh staged copy and
   installs only if the digest still matches. A failed or interrupted review
-  job can return to review with `action: "validate"` and `id`. Bulk history
-  cleanup skips pending reviews; explicit deletion discards the workshop.
+  job can return to review with `action: "validate"` and `id`.
+- When `GET /workshop` advertises `clear_finished: true`, post
+  `{"action":"clear_finished","ids":[...]}` there. Only list completed or
+  failed sessions the user confirmed. A missing, duplicate or ineligible ID
+  rejects the whole request. Never fall back to clearing all jobs on an old peer.
+  Use `DELETE /{id}` to explicitly discard an inactive workshop.
+- Bulk cleanup and automatic pruning skip active builds, interrupted workshops
+  and pending reviews. All agent job types share the 100-record limit. A new
+  job cannot evict its own repair source. If no eligible slot is available,
+  finish or explicitly discard a session first.
 
 The existing `/build` start route remains automatic. Older daemons can ignore
 unknown fields, so clients must never retry a review request on that route.
 Job `progress` includes the phase, agent, review choice, module name, issue code
 and optional change counts. An installed job can still fail during backend
-startup; use `installed` to distinguish it from a recoverable workshop.
+startup; apply and recovery return that job with `installed: true` and
+`status: "failed"`. Check its log instead of installing again.
 
 ## MCP gateway
 

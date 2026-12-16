@@ -58,12 +58,64 @@ jobs:
             echo "forbidden self-hosting documentation found" >&2
             exit 1
           fi
-      - name: Dashboard and browser tests
+      - name: Dashboard syntax and SDK tests
         run: |
-          cp src/assets/sdk.js web/sdk.js
           node --check web/app.js
-          node --test web/tests/*.test.mjs
+          for file in web/js/*.js; do node --check "$file"; done
           node --test tests/js/*.test.mjs
+      - name: Public Shell Kit
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y minisign
+          cargo build --locked --release
+          sh shell-kit/archive.sh
+          bash tests/shell-kit-release.sh
+          npm install --prefix "$RUNNER_TEMP/kit-browser" --no-save playwright typescript@5.9.3
+          python3 -m pip install --target "$RUNNER_TEMP/kit-schema" jsonschema==4.25.1
+          "$RUNNER_TEMP/kit-browser/node_modules/.bin/playwright" install --with-deps chromium
+          mkdir "$RUNNER_TEMP/public-kit"
+          (cd target/shell-kit && sha256sum -c *.tar.gz.sha256)
+          tar -xzf target/shell-kit/*.tar.gz -C "$RUNNER_TEMP/public-kit"
+          GH_TOKEN="${{ github.token }}" bash contracts/shell/released.sh "$RUNNER_TEMP/public-kit"
+          previous=beaa946fbbf6fc87bfff338119f8594059a7561b
+          git fetch --no-tags --depth=1 origin "$previous"
+          export ORQELLA_PREVIOUS_SDK="$RUNNER_TEMP/previous-sdk.js"
+          git show "$previous:src/assets/sdk.js" > "$ORQELLA_PREVIOUS_SDK"
+          export PLAYWRIGHT_MODULE="$RUNNER_TEMP/kit-browser/node_modules/playwright/index.mjs"
+          CHROMIUM_PATH=$(node --input-type=module -e 'console.log((await import(process.env.PLAYWRIGHT_MODULE)).chromium.executablePath())')
+          export CHROMIUM_PATH
+          export ORQELLA_TEST_DAEMON="$PWD/target/release/orqella"
+          export ORQELLA_SDK="$PWD/src/assets/sdk.js"
+          (cd web && node --test --test-reporter=tap tests/*.test.mjs) | tee "$RUNNER_TEMP/official.tap"
+          grep -qx '# skipped 0' "$RUNNER_TEMP/official.tap"
+          cargo build --locked --manifest-path client/Cargo.toml -p orqella-desktop-gateway --example conformance
+          export ORQELLA_TEST_DESKTOP="$PWD/client/target/debug/examples/conformance"
+          export ORQELLA_TEST_MODULES="$RUNNER_TEMP/shell-products"
+          bash tests/fetch-shell-products.sh "$ORQELLA_TEST_MODULES" "$RUNNER_TEMP/public-kit/conformance/products.json"
+          ORQELLA_CONNECT_REPORT="$PWD/web/tests/connect-report.json" python3 web/scripts/package.py
+          export ORQELLA_OFFICIAL_PACKAGE="$PWD/web/dist/orqella-shell-$(node -p "require('./web/package.json').version").tar.gz"
+          "$ORQELLA_TEST_DAEMON" shell verify "$ORQELLA_OFFICIAL_PACKAGE"
+          cd "$RUNNER_TEMP/public-kit"
+          for client in browser desktop android ios; do
+            options=()
+            if [[ "$client" != browser ]]; then options+=("--simulate=$client"); fi
+            node conformance/run.mjs "$ORQELLA_TEST_DAEMON" "$ORQELLA_OFFICIAL_PACKAGE" \
+              core,modules,overview,settings,remote,apps,workspace,build,administration,fleet \
+              "$GITHUB_WORKSPACE/web/tests/navigation.json" "${options[@]}"
+          done
+          "$RUNNER_TEMP/kit-browser/node_modules/.bin/tsc" --strict --noEmit --allowJs --module nodenext --target es2022 *.d.ts contracts/*.d.ts conformance/reader.js conformance/consumer.ts
+          PYTHONPATH="$RUNNER_TEMP/kit-schema" node --test conformance/check-http.mjs
+          node --test --test-reporter=tap --test-concurrency=4 conformance/*.test.mjs | tee "$RUNNER_TEMP/kit.tap"
+          grep -qx '# skipped 0' "$RUNNER_TEMP/kit.tap"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: shell-author-inputs
+          retention-days: 1
+          if-no-files-found: error
+          path: |
+            target/release/orqella
+            target/shell-kit/*.tar.gz*
       - name: Installer checks
         run: |
           set -euo pipefail
@@ -74,6 +126,7 @@ jobs:
             --install-dir "$RUNNER_TEMP/orqella" | grep -q 'Daemon:   0.0.0'
           sudo apt-get update
           sudo apt-get install -y nsis
+          bash tests/update-signing.sh
           mkdir -p "$RUNNER_TEMP/windows-installer"
           printf 'dummy daemon' > "$RUNNER_TEMP/windows-installer/orqella.exe"
           printf 'dummy desktop setup' > "$RUNNER_TEMP/windows-installer/desktop-setup.exe"
@@ -85,6 +138,18 @@ jobs:
             -DOUTFILE="$RUNNER_TEMP/windows-installer/Orqella-Setup.exe" \
             installer/windows/orqella.nsi
           test -s "$RUNNER_TEMP/windows-installer/Orqella-Setup.exe"
+          if makensis -V2 -DVERSION=0.0.0 -DDAEMON_EXE="$RUNNER_TEMP/windows-installer/orqella.exe" \
+            -DOUTFILE="$RUNNER_TEMP/windows-installer/incomplete.exe" installer/windows/orqella.nsi; then
+            echo "Combined setup accepted a missing Desktop installer" >&2
+            exit 1
+          fi
+      - name: Rehearse reviewed Windows Desktop pairing offline
+        shell: pwsh
+        run: ./tests/windows-desktop.ps1
+
+  independent-author:
+    needs: core
+    uses: ./.github/workflows/kit-author.yml
 
   desktop:
     name: Desktop client (Linux)
@@ -124,10 +189,10 @@ jobs:
     name: Core check (${{ matrix.os }})
     strategy:
       fail-fast: false
-      # The macOS compile check lives in the mobile TestFlight build, which
-      # already builds the core for iOS. Keep this job on cheap hosted runners.
+      # Manual validation runs the filesystem and publication tests on both
+      # native platforms. Keep routine pull requests on the cheaper runners.
       matrix:
-        os: [windows-2022]
+        os: ${{ fromJSON(github.event_name == 'workflow_dispatch' && '["windows-2022","macos-15"]' || '["windows-2022"]') }}
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
@@ -137,3 +202,5 @@ jobs:
       - uses: Swatinem/rust-cache@e9d7b9f1e587218970671bac74e5511ed9506e6a # v2
       - name: Check workspace
         run: cargo check --workspace --all-targets
+      - name: Shell publication, recovery and restore
+        run: 'cargo test --locked --lib -- shells::tests:: backup::tests::'

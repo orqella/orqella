@@ -41,42 +41,42 @@ fn sign(payload: &str) -> Vec<u8> {
 
 /// Issue a capability token scoped to `module` for `ttl_secs`.
 pub fn issue(module: &str, ttl_secs: u64) -> String {
-    let exp = now_secs().saturating_add(ttl_secs);
-    let payload = format!("{module}\n{exp}");
+    issue_for(module, ttl_secs, "")
+}
+
+pub(crate) fn issue_for(scope: &str, ttl_secs: u64, forwarded: &str) -> String {
+    let expires = now_secs().saturating_add(ttl_secs);
+    let owner = crate::pairing::current_access().map(|p| p.id());
+    let payload = serde_json::to_string(&(scope, expires, owner, forwarded)).expect("media grant");
     let encoded_payload = URL_SAFE_NO_PAD.encode(payload.as_bytes());
     let encoded_sig = URL_SAFE_NO_PAD.encode(sign(&payload));
     format!("{encoded_payload}.{encoded_sig}")
 }
 
 /// Verify that `token` was issued for `module` and has not expired.
-pub fn verify(token: &str, module: &str) -> bool {
-    let Some((payload_b64, sig_b64)) = token.split_once('.') else {
-        return false;
-    };
-    let Ok(payload_bytes) = URL_SAFE_NO_PAD.decode(payload_b64) else {
-        return false;
-    };
-    let Ok(expected_sig) = URL_SAFE_NO_PAD.decode(sig_b64) else {
-        return false;
-    };
-    let Ok(payload) = String::from_utf8(payload_bytes) else {
-        return false;
-    };
-    let Some((bound_module, exp)) = payload.split_once('\n') else {
-        return false;
-    };
-    if bound_module != module {
-        return false;
-    }
-    let Ok(exp) = exp.parse::<u64>() else {
-        return false;
-    };
-    if exp < now_secs() {
-        return false;
-    }
+fn verify(token: &str, scope: &str) -> Option<(Option<uuid::Uuid>, String)> {
+    let (payload_b64, sig_b64) = token.split_once('.')?;
+    let payload = URL_SAFE_NO_PAD.decode(payload_b64).ok()?;
+    let expected_sig = URL_SAFE_NO_PAD.decode(sig_b64).ok()?;
     let mut mac = HmacSha256::new_from_slice(secret()).expect("hmac accepts any key length");
-    mac.update(payload.as_bytes());
-    mac.verify_slice(&expected_sig).is_ok()
+    mac.update(&payload);
+    mac.verify_slice(&expected_sig).ok()?;
+    let (bound, exp, owner, forwarded): (String, u64, Option<uuid::Uuid>, String) =
+        serde_json::from_slice(&payload).ok()?;
+    (bound == scope && exp >= now_secs()).then_some((owner, forwarded))
+}
+
+pub(crate) fn authorize(
+    resolve: impl FnOnce(uuid::Uuid) -> Option<crate::pairing::AccessLease>,
+    token: &str,
+    scope: &str,
+) -> Option<(Option<crate::pairing::AccessLease>, String)> {
+    let (owner, forwarded) = verify(token, scope)?;
+    let pair = match owner {
+        Some(id) => Some(resolve(id)?),
+        None => None,
+    };
+    Some((pair, forwarded))
 }
 
 #[cfg(test)]
@@ -86,19 +86,19 @@ mod tests {
     #[test]
     fn round_trips_for_the_same_module() {
         let token = issue("com.example.media", 60);
-        assert!(verify(&token, "com.example.media"));
+        assert!(verify(&token, "com.example.media").is_some());
     }
 
     #[test]
     fn rejects_other_modules_and_tampering() {
         let token = issue("com.example.media", 60);
-        assert!(!verify(&token, "com.example.other"));
-        assert!(!verify("garbage", "com.example.media"));
-        assert!(!verify("a.b", "com.example.media"));
+        assert!(verify(&token, "com.example.other").is_none());
+        assert!(verify("garbage", "com.example.media").is_none());
+        assert!(verify("a.b", "com.example.media").is_none());
 
         let (payload, sig) = token.split_once('.').expect("token parts");
         let tampered = format!("{payload}x.{sig}");
-        assert!(!verify(&tampered, "com.example.media"));
+        assert!(verify(&tampered, "com.example.media").is_none());
     }
 
     #[test]
@@ -106,11 +106,11 @@ mod tests {
         let token = issue("com.example.media", 0);
         // exp == now is treated as expired only once the second ticks over; not
         // worth sleeping in a unit test, so just confirm a clearly past token.
-        let payload = "com.example.media\n1".to_string();
+        let payload = r#"["com.example.media",1,null,""]"#.to_string();
         let encoded_payload = URL_SAFE_NO_PAD.encode(payload.as_bytes());
         let encoded_sig = URL_SAFE_NO_PAD.encode(sign(&payload));
         let expired = format!("{encoded_payload}.{encoded_sig}");
-        assert!(!verify(&expired, "com.example.media"));
+        assert!(verify(&expired, "com.example.media").is_none());
         // A zero-TTL token is still accepted within the same second; ensure the
         // normal token path itself works.
         let _ = token;

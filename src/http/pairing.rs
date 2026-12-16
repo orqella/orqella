@@ -41,6 +41,7 @@ pub(super) struct PairingConnectRequest {
 #[derive(Deserialize)]
 pub(super) struct PairingRevokeRequest {
     machine_id: String,
+    revision: Option<uuid::Uuid>,
 }
 
 #[derive(Deserialize)]
@@ -101,6 +102,7 @@ pub(super) async fn pairing_claim(
     {
         return (StatusCode::BAD_REQUEST, "invalid pairing source").into_response();
     }
+    let _guard = state.pairing_lock.lock().expect("pairing operation");
     let claim = match state.pairing.claim(body.code.trim(), &source) {
         Ok(Some(claim)) => claim,
         Ok(None) => {
@@ -114,17 +116,15 @@ pub(super) async fn pairing_claim(
             return (StatusCode::INTERNAL_SERVER_ERROR, error.to_string()).into_response();
         }
     };
-    if source.kind == "hub"
-        && let Some(url) = source.url.as_deref()
-        && let Err(error) = upsert_pair_route(
-            &state,
-            &source.machine_id,
-            &source.name,
-            url,
-            &claim.token,
-            &source.transport,
-        )
-    {
+    let route = source.url.as_deref().filter(|_| source.kind == "hub");
+    if let Err(error) = upsert_pair_route(
+        &state,
+        &source.machine_id,
+        &source.name,
+        route,
+        &claim.token,
+        &source.transport,
+    ) {
         return (StatusCode::INTERNAL_SERVER_ERROR, error.to_string()).into_response();
     }
     state.audit(
@@ -242,6 +242,10 @@ pub(super) async fn pairing_connect(
     let Some(token) = value.get("token").and_then(Value::as_str) else {
         return (StatusCode::BAD_GATEWAY, "target returned no pair token").into_response();
     };
+    let _guard = state.pairing_lock.lock().expect("pairing operation");
+    if crate::pairing::current_access().is_some_and(|lease| !lease.valid()) {
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
     if let Err(error) = state.pairing.register_peer(
         machine_id,
         name,
@@ -256,7 +260,7 @@ pub(super) async fn pairing_connect(
         &state,
         machine_id,
         name,
-        target_url,
+        Some(target_url),
         token,
         &source.transport,
     ) {
@@ -277,9 +281,27 @@ pub(super) async fn pairing_connect(
     .into_response()
 }
 
-pub(super) async fn pairing_revoke_all(State(state): State<Arc<AppState>>) -> Response {
+#[derive(Deserialize)]
+pub(super) struct RevokeAllQuery {
+    #[serde(default)]
+    rotate: bool,
+}
+
+pub(super) async fn pairing_revoke_all(
+    State(state): State<Arc<AppState>>,
+    Query(query): Query<RevokeAllQuery>,
+) -> Response {
+    let _guard = state.pairing_lock.lock().expect("pairing operation");
     match state.pairing.revoke_all() {
         Ok(revoked) => {
+            if let Err(error) = state.update_config(|config| {
+                config.peers.retain(|peer| !peer.is_pair_route());
+                if query.rotate {
+                    config.peer_token = Some(uuid::Uuid::new_v4().simple().to_string());
+                }
+            }) {
+                return (StatusCode::INTERNAL_SERVER_ERROR, error.to_string()).into_response();
+            }
             state.audit("pairing.revoke_all", json!({ "revoked": revoked }));
             Json(json!({ "ok": true, "revoked": revoked })).into_response()
         }
@@ -299,16 +321,37 @@ pub(super) async fn pairing_revoke(
     if machine_id.is_empty() {
         return (StatusCode::BAD_REQUEST, "machine_id is required").into_response();
     }
-    let _ = state.pairing.revoke(machine_id);
+    let Some(revision) = body.revision else {
+        return (
+            StatusCode::PRECONDITION_REQUIRED,
+            "Refresh paired devices and supply the pairing revision.",
+        )
+            .into_response();
+    };
+    let _guard = state.pairing_lock.lock().expect("pairing operation");
+    if !state
+        .pairing
+        .generation(revision)
+        .is_some_and(|lease| lease.machine_id == machine_id)
+    {
+        return (
+            StatusCode::CONFLICT,
+            "Pairing changed. Refresh and review the device again.",
+        )
+            .into_response();
+    }
+    if let Err(error) = state.pairing.revoke(machine_id) {
+        return (StatusCode::INTERNAL_SERVER_ERROR, error.to_string()).into_response();
+    }
     if let Err(error) = state.update_config(|config| {
-        config.peers.retain(|peer| {
-            !(peer.effective_machine_id() == machine_id && peer.id.starts_with("pair-"))
-        });
+        config
+            .peers
+            .retain(|peer| !(peer.machine_id == machine_id && peer.is_pair_route()));
     }) {
         return (StatusCode::INTERNAL_SERVER_ERROR, error.to_string()).into_response();
     }
     state.audit("pairing.revoke", json!({ "machine_id": machine_id }));
-    Json(json!({ "ok": true })).into_response()
+    Json(json!({ "ok": true, "machine_id": machine_id, "revision": body.revision })).into_response()
 }
 
 /// Mint a one-time native-session code. The caller proves possession of the
@@ -359,7 +402,7 @@ fn upsert_pair_route(
     state: &AppState,
     machine_id: &str,
     name: &str,
-    url: &str,
+    url: Option<&str>,
     token: &str,
     transport: &str,
 ) -> anyhow::Result<()> {
@@ -367,10 +410,22 @@ fn upsert_pair_route(
         "tailnet" => PeerTransport::Tailnet,
         _ => PeerTransport::Direct,
     };
+    if url.is_none()
+        && !state
+            .config()
+            .peers
+            .iter()
+            .any(|p| p.machine_id == machine_id && p.is_pair_route())
+    {
+        return Ok(());
+    }
     state.update_config(|config| {
-        config.peers.retain(|peer| {
-            !(peer.effective_machine_id() == machine_id && peer.id.starts_with("pair-"))
-        });
+        config
+            .peers
+            .retain(|peer| !(peer.machine_id == machine_id && peer.is_pair_route()));
+        let Some(url) = url else {
+            return;
+        };
         config.peers.push(PeerConfig {
             id: format!("pair-{machine_id}"),
             machine_id: machine_id.to_string(),
@@ -388,7 +443,13 @@ fn valid_transport_url(value: &str, transport: &str) -> bool {
     let Ok(url) = url::Url::parse(value) else {
         return false;
     };
-    if url.host_str().is_none() {
+    if url.host_str().is_none()
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || url.path() != "/"
+        || url.query().is_some()
+        || url.fragment().is_some()
+    {
         return false;
     }
     if transport == "tailnet" {

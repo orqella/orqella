@@ -5,6 +5,40 @@ use super::updates::update_target_block;
 use super::*;
 use axum::http::HeaderValue;
 
+#[test]
+fn documented_api_audiences_and_headers_match_the_router_guard() {
+    for line in include_str!("../../contracts/shell/routes.txt").lines() {
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let fields: Vec<_> = line.split_whitespace().collect();
+        let [verb, path, _, audience, _, _] = fields[..] else {
+            panic!("invalid operation: {line}")
+        };
+        if !path.starts_with("/api/") {
+            continue;
+        }
+        let method = Method::from_bytes(verb.as_bytes()).unwrap();
+        let peer = audience.starts_with("peer");
+        assert_eq!(path.starts_with("/api/v1/peer/"), peer, "{line}");
+        assert_eq!(
+            privileged_api_path(path),
+            matches!(audience, "shell" | "shell+" | "management" | "admin"),
+            "{line}"
+        );
+        assert_eq!(
+            audience == "admin",
+            method == Method::POST && path == "/api/v1/trusted-keys",
+            "{line}"
+        );
+        let marker = audience.ends_with('+') || (method != Method::GET && !peer);
+        assert_eq!(requires_marker(&method, path), marker, "{line}");
+        if method == Method::GET {
+            assert_eq!(requires_marker(&Method::HEAD, path), marker, "{line}");
+        }
+    }
+}
+
 fn config() -> Config {
     let mut config = Config::default();
     config.proxy.push(crate::config::ProxyConfig {
@@ -233,7 +267,7 @@ fn update_targets_only_available_releases() {
     );
 
     let outdated = json!({ "ok": true, "available": true });
-    assert!(update_target_block(&outdated).is_none());
+    assert_eq!(update_target_block(&outdated).unwrap().0, "blocked");
 
     let unavailable = json!({ "ok": false, "error": "no daemon release found" });
     assert_eq!(
@@ -243,13 +277,17 @@ fn update_targets_only_available_releases() {
 
     let peer = json!({
         "ok": true,
-        "result": { "ok": true, "available": true, "dirty": false }
+        "result": { "ok": true, "available": true, "signed": true, "review": "a".repeat(64) }
     });
     assert!(update_target_block(&peer).is_none());
 }
 
 #[test]
 fn viewer_paths_expand_session_and_root() {
+    assert_eq!(
+        expand_viewer_path("/?session={session}", "id&other=/test", None),
+        "/?session=id%26other%3D%2Ftest"
+    );
     assert_eq!(
         expand_viewer_path(
             "/?harness=codex&session={session}&cwd={root}",

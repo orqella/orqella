@@ -62,7 +62,10 @@ independent of this client.
 `orqella.localhost` plus `NSAllowsLocalNetworking`; without them WKWebView
 blocks the cleartext app-origin HTTP requests.
 
-## Verification
+## Verification before adapter 1
+
+Repeat these checks using `OrqellaClient.resolveApp` and explicit frame
+registration as described in [App surfaces](APP_SURFACES.md).
 
 - `cargo check`, `cargo test -p orqella-desktop --lib` (7 tests), and
   `cargo test -p orqella-desktop-gateway` (14 tests) pass.

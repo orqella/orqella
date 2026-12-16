@@ -2,6 +2,9 @@
 
 - Status: accepted
 - Date: 2026-12-11
+- Extended by [ADR 0010](0010-interchangeable-shells.md). See the
+  [cutover guide](../shell/migrations/cutover.md) for schema 2 packaging,
+  independent products and explicit schema 1 import.
 
 ## Context
 

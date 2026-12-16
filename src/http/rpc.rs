@@ -1,11 +1,15 @@
 use super::*;
 use crate::config::{Config, ProxyConfig};
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 pub(super) struct RpcRequest {
     pub(super) method: String,
     #[serde(default)]
     pub(super) params: Value,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    grant_ids: Option<std::collections::BTreeMap<String, uuid::Uuid>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    instance_id: Option<uuid::Uuid>,
 }
 
 pub(super) async fn module_rpc(
@@ -19,47 +23,105 @@ pub(super) async fn module_rpc(
     if !module.state.enabled {
         return (StatusCode::FORBIDDEN, "module is disabled").into_response();
     }
-    match rpc(state, module, body.method, body.params).await {
-        Ok(value) => Json(json!({ "ok": true, "result": value })).into_response(),
-        Err(error) => (
-            StatusCode::FORBIDDEN,
-            json!({ "ok": false, "error": format!("{error:#}") }).to_string(),
-        )
-            .into_response(),
-    }
+    let lease = match rpc_lease(&module, &body) {
+        Ok(lease) => lease,
+        Err((code, error)) => {
+            return (
+                StatusCode::FORBIDDEN,
+                Json(json!({
+                    "ok": false, "code": code, "error": error
+                })),
+            )
+                .into_response();
+        }
+    };
+    module_response(lease.clone(), async move {
+        match rpc(state, module, body.method, body.params, lease).await {
+            Ok(value) => Json(json!({ "ok": true, "result": value })).into_response(),
+            Err(error) => (
+                StatusCode::FORBIDDEN,
+                json!({ "ok": false, "error": format!("{error:#}") }).to_string(),
+            )
+                .into_response(),
+        }
+    })
+    .await
 }
 
-pub(super) async fn rpc(
+fn rpc_lease(
+    module: &crate::modules::store::InstalledModule,
+    request: &RpcRequest,
+) -> Result<ModuleLease, (&'static str, String)> {
+    if request.instance_id.is_some() && request.instance_id != module.grant_id("") {
+        return Err((
+            "module_changed",
+            "Module instance changed. Reopen the module.".into(),
+        ));
+    }
+    let method = request.method.as_str();
+    let checked = |names: &[&str]| {
+        let lease = module
+            .lease(names)
+            .map_err(|error| ("grant_required", error.to_string()))?;
+        if let Some(expected) = &request.grant_ids
+            && names
+                .iter()
+                .any(|name| module.grant_id(name) != expected.get(*name).copied())
+        {
+            return Err((
+                "access_revoked",
+                "Module access changed. Check permissions before retrying.".into(),
+            ));
+        }
+        Ok(lease)
+    };
+    let permissions: &[&str] = match method {
+        "module.info" | "hooks.list" => &[],
+        "system.info" => &["node.info"],
+        "system.metrics" => &["node.metrics"],
+        "services.list" | "proxy.list" => &["node.services"],
+        "nodes.list" => &["nodes.read"],
+        "modules.list" => &["modules.read"],
+        "storage.get" | "storage.set" => &["storage"],
+        "backend.request" | "media.capability" => &["backend"],
+        "download.prepare" => &["downloads", "backend"],
+        "proxy.status" | "proxy.configure" => {
+            let mount = request.params["mount"]
+                .as_str()
+                .ok_or_else(|| ("invalid_request", format!("{method} requires mount")))?;
+            let read = format!("node.proxy:{mount}");
+            return if method == "proxy.configure" {
+                checked(&[&read, &format!("node.proxy.manage:{mount}")])
+            } else {
+                checked(&[&read])
+            };
+        }
+        "hooks.run" => match request.params["name"]
+            .as_str()
+            .ok_or_else(|| ("invalid_request", "hooks.run requires name".into()))?
+        {
+            crate::hooks::AGENT_PROMPT | crate::hooks::CONVERSATION_OPEN => &["agent"],
+            other => return Err(("unsupported", format!("unknown hook `{other}`"))),
+        },
+        "agent.start" | "agent.status" => &["agent"],
+        "app.open" => &["app.open"],
+        other => {
+            return Err((
+                "unsupported",
+                format!("unknown module API method `{other}`"),
+            ));
+        }
+    };
+    checked(permissions)
+}
+
+async fn rpc(
     state: Arc<AppState>,
     module: crate::modules::store::InstalledModule,
     method: String,
     params: Value,
+    lease: ModuleLease,
 ) -> Result<Value> {
-    let permission = |permission: &str| -> Result<()> {
-        if module
-            .state
-            .granted_permissions
-            .iter()
-            .any(|granted| granted == permission)
-        {
-            Ok(())
-        } else if module
-            .manifest
-            .permissions
-            .iter()
-            .any(|declared| declared == permission)
-        {
-            bail!(
-                "module `{}` has not been granted permission `{permission}`",
-                module.manifest.id
-            )
-        } else {
-            bail!(
-                "module `{}` does not declare permission `{permission}`",
-                module.manifest.id
-            )
-        }
-    };
     match method.as_str() {
         "module.info" => Ok(json!({
             "id": module.manifest.id,
@@ -67,17 +129,13 @@ pub(super) async fn rpc(
             "version": module.manifest.version,
             "node_scope": module.manifest.node_scope,
         })),
-        "system.info" => {
-            permission("node.info")?;
-            Ok(json!({
-                "hostname": local_name(),
-                "os": std::env::consts::OS,
-                "arch": std::env::consts::ARCH,
-                "local": true,
-            }))
-        }
+        "system.info" => Ok(json!({
+            "hostname": local_name(),
+            "os": std::env::consts::OS,
+            "arch": std::env::consts::ARCH,
+            "local": true,
+        })),
         "system.metrics" => {
-            permission("node.metrics")?;
             let node = node_from_params(&params);
             if node == "local" {
                 let snapshot = metrics::snapshot_async()
@@ -85,7 +143,7 @@ pub(super) async fn rpc(
                     .map_err(|error| anyhow::anyhow!("metrics unavailable: {error}"))?;
                 Ok(serde_json::to_value(snapshot)?)
             } else {
-                let peer = peer_by_id(&state, &node).await?;
+                let peer = peer_by_id(&state, &node)?;
                 let url = state.peer_url(&peer);
                 Ok(
                     peers::fetch_json(&state.client, &peer, url.as_deref(), "/api/v1/peer/system")
@@ -94,7 +152,6 @@ pub(super) async fn rpc(
             }
         }
         "services.list" | "proxy.list" => {
-            permission("node.services")?;
             let config = state.config();
             Ok(json!(
                 config
@@ -110,7 +167,6 @@ pub(super) async fn rpc(
             ))
         }
         "nodes.list" => {
-            permission("nodes.read")?;
             let mut values = vec![json!({
                 "id": "local",
                 "name": local_name(),
@@ -133,12 +189,8 @@ pub(super) async fn rpc(
             }
             Ok(json!(values))
         }
-        "modules.list" => {
-            permission("modules.read")?;
-            module_inventory(&state).await
-        }
+        "modules.list" => module_inventory(&state).await,
         "storage.get" | "storage.set" => {
-            permission("storage")?;
             let write = method == "storage.set";
             tokio::task::spawn_blocking(move || {
                 let id = &module.manifest.id;
@@ -160,7 +212,6 @@ pub(super) async fn rpc(
             .await?
         }
         "backend.request" => {
-            permission("backend")?;
             let method = params
                 .get("method")
                 .and_then(Value::as_str)
@@ -180,13 +231,13 @@ pub(super) async fn rpc(
             // sidecar through the daemon (Range, HLS playlists/segments, …).
             // It carries no sidecar token and grants no authority beyond what
             // `backend.request` already gives this module.
-            permission("backend")?;
             let ttl_secs: u64 = params
                 .get("ttl_secs")
                 .and_then(Value::as_u64)
                 .unwrap_or(1800)
                 .clamp(60, 6 * 60 * 60);
-            let token = crate::media::issue(&module.manifest.id, ttl_secs);
+            let scope = module.media_scope().context("backend access revoked")?;
+            let token = crate::media::issue(&scope, ttl_secs);
             state.audit(
                 "module.media.capability",
                 json!({ "module": module.manifest.id, "ttl_secs": ttl_secs }),
@@ -197,8 +248,6 @@ pub(super) async fn rpc(
             }))
         }
         "download.prepare" => {
-            permission("downloads")?;
-            permission("backend")?;
             let path = params
                 .get("path")
                 .and_then(Value::as_str)
@@ -258,6 +307,7 @@ pub(super) async fn rpc(
             let id = state
                 .downloads
                 .issue(crate::downloads::DownloadTicket::new(
+                    lease,
                     module.manifest.id.clone(),
                     path.clone(),
                     filename.clone(),
@@ -282,7 +332,6 @@ pub(super) async fn rpc(
                 .get("mount")
                 .and_then(Value::as_str)
                 .context("proxy.status requires mount")?;
-            permission(&format!("node.proxy:{mount}"))?;
             let config = state
                 .config()
                 .proxy(mount)
@@ -303,7 +352,7 @@ pub(super) async fn rpc(
                     app_url_for_node(&state, mount, "local").unwrap_or_default(),
                 )
             } else {
-                let peer = peer_by_id(&state, &node).await?;
+                let peer = peer_by_id(&state, &node)?;
                 let peer_url = state.peer_url(&peer).context("peer has no reachable URL")?;
                 let target = format!(
                     "{}/api/v1/peer/proxy/{}/",
@@ -341,8 +390,6 @@ pub(super) async fn rpc(
                 .get("mount")
                 .and_then(Value::as_str)
                 .context("proxy.configure requires mount")?;
-            permission(&format!("node.proxy:{mount}"))?;
-            permission(&format!("node.proxy.manage:{mount}"))?;
             let base_url = params
                 .get("base_url")
                 .and_then(Value::as_str)
@@ -394,7 +441,6 @@ pub(super) async fn rpc(
             let hook_params = params.get("params").cloned().unwrap_or_else(|| json!({}));
             match name {
                 crate::hooks::AGENT_PROMPT => {
-                    permission("agent")?;
                     let prompt = hook_params
                         .get("prompt")
                         .and_then(Value::as_str)
@@ -413,9 +459,20 @@ pub(super) async fn rpc(
                         .and_then(Value::as_bool)
                         .unwrap_or(false);
                     let node = node_from_params(&hook_params);
-                    let job = state
-                        .builder
-                        .start_agent(prompt.to_string(), root.to_string())?;
+                    let job = state.builder.start_agent(
+                        prompt.to_string(),
+                        root.to_string(),
+                        module.state.agent_lineage,
+                    )?;
+                    // The builder owns the accepted job. Revoking the
+                    // caller cancels only its wait and access to the result.
+                    state.audit(
+                        "hooks.run",
+                        json!({
+                            "hook": crate::hooks::AGENT_PROMPT,
+                            "module": module.manifest.id, "job": job.id,
+                        }),
+                    );
                     let job = if wait_ms > 0 {
                         state
                             .builder
@@ -446,24 +503,16 @@ pub(super) async fn rpc(
                                     result["open_error"] = json!(format!("{error:#}"));
                                 }
                             }
+                        } else if viewer.is_none() {
+                            result["open_error"] = json!("no conversation viewer is configured");
                         } else {
                             result["open_error"] =
                                 json!("the agent did not expose a conversation id");
                         }
                     }
-                    state.audit(
-                        "hooks.run",
-                        json!({
-                            "hook": crate::hooks::AGENT_PROMPT,
-                            "module": module.manifest.id,
-                            "job": job.id,
-                            "session": job.session_id,
-                        }),
-                    );
                     Ok(result)
                 }
                 crate::hooks::CONVERSATION_OPEN => {
-                    permission("agent")?;
                     let requested_job = hook_params
                         .get("job")
                         .and_then(Value::as_str)
@@ -472,19 +521,24 @@ pub(super) async fn rpc(
                         .get("session")
                         .and_then(Value::as_str)
                         .map(str::to_string);
-                    let mut job_root = None;
-                    let (job_id, session) = if let Some(session) = requested_session {
-                        (requested_job, session)
-                    } else {
-                        let job_id =
-                            requested_job.context("conversation.open requires a job or session")?;
-                        let job = state.builder.get(&job_id).context("agent job not found")?;
+                    let (job_id, session, job_root) = if let Some(job_id) = requested_job {
+                        let job = state
+                            .builder
+                            .module_agent_job(&job_id, module.state.agent_lineage)?;
                         let session = job
                             .session_id
-                            .clone()
                             .context("agent job has no conversation id yet")?;
-                        job_root = Some(job.workspace.clone());
-                        (Some(job_id), session)
+                        if requested_session.is_some_and(|value| value != session) {
+                            bail!("conversation does not match the agent job");
+                        }
+                        (Some(job_id), session, Some(job.workspace))
+                    } else {
+                        (
+                            None,
+                            requested_session
+                                .context("conversation.open requires a job or session")?,
+                            None,
+                        )
                     };
                     let viewer = state
                         .config()
@@ -505,7 +559,6 @@ pub(super) async fn rpc(
                             "hook": crate::hooks::CONVERSATION_OPEN,
                             "module": module.manifest.id,
                             "job": job_id,
-                            "session": session,
                         }),
                     );
                     Ok(json!({
@@ -520,7 +573,6 @@ pub(super) async fn rpc(
             }
         }
         "agent.start" => {
-            permission("agent")?;
             let prompt = params
                 .get("prompt")
                 .and_then(Value::as_str)
@@ -529,30 +581,28 @@ pub(super) async fn rpc(
                 .get("root")
                 .and_then(Value::as_str)
                 .context("agent.start requires a root")?;
-            let job = state
-                .builder
-                .start_agent(prompt.to_string(), root.to_string())?;
+            let job = state.builder.start_agent(
+                prompt.to_string(),
+                root.to_string(),
+                module.state.agent_lineage,
+            )?;
             state.audit(
                 "agent.start",
-                json!({ "job": job.id, "module": module.manifest.id, "root": job.workspace }),
+                json!({ "job": job.id, "module": module.manifest.id }),
             );
             Ok(serde_json::to_value(job)?)
         }
         "agent.status" => {
-            permission("agent")?;
             let id = params
                 .get("id")
                 .and_then(Value::as_str)
                 .context("agent.status requires an id")?;
-            state
+            let job = state
                 .builder
-                .get(id)
-                .map(serde_json::to_value)
-                .transpose()?
-                .context("agent job not found")
+                .module_agent_job(id, module.state.agent_lineage)?;
+            Ok(serde_json::to_value(job)?)
         }
         "app.open" => {
-            permission("app.open")?;
             let mount = params
                 .get("mount")
                 .and_then(Value::as_str)
@@ -945,6 +995,135 @@ fn fallback_download_filename(path: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn rpc_admission_rechecks_every_required_grant_and_never_revives_a_retired_lease() {
+        use crate::config::Paths;
+        use crate::modules::store::ModuleStore;
+        let home = tempfile::tempdir().unwrap();
+        let paths = Paths::from_root(home.path()).unwrap();
+        paths.ensure().unwrap();
+        let store = ModuleStore::load(paths).await.unwrap();
+        let cases: &[(&str, &str, &[&str])] = &[
+            ("system.info", "", &["node.info"]),
+            ("system.metrics", "", &["node.metrics"]),
+            ("services.list", "", &["node.services"]),
+            ("proxy.list", "", &["node.services"]),
+            ("nodes.list", "", &["nodes.read"]),
+            ("modules.list", "", &["modules.read"]),
+            ("storage.get", "", &["storage"]),
+            ("storage.set", "", &["storage"]),
+            ("backend.request", "", &["backend"]),
+            ("media.capability", "", &["backend"]),
+            ("download.prepare", "", &["backend", "downloads"]),
+            ("proxy.status", "", &["node.proxy:demo"]),
+            (
+                "proxy.configure",
+                "",
+                &["node.proxy:demo", "node.proxy.manage:demo"],
+            ),
+            ("agent.start", "", &["agent"]),
+            ("agent.status", "", &["agent"]),
+            ("hooks.run", "conversation.open", &["agent"]),
+            ("hooks.run", "agent.prompt", &["agent"]),
+            ("app.open", "", &["app.open"]),
+        ];
+        let all: Vec<String> = cases
+            .iter()
+            .flat_map(|(_, _, required)| required.iter().copied())
+            .collect::<std::collections::BTreeSet<_>>()
+            .into_iter()
+            .map(str::to_owned)
+            .collect();
+        // Every manifest permission needs a tested enforcement path. The
+        // picker and recorder are checked by the public host dispatch suite;
+        // MCP has its own admission tests in http::mcp.
+        let exercised = all
+            .iter()
+            .map(String::as_str)
+            .filter(|name| !name.contains(':'))
+            .chain(["fs.pick", "media.record", "mcp"])
+            .collect::<std::collections::BTreeSet<_>>();
+        assert_eq!(
+            exercised,
+            crate::modules::manifest::IMPLEMENTED_PERMISSIONS
+                .iter()
+                .copied()
+                .collect()
+        );
+        let src = tempfile::tempdir().unwrap();
+        std::fs::write(src.path().join("index.html"), "<p>Fixture</p>").unwrap();
+        std::fs::write(
+            src.path().join("module.toml"),
+            format!(
+                r#"schema = 1
+id = "demo"
+name = "Demo"
+entry = "index.html"
+version = "1.0.0"
+permissions = {}
+[backend]
+kind = "sidecar"
+command = ["fixture"]
+"#,
+                serde_json::to_string(&all).unwrap()
+            ),
+        )
+        .unwrap();
+        store.install_from_path(src.path()).unwrap();
+        let current = || store.get("demo").unwrap();
+        let save = |permissions| {
+            store
+                .set_permissions_checked("demo", permissions, None, true)
+                .unwrap()
+        };
+        save(all.clone());
+        for &(method, hook, required) in cases {
+            for &name in required {
+                let module = current();
+                let request = RpcRequest {
+                    method: method.into(),
+                    params: json!({"name": hook, "mount": "demo"}),
+                    grant_ids: Some(module.grant_ids()),
+                    instance_id: module.grant_id(""),
+                };
+                let lease = rpc_lease(&module, &request).unwrap();
+                let mut undeclared = module.clone();
+                undeclared.manifest.permissions.retain(|p| p != name);
+                assert!(rpc_lease(&undeclared, &request).is_err(), "{method} {name}");
+                save(all.iter().filter(|p| *p != name).cloned().collect());
+                assert!(!lease.valid(), "{method} {name}");
+                assert!(rpc_lease(&current(), &request).is_err(), "{method} {name}");
+                save(all.clone());
+                assert!(!lease.valid());
+                assert!(
+                    rpc_lease(&current(), &request).is_err(),
+                    "{method} stale {name}"
+                );
+                let fresh = RpcRequest {
+                    grant_ids: Some(current().grant_ids()),
+                    ..request
+                };
+                assert!(
+                    rpc_lease(&current(), &fresh).is_ok(),
+                    "{method} fresh {name}"
+                );
+            }
+        }
+        for method in ["module.info", "hooks.list"] {
+            let request = RpcRequest {
+                method: method.into(),
+                params: json!({}),
+                grant_ids: Some(current().grant_ids()),
+                instance_id: current().grant_id(""),
+            };
+            let lease = rpc_lease(&current(), &request).unwrap();
+            store.set_enabled("demo", false).unwrap();
+            store.set_enabled("demo", true).unwrap();
+            assert!(!lease.valid());
+            assert!(rpc_lease(&current(), &request).is_err(), "{method}");
+        }
+    }
 
     #[test]
     fn download_paths_must_stay_on_the_sidecar() {

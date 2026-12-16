@@ -5,12 +5,14 @@ use crate::fleet::{FleetAuth, FleetPeer};
 use crate::modules::SidecarManager;
 use crate::modules::signing;
 use crate::modules::store::ModuleStore;
-use crate::pairing::PairingStore;
+use crate::pairing::{AccessLease, PairLease, PairingStore};
 use crate::peers::{MachineView, PeerHealth};
+use crate::shells::store::Registry;
 use crate::tailnet::TailnetManager;
 use crate::util;
 use anyhow::Result;
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
@@ -18,6 +20,42 @@ use std::time::{Duration, Instant};
 tokio::task_local! {
     // Only a verified request category. No login, address or token.
     pub(crate) static AUDIT_INITIATOR: Option<&'static str>;
+}
+
+struct Session {
+    id: uuid::Uuid,
+    live: tokio::sync::watch::Sender<()>,
+    shells: HashMap<String, uuid::Uuid>,
+    expires: Instant,
+    pair: Option<PairLease>,
+}
+
+impl Session {
+    fn lease(&self) -> AccessLease {
+        AccessLease::Session {
+            id: self.id,
+            expires: self.expires,
+            live: self.live.subscribe(),
+            pair: self.pair.clone(),
+        }
+    }
+
+    fn valid(&self, now: Instant) -> bool {
+        self.expires > now && self.pair.as_ref().is_none_or(PairLease::valid)
+    }
+}
+
+struct SocketGrant {
+    token: String,
+    owner: Option<AccessLease>,
+    backend: Option<uuid::Uuid>,
+}
+
+// Keep no session credential or installation history in a sign-out marker.
+// A successful Serve exchange rotates the challenge, never the old cookie.
+struct Reconnect {
+    expires: Instant,
+    challenge: uuid::Uuid,
 }
 
 pub struct AppState {
@@ -37,13 +75,20 @@ pub struct AppState {
     pub wake_cache: RwLock<crate::wake::WakeCache>,
     /// Last user-driven wake attempt per peer. Asset requests for an offline
     /// machine must not each send another magic packet.
-    wake_attempts: Mutex<HashMap<String, Instant>>,
-    sessions: RwLock<HashMap<String, Instant>>,
-    ws_tokens: RwLock<HashMap<String, String>>,
+    sessions: RwLock<HashMap<String, Session>>,
+    shell_session_revision: Mutex<Option<uuid::Uuid>>,
+    reconnects: Mutex<HashMap<[u8; 32], Reconnect>>,
+    pub(crate) app_access: Mutex<crate::http::app_access::Access>,
+    ws_tokens: RwLock<HashMap<String, Vec<SocketGrant>>>,
+    pub(crate) pairing_lock: Mutex<()>,
+    /// Validated peer embed declarations from the latest dashboard inventory.
+    /// Public module bootstraps never start peer requests.
+    pub(crate) peer_frames: RwLock<HashMap<String, PeerFramePolicy>>,
     audit_lock: Mutex<()>,
     pub update_lock: tokio::sync::Mutex<()>,
     pub shell_lock: tokio::sync::Mutex<()>,
     pub dashboards_lock: tokio::sync::Mutex<()>,
+    pub(crate) dashboard_syncs: Mutex<HashMap<String, crate::http::dashboards::SyncAttempt>>,
     pub client: reqwest::Client,
     /// Client for the module index and its release archives. Unlike the
     /// loopback client, it follows a small number of redirects for public
@@ -63,6 +108,12 @@ pub struct AppState {
     pub mcp_token: Option<String>,
 }
 
+pub(crate) struct PeerFramePolicy {
+    pub node: String,
+    pub module: String,
+    pub sources: String,
+}
+
 impl AppState {
     pub async fn new(paths: Paths, mut config: Config) -> Result<Arc<Self>> {
         tighten_runtime_permissions(&paths);
@@ -70,6 +121,15 @@ impl AppState {
         let signing_key = signing::load_or_create_key(&paths)?;
         let public_key = signing::public_key_hex(&signing_key);
         let mut config_changed = config.ensure_machine_id();
+        let pairing = Arc::new(PairingStore::load(
+            paths.data_dir.join("paired-devices.json"),
+        ));
+        // A crash after revocation can leave the old route in config.toml.
+        let before = config.peers.len();
+        config
+            .peers
+            .retain(|peer| pairing.route_lease(peer).is_ok());
+        config_changed |= before != config.peers.len();
         if !config
             .trusted_module_keys
             .iter()
@@ -92,6 +152,7 @@ impl AppState {
             paths.data_dir.join("sidecar-venvs"),
             vec![paths.config_dir.clone(), paths.data_dir.clone()],
         ));
+        modules.attach_sidecars(&sidecars);
         let builder = Arc::new(BuildManager::new(
             paths.clone(),
             config.agent.clone(),
@@ -119,9 +180,6 @@ impl AppState {
         } else {
             None
         };
-        let pairing = Arc::new(PairingStore::load(
-            paths.data_dir.join("paired-devices.json"),
-        ));
         let state = Arc::new(Self {
             paths,
             config: RwLock::new(Arc::new(config)),
@@ -137,13 +195,18 @@ impl AppState {
             tailnet_origins: RwLock::new(HashSet::new()),
             peer_health: RwLock::new(HashMap::new()),
             wake_cache: RwLock::new(wake_cache),
-            wake_attempts: Mutex::new(HashMap::new()),
             sessions: RwLock::new(HashMap::new()),
+            shell_session_revision: Mutex::new(None),
+            reconnects: Mutex::default(),
+            app_access: Mutex::default(),
             ws_tokens: RwLock::new(HashMap::new()),
+            pairing_lock: Mutex::new(()),
+            peer_frames: RwLock::new(HashMap::new()),
             audit_lock: Mutex::new(()),
             update_lock: tokio::sync::Mutex::new(()),
             shell_lock: tokio::sync::Mutex::new(()),
             dashboards_lock: tokio::sync::Mutex::new(()),
+            dashboard_syncs: Mutex::new(HashMap::new()),
             client,
             index_client,
             started: Instant::now(),
@@ -159,6 +222,16 @@ impl AppState {
                 tailnet_state.start_tailnet().await;
             });
         }
+        // CLI changes must also close idle connections without waiting for a
+        // request. No registry I/O until an installed dashboard is opened.
+        let weak = Arc::downgrade(&state);
+        tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(Duration::from_millis(500)).await;
+                let Some(state) = weak.upgrade() else { break };
+                state.refresh_shell_sessions();
+            }
+        });
         Ok(state)
     }
 
@@ -252,16 +325,50 @@ impl AppState {
     }
 
     pub fn update_config(&self, change: impl FnOnce(&mut Config)) -> Result<()> {
+        self.update_config_if(|_| true, change)?;
+        Ok(())
+    }
+
+    pub(crate) fn update_config_if(
+        &self,
+        current: impl FnOnce(&Config) -> bool,
+        change: impl FnOnce(&mut Config),
+    ) -> Result<Option<Arc<Config>>> {
         let mut guard = self.config.write().expect("config lock");
+        if !current(&guard) {
+            return Ok(None);
+        }
         let mut candidate = (**guard).clone();
         change(&mut candidate);
         candidate.save(&self.paths)?;
+        if candidate.agent != guard.agent {
+            self.builder.set_agent(candidate.agent.clone());
+        }
         *guard = Arc::new(candidate);
-        Ok(())
+        Ok(Some(guard.clone()))
     }
 
     pub fn peer_url(&self, peer: &crate::config::PeerConfig) -> Option<String> {
         peer.url.clone()
+    }
+
+    /// resolve_peer replaces the route id with a machine id. Recover the exact
+    /// route, rejecting a snapshot taken before revocation or replacement.
+    pub(crate) fn destination_lease(&self, peer: &PeerConfig) -> Result<Option<PairLease>> {
+        if peer.token.is_empty() {
+            return Ok(None);
+        }
+        let config = self.config();
+        let route = config
+            .peers
+            .iter()
+            .find(|route| {
+                route.effective_machine_id() == peer.effective_machine_id()
+                    && route.url == peer.url
+                    && route.token == peer.token
+            })
+            .ok_or_else(|| anyhow::anyhow!("route changed"))?;
+        self.pairing.route_lease(route)
     }
 
     /// All routes for one machine, sorted by preference. A discovered tailnet
@@ -375,7 +482,8 @@ impl AppState {
                     routes
                         .iter()
                         .filter_map(|route| health.get(&route.id))
-                        .find_map(|health| health.error.clone())
+                        .filter_map(|health| health.error.clone())
+                        .min_by_key(|error| error != crate::peers::DENIED)
                 } else {
                     None
                 };
@@ -457,77 +565,73 @@ impl AppState {
             .collect()
     }
 
-    pub fn machine_online(&self, id: &str) -> bool {
-        let config = self.config();
-        let health = self.peer_health.read().expect("peer health lock");
-        if config.peers.iter().any(|peer| {
-            peer.effective_machine_id() == id
-                && health.get(&peer.id).is_some_and(|health| health.online)
-        }) {
-            return true;
-        }
-        drop(health);
-        self.fleet_peers()
-            .iter()
-            .any(|peer| peer.id() == id && peer.online)
+    fn wake_binding(&self, peer: &PeerConfig) -> String {
+        use hmac::{Hmac, Mac};
+        let mut mac =
+            Hmac::<sha2::Sha256>::new_from_slice(self.admin_token.as_bytes()).expect("HMAC key");
+        mac.update(
+            &serde_json::to_vec(&(
+                "wake-v1",
+                &self.config().machine_id,
+                peer.effective_machine_id(),
+                peer.transport.as_str(),
+                &peer.url,
+                &peer.tailnet_node_id,
+                &peer.token,
+            ))
+            .expect("wake binding"),
+        );
+        hex::encode(mac.finalize().into_bytes())
     }
 
-    pub fn wake_cache_fresh(&self, node: &str) -> bool {
+    pub fn wake_cache_fresh(&self, peer: &PeerConfig) -> bool {
         self.wake_cache
             .read()
             .expect("wake cache lock")
-            .is_fresh(node)
+            .is_fresh(peer.effective_machine_id(), &self.wake_binding(peer))
     }
 
-    pub fn wake_targets(&self, node: &str, name: &str) -> Vec<crate::wake::WakeTarget> {
-        let interfaces = self
-            .wake_cache
+    pub(crate) fn verified_interfaces(
+        &self,
+        peer: &PeerConfig,
+    ) -> Option<Vec<crate::wake::WakeInterface>> {
+        let node = peer.effective_machine_id();
+        if self.destination_lease(peer).is_err()
+            || self
+                .routes_for_machine(node)
+                .iter()
+                .any(|route| route.effective_machine_id() != node)
+            || self
+                .machine_views()
+                .iter()
+                .find(|machine| machine.id == node)
+                .is_none_or(|machine| machine.error.as_deref() == Some(crate::peers::DENIED))
+        {
+            return None;
+        }
+        self.wake_cache
             .read()
             .expect("wake cache lock")
-            .interfaces(node, name);
-        crate::wake::matching_targets(&interfaces, &crate::wake::local_interfaces())
+            .entry(node, &self.wake_binding(peer))
+            .map(|entry| entry.interfaces.clone())
     }
 
-    /// Best-effort wake when a user-driven request targets an offline peer.
-    ///
-    /// This sends the magic packet and the TCP wake trigger without waiting for
-    /// the machine to answer, so an ordinary page or module request is not held
-    /// for the whole wake window. The explicit wake endpoint does the retry.
-    /// Attempts are throttled because a single page can fan out into many peer
-    /// requests.
-    pub async fn wake_peer_best_effort(&self, peer: &crate::config::PeerConfig) {
-        let online = self.machine_online(&peer.id);
-        if online {
-            return;
-        }
-        let targets = self.wake_targets(&peer.id, &peer.name);
-        if targets.is_empty() {
-            return;
-        }
-        {
-            let mut attempts = self.wake_attempts.lock().expect("wake attempts lock");
-            if attempts
-                .get(&peer.id)
-                .is_some_and(|at| at.elapsed() < Duration::from_secs(30))
-            {
-                return;
-            }
-            attempts.insert(peer.id.clone(), Instant::now());
-        }
-        let _ = tokio::join!(
-            crate::wake::send_targets(&targets, 2),
-            crate::wake::trigger_tcp(&targets, crate::wake::DEFAULT_WAKE_TCP_PORT),
-        );
+    pub fn wake_targets(&self, peer: &PeerConfig) -> Vec<crate::wake::WakeTarget> {
+        let interfaces = self.verified_interfaces(peer).unwrap_or_default();
+        crate::wake::matching_targets(&interfaces, &crate::wake::local_interfaces())
     }
 
     pub fn record_wake_interfaces(
         &self,
-        node: &str,
-        name: &str,
+        peer: &PeerConfig,
         interfaces: Vec<crate::wake::WakeInterface>,
     ) -> Result<()> {
         let mut cache = self.wake_cache.write().expect("wake cache lock");
-        cache.record(node, name, interfaces);
+        cache.record(
+            peer.effective_machine_id(),
+            &self.wake_binding(peer),
+            interfaces,
+        );
         cache.save(&self.paths.data_dir.join("wake.json"))
     }
 
@@ -558,12 +662,11 @@ impl AppState {
 
 impl AppState {
     /// Called only after local bootstrap, paired native or Serve verification.
-    /// Every session grants full shell access until its expiry or daemon exit.
-    pub(crate) fn issue_session(&self) -> String {
+    pub(crate) fn issue_session(&self, pair: Option<PairLease>) -> String {
         let token = uuid::Uuid::new_v4().simple().to_string();
         let now = Instant::now();
         let mut sessions = self.sessions.write().expect("session lock");
-        sessions.retain(|_, expires| *expires > now);
+        sessions.retain(|_, session| session.valid(now));
         while sessions.len() >= 1024 {
             if let Some(key) = sessions.keys().next().cloned() {
                 sessions.remove(&key);
@@ -571,18 +674,177 @@ impl AppState {
                 break;
             }
         }
-        sessions.insert(token.clone(), now + Duration::from_secs(24 * 60 * 60));
+        sessions.insert(
+            token.clone(),
+            Session {
+                id: uuid::Uuid::new_v4(),
+                live: tokio::sync::watch::channel(()).0,
+                shells: HashMap::new(),
+                expires: now + Duration::from_secs(24 * 60 * 60),
+                pair,
+            },
+        );
         token
+    }
+
+    /// Bind before returning the document, using the actual installation key
+    /// (the signed and compiled official UI share a display/storage identity).
+    pub(crate) fn bind_shell(&self, token: &str, key: &str, revision: uuid::Uuid) -> bool {
+        let mut watched = self
+            .shell_session_revision
+            .lock()
+            .expect("shell session lock");
+        let Ok(registry) = Registry::read(&self.paths) else {
+            return false;
+        };
+        if registry.revision != revision || registry.active(key).is_err() {
+            return false;
+        }
+        let mut sessions = self.sessions.write().expect("session lock");
+        let Some(session) = sessions.get_mut(token).filter(|s| s.valid(Instant::now())) else {
+            return false;
+        };
+        let approval = registry.products[key].approval;
+        if session
+            .shells
+            .get(key)
+            .is_some_and(|prior| *prior != approval)
+        {
+            return false;
+        }
+        session.shells.insert(key.to_owned(), approval);
+        watched.get_or_insert(revision);
+        true
+    }
+
+    /// Reconcile all approvals together. Rapid revoke/reapprove and remove/
+    /// reinstall never restore an old cookie, even between two observations.
+    pub(crate) fn refresh_shell_sessions(&self) {
+        let mut watched = self
+            .shell_session_revision
+            .lock()
+            .expect("shell session lock");
+        let Some(revision) = *watched else { return };
+        if Registry::still_current(&self.paths, revision) {
+            return;
+        }
+        let registry = Registry::read(&self.paths).ok();
+        let mut sessions = self.sessions.write().expect("session lock");
+        let now = Instant::now();
+        let mut reconnects = self.reconnects.lock().expect("reconnect lock");
+        reconnects.retain(|_, marker| marker.expires > now);
+        sessions.retain(|token, session| {
+            if !session.valid(now) {
+                return false;
+            }
+            let approved = session.shells.iter().all(|(key, approval)| {
+                registry
+                    .as_ref()
+                    .and_then(|r| r.products.get(key))
+                    .is_some_and(|item| !item.revoked && item.approval == *approval)
+            });
+            if !approved {
+                reconnects.insert(
+                    Sha256::digest(token.as_bytes()).into(),
+                    Reconnect {
+                        expires: session.expires,
+                        challenge: uuid::Uuid::new_v4(),
+                    },
+                );
+            }
+            approved
+        });
+        if reconnects.len() > 4096 {
+            let mut oldest: Vec<_> = reconnects
+                .iter()
+                .map(|(key, item)| (item.expires, *key))
+                .collect();
+            oldest.sort_unstable();
+            for (_, key) in oldest.into_iter().take(reconnects.len() - 4096) {
+                reconnects.remove(&key);
+            }
+        }
+        *watched = registry
+            .filter(|_| sessions.values().any(|s| !s.shells.is_empty()))
+            .map(|r| r.revision);
+    }
+
+    pub(crate) fn reconnect_challenge(&self, token: &str) -> Option<uuid::Uuid> {
+        let key: [u8; 32] = Sha256::digest(token.as_bytes()).into();
+        self.reconnects
+            .lock()
+            .expect("reconnect lock")
+            .get(&key)
+            .filter(|marker| marker.expires > Instant::now())
+            .map(|marker| marker.challenge)
+    }
+
+    /// Recheck after the potentially slow Serve identity lookup, including
+    /// when the original request started before a concurrent revocation.
+    pub(crate) fn confirm_serve(&self, token: Option<&str>, challenge: Option<&str>) -> bool {
+        let mut reconnects = self.reconnects.lock().expect("reconnect lock");
+        let marker = token
+            .and_then(|token| {
+                let key: [u8; 32] = Sha256::digest(token.as_bytes()).into();
+                reconnects.get_mut(&key)
+            })
+            .filter(|marker| marker.expires > Instant::now());
+        let Some(marker) = marker else {
+            return challenge.is_none();
+        };
+        if challenge != Some(marker.challenge.to_string().as_str()) {
+            return false;
+        }
+        marker.challenge = uuid::Uuid::new_v4();
+        true
     }
 
     /// Stable per-scope token for the module WebSocket bridge. Scopes are
     /// `module-id` for local modules and `node:module-id` for remote frames.
     pub fn ws_token(&self, scope: &str) -> String {
+        self.ws_token_for(
+            scope,
+            self.modules.get(scope).and_then(|m| m.grant_id("backend")),
+        )
+    }
+
+    pub(crate) fn ws_token_for(&self, scope: &str, backend: Option<uuid::Uuid>) -> String {
         let mut tokens = self.ws_tokens.write().expect("ws token lock");
-        tokens
-            .entry(scope.to_string())
-            .or_insert_with(|| uuid::Uuid::new_v4().simple().to_string())
-            .clone()
+        let grants = tokens.entry(scope.to_string()).or_default();
+        grants.retain(|grant| {
+            grant.backend == backend && grant.owner.as_ref().is_none_or(AccessLease::valid)
+        });
+        let owner = crate::pairing::current_access();
+        if let Some(grant) = grants.iter().find(|grant| {
+            grant.owner.as_ref().map(AccessLease::id) == owner.as_ref().map(AccessLease::id)
+        }) {
+            return grant.token.clone();
+        }
+        let token = uuid::Uuid::new_v4().simple().to_string();
+        grants.push(SocketGrant {
+            token: token.clone(),
+            owner,
+            backend,
+        });
+        token
+    }
+
+    /// Only grants issued outside a dashboard session or pair lack a lease.
+    pub(crate) fn socket_grant(
+        &self,
+        scope: &str,
+        supplied: &str,
+    ) -> Option<(Option<AccessLease>, Option<uuid::Uuid>)> {
+        self.ws_tokens
+            .read()
+            .expect("ws token lock")
+            .get(scope)?
+            .iter()
+            .find(|grant| {
+                crate::pairing::constant_time_eq(grant.token.as_bytes(), supplied.as_bytes())
+                    && grant.owner.as_ref().is_none_or(AccessLease::valid)
+            })
+            .map(|grant| (grant.owner.clone(), grant.backend))
     }
 
     /// Rotate a module's WebSocket token when its identity/code changes.
@@ -591,13 +853,26 @@ impl AppState {
     }
 
     pub fn session_valid(&self, token: &str) -> bool {
-        !token.is_empty()
-            && self
-                .sessions
-                .read()
-                .expect("session lock")
-                .get(token)
-                .is_some_and(|expires| *expires > Instant::now())
+        self.session_grant(token).is_some()
+    }
+
+    pub(crate) fn session_grant(&self, token: &str) -> Option<AccessLease> {
+        self.sessions
+            .read()
+            .expect("session lock")
+            .get(token)
+            .filter(|session| session.valid(Instant::now()))
+            .map(Session::lease)
+    }
+
+    pub(crate) fn access_generation(&self, id: uuid::Uuid) -> Option<AccessLease> {
+        self.sessions
+            .read()
+            .expect("session lock")
+            .values()
+            .find(|s| s.id == id && s.valid(Instant::now()))
+            .map(Session::lease)
+            .or_else(|| self.pairing.generation(id).map(AccessLease::Peer))
     }
 }
 
@@ -777,6 +1052,57 @@ mod coverage_tests {
     }
 
     #[tokio::test]
+    async fn scoped_socket_grants_and_resolved_routes_cannot_outlive_a_pairing() {
+        let root = tempfile::tempdir().unwrap();
+        let paths = paths(root.path());
+        paths.ensure().unwrap();
+        let state = AppState::new(paths.clone(), Config::default())
+            .await
+            .unwrap();
+        state
+            .pairing
+            .register_peer("device", "Desk", "hub", "direct", "shared", None)
+            .unwrap();
+        state
+            .update_config(|config| {
+                config.peers.push(PeerConfig {
+                    id: "pair-device".into(),
+                    machine_id: "device".into(),
+                    name: "Desk".into(),
+                    url: Some("http://127.0.0.1:9477".into()),
+                    transport: crate::config::PeerTransport::Direct,
+                    token: "shared".into(),
+                    priority: 100,
+                    tailnet_node_id: String::new(),
+                })
+            })
+            .unwrap();
+        let peer = state.resolve_peer("device").unwrap();
+        let destination = state.destination_lease(&peer).unwrap().unwrap();
+        let local = state.ws_token("sample");
+        let paired = crate::pairing::REQUEST_ACCESS
+            .scope(
+                state.pairing.peer_lease("shared").map(AccessLease::Peer),
+                async { state.ws_token("sample") },
+            )
+            .await;
+        assert_ne!(local, paired);
+        let socket = state.socket_grant("sample", &paired).unwrap().0.unwrap();
+        assert!(state.socket_grant("other", &paired).is_none());
+        state.pairing.revoke("device").unwrap();
+        assert!(!destination.valid());
+        assert!(!socket.valid());
+        assert!(state.destination_lease(&peer).is_err());
+        assert!(state.socket_grant("sample", &paired).is_none());
+        assert!(state.socket_grant("sample", &local).is_some());
+        // Simulate a crash before the config route was removed.
+        let restarted = AppState::new(paths, (*state.config()).clone())
+            .await
+            .unwrap();
+        assert!(restarted.resolve_peer("device").is_none());
+    }
+
+    #[tokio::test]
     async fn app_state_starts_private_and_records_sessions_and_wake_data() {
         let root = tempfile::tempdir().unwrap();
         let paths = paths(root.path());
@@ -785,15 +1111,17 @@ mod coverage_tests {
         config.audit.enabled = true;
         let state = AppState::new(paths.clone(), config).await.unwrap();
 
-        let session = state.issue_session();
+        let session = state.issue_session(None);
         assert!(state.session_valid(&session));
         state
             .sessions
             .write()
             .unwrap()
-            .insert(session.clone(), Instant::now());
+            .get_mut(&session)
+            .unwrap()
+            .expires = Instant::now();
         assert!(!state.session_valid(&session));
-        let next = state.issue_session();
+        let next = state.issue_session(None);
         assert!(state.session_valid(&next));
         assert!(!state.sessions.read().unwrap().contains_key(&session));
         assert!(!state.session_valid(""));
@@ -813,11 +1141,23 @@ mod coverage_tests {
             netmask: "255.255.255.0".parse().unwrap(),
             broadcast: "192.168.68.255".parse().unwrap(),
         };
+        let mut peer = route(
+            "alias",
+            "peer-1",
+            "Peer",
+            PeerTransport::Direct,
+            1,
+            "http://localhost:9477",
+        );
         state
-            .record_wake_interfaces("peer-1", "Peer", vec![interface])
+            .record_wake_interfaces(&peer, vec![interface])
             .unwrap();
         assert!(paths.data_dir.join("wake.json").is_file());
-        assert!(state.wake_cache_fresh("peer-1"));
+        assert!(state.wake_cache_fresh(&peer));
+        peer.name = "Renamed".into();
+        assert!(state.wake_cache_fresh(&peer));
+        peer.token = "replacement".into();
+        assert!(!state.wake_cache_fresh(&peer));
 
         state
             .update_config(|config| config.theme = "signal".into())

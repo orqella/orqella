@@ -291,10 +291,15 @@ fn redaction_patterns() -> &'static [(regex::Regex, &'static str)] {
             ),
             (
                 regex::Regex::new(
-                    r#"(?i)\b(authorization|token|access_token|refresh_token|ws_token|device_code|user_code|confirmation_code|orqella_bootstrap|orqella_native|orqella_session|x-orqella-bootstrap|ticket|nonce|password|secret|api[_-]?key)\b("?\s*[:=]\s*"?)(?:bearer\s+)?([^\s,;"'&}]+)"#,
+                    r#"(?i)\b(authorization|token|access_token|refresh_token|ws_token|device_code|user_code|confirmation_code|orqella_bootstrap|orqella_native|orqella_session|__orqella_(?:access|tunnel|ws|transport)|orqella_app_access|x-orqella-(?:bootstrap|native)|ticket|nonce|password|secret|api[_-]?key)\b("?\s*[:=]\s*"?)(?:bearer\s+)?([^\s,;"'&}]+)"#,
                 )
                 .expect("credential redaction pattern"),
                 "$1$2[REDACTED]",
+            ),
+            (
+                regex::Regex::new(r#"(?i)/(downloads|media|auth/connect|__orqella/native/shim)/[^\s"'<>]+"#)
+                    .expect("capability path redaction pattern"),
+                "/$1/[REDACTED]",
             ),
             (
                 regex::Regex::new(r"(?i)\bbearer\s+[A-Za-z0-9._~+/=-]+")
@@ -984,7 +989,7 @@ pub fn run() {
             tauri::async_runtime::spawn(async move {
                 let settings_requested = state.settings_open.load(Ordering::SeqCst);
                 if let Ok(profile) = load_profile(&handle) {
-                    tracing::info!(path = ?profile_path(&handle), "loaded desktop profile");
+                    tracing::info!("loaded desktop profile");
                     *state.profile.lock().await = profile;
                 }
                 let profile = state.profile.lock().await.clone();
@@ -1202,8 +1207,22 @@ fn download_filename(url: &url::Url) -> String {
 }
 
 fn unique_download_path(dir: &std::path::Path, filename: &str) -> PathBuf {
+    available_download_path(dir, filename, &[])
+}
+
+fn available_download_path(
+    dir: &std::path::Path,
+    filename: &str,
+    pending: &[DownloadRecord],
+) -> PathBuf {
+    let available = |path: &Path| {
+        !path.exists()
+            && !pending
+                .iter()
+                .any(|record| record.path == path && !record.finished())
+    };
     let initial = dir.join(filename);
-    if !initial.exists() {
+    if available(&initial) {
         return initial;
     }
     let path = std::path::Path::new(filename);
@@ -1218,29 +1237,43 @@ fn unique_download_path(dir: &std::path::Path, filename: &str) -> PathBuf {
             None => format!("{stem}-{index}"),
         };
         let candidate = dir.join(name);
-        if !candidate.exists() {
+        if available(&candidate) {
             return candidate;
         }
     }
-    dir.join(format!("download-{}", std::process::id()))
+    dir.join(format!("download-{}", uuid::Uuid::new_v4()))
 }
 
-fn update_download(app: &tauri::AppHandle, path: &std::path::Path, status: &str, bytes: u64) {
+fn update_download(
+    app: &tauri::AppHandle,
+    path: &Path,
+    id: Option<&str>,
+    status: &str,
+    bytes: u64,
+) -> bool {
     let state = app.state::<Arc<AppState>>();
     let Ok(mut downloads) = state.downloads.lock() else {
-        return;
+        return false;
     };
     let Some(record) = downloads
         .iter_mut()
-        .find(|record| record.path == path.to_string_lossy())
+        .rev()
+        .find(|record| record.path == path && id.is_none_or(|id| id == record.id))
     else {
-        return;
+        return false;
     };
+    if record.finished() {
+        return false;
+    }
+    if record.status == status && record.bytes == bytes {
+        return true;
+    }
     record.status = status.into();
     record.bytes = bytes;
     let record = record.clone();
     drop(downloads);
     let _ = app.emit("orqella-download", record);
+    true
 }
 
 fn handle_download_event(app: &tauri::AppHandle, event: DownloadEvent<'_>) -> bool {
@@ -1250,77 +1283,59 @@ fn handle_download_event(app: &tauri::AppHandle, event: DownloadEvent<'_>) -> bo
                 tracing::warn!("could not resolve downloads directory");
                 return false;
             };
-            if let Err(error) = std::fs::create_dir_all(&directory) {
-                tracing::warn!(%error, "could not create downloads directory");
+            if std::fs::create_dir_all(&directory).is_err() {
+                tracing::warn!("could not create downloads directory");
                 return false;
             }
             let filename = download_filename(&url);
-            let path = unique_download_path(&directory, &filename);
-            *destination = path.clone();
+            let state = app.state::<Arc<AppState>>();
+            let Ok(mut downloads) = state.downloads.lock() else {
+                return false;
+            };
+            *destination = available_download_path(&directory, &filename, &downloads);
             let record = DownloadRecord {
-                url: url.to_string(),
-                path: path.to_string_lossy().into_owned(),
+                id: uuid::Uuid::new_v4().to_string(),
+                path: destination.clone(),
                 status: "downloading".into(),
                 bytes: 0,
             };
-            let state = app.state::<Arc<AppState>>();
-            if let Ok(mut downloads) = state.downloads.lock() {
-                downloads.push(record.clone());
-                if downloads.len() > 100 {
-                    downloads.remove(0);
-                }
+            downloads.push(record.clone());
+            if downloads.len() > 100 {
+                downloads.remove(0);
             }
-            let _ = app.emit("orqella-download", record);
+            drop(downloads);
+            let _ = app.emit("orqella-download", &record);
             let poll_app = app.clone();
-            let poll_path = path.clone();
             tauri::async_runtime::spawn(async move {
-                let mut last_bytes = 0;
-                let mut stable_ticks = 0;
-                for _ in 0..1200 {
+                // A pause in file growth is not evidence of a successful download.
+                // WebKitGTK can omit Finished; a late event remains authoritative.
+                for tick in 1..=1200 {
                     tokio::time::sleep(Duration::from_millis(250)).await;
-                    let bytes = std::fs::metadata(&poll_path)
+                    let bytes = std::fs::metadata(&record.path)
                         .map(|metadata| metadata.len())
                         .unwrap_or(0);
-                    if bytes != last_bytes {
-                        last_bytes = bytes;
-                        stable_ticks = 0;
-                        update_download(&poll_app, &poll_path, "downloading", bytes);
-                    } else if bytes > 0 {
-                        stable_ticks += 1;
-                    }
-                    // WebKitGTK does not always deliver a Finished event for a
-                    // completed attachment. Treat a stable, non-empty file as
-                    // complete after two seconds.
-                    if stable_ticks >= 8 {
-                        update_download(&poll_app, &poll_path, "finished", bytes);
-                        return;
-                    }
-                    let finished = poll_app
-                        .state::<Arc<AppState>>()
-                        .downloads
-                        .lock()
-                        .map(|downloads| {
-                            downloads.iter().any(|record| {
-                                record.path == poll_path.to_string_lossy()
-                                    && matches!(record.status.as_str(), "finished" | "failed")
-                            })
-                        })
-                        .unwrap_or(true);
-                    if finished {
+                    let status = if tick == 1200 {
+                        "unconfirmed"
+                    } else {
+                        "downloading"
+                    };
+                    if !update_download(&poll_app, &record.path, Some(&record.id), status, bytes) {
                         return;
                     }
                 }
             });
             true
         }
-        DownloadEvent::Finished { url, path, success } => {
-            let path = path.unwrap_or_else(|| app.path().download_dir().unwrap_or_default());
+        DownloadEvent::Finished {
+            path: Some(path),
+            success,
+            ..
+        } => {
             let bytes = std::fs::metadata(&path)
                 .map(|metadata| metadata.len())
                 .unwrap_or(0);
             let status = if success { "finished" } else { "failed" };
-            update_download(app, &path, status, bytes);
-            let _ = url;
+            update_download(app, &path, None, status, bytes);
             true
         }
         _ => true,
@@ -1389,12 +1404,19 @@ fn install_menu(app: &tauri::AppHandle) -> Result<()> {
     let settings = MenuItemBuilder::with_id("settings", "Settings…")
         .accelerator("CmdOrCtrl+,")
         .build(app)?;
+    let recovery = MenuItemBuilder::with_id("recovery", "Shells and recovery…")
+        .accelerator("CmdOrCtrl+Shift+.")
+        .build(app)?;
     let quit = PredefinedMenuItem::quit(app, None)?;
-    let menu = MenuBuilder::new(app).items(&[&settings, &quit]).build()?;
+    let menu = MenuBuilder::new(app)
+        .items(&[&settings, &recovery, &quit])
+        .build()?;
     app.set_menu(menu)?;
     app.on_menu_event(|app, event| {
         if event.id() == "settings" {
             show_settings(app);
+        } else if event.id() == "recovery" {
+            show_recovery(app);
         }
     });
     Ok(())
@@ -1432,6 +1454,7 @@ fn install_tray(app: &tauri::AppHandle) -> Result<()> {
     let menu = MenuBuilder::new(app)
         .text("tray-open", "Open Orqella")
         .text("tray-settings", "Settings…")
+        .text("tray-recovery", "Shells and recovery…")
         .separator()
         .text("tray-quit", "Quit")
         .build()?;
@@ -1446,6 +1469,7 @@ fn install_tray(app: &tauri::AppHandle) -> Result<()> {
                 }
             }
             "tray-settings" => show_settings(app),
+            "tray-recovery" => show_recovery(app),
             "tray-quit" => app.exit(0),
             _ => {}
         });
@@ -1454,6 +1478,23 @@ fn install_tray(app: &tauri::AppHandle) -> Result<()> {
     }
     builder.build(app)?;
     Ok(())
+}
+
+fn show_recovery(app: &tauri::AppHandle) {
+    let app = app.clone();
+    let state = app.state::<Arc<AppState>>().inner().clone();
+    tauri::async_runtime::spawn(async move {
+        if let Some(window) = app.get_webview_window("main") {
+            let _ = window.show();
+            let _ = window.set_focus();
+        }
+        if navigate_gateway(&app, &state, "__orqella/recovery")
+            .await
+            .is_err()
+        {
+            show_settings(&app);
+        }
+    });
 }
 
 /// Show the bundled local settings/onboarding page in the main window.
@@ -1543,12 +1584,19 @@ async fn close_settings_inner(app: &tauri::AppHandle, state: &Arc<AppState>) -> 
     Ok(())
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Clone, Serialize)]
 struct DownloadRecord {
-    url: String,
-    path: String,
+    id: String,
+    #[serde(skip)]
+    path: PathBuf,
     status: String,
     bytes: u64,
+}
+
+impl DownloadRecord {
+    fn finished(&self) -> bool {
+        matches!(self.status.as_str(), "finished" | "failed")
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -2277,7 +2325,10 @@ async fn export_diagnostics(
     let logs = read_recent_logs(5000);
     let path = diagnostics_export_path(&app).map_err(|error| format!("{error:#}"))?;
     write_diagnostics_bundle(&path, &diagnostics, &logs).map_err(|error| format!("{error:#}"))?;
-    tracing::info!(path = %path.display(), bytes = diagnostics_bundle(&diagnostics, &logs).len(), "diagnostics exported");
+    tracing::info!(
+        bytes = diagnostics_bundle(&diagnostics, &logs).len(),
+        "diagnostics exported"
+    );
     Ok(path.to_string_lossy().into_owned())
 }
 
@@ -2872,6 +2923,11 @@ fn local_bootstrap_token() -> Option<String> {
 }
 
 async fn navigate_main(app: &tauri::AppHandle, state: &Arc<AppState>) -> Result<()> {
+    navigate_gateway(app, state, "").await
+}
+
+async fn navigate_gateway(app: &tauri::AppHandle, state: &Arc<AppState>, path: &str) -> Result<()> {
+    let session = state.session.load(Ordering::SeqCst);
     let mut url = state
         .gateway
         .lock()
@@ -2879,6 +2935,7 @@ async fn navigate_main(app: &tauri::AppHandle, state: &Arc<AppState>) -> Result<
         .as_ref()
         .map(|gateway| gateway.base_url.clone())
         .context("gateway is not running")?;
+    url.push_str(path);
     let mode = state.mode.lock().await.clone();
     if mode == "local"
         && let Some(token) = local_bootstrap_token()
@@ -2901,6 +2958,9 @@ async fn navigate_main(app: &tauri::AppHandle, state: &Arc<AppState>) -> Result<
             url.push_str("#orqella_native=");
             url.push_str(&code);
         }
+    }
+    if state.session.load(Ordering::SeqCst) != session {
+        anyhow::bail!("connection changed during navigation");
     }
     let window = app
         .get_webview_window("main")
@@ -3220,9 +3280,9 @@ fn handle_new_window<R: tauri::Runtime>(
     match new_window_action(state, url) {
         NewWindowAction::Navigate => {
             if let Some(window) = app.get_webview_window(target_label)
-                && let Err(error) = window.navigate(url.clone())
+                && window.navigate(url.clone()).is_err()
             {
-                tracing::warn!(%error, "could not navigate new-window request");
+                tracing::warn!("could not navigate new-window request");
             }
         }
         NewWindowAction::External => open_external(url.as_str()),
@@ -3592,6 +3652,18 @@ mod tests {
         let second = unique_download_path(&dir, "report.txt");
         assert_ne!(first, second);
         assert_eq!(second.file_name().unwrap(), "report-1.txt");
+        let pending = DownloadRecord {
+            id: "request".into(),
+            path: second,
+            status: "unconfirmed".into(),
+            bytes: 42,
+        };
+        assert_eq!(
+            serde_json::to_value(&pending).unwrap(),
+            serde_json::json!({"id":"request","status":"unconfirmed","bytes":42})
+        );
+        let third = available_download_path(&dir, "report.txt", &[pending]);
+        assert_eq!(third.file_name().unwrap(), "report-2.txt");
         std::fs::remove_dir_all(dir).unwrap();
     }
     #[test]
@@ -3623,6 +3695,22 @@ mod tests {
             ("ws_token=term_secret&x=1", "ws_token=[REDACTED]&x=1"),
             ("device_code=dev_secret", "device_code=[REDACTED]"),
             ("#orqella_native=once", "#orqella_native=[REDACTED]"),
+            ("?__orqella_access=once", "?__orqella_access=[REDACTED]"),
+            ("?__orqella_ws=once", "?__orqella_ws=[REDACTED]"),
+            ("X-Orqella-Native: once", "X-Orqella-Native: [REDACTED]"),
+            (
+                "/api/v1/nodes/peer/downloads/proof/private.txt?x=y",
+                "/api/v1/nodes/peer/downloads/[REDACTED]",
+            ),
+            (
+                "/m/files/media/proof/private.mp4",
+                "/m/files/media/[REDACTED]",
+            ),
+            ("/auth/connect/test-code", "/auth/connect/[REDACTED]"),
+            (
+                "/__orqella/native/shim/test-key",
+                "/__orqella/native/shim/[REDACTED]",
+            ),
             ("#orqella_bootstrap=local", "#orqella_bootstrap=[REDACTED]"),
             ("orqella_session=abc", "orqella_session=[REDACTED]"),
             (

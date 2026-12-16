@@ -497,6 +497,9 @@ impl SidecarManager {
         }
         let start_lock = self.start_lock_for(&module.manifest.id);
         let _start_guard = start_lock.lock().await;
+        let Ok(lease) = module.lease(&["backend"]) else {
+            return Ok(());
+        };
         if self
             .published
             .lock()
@@ -539,7 +542,11 @@ impl SidecarManager {
         let _ = crate::util::restrict_file(&log_path);
         let log_err = log.try_clone()?;
 
-        let (executable, executable_args) = self.sidecar_command(module).await?;
+        let (executable, executable_args) = tokio::select! {
+            biased;
+            _ = lease.clone().revoked() => return Ok(()),
+            command = self.sidecar_command(module) => command?,
+        };
         let sandbox = requested && sandbox_available();
         for path in &module.manifest.backend.read_paths {
             if self.protected_read_path(path) {
@@ -676,20 +683,25 @@ impl SidecarManager {
         } else {
             None
         };
-        let child = command
-            .spawn()
-            .with_context(|| format!("could not start sidecar for {}", module.manifest.id))?;
-        #[cfg(windows)]
-        if let Some(job) = &job
-            && let Err(error) = containment::assign_job(job, &child)
         {
-            let mut child = child;
-            let _ = child.start_kill();
-            bail!("could not contain sidecar: {error}");
-        }
-
-        {
+            // Serialize the final check and registration with stop(). A delayed
+            // setup cannot spawn after the original backend grant was withdrawn.
             let mut processes = self.processes.lock().expect("sidecar lock");
+            if !lease.valid() {
+                return Ok(());
+            }
+            let child = command
+                .spawn()
+                .with_context(|| format!("could not start sidecar for {}", module.manifest.id))?;
+            #[cfg(windows)]
+            if let Some(job) = &job
+                && let Err(error) = containment::assign_job(job, &child)
+            {
+                let mut child = child;
+                let _ = child.start_kill();
+                bail!("could not contain sidecar: {error}");
+            }
+
             processes.insert(
                 module.manifest.id.clone(),
                 Sidecar {
@@ -711,6 +723,9 @@ impl SidecarManager {
         let deadline = tokio::time::Instant::now()
             + std::time::Duration::from_millis(module.manifest.backend.ready_timeout_ms);
         loop {
+            if !lease.valid() {
+                return Ok(());
+            }
             if self
                 .client
                 .get(&health_url)
@@ -1723,6 +1738,7 @@ args = ["--serve"]
         )
         .unwrap();
         let module = InstalledModule {
+            access: Default::default(),
             manifest: Manifest::load(root.path()).unwrap(),
             root: root.path().to_path_buf(),
             state: ModuleState::default(),
@@ -1796,6 +1812,7 @@ args = ["--serve"]
         )
         .unwrap();
         let module = InstalledModule {
+            access: Default::default(),
             manifest: Manifest::load(root.path()).unwrap(),
             root: root.path().to_path_buf(),
             state: ModuleState::default(),

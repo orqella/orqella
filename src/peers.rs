@@ -42,6 +42,8 @@ pub fn with_auth(request: reqwest::RequestBuilder, peer: &PeerConfig) -> reqwest
     }
 }
 
+pub(crate) const DENIED: &str = "Access denied by the machine";
+
 pub async fn probe(
     client: &reqwest::Client,
     peer: &PeerConfig,
@@ -72,7 +74,6 @@ pub async fn probe(
     match result {
         Ok(response) => {
             let status = response.status();
-            let body = response.text().await.unwrap_or_default();
             let online = status.is_success();
             PeerHealth {
                 id: peer.id.clone(),
@@ -82,11 +83,10 @@ pub async fn probe(
                 latency_ms: started.elapsed().as_millis(),
                 error: if online {
                     None
+                } else if matches!(status.as_u16(), 401 | 403) {
+                    Some(DENIED.into())
                 } else {
-                    Some(format!(
-                        "HTTP {status}: {}",
-                        body.chars().take(180).collect::<String>()
-                    ))
+                    Some(format!("HTTP {status}"))
                 },
                 url: resolved_url.map(str::to_string),
                 checked_at: crate::util::now_iso(),
@@ -94,19 +94,41 @@ pub async fn probe(
                 priority: peer.priority,
             }
         }
-        Err(error) => PeerHealth {
+        Err(_) => PeerHealth {
             id: peer.id.clone(),
             machine_id: peer.effective_machine_id().to_string(),
             name: peer.name.clone(),
             online: false,
             latency_ms: started.elapsed().as_millis(),
-            error: Some(error.to_string()),
+            error: Some("could not reach peer".into()),
             url: resolved_url.map(str::to_string),
             checked_at: crate::util::now_iso(),
             transport: peer.transport.as_str().to_string(),
             priority: peer.priority,
         },
     }
+}
+
+// Match the public client's JSON budget. Check actual bytes even for
+// chunked replies, and never include a transport URL in a module error.
+pub(crate) const JSON_LIMIT: usize = 8 * 1024 * 1024;
+
+pub(crate) async fn read_reply(mut response: reqwest::Response, limit: usize) -> Result<Vec<u8>> {
+    if response.content_length().is_some_and(|n| n > limit as u64) {
+        anyhow::bail!("peer reply too large");
+    }
+    let mut bytes = Vec::new();
+    while let Some(chunk) = response
+        .chunk()
+        .await
+        .map_err(|_| anyhow::anyhow!("incomplete peer reply"))?
+    {
+        if chunk.len() > limit - bytes.len() {
+            anyhow::bail!("peer reply too large");
+        }
+        bytes.extend_from_slice(&chunk);
+    }
+    Ok(bytes)
 }
 
 pub async fn fetch_json(
@@ -121,13 +143,14 @@ pub async fn fetch_json(
     let response = with_auth(client.get(format!("{url}{path}")), peer)
         .timeout(std::time::Duration::from_secs(4))
         .send()
-        .await?;
+        .await
+        .map_err(|_| anyhow::anyhow!("could not reach peer"))?;
     let status = response.status();
-    let body = response.text().await.unwrap_or_default();
     if !status.is_success() {
-        anyhow::bail!("peer returned {status}: {body}");
+        anyhow::bail!("peer returned {status}");
     }
-    serde_json::from_str(&body).context("peer returned invalid JSON")
+    let body = read_reply(response, JSON_LIMIT).await?;
+    serde_json::from_slice(&body).map_err(|_| anyhow::anyhow!("peer returned invalid JSON"))
 }
 
 #[cfg(test)]
@@ -239,7 +262,10 @@ mod coverage_tests {
         assert!(!health.online);
         let error = health.error.unwrap_or_default();
         assert!(error.contains("503"), "{error}");
-        assert!(error.contains("nope"), "{error}");
+        assert!(!error.contains("nope"), "{error}");
+        let url = serve_once("403 Forbidden", "peer-secret").await;
+        let health = probe(&reqwest::Client::new(), &peer("bad"), Some(&url)).await;
+        assert_eq!(health.error.as_deref(), Some(DENIED));
     }
 
     #[tokio::test]
@@ -257,15 +283,38 @@ mod coverage_tests {
             .unwrap_err();
         assert!(format!("{error:#}").contains("invalid JSON"));
 
-        let denied = serve_once("403 Forbidden", "denied").await;
+        let denied = serve_once("403 Forbidden", "private upstream detail").await;
         let error = fetch_json(&client, &peer("denied"), Some(&denied), "/x")
             .await
             .unwrap_err();
         assert!(format!("{error:#}").contains("403"));
+        assert!(!format!("{error:#}").contains("private"));
 
         let error = fetch_json(&client, &peer("none"), None, "/x")
             .await
             .unwrap_err();
         assert!(format!("{error:#}").contains("no reachable URL"));
+    }
+
+    #[tokio::test]
+    async fn peer_reply_budget_applies_without_a_content_length() {
+        for (limit, accepted) in [(5, false), (6, true)] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let address = listener.local_addr().unwrap();
+            tokio::spawn(async move {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                assert!(socket.read(&mut [0; 1024]).await.unwrap() > 0);
+                socket.write_all(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nabc\r\n3\r\ndef\r\n0\r\n\r\n").await.unwrap();
+            });
+            let response = reqwest::get(format!("http://{address}/private"))
+                .await
+                .unwrap();
+            let reply = read_reply(response, limit).await;
+            if accepted {
+                assert_eq!(reply.unwrap(), b"abcdef");
+            } else {
+                assert_eq!(reply.unwrap_err().to_string(), "peer reply too large");
+            }
+        }
     }
 }

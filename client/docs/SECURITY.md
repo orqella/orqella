@@ -26,9 +26,10 @@
 - The app iframe delegates microphone, camera, display capture, fullscreen, and
   clipboard permissions; the Tauri permission handler accepts all loopback and
   app-origin hosts.
-- Serves the shell shim, including the native token, only at a per-run
+- Serves the dashboard adapter, including the native token, only at a per-run
   unguessable path and only for the shell document. Module/app documents do not
-  receive it.
+  receive it. Notification messages from embedded apps require a live frame
+  registration matching both the source window and the leased origin.
 - Native endpoints require the native token, a shell-matching `Origin` when the
   browser sends one, and a non-cross-site `Sec-Fetch-Site`.
 - Does not expose the paired Tailscale device token to the dashboard or app

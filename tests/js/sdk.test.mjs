@@ -12,6 +12,9 @@ function harness({ hash = "", websocket = true } = {}) {
   const prepended = [];
   const removed = [];
   const documents = [];
+  const timers = new Map();
+  const diagnostics = [];
+  const clock = { now: 0 };
 
   class FakeCustomEvent {
     constructor(type, init = {}) {
@@ -39,6 +42,7 @@ function harness({ hash = "", websocket = true } = {}) {
     },
   };
   const window = {
+    crypto: { randomUUID: () => "test-document" },
     location: {
       hash,
       href: `http://orqella.localhost:9477/m/demo/index.html${hash}`,
@@ -77,18 +81,23 @@ function harness({ hash = "", websocket = true } = {}) {
     location: window.location,
     parent,
     URL,
-    console,
-    setTimeout: (callback) => callback(),
-    clearTimeout() {},
+    performance: { now: () => clock.now },
+    console: { error: (...args) => diagnostics.push(args.join(" ")) },
+    setTimeout(callback, ms) {
+      if (ms >= 30000) timers.set(callback, ms);
+      else callback();
+      return callback;
+    },
+    clearTimeout(callback) { timers.delete(callback); },
     CustomEvent: FakeCustomEvent,
   });
   vm.runInContext(source, context);
   const readyMessages = sent.splice(0);
 
-  const dispatch = (data) => {
+  const dispatch = (data, ...ports) => {
     for (const listener of listeners) {
       if (listener.type === "message") {
-        listener.callback({ source: parent, data });
+        listener.callback({ source: parent, data, ports });
       }
     }
   };
@@ -104,6 +113,12 @@ function harness({ hash = "", websocket = true } = {}) {
     document,
     parent,
     sent,
+    timers,
+    diagnostics,
+    clock,
+    emit(type, event) {
+      for (const listener of listeners) if (listener.type === type) listener.callback(event);
+    },
     dispatch,
     scroll,
     appended,
@@ -114,6 +129,98 @@ function harness({ hash = "", websocket = true } = {}) {
     FakeWebSocket,
   };
 }
+
+test("recovery cancellation can precede frame focus without stealing a later edit", () => {
+  for (const outcome of ["return", "expired", "new input", "disconnected", "removed"]) {
+    const h = harness();
+    const port = { postMessage() {}, close() {} };
+    h.dispatch({ type: "orqella:init" }, port);
+    port.onmessage({ data: { type: "orqella:context", recoveryShortcut: true,
+      context: { module: { id: "demo" }, node: { id: "local" }, surface: "page" } } });
+    let focused = true, restored = 0;
+    h.document.hasFocus = () => focused;
+    const input = { isConnected: true, focus() { restored++; } };
+    h.document.activeElement = input;
+    h.emit("keydown", { isTrusted: true, shiftKey: true, ctrlKey: true, code: "Period",
+      preventDefault() {}, stopImmediatePropagation() {} });
+    focused = false;
+    h.document.activeElement = h.document.body = {};
+    port.onmessage({ data: { type: "orqella:recovery-cancel" } });
+    assert.equal(restored, 0);
+    if (outcome === "expired") h.clock.now += 2000;
+    if (outcome === "new input") h.document.activeElement = {};
+    if (outcome === "removed") input.isConnected = false;
+    if (outcome === "disconnected") port.onmessage({ data: { type: "orqella:disconnected" } });
+    focused = true;
+    h.emit("focus");
+    h.emit("focus");
+    assert.equal(restored, Number(outcome === "return"), outcome);
+  }
+});
+
+test("private context receipt, replacement and stale-port refusal are document scoped", async () => {
+  const h = harness({ hash: "#__orqella_frame=abc" });
+  const api = h.window.orqella;
+  const contexts = [], ready = [];
+  api.onContext(value => contexts.push(value));
+  api.ready(value => ready.push(value));
+  const context = { module: { id: "demo" }, surface: "settings", node: { id: "local" } };
+  function connect() {
+    const messages = [];
+    const port = { postMessage: message => messages.push(message), close() { this.closed = true; } };
+    h.dispatch({ type: "orqella:init" }, port);
+    return { messages, port, update: context => port.onmessage({ data: { type: "orqella:context", context } }) };
+  }
+  const first = connect();
+  const pending = api.call("storage.set", { value: 1 });
+  for (const value of [null, [], {}, { ...context, node: { id: "peer" } }]) first.update(value);
+  h.dispatch({ type: "orqella:init", context });
+  assert.deepEqual(first.messages, []);
+  assert.equal(api.context, null);
+  first.update(context);
+  first.update({ ...context, surface: "page" });
+  first.update({ ...context, module: { id: "other" } });
+  assert.deepEqual(first.messages.map(m => m.type), ["orqella:request", "orqella:context-ready"]);
+  const second = connect();
+  await assert.rejects(pending, /disconnected/);
+  assert.ok(first.port.closed);
+  first.update(context);
+  second.update(context);
+  second.update(context);
+  assert.deepEqual(second.messages.map(m => m.type), ["orqella:context-ready"]);
+  assert.deepEqual(ready, [context]);
+  assert.deepEqual(contexts, [context, context, context]);
+  assert.equal(h.timers.size, 0);
+});
+
+test("a missed announcement can be recovered; broken callbacks never strand context or calls", async () => {
+  const h = harness({ hash: "#__orqella_frame=frame" });
+  const api = h.window.orqella;
+  h.dispatch({ type: "orqella:ping", nonce: "stale" });
+  assert.equal(h.sent.length, 0);
+  h.dispatch({ type: "orqella:ping", nonce: "frame" });
+  assert.equal(h.sent.pop().message.documentId, "test-document");
+  const observed = [];
+  const fail = () => { throw new Error("private detail"); };
+  api.onContext(fail);
+  api.ready(async () => fail());
+  api.ready(ctx => observed.push(ctx.module.id));
+  const queued = api.call("module.info");
+  const messages = [];
+  const port = { postMessage: data => messages.push(data), close() {} };
+  h.dispatch({ type: "orqella:init" }, port);
+  const context = { module: { id: "demo" }, node: { id: "local" }, surface: "overview" };
+  port.onmessage({ data: { type: "orqella:context", context } });
+  h.dispatch({ type: "orqella:ping", nonce: "frame" });
+  api.ready(fail);
+  assert.deepEqual(observed, ["demo"]);
+  assert.equal(h.sent.length, 0);
+  assert.deepEqual(messages.map(m => m.type), ["orqella:request", "orqella:context-ready"]);
+  port.onmessage({ data: { type: "orqella:response", id: messages[0].id, ok: true, result: "done" } });
+  assert.equal(await queued, "done");
+  assert.equal(h.diagnostics.length, 3);
+  assert.ok(h.diagnostics.every(text => !text.includes("private")));
+});
 
 test("requests are queued until init and carry the frame nonce", async () => {
   const h = harness({ hash: "#__orqella_frame=nonce%201" });
@@ -147,6 +254,34 @@ test("ready callbacks run immediately or after init", () => {
   h.window.orqella.onContext((context) => seen.push(context));
   h.dispatch({ type: "orqella:context", context: { theme: "foundry" } });
   assert.deepEqual(h.window.orqella.context, { theme: "foundry" });
+});
+
+test("queued and sent calls expire exactly once, without replay or credential fallback", async () => {
+  const h = harness({ hash: "#__orqella_ws=expired" });
+  const api = h.window.orqella;
+  const pending = Array.from({ length: 64 }, () => api.call("agent.start"));
+  await assert.rejects(api.call("agent.start"), /Too many/);
+  const expired = Promise.all(pending.map(p => assert.rejects(p, /did not connect/)));
+  for (const fn of h.timers.keys()) { h.timers.delete(fn); fn(); }
+  await expired;
+  h.dispatch({ type: "orqella:init", context: { ws_token: "fresh" } });
+  assert.equal(h.sent.length, 0);
+  const socket = () => new URL(new h.window.WebSocket("ws://orqella.localhost:9477/m/demo/ws/live").url);
+  assert.equal(socket().searchParams.get("__orqella_ws"), "fresh");
+  const sent = api.call("agent.start");
+  const [timer] = h.timers.keys();
+  h.timers.delete(timer);
+  timer();
+  await assert.rejects(sent, /before retrying/);
+  h.dispatch({ type: "orqella:response", id: h.sent[0].message.id, ok: true });
+  h.dispatch({ type: "orqella:context", context: { ws_token: "" } });
+  assert.equal(socket().search, "");
+  const last = api.call("agent.status");
+  h.dispatch({ type: "orqella:disconnected" });
+  await assert.rejects(last, /disconnected/);
+  await assert.rejects(api.call("module.info"), /disconnected/);
+  assert.equal(h.timers.size, 0);
+  assert.equal(h.sent.length, 2);
 });
 
 test("failed responses reject with the daemon error", async () => {

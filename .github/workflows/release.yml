@@ -34,6 +34,7 @@ jobs:
     outputs:
       version: ${{ steps.version.outputs.version }}
       tag: ${{ steps.version.outputs.tag }}
+      commit: ${{ steps.version.outputs.commit }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
@@ -54,25 +55,44 @@ jobs:
           fi
           echo "version=${version}" >> "$GITHUB_OUTPUT"
           echo "tag=${RELEASE_TAG}" >> "$GITHUB_OUTPUT"
+          echo "commit=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+      - name: Require a reviewed Windows pair before building
+        shell: pwsh
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: ./scripts/windows-desktop.ps1 -Version $env:VERSION -Check
+
+  platform-checks:
+    needs: prepare
+    permissions:
+      contents: read
+    uses: ./.github/workflows/check-platform.yml
+    with:
+      commit: ${{ needs.prepare.outputs.commit }}
 
   sign:
     name: Sign update manifest
-    needs: prepare
+    needs: [prepare, build]
+    permissions:
+      contents: read
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           submodules: recursive
-          ref: ${{ needs.prepare.outputs.tag }}
+          ref: ${{ needs.prepare.outputs.commit }}
           persist-credentials: false
-          # release-verify.sh resolves a committed manifest's release commit
-          # with git merge-base, so keep the tagged commit's history.
-          fetch-depth: 0
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          path: archives
+          pattern: orqella-*-*64
+          merge-multiple: true
       - name: Install minisign
         run: sudo apt-get update && sudo apt-get install -y minisign
       - name: Sign or verify the update manifest
         id: manifest
         env:
+          ARCHIVE_DIR: archives
           VERSION: ${{ needs.prepare.outputs.version }}
           ORQELLA_UPDATE_PUBLIC_KEY: ${{ secrets.ORQELLA_UPDATE_PUBLIC_KEY }}
           MINISIGN_PRIVATE_KEY: ${{ secrets.MINISIGN_PRIVATE_KEY }}
@@ -86,6 +106,8 @@ jobs:
               exit 1
             fi
             key="${RUNNER_TEMP}/orqella-update.key"
+            umask 077
+            trap 'rm -f "$key" "$key.decoded"' EXIT
             printf '%s\n' "${MINISIGN_PRIVATE_KEY}" > "${key}"
             if ! grep -q '^untrusted comment:' "${key}"; then
               # Also accept a base64-encoded copy of the key file.
@@ -98,34 +120,14 @@ jobs:
               fi
             fi
             chmod 600 "${key}"
-            # Replace any committed manifest from an earlier release.
-            rm -f ORQELLA_UPDATE.json ORQELLA_UPDATE.json.minisig
-            MINISIGN_SECRET_KEY="${key}" \
-              MINISIGN_PASSWORD="${MINISIGN_PASSWORD}" \
-              VERSION="${VERSION}" \
-              COMMIT="$(git rev-parse HEAD)" \
-              scripts/release-sign.sh
-            # The signed manifest names the tagged commit itself, so allow the
-            # current commit instead of requiring the manifest-only commit.
-            ALLOW_CURRENT_COMMIT=1 \
-              ORQELLA_UPDATE_PUBLIC_KEY="${ORQELLA_UPDATE_PUBLIC_KEY}" \
-              scripts/release-verify.sh
-            echo "present=true" >> "$GITHUB_OUTPUT"
-            exit 0
-          fi
-          if [ -f ORQELLA_UPDATE.json ] && [ -f ORQELLA_UPDATE.json.minisig ]; then
-            if [ -z "${ORQELLA_UPDATE_PUBLIC_KEY}" ]; then
-              echo "ORQELLA_UPDATE_PUBLIC_KEY is required to verify a committed update manifest" >&2
-              exit 1
-            fi
-            ORQELLA_UPDATE_PUBLIC_KEY="${ORQELLA_UPDATE_PUBLIC_KEY}" \
-              scripts/release-verify.sh
+            MINISIGN_SECRET_KEY="${key}" scripts/release-sign.sh
+            scripts/release-verify.sh
             echo "present=true" >> "$GITHUB_OUTPUT"
             exit 0
           fi
           if [ -n "${ORQELLA_UPDATE_PUBLIC_KEY}" ]; then
             echo "ORQELLA_UPDATE_PUBLIC_KEY is configured, so this release must include a signed ORQELLA_UPDATE.json and .minisig." >&2
-            echo "Set MINISIGN_PRIVATE_KEY to sign in CI, or run scripts/release-sign.sh before tagging; see docs/RELEASE.md." >&2
+            echo "Set MINISIGN_PRIVATE_KEY to sign in CI, or sign the built artifacts offline; see docs/RELEASE.md." >&2
             exit 1
           fi
           echo "No update manifest is configured; publishing checksum-only assets."
@@ -135,13 +137,13 @@ jobs:
         with:
           name: orqella-update-manifest
           path: |
-            ORQELLA_UPDATE.json
-            ORQELLA_UPDATE.json.minisig
+            archives/ORQELLA_UPDATE.json
+            archives/ORQELLA_UPDATE.json.minisig
           if-no-files-found: error
 
   build:
     name: Build ${{ matrix.platform }}
-    needs: [prepare, sign]
+    needs: [prepare, platform-checks]
     environment: release
     permissions:
       contents: write
@@ -175,7 +177,7 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           submodules: recursive
-          ref: ${{ needs.prepare.outputs.tag }}
+          ref: ${{ needs.prepare.outputs.commit }}
           persist-credentials: false
       - name: Check Windows signing configuration
         if: matrix.os == 'windows-2022'
@@ -349,9 +351,11 @@ jobs:
     needs: [prepare, build]
     environment: release
     permissions:
-      contents: write
+      contents: read
       id-token: write
     runs-on: windows-2022
+    outputs:
+      digest: ${{ steps.setup.outputs.digest }}
     env:
       ARTIFACT_SIGNING_ENDPOINT: ${{ vars.ARTIFACT_SIGNING_ENDPOINT }}
       ARTIFACT_SIGNING_ACCOUNT: ${{ vars.ARTIFACT_SIGNING_ACCOUNT }}
@@ -360,7 +364,7 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           submodules: recursive
-          ref: ${{ needs.prepare.outputs.tag }}
+          ref: ${{ needs.prepare.outputs.commit }}
           persist-credentials: false
       - name: Check Windows signing configuration
         shell: pwsh
@@ -383,59 +387,21 @@ jobs:
           $exe = Get-ChildItem dist/windows/unpacked -Recurse -Filter orqella.exe | Select-Object -First 1
           if (-not $exe) { throw "orqella.exe was not found in the archive" }
           "daemon_exe=$($exe.FullName)" >> $env:GITHUB_OUTPUT
-      - name: Fetch the latest desktop setup
+      - name: Verify the reviewed Desktop installer
         id: desktop
         shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}
-        run: |
-          $ErrorActionPreference = "Stop"
-          $releases = gh api "repos/$env:GITHUB_REPOSITORY/releases?per_page=100" | ConvertFrom-Json
-          $desktop = $releases |
-            Where-Object {
-              $_.tag_name -match '^desktop-v[0-9]+\.[0-9]+\.[0-9]+$' -and
-              -not $_.draft -and -not $_.prerelease
-            } |
-            Sort-Object { [version]($_.tag_name -replace '^desktop-v','') } -Descending |
-            Select-Object -First 1
-          if (-not $desktop) {
-            Write-Host "No published desktop release; building the daemon-only setup."
-            exit 0
-          }
-          New-Item -ItemType Directory -Force dist/desktop | Out-Null
-          gh release download $desktop.tag_name --pattern '*-setup.exe' --dir dist/desktop
-          if ($LASTEXITCODE -ne 0) {
-            Write-Warning "Could not download the desktop setup; skipping the combined installer."
-            exit 0
-          }
-          gh release download $desktop.tag_name --pattern 'SHA256SUMS.txt' --dir dist/desktop
-          if ($LASTEXITCODE -ne 0) {
-            Write-Warning "Could not download the desktop checksums; skipping the combined installer."
-            exit 0
-          }
-          $setup = Get-ChildItem dist/desktop/*setup.exe | Select-Object -First 1
-          if (-not $setup) {
-            Write-Warning "No desktop setup was found in $($desktop.tag_name); skipping the combined installer."
-            exit 0
-          }
-          $line = Get-Content dist/desktop/SHA256SUMS.txt |
-            Where-Object { $_ -match ([regex]::Escape($setup.Name) + '$') } |
-            Select-Object -First 1
-          if (-not $line) { throw "no checksum for $($setup.Name)" }
-          $expected = ($line -split '\s+')[0].ToLower()
-          $actual = (Get-FileHash $setup.FullName -Algorithm SHA256).Hash.ToLower()
-          if ($actual -ne $expected) { throw "checksum mismatch for $($setup.Name)" }
-          "desktop_setup=$($setup.FullName)" >> $env:GITHUB_OUTPUT
-          "desktop_tag=$($desktop.tag_name)" >> $env:GITHUB_OUTPUT
+          VERSION: ${{ needs.prepare.outputs.version }}
+        run: ./scripts/windows-desktop.ps1 -Version $env:VERSION
       - name: Sign in to Azure
-        if: steps.desktop.outputs.desktop_setup != '' && hashFiles('installer/windows/orqella.nsi') != ''
         uses: azure/login@a641126d1b8aa4d1fa005f4f92df94a3a4c4c906 # v3.1.0
         with:
           client-id: ${{ secrets.AZURE_CLIENT_ID }}
           tenant-id: ${{ secrets.AZURE_TENANT_ID }}
           subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
       - name: Compile the combined setup
-        if: steps.desktop.outputs.desktop_setup != '' && hashFiles('installer/windows/orqella.nsi') != ''
+        id: setup
         shell: pwsh
         env:
           VERSION: ${{ needs.prepare.outputs.version }}
@@ -460,17 +426,17 @@ jobs:
             "/DVERSION=$env:VERSION",
             "/DVI_VERSION=$viVersion",
             "/DDAEMON_EXE=$env:DAEMON_EXE",
+            "/DDESKTOP_SETUP=$env:DESKTOP_SETUP",
             "/DOUTFILE=$outfile",
             "/DICON=$((Resolve-Path 'client/desktop/src-tauri/icons/icon.ico').Path)"
           )
-          if ($env:DESKTOP_SETUP) { $nsisArgs += "/DDESKTOP_SETUP=$env:DESKTOP_SETUP" }
           & $makensis @nsisArgs installer/windows/orqella.nsi
           if ($LASTEXITCODE -ne 0) { throw "makensis failed" }
           & "$env:GITHUB_WORKSPACE\scripts\sign-windows.ps1" $outfile
           $hash = (Get-FileHash $outfile -Algorithm SHA256).Hash.ToLower()
           "$hash  $name" | Set-Content "dist\$name.sha256"
+          "digest=$hash" >> $env:GITHUB_OUTPUT
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
-        if: steps.desktop.outputs.desktop_setup != '' && hashFiles('installer/windows/orqella.nsi') != ''
         with:
           name: orqella-windows-setup
           path: |
@@ -486,12 +452,23 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           submodules: recursive
-          ref: ${{ needs.prepare.outputs.tag }}
+          ref: ${{ needs.prepare.outputs.commit }}
           persist-credentials: false
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           path: artifacts
           merge-multiple: true
+      - name: Require the exact combined setup from the signing job
+        working-directory: artifacts
+        env:
+          EXPECTED: ${{ needs.windows-installer.outputs.digest }}
+          VERSION: ${{ needs.prepare.outputs.version }}
+        run: |
+          set -euo pipefail
+          setup="Orqella-Setup-$VERSION-windows-x86_64.exe"
+          test -s "$setup"
+          test "$EXPECTED" = "$(sha256sum "$setup" | cut -d ' ' -f1)"
+          test "$EXPECTED  $setup" = "$(tr -d '\r' < "$setup.sha256")"
       - name: Add checksums and update manifest
         shell: bash
         run: |
@@ -501,11 +478,14 @@ jobs:
             (cd artifacts && sha256sum install.sh > install.sh.sha256)
           fi
           cat artifacts/*.sha256 > artifacts/SHA256SUMS.txt
-          # A CI-signed or committed manifest arrives in the merged artifact
-          # download. Keep the checkout copy as a fallback for older workflows.
-          if [ ! -f artifacts/ORQELLA_UPDATE.json ] && [ -f ORQELLA_UPDATE.json ]; then
-            cp ORQELLA_UPDATE.json artifacts/
-            cp ORQELLA_UPDATE.json.minisig artifacts/
+      - name: Verify final signed daemon archives
+        env:
+          ORQELLA_UPDATE_PUBLIC_KEY: ${{ secrets.ORQELLA_UPDATE_PUBLIC_KEY }}
+          ARCHIVE_DIR: artifacts
+        run: |
+          if [ -n "$ORQELLA_UPDATE_PUBLIC_KEY" ] || [ -f artifacts/ORQELLA_UPDATE.json ]; then
+            sudo apt-get update && sudo apt-get install -y minisign
+            scripts/release-verify.sh
           fi
       - name: Publish GitHub release
         env:
@@ -531,9 +511,8 @@ jobs:
           It does not use sudo or require Rust.
 
           Windows: download `Orqella-Setup-<version>-windows-x86_64.exe` from
-          this release when present. It installs the daemon, CLI, desktop app,
-          and startup entry for the current user. If no setup is attached, use
-          the Windows archive. The Windows archive binary and the combined
+          this release. It installs the daemon, CLI, desktop app,
+          and startup entry for the current user. The Windows archive binary and the combined
           setup are Authenticode-signed.
 
           Launch Orqella Desktop or run `orqella open`. On first launch you
@@ -543,11 +522,11 @@ jobs:
           `SHA256SUMS.txt`. The archives include the README, license, changelog,
           and an SBOM.
 
-          Installed daemons update from this release:
+          Once signed archive hashes are available, review the release and use the returned review ID:
 
           ```bash
           orqella update check
-          orqella update apply
+          orqella update apply --review <review-id>
           ```
 
           The updater selects the archive for the current platform, verifies

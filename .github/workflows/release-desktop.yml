@@ -43,6 +43,7 @@ jobs:
     outputs:
       version: ${{ steps.version.outputs.version }}
       tag: ${{ steps.version.outputs.tag }}
+      commit: ${{ steps.version.outputs.commit }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
@@ -61,12 +62,22 @@ jobs:
           fi
           echo "version=${version}" >> "$GITHUB_OUTPUT"
           echo "tag=${RELEASE_TAG}" >> "$GITHUB_OUTPUT"
+          echo "commit=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+
+  platform-checks:
+    needs: prepare
+    permissions:
+      contents: read
+    uses: ./.github/workflows/check-platform.yml
+    with:
+      commit: ${{ needs.prepare.outputs.commit }}
+      desktop: true
 
   prepare-release:
     name: Create desktop draft release
     permissions:
       contents: write
-    needs: prepare
+    needs: [prepare, platform-checks]
     runs-on: ubuntu-24.04
     steps:
       - name: Create the draft release once
@@ -116,7 +127,7 @@ jobs:
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
-          ref: ${{ needs.prepare.outputs.tag }}
+          ref: ${{ needs.prepare.outputs.commit }}
           persist-credentials: false
       - name: Check Windows signing configuration
         if: matrix.os == 'windows-2022'

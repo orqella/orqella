@@ -133,38 +133,44 @@ pub(super) async fn call_module_tool(
         )
             .into_response();
     }
-    match state
-        .sidecars
-        .request(&module_id, "POST", &tool.path, Some(arguments))
-        .await
-    {
-        Ok(result) => {
-            let encoded = serde_json::to_vec(&result).unwrap_or_default();
-            if encoded.len() > 2 * 1024 * 1024 {
-                return (
-                    StatusCode::BAD_GATEWAY,
-                    "module MCP tool result exceeds the 2 MiB limit",
-                )
-                    .into_response();
+    let Ok(lease) = module.lease(&["backend", "mcp"]) else {
+        return StatusCode::FORBIDDEN.into_response();
+    };
+    module_response(lease, async {
+        match state
+            .sidecars
+            .request(&module_id, "POST", &tool.path, Some(arguments))
+            .await
+        {
+            Ok(result) => {
+                let encoded = serde_json::to_vec(&result).unwrap_or_default();
+                if encoded.len() > 2 * 1024 * 1024 {
+                    return (
+                        StatusCode::BAD_GATEWAY,
+                        "module MCP tool result exceeds the 2 MiB limit",
+                    )
+                        .into_response();
+                }
+                state.audit(
+                    "mcp.module_tool",
+                    json!({ "module": module_id, "tool": tool_name }),
+                );
+                Json(json!({
+                    "ok": true,
+                    "module": module_id,
+                    "tool": tool_name,
+                    "result": result,
+                }))
+                .into_response()
             }
-            state.audit(
-                "mcp.module_tool",
-                json!({ "module": module_id, "tool": tool_name }),
-            );
-            Json(json!({
-                "ok": true,
-                "module": module_id,
-                "tool": tool_name,
-                "result": result,
-            }))
-            .into_response()
+            Err(error) => (
+                StatusCode::BAD_GATEWAY,
+                format!("module MCP tool failed: {error:#}"),
+            )
+                .into_response(),
         }
-        Err(error) => (
-            StatusCode::BAD_GATEWAY,
-            format!("module MCP tool failed: {error:#}"),
-        )
-            .into_response(),
-    }
+    })
+    .await
 }
 
 /// Mount the opt-in Streamable HTTP MCP endpoint at `/mcp`.

@@ -80,9 +80,219 @@ async fn lifecycle_requires_privilege_and_confirms_the_exact_staged_tree() {
     assert!(state.modules.get("demo").is_some());
 }
 
+#[cfg(test)]
+#[tokio::test]
+async fn git_review_is_bound_to_the_verified_release_and_destination() {
+    use crate::modules::{git, signing};
+    use axum::body::to_bytes;
+    let home = tempfile::tempdir().unwrap();
+    let state = AppState::new(Paths::from_root(home.path()).unwrap(), Config::default())
+        .await
+        .unwrap();
+    let other = tempfile::tempdir().unwrap();
+    let second = AppState::new(Paths::from_root(other.path()).unwrap(), Config::default())
+        .await
+        .unwrap();
+    let source = home.path().join("source");
+    std::fs::create_dir(&source).unwrap();
+    std::fs::write(source.join("module.toml"),
+        "schema=1\nid='review'\nname='Review'\nversion='1.0.0'\napi_version='1'\nentry='page.html'\npermissions=['app.open','storage']\n[[config.fields]]\nkey='label'\ntype='text'\nlabel='Label'\ndefault='old'\n").unwrap();
+    std::fs::write(source.join("page.html"), "first").unwrap();
+    git::init_checkout(&source, "initial").unwrap();
+    let url = format!("file://{}", source.display());
+    let key = ed25519_dalek::SigningKey::generate(&mut rand::rngs::OsRng);
+    let replacement = ed25519_dalek::SigningKey::generate(&mut rand::rngs::OsRng);
+    let trusted = state.config().trusted_module_keys.len();
+    let prepare = |action: &str| Lifecycle {
+        action: action.into(),
+        url: url.clone(),
+        id: "review".into(),
+        review_git: true,
+        preview: true,
+        ..Default::default()
+    };
+    async fn preview(state: &Arc<AppState>, request: Lifecycle) -> Value {
+        let res = run_lifecycle(state, request, false).await.unwrap();
+        let data: Value =
+            serde_json::from_slice(&to_bytes(res.into_body(), 65536).await.unwrap()).unwrap();
+        data["plan"].clone()
+    }
+    let apply = |action: &str, plan: &Value, decision: &str| Lifecycle {
+        confirmation: plan["confirmation"].as_str().unwrap().to_owned(),
+        approve_once: decision.to_owned(),
+        preview: false,
+        ..prepare(action)
+    };
+    let unsigned = preview(&state, prepare("install")).await;
+    assert_eq!(unsigned["publisher"]["signed"], false);
+    assert!(
+        run_lifecycle(&state, apply("install", &unsigned, ""), false)
+            .await
+            .is_err()
+    );
+    let signature = signing::sign_tree(&source, &key).unwrap();
+    git::commit_all(&source, "sign").unwrap();
+    let plan = preview(&state, prepare("install")).await;
+    assert_eq!(plan["publisher"]["public_key"], signature.public_key);
+    assert_eq!(plan["publisher"]["trusted"], false);
+    assert_eq!(plan["digest"], unsigned["digest"]);
+    assert_ne!(plan["confirmation"], unsigned["confirmation"]);
+    let approve = || apply("install", &plan, &signature.fingerprint);
+    assert!(run_lifecycle(&second, approve(), false).await.is_err());
+    assert!(
+        run_lifecycle(&state, apply("install", &plan, "unsigned"), false)
+            .await
+            .is_err()
+    );
+    assert!(
+        state
+            .modules
+            .install_from_source_with_options(&url, None, true)
+            .is_err()
+    );
+    signing::sign_tree(&source, &replacement).unwrap();
+    git::commit_all(&source, "different signer, identical files").unwrap();
+    assert!(run_lifecycle(&state, approve(), false).await.is_err());
+    assert!(state.modules.get("review").is_none());
+    let latest = preview(&state, prepare("install")).await;
+    let one = || {
+        apply(
+            "install",
+            &latest,
+            latest["publisher"]["fingerprint"].as_str().unwrap(),
+        )
+    };
+    assert_eq!(
+        run_lifecycle(&state, one(), false).await.unwrap().status(),
+        StatusCode::OK
+    );
+    assert!(!state.modules.get("review").unwrap().grants("app.open"));
+    assert_eq!(state.config().trusted_module_keys.len(), trusted);
+    let grant = || {
+        state
+            .modules
+            .set_permissions("review", vec!["app.open".into(), "storage".into()])
+            .unwrap()
+    };
+    grant();
+    state
+        .modules
+        .set_config("review", [("label".to_owned(), json!("keep"))].into())
+        .unwrap();
+    let data = state.paths.module_dir("review").join("data");
+    let owner = || state.modules.get("review").unwrap().state.agent_lineage;
+    let mut previous_owner = owner();
+    std::fs::create_dir_all(&data).unwrap();
+    std::fs::write(data.join("file"), "runtime").unwrap();
+    let host_data = state.paths.data_dir.join("module-data");
+    std::fs::create_dir_all(&host_data).unwrap();
+    std::fs::write(host_data.join("review.json"), "{}").unwrap();
+    std::fs::write(source.join("page.html"), "new release").unwrap();
+    git::commit_all(&source, "invalid signature").unwrap();
+    assert!(
+        run_lifecycle(&state, prepare("update"), false)
+            .await
+            .is_err()
+    );
+    signing::sign_tree(&source, &replacement).unwrap();
+    git::commit_all(&source, "signed new release").unwrap();
+    let update = preview(&state, prepare("update")).await;
+    assert_eq!(update["signer_changed"], false);
+    assert_eq!(update["publisher"]["trusted"], false);
+    assert!(
+        run_lifecycle(&state, apply("update", &update, ""), false)
+            .await
+            .is_err()
+    );
+    let approved = apply(
+        "update",
+        &update,
+        update["publisher"]["fingerprint"].as_str().unwrap(),
+    );
+    assert_eq!(
+        run_lifecycle(&state, approved, false)
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::OK
+    );
+    assert!(state.modules.get("review").unwrap().grants("app.open"));
+    assert_eq!(owner(), previous_owner);
+    for signer in [Some(&key), None, None, Some(&replacement)] {
+        if let Some(signer) = signer {
+            signing::sign_tree(&source, signer).unwrap();
+        } else {
+            let _ = std::fs::remove_file(source.join(signing::SIGNATURE_FILE));
+        }
+        git::commit_all(&source, "review identity").unwrap();
+        let next = preview(&state, prepare("update")).await;
+        let changed = next["previous_signer"] != next["git_signer"];
+        assert_eq!(next["signer_changed"], changed);
+        assert_eq!(next["source_changed"], false);
+        let decision = next["git_signer"].as_str().unwrap();
+        let approved = apply("update", &next, decision);
+        assert_eq!(
+            run_lifecycle(&state, approved, false)
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::OK
+        );
+        let module = state.modules.get("review").unwrap();
+        assert_eq!(owner() != previous_owner, changed);
+        previous_owner = owner();
+        assert_eq!(module.state.granted_permissions.is_empty(), changed);
+        assert_eq!(module.state.config["label"], "keep");
+        assert_eq!(
+            std::fs::read_to_string(data.join("file")).unwrap(),
+            "runtime"
+        );
+        assert!(host_data.join("review.json").exists());
+        grant();
+    }
+    let history = state.modules.history().unwrap();
+    let point = history
+        .code
+        .iter()
+        .find(|s| s.git_signer.as_deref() == Some("unsigned"))
+        .unwrap();
+    let restore = state
+        .modules
+        .prepare_restore("review", &point.snapshot)
+        .unwrap();
+    let rollback = state.modules.preview(&restore).unwrap();
+    assert!(rollback.signer_changed && !rollback.source_changed);
+    let restored = state
+        .modules
+        .apply(restore, Some(&rollback.confirmation))
+        .unwrap();
+    assert!(restored.granted_permissions.is_empty());
+    let restarted = crate::modules::ModuleStore::load(state.paths.clone())
+        .await
+        .unwrap();
+    let after = restarted.get("review").unwrap();
+    assert_ne!(after.state.agent_lineage, previous_owner);
+    assert_eq!(after.state.agent_lineage, owner());
+    assert!(after.state.granted_permissions.is_empty());
+    assert_eq!(after.state.config["label"], "keep");
+    git::run(
+        &source,
+        &["reset", "--hard", latest["git_revision"].as_str().unwrap()],
+    )
+    .unwrap();
+    state.modules.remove("review").unwrap();
+    assert!(run_lifecycle(&state, one(), false).await.is_err());
+}
+
 #[derive(Default, Deserialize, Serialize)]
 #[serde(default, deny_unknown_fields)]
 struct Lifecycle {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    config_revision: Option<uuid::Uuid>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    review_git: bool,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    approve_once: String,
     action: String,
     id: String,
     snapshot: String,
@@ -143,6 +353,9 @@ async fn peer_lifecycle(
 async fn lifecycle(state: &Arc<AppState>, body: Lifecycle) -> Response {
     match run_lifecycle(state, body, false).await {
         Ok(response) => response,
+        Err(error) if error.is::<crate::modules::store::StalePlan>() => {
+            api_error(StatusCode::BAD_REQUEST, "stale_digest", error.to_string())
+        }
         Err(error) => (StatusCode::BAD_REQUEST, format!("{error:#}")).into_response(),
     }
 }
@@ -152,7 +365,22 @@ async fn run_lifecycle(
     body: Lifecycle,
     legacy_update: bool,
 ) -> Result<Response> {
+    use crate::modules::store::GitPolicy;
     use crate::modules::{index, manifest::host_platform};
+    let policy = if body.review_git {
+        if legacy_update
+            || body.allow_unsigned
+            || !matches!(body.action.as_str(), "install" | "update")
+        {
+            bail!("invalid Git review request");
+        }
+        GitPolicy::ReviewRelease
+    } else {
+        GitPolicy::traditional(body.allow_unsigned)
+    };
+    if !body.approve_once.is_empty() && (!body.review_git || body.preview) {
+        bail!("release approval requires a reviewed Git change");
+    }
     let store = Arc::clone(&state.modules);
     store.attach_sidecars(&state.sidecars);
     let id = body.id.clone();
@@ -175,13 +403,19 @@ async fn run_lifecycle(
         }
         "restore_data" => {
             let result = tokio::task::spawn_blocking(move || {
-                store.restore_data(&id, &body.snapshot, &body.source, &body.target_source)
+                store.restore_data_checked(
+                    &id,
+                    &body.snapshot,
+                    &body.source,
+                    &body.target_source,
+                    body.config_revision,
+                )
             })
             .await?;
             return Ok(finish_install(state, result, &event, None).await);
         }
         "remove" if !body.preview => {
-            return Ok(remove_module(State(Arc::clone(state)), Path(id)).await);
+            return Ok(remove_checked(state, id, body.config_revision).await);
         }
         "restore" => {
             let modules = Arc::clone(&store);
@@ -220,13 +454,13 @@ async fn run_lifecycle(
                 let modules = Arc::clone(&store);
                 tokio::task::spawn_blocking(move || {
                     if body.action == "update" {
-                        modules.prepare_git(&id, body.allow_unsigned)
+                        modules.prepare_git(&id, policy)
                     } else if !body.url.trim().is_empty() {
                         let branch = body.branch.trim();
                         modules.prepare_remote(
                             body.url.trim(),
                             (!branch.is_empty()).then_some(branch),
-                            body.allow_unsigned,
+                            policy,
                         )
                     } else if !body.path.trim().is_empty() {
                         modules.prepare_local(std::path::Path::new(body.path.trim()))
@@ -246,14 +480,32 @@ async fn run_lifecycle(
     if !legacy_update && body.confirmation.is_empty() {
         bail!("preview the change and confirm the plan first");
     }
-    let result = tokio::task::spawn_blocking(move || {
-        store.apply(
+    let (result, audit) = tokio::task::spawn_blocking(move || -> Result<_> {
+        let audit = if !legacy_update {
+            let plan = store.preview(&change)?;
+            if plan.confirmation != body.confirmation {
+                bail!(crate::modules::store::StalePlan("change plan expired; compare the current versions again"));
+            }
+            if body.review_git {
+                let required = plan.publisher.as_ref().filter(|p| !p.trusted)
+                    .map(|p| p.fingerprint.as_deref().unwrap_or("unsigned")).unwrap_or_default();
+                if required != body.approve_once {
+                    bail!("approve this exact release after reviewing its publisher and changes");
+                }
+            }
+            Some(json!({"digest":plan.digest, "git_revision":plan.git_revision, "publisher":plan.publisher,
+                "approved_once": !body.approve_once.is_empty(), "source_changed":plan.source_changed,
+                "signer_changed": plan.signer_changed, "previous_signer":plan.previous_signer, "git_signer": plan.git_signer,
+                "customized":plan.customized, "rollback":plan.rollback}))
+        } else { None };
+        let result = store.apply(
             change,
             (!legacy_update).then_some(body.confirmation.as_str()),
-        )
+        )?;
+        Ok((result, audit))
     })
-    .await?;
-    Ok(finish_install(state, result, &event, None).await)
+    .await??;
+    Ok(finish_install(state, Ok(result), &event, audit).await)
 }
 
 pub(super) async fn sync_module(
@@ -263,7 +515,7 @@ pub(super) async fn sync_module(
     let Some(module) = state.modules.get(&module_id) else {
         return (StatusCode::NOT_FOUND, "module not found").into_response();
     };
-    let peer = match peer_by_id(&state, &peer_id).await {
+    let peer = match peer_by_id(&state, &peer_id) {
         Ok(peer) => peer,
         Err(error) => return (StatusCode::NOT_FOUND, error.to_string()).into_response(),
     };
@@ -340,19 +592,8 @@ pub(super) async fn sync_module(
             );
             Json(json!({ "ok": true, "peer": peer_id, "module": module_id })).into_response()
         }
-        Ok(response) => (
-            StatusCode::BAD_GATEWAY,
-            format!(
-                "peer import failed: {}",
-                response.text().await.unwrap_or_default()
-            ),
-        )
-            .into_response(),
-        Err(error) => (
-            StatusCode::BAD_GATEWAY,
-            format!("peer sync failed: {error}"),
-        )
-            .into_response(),
+        Ok(response) => module_failure(response, &peer.name).await,
+        Err(error) => target_error(error),
     }
 }
 
@@ -367,6 +608,7 @@ pub(super) enum InventoryAudience {
 
 #[derive(Serialize)]
 struct InventoryEntry {
+    access_revision: uuid::Uuid,
     #[serde(flatten)]
     module: crate::modules::store::ModuleView,
     sidecar: crate::modules::sidecar::SidecarStatus,
@@ -381,7 +623,13 @@ pub(super) async fn module_inventory(
     // A cold list can wait on Git for every checkout. Keep that work off
     // the executor threads handling other API, asset and WebSocket traffic.
     let store = Arc::clone(&state.modules);
-    let Ok(views) = tokio::task::spawn_blocking(move || store.list()).await else {
+    // Read before taking the snapshot: a concurrent commit can cause one
+    // redundant refresh, but never a missed change during the Git probes.
+    let access_revision = *store.watch_access().borrow();
+    let machine =
+        matches!(audience, InventoryAudience::Peer).then(|| state.config().machine_id.clone());
+    let Ok(views) = tokio::task::spawn_blocking(move || store.inventory(machine.as_deref())).await
+    else {
         return (
             StatusCode::INTERNAL_SERVER_ERROR,
             "module inventory unavailable",
@@ -391,9 +639,14 @@ pub(super) async fn module_inventory(
     let modules = views
         .into_iter()
         .map(|module| InventoryEntry {
+            access_revision,
             sidecar: state.sidecars.status(&module.manifest.id),
-            ws_token: matches!(audience, InventoryAudience::Local)
-                .then(|| state.ws_token(&module.manifest.id)),
+            ws_token: matches!(audience, InventoryAudience::Local).then(|| {
+                state.ws_token_for(
+                    &module.manifest.id,
+                    module.grant_ids.get("backend").copied(),
+                )
+            }),
             module,
         })
         .collect::<Vec<_>>();
@@ -409,13 +662,17 @@ pub(super) async fn module_detail(
             "manifest": module.manifest.summary(),
             "enabled": module.state.enabled,
             "granted_permissions": module.state.granted_permissions,
+            "grant_ids": module.grant_ids(),
+            "instance_id": module.grant_id(""),
             "pending_permissions": module.state.pending_permissions,
             "config_schema": module.manifest.config,
+            "config_revision": module.state.config_revision,
+            "config_changes": module.state.config_changes,
             "config": module.state.config,
             "sidecar_running": state.sidecars.is_running(&id),
             "sidecar": state.sidecars.status(&id),
             "signature": signature_report(&state, &module),
-            "ws_token": state.ws_token(&id),
+            "ws_token": state.ws_token_for(&id, module.grant_id("backend")),
         }))
         .into_response(),
         None => (StatusCode::NOT_FOUND, "module not found").into_response(),
@@ -423,22 +680,26 @@ pub(super) async fn module_detail(
 }
 
 fn signature_report(state: &AppState, module: &crate::modules::store::InstalledModule) -> Value {
-    let Ok(Some(record)) = crate::modules::signing::read_signature(&module.root) else {
+    if !module
+        .root
+        .join(crate::modules::signing::SIGNATURE_FILE)
+        .exists()
+    {
         return json!({ "signed": false, "trusted": false, "fingerprint": null });
-    };
-    let trusted = state
-        .config()
-        .trusted_module_keys
-        .iter()
-        .any(|key| key.public_key.eq_ignore_ascii_case(&record.public_key));
-    let signature_valid =
-        crate::modules::signing::verify_tree(&module.root, &[], false, true).is_ok();
+    }
+    let verified = crate::modules::signing::verify_tree(
+        &module.root,
+        &state.config().trusted_module_keys,
+        false,
+        true,
+    )
+    .ok();
     json!({
         "signed": true,
-        "signature_valid": signature_valid,
-        "trusted": trusted,
-        "fingerprint": record.fingerprint,
-        "public_key": record.public_key,
+        "signature_valid": verified.is_some(),
+        "trusted": verified.as_ref().is_some_and(|report| report.trusted),
+        "fingerprint": verified.as_ref().and_then(|report| report.fingerprint.as_ref()),
+        "public_key": verified.as_ref().and_then(|report| report.public_key.as_ref()),
     })
 }
 
@@ -446,10 +707,19 @@ pub(super) async fn remove_module(
     State(state): State<Arc<AppState>>,
     Path(id): Path<String>,
 ) -> Response {
+    remove_checked(&state, id, None).await
+}
+
+async fn remove_checked(
+    state: &Arc<AppState>,
+    id: String,
+    expected: Option<uuid::Uuid>,
+) -> Response {
     state.modules.attach_sidecars(&state.sidecars);
     let modules = Arc::clone(&state.modules);
     let remove_id = id.clone();
-    let result = tokio::task::spawn_blocking(move || modules.remove(&remove_id)).await;
+    let result =
+        tokio::task::spawn_blocking(move || modules.remove_checked(&remove_id, expected)).await;
     match result {
         Ok(Ok(())) => {
             state.invalidate_ws_token(&id);
@@ -475,12 +745,19 @@ pub(super) async fn restart_sidecar(
     if module.manifest.backend.kind != BackendKind::Sidecar {
         return (StatusCode::BAD_REQUEST, "module has no sidecar").into_response();
     }
+    if !module.manifest.backend.supported_here() {
+        return api_error(
+            StatusCode::CONFLICT,
+            "unsupported",
+            "sidecar is not supported on this platform",
+        );
+    }
     if !module.grants("backend") {
-        return (
+        return api_error(
             StatusCode::FORBIDDEN,
+            "grant_required",
             "module has not been granted the backend permission",
-        )
-            .into_response();
+        );
     }
     if !module.state.enabled {
         return (StatusCode::CONFLICT, "module is disabled").into_response();
@@ -715,26 +992,7 @@ pub(super) async fn import_module(State(state): State<Arc<AppState>>, body: Byte
                 .into_response();
         }
     };
-    match installed {
-        Ok(module) => {
-            state.invalidate_ws_token(&module.manifest.id);
-            if module.manifest.backend == BackendKind::Sidecar
-                && let Some(installed) = state.modules.get(&module.manifest.id)
-                && installed.state.enabled
-                && installed.grants("backend")
-                && let Err(error) = state.sidecars.start(&installed).await
-            {
-                return (
-                    StatusCode::BAD_GATEWAY,
-                    format!("module imported, but sidecar failed: {error:#}"),
-                )
-                    .into_response();
-            }
-            state.audit("module.import", json!({ "module": module.manifest.id }));
-            Json(json!({ "ok": true, "module": module })).into_response()
-        }
-        Err(error) => (StatusCode::BAD_REQUEST, format!("{error:#}")).into_response(),
-    }
+    finish_install(&state, installed, "module.import", None).await
 }
 
 #[derive(Deserialize, Serialize)]
@@ -784,15 +1042,70 @@ pub(super) async fn get_module_index(State(state): State<Arc<AppState>>) -> Resp
     }
 }
 
-/// A peer's 401 means the hub's stored peer token is stale, not that this
-/// browser session expired. Do not echo it to the shell, where api() would
-/// reload the page.
-fn peer_error_status(status: StatusCode) -> StatusCode {
-    if status.is_client_error() && status != StatusCode::UNAUTHORIZED {
-        status
-    } else {
-        StatusCode::BAD_GATEWAY
+// A peer cannot expire the hub session or trigger client transport retries.
+// Accept only module-domain codes, never arbitrary upstream headers.
+async fn module_failure(response: reqwest::Response, name: &str) -> Response {
+    let status = response.status();
+    if status == StatusCode::UNAUTHORIZED {
+        return target_unauthorized();
     }
+    let header_code = response.headers().get("x-orqella-error").cloned();
+    let Ok(bytes) = peers::read_reply(response, 64 * 1024).await else {
+        return invalid_target_response();
+    };
+    let Ok(text) = std::str::from_utf8(&bytes) else {
+        return invalid_target_response();
+    };
+    if status == StatusCode::METHOD_NOT_ALLOWED
+        || (status == StatusCode::NOT_FOUND && text.trim().is_empty())
+    {
+        return api_error(
+            StatusCode::BAD_GATEWAY,
+            "unsupported",
+            format!("{name} does not support this operation; update Orqella on that machine"),
+        );
+    }
+    let value = serde_json::from_slice::<Value>(&bytes).unwrap_or_default();
+    let code = header_code
+        .as_ref()
+        .and_then(|v| v.to_str().ok())
+        .or_else(|| value["code"].as_str());
+    let message = value["error"]
+        .as_str()
+        .or_else(|| value.as_str())
+        .unwrap_or(text);
+    let message = format!("{name}: {message}");
+    if !status.is_client_error() {
+        return api_error(StatusCode::BAD_GATEWAY, "target_failure", message);
+    }
+    match code {
+        Some("stale_revision") => api_error(status, "stale_revision", message),
+        Some("stale_digest") => api_error(status, "stale_digest", message),
+        Some("review_required") => api_error(status, "review_required", message),
+        Some("grant_required") => api_error(status, "grant_required", message),
+        Some("unsupported") => api_error(status, "unsupported", message),
+        _ => (status, message).into_response(),
+    }
+}
+
+async fn module_reply(result: reqwest::Result<reqwest::Response>, name: &str) -> Response {
+    let response = match result {
+        Ok(response) if response.status().is_success() => response,
+        Ok(response) => return module_failure(response, name).await,
+        Err(error) => return target_error(error),
+    };
+    let Ok(bytes) = peers::read_reply(response, peers::JSON_LIMIT).await else {
+        return invalid_target_response();
+    };
+    let Ok(Value::Object(mut value)) = serde_json::from_slice(&bytes) else {
+        return invalid_target_response();
+    };
+    value.remove("ws_token");
+    if let Some(module) = value.get_mut("module").and_then(Value::as_object_mut) {
+        // Peer-origin socket credentials must never be reused by the hub.
+        module.remove("ws_token");
+    }
+    Json(value).into_response()
 }
 
 pub(super) async fn node_module_index(
@@ -802,7 +1115,7 @@ pub(super) async fn node_module_index(
     if node == "local" {
         return get_module_index(State(state)).await;
     }
-    let peer = match peer_by_id(&state, &node).await {
+    let peer = match peer_by_id(&state, &node) {
         Ok(peer) => peer,
         Err(error) => return (StatusCode::NOT_FOUND, error.to_string()).into_response(),
     };
@@ -819,40 +1132,7 @@ pub(super) async fn node_module_index(
         .timeout(Duration::from_secs(PEER_MODULE_INDEX_TIMEOUT_SECS))
         .send()
         .await;
-    let response = match response {
-        Ok(response) => response,
-        Err(error) => {
-            return (
-                StatusCode::BAD_GATEWAY,
-                format!("could not reach {}: {error}", peer.name),
-            )
-                .into_response();
-        }
-    };
-    let status = response.status();
-    let text = response.text().await.unwrap_or_default();
-    if status == StatusCode::NOT_FOUND {
-        return (
-            StatusCode::BAD_GATEWAY,
-            format!(
-                "{} does not support the module index yet; update Orqella on that machine",
-                peer.name
-            ),
-        )
-            .into_response();
-    }
-    if !status.is_success() {
-        let code = peer_error_status(status);
-        return (code, format!("{}: {text}", peer.name)).into_response();
-    }
-    match serde_json::from_str::<Value>(&text) {
-        Ok(value) => Json(value).into_response(),
-        Err(error) => (
-            StatusCode::BAD_GATEWAY,
-            format!("{} returned an invalid module index: {error}", peer.name),
-        )
-            .into_response(),
-    }
+    module_reply(response, &peer.name).await
 }
 
 pub(super) async fn peer_module_index(
@@ -873,7 +1153,7 @@ pub(super) async fn node_install_module(
     if node == "local" {
         return install_module(State(state), Json(body)).await;
     }
-    let peer = match peer_by_id(&state, &node).await {
+    let peer = match peer_by_id(&state, &node) {
         Ok(peer) => peer,
         Err(error) => return (StatusCode::NOT_FOUND, error.to_string()).into_response(),
     };
@@ -891,46 +1171,7 @@ pub(super) async fn node_install_module(
         .timeout(Duration::from_secs(PEER_MODULE_INSTALL_TIMEOUT_SECS))
         .send()
         .await;
-    let response = match response {
-        Ok(response) => response,
-        Err(error) => {
-            return (
-                StatusCode::BAD_GATEWAY,
-                format!("could not reach {}: {error}", peer.name),
-            )
-                .into_response();
-        }
-    };
-    let status = response.status();
-    let text = response.text().await.unwrap_or_default();
-    if status == StatusCode::NOT_FOUND {
-        return (
-            StatusCode::BAD_GATEWAY,
-            format!(
-                "{} does not support remote module installs yet; update Orqella on that machine",
-                peer.name
-            ),
-        )
-            .into_response();
-    }
-    if !status.is_success() {
-        let code = peer_error_status(status);
-        return (code, format!("{}: {text}", peer.name)).into_response();
-    }
-    match serde_json::from_str::<Value>(&text) {
-        Ok(mut value) => {
-            if let Some(module) = value.get_mut("module").and_then(Value::as_object_mut) {
-                // The peer's module token is scoped to the peer's own shell.
-                module.remove("ws_token");
-            }
-            Json(value).into_response()
-        }
-        Err(error) => (
-            StatusCode::BAD_GATEWAY,
-            format!("{} returned an invalid install result: {error}", peer.name),
-        )
-            .into_response(),
-    }
+    module_reply(response, &peer.name).await
 }
 
 pub(super) async fn peer_install_module(
@@ -956,7 +1197,7 @@ async fn forward_peer_module(
     if let Err(error) = util::validate_module_id(id) {
         return (StatusCode::BAD_REQUEST, error.to_string()).into_response();
     }
-    let peer = match peer_by_id(state, node).await {
+    let peer = match peer_by_id(state, node) {
         Ok(peer) => peer,
         Err(error) => return (StatusCode::NOT_FOUND, error.to_string()).into_response(),
     };
@@ -969,55 +1210,19 @@ async fn forward_peer_module(
         id,
         suffix
     );
-    let mut request = state
-        .client
-        .request(method, target)
-        .header("X-Orqella-Peer-Token", &peer.token)
+    let mut request = peers::with_auth(state.client.request(method, target), &peer)
         .timeout(Duration::from_secs(PEER_MODULE_MANAGE_TIMEOUT_SECS));
     if let Some(body) = body {
         request = request.json(&body);
     }
-    let response = match request.send().await {
-        Ok(response) => response,
-        Err(error) => {
-            return (
-                StatusCode::BAD_GATEWAY,
-                format!("could not reach {}: {error}", peer.name),
-            )
-                .into_response();
-        }
-    };
-    let status = response.status();
-    let text = response.text().await.unwrap_or_default();
-    if status == StatusCode::NOT_FOUND && text.trim().is_empty() {
-        return (
-            StatusCode::BAD_GATEWAY,
-            format!(
-                "{} does not support remote module management yet; update Orqella on that machine",
-                peer.name
-            ),
-        )
-            .into_response();
-    }
-    if !status.is_success() {
-        let code = peer_error_status(status);
-        return (code, format!("{}: {text}", peer.name)).into_response();
-    }
-    match serde_json::from_str::<Value>(&text) {
-        Ok(value) => Json(value).into_response(),
-        Err(error) => (
-            StatusCode::BAD_GATEWAY,
-            format!("{} returned an invalid response: {error}", peer.name),
-        )
-            .into_response(),
-    }
+    module_reply(request.send().await, &peer.name).await
 }
 
 async fn forward_peer_module_export(state: &Arc<AppState>, node: &str, id: &str) -> Response {
     if let Err(error) = util::validate_module_id(id) {
         return (StatusCode::BAD_REQUEST, error.to_string()).into_response();
     }
-    let peer = match peer_by_id(state, node).await {
+    let peer = match peer_by_id(state, node) {
         Ok(peer) => peer,
         Err(error) => return (StatusCode::NOT_FOUND, error.to_string()).into_response(),
     };
@@ -1037,29 +1242,11 @@ async fn forward_peer_module_export(state: &Arc<AppState>, node: &str, id: &str)
         .await;
     let response = match response {
         Ok(response) => response,
-        Err(error) => {
-            return (
-                StatusCode::BAD_GATEWAY,
-                format!("could not reach {}: {error}", peer.name),
-            )
-                .into_response();
-        }
+        Err(error) => return target_error(error),
     };
     let status = response.status();
     if !status.is_success() {
-        let text = response.text().await.unwrap_or_default();
-        if status == StatusCode::NOT_FOUND && text.trim().is_empty() {
-            return (
-                StatusCode::BAD_GATEWAY,
-                format!(
-                    "{} does not support remote module exports yet; update Orqella on that machine",
-                    peer.name
-                ),
-            )
-                .into_response();
-        }
-        let code = peer_error_status(status);
-        return (code, format!("{}: {text}", peer.name)).into_response();
+        return module_failure(response, &peer.name).await;
     }
     let content_type = response
         .headers()
@@ -1112,42 +1299,94 @@ pub(super) async fn node_module_disable(
     .await
 }
 
-pub(super) async fn node_module_permissions(
+pub(super) async fn unchecked_edit() -> Response {
+    (
+        StatusCode::PRECONDITION_REQUIRED,
+        Json(json!({
+            "code":"review_required",
+            "error":"Refresh the module and use reviewed permissions or checked settings."
+        })),
+    )
+        .into_response()
+}
+
+// Distinct routes prevent an older hub or peer from silently ignoring a
+// revision field it does not understand on the original API 1.1 endpoint.
+#[derive(Deserialize, Serialize)]
+pub(super) struct ReviewedPermissions {
+    permission_revision: String,
+    permissions: Vec<String>,
+    #[serde(default)]
+    sandbox_acknowledged: bool,
+}
+
+pub(super) async fn node_reviewed_permissions(
     State(state): State<Arc<AppState>>,
     Path((node, id)): Path<(String, String)>,
-    Json(body): Json<ModulePermissions>,
+    Json(body): Json<ReviewedPermissions>,
 ) -> Response {
     if node == "local" {
-        return set_module_permissions(State(state), Path(id), Json(body)).await;
+        return apply_permissions(state, id, body).await;
     }
     forward_peer_module(
         &state,
         &node,
         &id,
         Method::POST,
-        "/permissions",
+        "/permissions/reviewed",
         Some(json!(body)),
     )
     .await
 }
 
-pub(super) async fn node_module_config(
+pub(super) async fn peer_reviewed_permissions(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+    Json(body): Json<ReviewedPermissions>,
+) -> Response {
+    if !peer_authorized(&state, &headers) {
+        return (StatusCode::UNAUTHORIZED, "invalid peer token").into_response();
+    }
+    apply_permissions(state, id, body).await
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct CheckedConfig {
+    config_revision: uuid::Uuid,
+    changes: std::collections::BTreeMap<String, Value>,
+}
+
+pub(super) async fn node_checked_config(
     State(state): State<Arc<AppState>>,
     Path((node, id)): Path<(String, String)>,
-    Json(body): Json<ModuleConfigInput>,
+    Json(body): Json<CheckedConfig>,
 ) -> Response {
     if node == "local" {
-        return set_module_config(State(state), Path(id), Json(body)).await;
+        return apply_config(state, id, body).await;
     }
     forward_peer_module(
         &state,
         &node,
         &id,
         Method::POST,
-        "/config",
+        "/config/checked",
         Some(json!(body)),
     )
     .await
+}
+
+pub(super) async fn peer_checked_config(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+    Json(body): Json<CheckedConfig>,
+) -> Response {
+    if !peer_authorized(&state, &headers) {
+        return (StatusCode::UNAUTHORIZED, "invalid peer token").into_response();
+    }
+    apply_config(state, id, body).await
 }
 
 pub(super) async fn node_module_log(
@@ -1253,28 +1492,14 @@ pub(super) async fn peer_module_disable(
     disable_module(State(state), Path(id)).await
 }
 
-pub(super) async fn peer_module_permissions(
+pub(super) async fn peer_unchecked_edit(
     State(state): State<Arc<AppState>>,
-    Path(id): Path<String>,
     headers: HeaderMap,
-    Json(body): Json<ModulePermissions>,
 ) -> Response {
     if !peer_authorized(&state, &headers) {
         return (StatusCode::UNAUTHORIZED, "invalid peer token").into_response();
     }
-    set_module_permissions(State(state), Path(id), Json(body)).await
-}
-
-pub(super) async fn peer_module_config(
-    State(state): State<Arc<AppState>>,
-    Path(id): Path<String>,
-    headers: HeaderMap,
-    Json(body): Json<ModuleConfigInput>,
-) -> Response {
-    if !peer_authorized(&state, &headers) {
-        return (StatusCode::UNAUTHORIZED, "invalid peer token").into_response();
-    }
-    set_module_config(State(state), Path(id), Json(body)).await
+    unchecked_edit().await
 }
 
 pub(super) async fn peer_module_log(
@@ -1549,15 +1774,20 @@ pub(super) async fn enable_module(
 ) -> Response {
     match state.modules.set_enabled(&id, true) {
         Ok(()) => {
+            let mut sidecar_error = None;
             if let Some(module) = state.modules.get(&id)
                 && module.manifest.backend.kind == BackendKind::Sidecar
                 && module.grants("backend")
                 && let Err(error) = state.sidecars.start(&module).await
             {
-                return (StatusCode::BAD_GATEWAY, error.to_string()).into_response();
+                state.sidecars.record_failure(&id, error.to_string());
+                sidecar_error = Some(error.to_string());
             }
-            state.audit("module.enable", json!({ "module": id }));
-            Json(json!({ "ok": true })).into_response()
+            state.audit(
+                "module.enable",
+                json!({ "module": id, "sidecar_error": sidecar_error }),
+            );
+            Json(json!({ "ok": true, "sidecar_error": sidecar_error })).into_response()
         }
         Err(error) => (StatusCode::BAD_REQUEST, error.to_string()).into_response(),
     }
@@ -1569,7 +1799,6 @@ pub(super) async fn disable_module(
 ) -> Response {
     match state.modules.set_enabled(&id, false) {
         Ok(()) => {
-            state.sidecars.stop(&id);
             state.audit("module.disable", json!({ "module": id }));
             Json(json!({ "ok": true })).into_response()
         }
@@ -1577,75 +1806,59 @@ pub(super) async fn disable_module(
     }
 }
 
-#[derive(Deserialize, Serialize)]
-pub(super) struct ModulePermissions {
-    permissions: Vec<String>,
-    #[serde(default)]
-    sandbox_acknowledged: bool,
-}
-
-pub(super) async fn set_module_permissions(
-    State(state): State<Arc<AppState>>,
-    Path(id): Path<String>,
-    Json(body): Json<ModulePermissions>,
+async fn apply_permissions(
+    state: Arc<AppState>,
+    id: String,
+    body: ReviewedPermissions,
 ) -> Response {
-    let Some(module) = state.modules.get(&id) else {
+    if state.modules.get(&id).is_none() {
         return (StatusCode::NOT_FOUND, "module not found").into_response();
-    };
-    let grants_backend = body
-        .permissions
-        .iter()
-        .any(|permission| permission == "backend");
-    if grants_backend && !state.sidecars.effective_sandbox(&module) && !body.sandbox_acknowledged {
-        return (
-            StatusCode::BAD_REQUEST,
-            "confirm that this module's sidecar runs unsandboxed before granting backend",
-        )
-            .into_response();
     }
-    match state.modules.set_permissions(&id, body.permissions) {
+    match state.modules.set_permissions_checked(
+        &id,
+        body.permissions,
+        Some(&body.permission_revision),
+        body.sandbox_acknowledged,
+    ) {
         Ok(module) => {
+            state.audit(
+                "module.permissions",
+                json!({ "module": id, "granted": module.granted_permissions, "reviewed": true }),
+            );
             if module.manifest.backend == BackendKind::Sidecar {
                 let backend_granted = module
                     .granted_permissions
                     .iter()
                     .any(|permission| permission == "backend");
-                if backend_granted && module.enabled {
-                    if let Some(installed) = state.modules.get(&id)
-                        && let Err(error) = state.sidecars.start(&installed).await
-                    {
-                        return (
-                            StatusCode::BAD_GATEWAY,
-                            format!("permissions saved, but sidecar failed to start: {error:#}"),
-                        )
-                            .into_response();
-                    }
-                } else {
-                    state.sidecars.stop(&id);
+                if backend_granted
+                    && module.enabled
+                    && let Some(installed) = state.modules.get(&id)
+                    && installed.grant_id("backend") == module.grant_ids.get("backend").copied()
+                    && let Err(error) = state.sidecars.start(&installed).await
+                {
+                    state.sidecars.record_failure(&id, error.to_string());
+                    return Json(json!({
+                        "ok": true, "module": module,
+                        "sidecar_error": "Permissions saved, but the sidecar did not start. Check its log."
+                    })).into_response();
                 }
             }
-            state.audit(
-                "module.permissions",
-                json!({ "module": id, "granted": module.granted_permissions }),
-            );
             Json(json!({ "ok": true, "module": module })).into_response()
+        }
+        Err(error) if error.is::<crate::modules::store::StalePermissionReview>() => {
+            api_error(StatusCode::CONFLICT, "stale_revision", error.to_string())
         }
         Err(error) => (StatusCode::BAD_REQUEST, error.to_string()).into_response(),
     }
 }
 
-#[derive(Deserialize, Serialize)]
-pub(super) struct ModuleConfigInput {
-    values: std::collections::BTreeMap<String, serde_json::Value>,
-}
-
-pub(super) async fn set_module_config(
-    State(state): State<Arc<AppState>>,
-    Path(id): Path<String>,
-    Json(body): Json<ModuleConfigInput>,
-) -> Response {
-    match state.modules.set_config(&id, body.values) {
+async fn apply_config(state: Arc<AppState>, id: String, body: CheckedConfig) -> Response {
+    match state
+        .modules
+        .set_config_checked(&id, body.changes, Some(body.config_revision))
+    {
         Ok(module) => {
+            state.audit("module.config", json!({ "module": id, "checked": true }));
             if module.manifest.backend == BackendKind::Sidecar {
                 let backend_granted = module
                     .granted_permissions
@@ -1655,17 +1868,20 @@ pub(super) async fn set_module_config(
                 if backend_granted
                     && module.enabled
                     && let Some(installed) = state.modules.get(&id)
+                    && installed.grant_id("backend") == module.grant_ids.get("backend").copied()
                     && let Err(error) = state.sidecars.start(&installed).await
                 {
-                    return (
-                        StatusCode::BAD_GATEWAY,
-                        format!("settings saved, but sidecar restart failed: {error:#}"),
-                    )
-                        .into_response();
+                    state.sidecars.record_failure(&id, error.to_string());
+                    return Json(json!({
+                        "ok": true, "module": module,
+                        "sidecar_error": "Settings saved, but the sidecar did not restart. Check its log."
+                    })).into_response();
                 }
             }
-            state.audit("module.config", json!({ "module": id }));
             Json(json!({ "ok": true, "module": module })).into_response()
+        }
+        Err(error) if error.is::<crate::modules::store::StaleConfig>() => {
+            api_error(StatusCode::CONFLICT, "stale_revision", error.to_string())
         }
         Err(error) => (StatusCode::BAD_REQUEST, error.to_string()).into_response(),
     }

@@ -6,6 +6,7 @@ fn main() {
     // A shell pin can add or remove assets without changing the release
     // version. Rebuild the embedded fallback for the entire checked-out tree.
     println!("cargo:rerun-if-changed=web");
+    println!("cargo:rerun-if-changed=src/assets/platform");
     println!("cargo:rerun-if-env-changed=ORQELLA_BUILD_COMMIT");
     println!("cargo:rerun-if-env-changed=ORQELLA_BUILD_TIME");
     println!("cargo:rerun-if-env-changed=ORQELLA_BUILTIN_UPDATE_PUBLIC_KEY");

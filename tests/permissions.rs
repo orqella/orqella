@@ -63,11 +63,14 @@ async fn pending_permission_blocks_rpc_until_granted() {
 
     let granted = client
         .post(format!(
-            "http://{address}/api/v1/modules/permission-test/permissions"
+            "http://{address}/api/v1/nodes/local/modules/permission-test/permissions/reviewed"
         ))
         .header("X-Orqella", "1")
         .header("X-Orqella-Admin-Token", &state.admin_token)
-        .json(&serde_json::json!({ "permissions": ["node.metrics", "storage"] }))
+        .json(
+            &serde_json::json!({ "permissions": ["node.metrics", "storage"],
+            "permission_revision": updated.permission_revision }),
+        )
         .send()
         .await
         .unwrap();
@@ -266,13 +269,16 @@ sandbox = false
         axum::serve(listener, app).await.unwrap();
     });
     let client = reqwest::Client::new();
-    let url = format!("http://{address}/api/v1/modules/unsandboxed-test/permissions");
+    let url = format!(
+        "http://{address}/api/v1/nodes/local/modules/unsandboxed-test/permissions/reviewed"
+    );
+    let revision = &state.modules.list()[0].permission_revision;
 
     let denied = client
         .post(&url)
         .header("X-Orqella", "1")
         .header("X-Orqella-Admin-Token", &state.admin_token)
-        .json(&serde_json::json!({ "permissions": ["backend"] }))
+        .json(&serde_json::json!({ "permissions": ["backend"], "permission_revision": revision }))
         .send()
         .await
         .unwrap();
@@ -291,6 +297,7 @@ sandbox = false
         .header("X-Orqella-Admin-Token", &state.admin_token)
         .json(&serde_json::json!({
             "permissions": ["backend"],
+            "permission_revision": revision,
             "sandbox_acknowledged": true
         }))
         .send()

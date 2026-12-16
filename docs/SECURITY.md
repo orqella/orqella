@@ -18,7 +18,8 @@
 
 - Bind to `127.0.0.1` only.
 - Remote access is expected through the user's Tailscale tailnet or a private network.
-- The shell and module pages do not share an authenticated browser context.
+- Module pages use opaque or dedicated origins, except on the shared-origin
+  [public gateway](#tailscale-browser-access). Only use that mode with trusted code.
 
 ## Browser protections
 
@@ -29,17 +30,60 @@
   as described below. The shell removes the credential fragment before the
   exchange. Session cookies are HttpOnly, SameSite=Strict, last at most 24
   hours and become invalid when the daemon restarts.
+- Native codes, sessions, module socket and media capabilities minted through
+  a pairing are bound to that exact pairing. Replacing or revoking it on the
+  serving hub immediately invalidates them and closes live paired streams and
+  sockets. The hub removes the saved pairing route. Pairing again with the
+  same machine ID cannot restore an old session. A separately authorized
+  Serve login, local session or independently configured route is unaffected.
+  Revoking on one hub does not edit the other hub's files.
 - `/healthz` and `/__orqella/session` are public. Session status reports only
-  authorization and whether the request used this hub's Serve host. A locked
+  authorization, Serve eligibility and whether explicit reconnection is required. A locked
   shell has no access to the hub API, including inventory, dashboard reads
   and writes, and onboarding. Peer endpoints and pairing claims/native code
   issuance use their own credentials. The CLI uses its private admin token.
+- An installed dashboard runs with the same privileges as the official UI.
+  Client and feature declarations are compatibility information, not a
+  sandbox. Verify the publisher key and release source, or review the exact
+  local package, before approval. A module grant cannot approve a dashboard.
+  The chooser reads installation inventory only after checking the session.
+  A previous release marked known good still requires an explicit launch,
+  current approval, compatibility and full file verification. Neither a
+  readiness event nor a startup failure changes trust or the hub default.
+  See [Shells and recovery](SHELL.md) for selection and repair.
+- A corrupt registry cannot establish prior trust or signed version history.
+  [Recovery after history loss](RECOVERY.md#when-the-registry-is-lost) requires
+  separate acknowledgement and fresh publisher reviews. Quarantine is private
+  to the destination and outside the backup and restore targets.
+- Revoking or removing an installation invalidates every dashboard session
+  that opened it. This includes prior releases and one-time launches. Even
+  tabs showing the official UI lose access if they share the affected cookie.
+  The daemon disconnects live streams and sockets, invalidates derived
+  media, app and module access and rejects pending pairing invitations
+  issued by those sessions. Other sessions and the pairings themselves
+  remain valid. Close affected tabs before signing back in: a sign-out
+  cannot erase data already read, undo accepted changes or stop code in a
+  document that is still open from using a new shared cookie.
+- For an affected Serve cookie, the daemon pauses automatic sign-in. It
+  keeps a bounded, in-memory sign-out marker keyed by the cookie digest
+  until the original expiry. **Reconnect** rechecks the Serve identity
+  and policy; a page challenge alone never grants access. The prompt
+  prevents accidental renewal, not deliberate action by already running
+  same-origin code. Clearing cookies or restarting the daemon loses this
+  browser association. It does not restore revoked installation trust.
 - Local and remote module page, overview and settings documents require
   authorization. Static subresources are available to opaque sandbox frames
   that cannot attach the shell cookie. WebSocket and media routes continue
   to require their own scoped capabilities.
 - `Host` must be loopback (any `127.0.0.0/8` address or `::1`), the canonical
   host, or a configured app subdomain.
+- An app host selects a route only. A dashboard session mints a 30-second
+  one-use code for the exact app, host and target. The daemon exchanges it
+  for a separate host-only HTTP-only cookie and rechecks its parent session
+  and pairing on requests and upgrades. The proxy removes both credentials
+  before forwarding requests and denies upstream attempts to set either.
+  Session loss or daemon restart requires a new launch. Revoking a pairing
+  also closes live app connections authorized by that device or paired route.
 - State-changing shell `/api/` requests require `X-Orqella: 1` in addition
   to authorization. This header alone never grants access.
 - Browser `Origin`, when present, must be loopback or the canonical/app host.
@@ -48,6 +92,17 @@
   never passed into the iframe. The iframe receives a separate per-module
   WebSocket token for `/m/<id>/ws/...`, as described below.
 - Module API calls are permission-checked by the daemon.
+- Each enabled installation has a separate lifetime for each grant. The
+  owning daemon retires affected operations at publication, even across a
+  rapid revoke/reapprove. Disabling, replacing or removing a module ends
+  all its grants. A request waiting on an accepted agent job loses access
+  to the result; the job itself continues. Audit records acceptance before
+  the wait. Bytes already delivered and completed writes cannot be recalled.
+- A module with `agent` may inspect or reopen by ID only jobs submitted by
+  its installation, never Build, theme or another installation's jobs.
+  Source and signer changes reset ownership even when local data is kept.
+  This lookup boundary does not sandbox the configured agent or revoke a
+  conversation link already known to the caller.
 - Module WebSocket paths accept `Origin: null` because sandboxed module frames
   have an opaque origin. That exception is limited to `/m/.../ws/...` and peer
   module paths; configured full-app origins are rejected on those routes. The
@@ -122,11 +177,10 @@ sees the browser as a real tailnet device. The gateway
 strips Tailscale forwarding headers before proxying, and app origins are
 isolated under `*.orqella.localhost`.
 
-Module surfaces run on a dedicated origin per module. The service worker does
-not rewrite module iframe sandboxes or relax the shell's origin check. A module
-frame gets `allow-same-origin` only because its origin is unique to that module;
-the shell remains cross-origin and the module receives no shell cookie,
-bootstrap token, or admin token.
+Outside shared hosting, module surfaces run in opaque frames or on a
+dedicated origin per mount and target. Only the latter gets `allow-same-origin`.
+The shell remains cross-origin and the module receives no shell cookie,
+bootstrap token or admin token. See the [origin policy](shell/WIRE.md#module-documents-and-broker-1).
 
 The static public gateway is the exception: a root service worker cannot
 control an opaque module frame or an app on an unresolvable app host, so module
@@ -134,6 +188,14 @@ and forwarded-app frames share the gateway origin. The gateway page keeps the
 Tailscale node state in memory and exposes no IPN or auth key; module and app
 code is still treated as trusted hub code. Forwarded apps cannot register a
 root-scoped service worker or unregister the gateway worker.
+
+The shared gateway binds each tab to its original connection. Losing the
+binding requires reconnecting. Neither that binding nor virtual app cookies
+is a sandbox against scripts sharing the origin. Installed dashboards must
+declare `connect-shared-origin` and present [a passing report](SHELL.md#connect-attestation)
+for the exact served generation. A signed manifest authenticates the
+publisher's claim, not the test execution. Local reports require explicit
+review. Missing or stale evidence leaves the embedded escape available.
 
 Module documents are framed with `frame-src 'self'` unless the manifest
 declares exact HTTPS origins under `ui.frame_origins`. Those origins are added
@@ -144,6 +206,14 @@ that declares these origins may receive a unique per-module browser origin so
 the provider gets a real storage origin; the frame remains cross-origin from
 the shell, and modules without the declaration stay on the opaque-origin
 fallback. `moduleOrigins=0` is the kill switch.
+
+For peer modules, the hub validates the complete `frame_origins` list
+from the authenticated target inventory. It assigns a label bound to the
+machine, module, version and normalized list. The public bootstrap only
+looks up this label for the matching machine and module. A missing or
+invalid declaration permits self only. Refreshing the machine inventory
+replaces its policy; the cache is in memory only. Neither a local installation
+with the same ID nor a peer document's raw CSP supplies the provider list.
 
 Module HTML, CSS, JavaScript, images, HTTP, and WebSockets are relayed through
 the shell-owned broker over the tailnet transport. The broker forwards only the
@@ -289,7 +359,13 @@ pushing a module uses the user's own git tooling.
 
 ## Module updates
 
-Module installation preserves existing grants. If an update adds permissions, they appear as pending and the module cannot use them until the user reviews and saves the permission sheet. A failed update restores the previous module directory from `data/backups/modules`.
+Same-source updates retain existing grants only with signing continuity.
+At one Git URL, gaining, losing or changing the signing key clears every
+grant, even on rollback. The replacement still receives existing settings
+and retains runtime data and host storage. A different source starts fresh.
+New sensitive permissions require review. If publishing code fails, the
+store restores the previous directory; a subsequent sidecar startup error
+leaves the published code installed.
 
 ## Known gaps
 
@@ -301,9 +377,11 @@ Module installation preserves existing grants. If an update adds permissions, th
   future transport-rework item. Unsandboxed sidecars are trusted code.
 - The module index pins exact git commits or release archives plus module-tree
   digests over HTTPS, but the index document itself is not signed yet. Treat the
-  configured index repository as a trust root. Portable package signing and git
-  install/update verification use explicit publisher trust. Unsigned git checkouts are rejected
-  unless the user passes `--allow-unsigned`.
+  configured index repository as a trust root. Portable imports require
+  publisher trust. A privileged dashboard can approve one verified unfamiliar
+  Git release or explicitly accept one unsigned checkout. Neither grants
+  publisher trust. `--allow-unsigned` accepts only absent signatures.
+  Invalid signatures always fail. See [Signing](SIGNING.md).
 - Dependency audit runs in CI. `zip` is current.
 - Bridge tokens are bearer credentials; there is no per-device token list or expiry UI yet.
 - No automatic secret store integration yet.
@@ -315,14 +393,14 @@ Module installation preserves existing grants. If an update adds permissions, th
   directory remains trusted; network-namespace/process
   isolation for unsandboxed sidecars is still future work.
 - Full app mounts must configure a dedicated `host`; path-only app surfaces are
-  rejected. The app origin is distinct from the shell origin.
-- Module WebSocket routes require the daemon-issued `ws_token` delivered through
-  the frame context. Custom modules that create sockets in a Worker or bypass the
-  SDK must add `__orqella_ws` themselves.
+  rejected. Public Connect virtualizes this host on its shared origin.
+- For direct sockets the SDK attaches the scoped `ws_token`. A Worker bypassing
+  it must add `__orqella_ws` itself. Isolated views use the host broker instead;
+  the credential is absent from their context.
 
 ## Updates
 
-The update path queries the configured GitHub repository for its newest published stable daemon release. It selects the archive for the build platform, verifies the matching `SHA256SUMS.txt` entry, extracts the binary, atomically replaces the running executable, and restarts the per-user service. It does not execute a git checkout or an installer script. A high-water mark in `<data>/update-state.json` and the running version reject rollbacks. Local updates require the shell CSRF header; remote updates require the peer token and use the peer's own `[update]` configuration.
+The updater checks the configured GitHub repository for the newest stable daemon release. A review ID binds the destination machine, running version, repository, tag, trusted key, signed manifest and platform archive. The separate updater verifies this binding and the downloaded bytes before replacing the executable. A high-water mark in `<data>/update-state.json` and the running version reject rollbacks. Dashboard mutations require the shell CSRF header. Authenticated peers resolve their own configuration and verify their own review IDs.
 
 The dashboard shell is served from the daemon's own origin whether it comes
 from the embedded fallback or an installed bundle, so cookies, CSP, storage, the
@@ -335,4 +413,4 @@ the daemon's `api_version` is refused. Shell code runs with the privileged
 session, so the bundle store is daemon-owned and must not live in a module,
 sidecar, or sync-writable tree. See [`SHELL.md`](SHELL.md).
 
-When `[update] public_key` is configured, the release must also carry a valid minisign-signed `ORQELLA_UPDATE.json` and `.minisig`, and the manifest version must match the release tag. The release secret key stays offline unless CI signing is explicitly enabled with the `MINISIGN_PRIVATE_KEY` and `MINISIGN_PASSWORD` repository secrets (see [`RELEASE.md`](RELEASE.md)). Official builds can embed the public key with `ORQELLA_UPDATE_PUBLIC_KEY`; a source build can set `[update] public_key`. Without a configured key, the updater verifies the release archive checksum. See [`RELEASE.md`](RELEASE.md) for the signing flow.
+Daemon updates require a trusted minisign signature over schema 2 `ORQELLA_UPDATE.json`, including the version and final archive SHA-256 hashes. No CLI, MCP or dashboard fallback accepts an unsigned checksum. The official repository defaults to the built-in key; configure `[update] public_key` for another publisher. See [`RELEASE.md`](RELEASE.md) for CI and offline signing.

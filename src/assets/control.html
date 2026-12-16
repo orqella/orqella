@@ -1,0 +1,52 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>Shells and recovery · Orqella</title>
+  <link rel="modulepreload" href="/__orqella/session.js">
+  <style>
+    :root { color-scheme:light dark; font: 100%/1.5 system-ui,sans-serif }
+    * { box-sizing:border-box }
+    main { max-width:47rem; margin:5vh auto; padding:clamp(.25rem,3vw,1rem); overflow-wrap:anywhere }
+    article,details { border:1px solid GrayText; border-radius:1rem; padding:clamp(.5rem,3vw,1rem); margin:1rem 0 }
+    h1,h2 { line-height:1.2; margin:.25em 0 }
+    button,input,summary,a { font:inherit; cursor:pointer; max-width:100% }
+    summary,button,a,input:not([type=checkbox]) { min-height:2.75rem }
+    summary { padding-block:.6rem }
+    button,a { display:inline-block; padding:.6rem; margin:.15rem .3rem .15rem 0; max-width:calc(100% - .3rem) }
+    label { display:block; padding-block:.5rem }
+    :focus-visible { outline:3px solid Highlight; outline-offset:2px }
+    code { white-space:pre-wrap }
+    [role=alert]:not(:empty) { padding:.75rem; border-inline-start:.25rem solid Highlight }
+  </style>
+  <script type="module" src="/__orqella/control.js"></script>
+</head>
+<body data-mode="{{mode}}">
+  <main>
+    <h1>Shells and recovery</h1>
+    <p id="status" role="status">Checking access…</p>
+    <a href="/__orqella/ui/embedded">Open official UI once</a>
+    <a href="/__orqella/recovery">Recovery</a>
+    <a href="/">Return to dashboard</a>
+    <p role="alert" tabindex="-1"></p>
+    <section id="products" aria-label="Dashboard choices"></section>
+    <details id="install" hidden>
+      <summary>Install a local shell</summary>
+      <p>Only install a shell you trust. It can use your full dashboard session, including machines, files and settings.</p>
+      <label>Shell archive (.tar.gz) <input type="file" accept=".gz"></label>
+      <div id="review"></div>
+    </details>
+    <details id="publisher" hidden>
+      <summary>Install from a signed source</summary>
+      <form>
+        <p><label>Product ID<br><input required name="product" placeholder="org.example.dashboard"></label></p>
+        <p><label>GitHub owner/repository or HTTPS directory<br><input required name="repository" size="48" placeholder="https://example.org/releases/"></label></p>
+        <p><label>Minisign public key (base64)<br><input required name="key" size="64"></label></p>
+        <button>Check signature and review</button>
+      </form>
+      <div id="signed"></div>
+    </details>
+  </main>
+</body>
+</html>

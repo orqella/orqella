@@ -41,6 +41,10 @@ use tokio::process::Command;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BuildJob {
+    // Only the private job file serializes this. Unknown ownership (including
+    // older job files) never grants a module access by job ID.
+    #[serde(default, skip_serializing)]
+    agent_owner: Option<uuid::Uuid>,
     pub id: String,
     pub prompt: String,
     pub status: String,
@@ -54,6 +58,8 @@ pub struct BuildJob {
     pub installed: bool,
     pub workspace: String,
     pub kind: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub theme: Option<ThemeJob>,
     pub started_at: String,
     pub finished_at: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -84,12 +90,31 @@ fn is_active_job(job: &BuildJob) -> bool {
     matches!(job.status.as_str(), "queued" | "running")
 }
 
+fn can_prune(job: &BuildJob) -> bool {
+    matches!(job.status.as_str(), "failed" | "succeeded")
+        || (!is_build_job(job) && job.status == "interrupted")
+}
+
 const RESTART_INTERRUPTED_PREFIX: &str = "Orqella restarted before this agent job finished";
 
 fn interrupted_message() -> String {
     format!(
         "{RESTART_INTERRUPTED_PREFIX}; the harness session may still be running. Use Recover result to validate and install a completed module."
     )
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ThemeJob {
+    pub id: String,
+    pub selection: Option<ThemeSelection>,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ThemeSelection {
+    Applied,
+    Superseded,
+    SaveFailed,
 }
 
 pub struct ThemeJobRequest {
@@ -130,7 +155,13 @@ impl BuildManager {
             jobs: Arc::new(RwLock::new(jobs)),
             processes: Arc::new(RwLock::new(HashMap::new())),
         };
-        manager.prune_jobs(0, None);
+        // A previous release may have admitted more than MAX_JOBS reviews.
+        // Never evict a protected job to bring such a store under the limit.
+        let mut jobs = manager.jobs.write().expect("build jobs lock");
+        for id in Self::evictions(&jobs, 0, None) {
+            manager.evict(&mut jobs, &id);
+        }
+        drop(jobs);
         manager
     }
 
@@ -174,6 +205,12 @@ impl BuildManager {
         self.jobs.read().expect("build jobs lock").get(id).cloned()
     }
 
+    pub(crate) fn module_agent_job(&self, id: &str, owner: uuid::Uuid) -> Result<BuildJob> {
+        self.get(id)
+            .filter(|job| job.kind == "agent" && !owner.is_nil() && job.agent_owner == Some(owner))
+            .context("agent job not found")
+    }
+
     /// Remove one finished build job and its workshop copy. Active jobs are
     /// never deleted out from under a running agent.
     pub fn remove_build(&self, id: &str) -> std::result::Result<BuildJob, RemoveBuildError> {
@@ -195,17 +232,30 @@ impl BuildManager {
         Ok(job)
     }
 
-    /// Remove every finished build job and its workshop copy.
+    /// Interrupted workshops may still have a live external writer.
     pub fn clear_finished_builds(&self) -> usize {
+        self.clear_builds(None).expect("unfiltered cleanup")
+    }
+
+    pub fn clear_builds(&self, selected: Option<&[String]>) -> Result<usize> {
         let removed = {
             let mut jobs = self.jobs.write().expect("build jobs lock");
-            let ids = jobs
-                .iter()
-                .filter(|(_, job)| {
-                    is_build_job(job) && !is_active_job(job) && job.status != "review"
-                })
-                .map(|(id, _)| id.clone())
-                .collect::<Vec<_>>();
+            let eligible = |job: &BuildJob| is_build_job(job) && can_prune(job);
+            let ids = if let Some(ids) = selected {
+                let unique = ids.iter().collect::<std::collections::HashSet<_>>();
+                if ids.is_empty()
+                    || unique.len() != ids.len()
+                    || !ids.iter().all(|id| jobs.get(id).is_some_and(eligible))
+                {
+                    anyhow::bail!("Build history changed. Refresh sessions before clearing.");
+                }
+                ids.to_vec()
+            } else {
+                jobs.values()
+                    .filter(|j| eligible(j))
+                    .map(|j| j.id.clone())
+                    .collect()
+            };
             ids.iter()
                 .filter_map(|id| jobs.remove(id))
                 .collect::<Vec<_>>()
@@ -213,7 +263,7 @@ impl BuildManager {
         for job in &removed {
             self.remove_job_files(job);
         }
-        removed.len()
+        Ok(removed.len())
     }
 
     fn remove_job_files(&self, job: &BuildJob) {
@@ -321,6 +371,11 @@ impl BuildManager {
         match self.install_result(job, modules, recovered, approval).await {
             Err(error) => {
                 self.fail_job(&job.id, &error);
+                // Installation committed before the sidecar failed. Return
+                // its recorded result to both recovery and review callers.
+                if let Some(result) = self.get(&job.id).filter(|j| j.installed) {
+                    return Ok(result);
+                }
                 return Err(error);
             }
             Ok(installed) => self.update(&job.id, |job| {
@@ -486,35 +541,59 @@ impl BuildManager {
         {
             anyhow::bail!("Choose a coding agent in Settings → Agents on this machine first.");
         }
-        let jobs = self.jobs.read().expect("build jobs lock");
-        let active = jobs
-            .values()
-            .filter(|job| matches!(job.status.as_str(), "queued" | "running"))
-            .count();
-        if active >= MAX_ACTIVE_JOBS {
-            anyhow::bail!("too many agent jobs are already active (maximum {MAX_ACTIVE_JOBS})");
-        }
         Ok(())
     }
 
-    fn prune_jobs(&self, reserve: usize, keep: Option<&str>) {
-        let mut jobs = self.jobs.write().expect("build jobs lock");
+    fn evictions(
+        jobs: &HashMap<String, BuildJob>,
+        reserve: usize,
+        keep: Option<&str>,
+    ) -> Vec<String> {
         let remove = (jobs.len() + reserve).saturating_sub(MAX_JOBS);
         if remove == 0 {
-            return;
+            return Vec::new();
         }
         let mut finished = jobs
             .iter()
-            .filter(|(_, job)| {
-                !is_active_job(job) && job.status != "review" && keep != Some(job.id.as_str())
-            })
+            .filter(|(_, job)| can_prune(job) && keep != Some(job.id.as_str()))
             .map(|(id, job)| (job.started_at.clone(), id.clone()))
             .collect::<Vec<_>>();
         finished.sort();
-        for (_, id) in finished.into_iter().take(remove) {
-            jobs.remove(&id);
+        finished
+            .into_iter()
+            .take(remove)
+            .map(|(_, id)| id)
+            .collect()
+    }
+
+    fn evict(&self, jobs: &mut HashMap<String, BuildJob>, id: &str) {
+        let Some(job) = jobs.remove(id) else { return };
+        if is_build_job(&job) {
+            self.remove_job_files(&job);
+        } else {
+            // A general agent may be working in a user-owned project.
             let _ = std::fs::remove_file(self.jobs_dir.join(format!("{id}.json")));
         }
+    }
+
+    fn register(&self, job: &BuildJob, parent: Option<&str>) -> Result<()> {
+        // Check and claim a slot under the same lock across all three job kinds.
+        let mut jobs = self.jobs.write().expect("build jobs lock");
+        if jobs.values().filter(|j| is_active_job(j)).count() >= MAX_ACTIVE_JOBS {
+            anyhow::bail!("too many agent jobs are already active (maximum {MAX_ACTIVE_JOBS})");
+        }
+        let evictions = Self::evictions(&jobs, 1, parent);
+        if jobs.len() - evictions.len() >= MAX_JOBS {
+            anyhow::bail!(
+                "Build history is full ({MAX_JOBS} sessions). Finish a review, recover an interrupted workshop or discard a session to free a slot."
+            );
+        }
+        write_job(&self.jobs_dir.join(format!("{}.json", job.id)), job)?;
+        for id in evictions {
+            self.evict(&mut jobs, &id);
+        }
+        jobs.insert(job.id.clone(), job.clone());
+        Ok(())
     }
 
     fn persist(&self, job: &BuildJob) {
@@ -567,6 +646,7 @@ impl BuildManager {
                 .filter(is_build_job)
                 .context("build job not found")?;
             if original.installed
+                || (original.progress.review && !review)
                 || !matches!(
                     original.status.as_str(),
                     "failed" | "interrupted" | "review"
@@ -611,6 +691,8 @@ impl BuildManager {
         let job = BuildJob {
             id: id.clone(),
             prompt,
+            agent_owner: None,
+            theme: None,
             status: "queued".into(),
             error: None,
             kind: if module_id.is_some() {
@@ -636,13 +718,10 @@ impl BuildManager {
         };
         // The private history record is the work order. It is a sibling of
         // jobs/, never part of a checkout or an exported package.
-        write_job(&self.jobs_dir.join(format!("{id}.json")), &job)?;
-        // A repair must not evict its own parent at the history limit.
-        self.prune_jobs(1, from);
-        self.jobs
-            .write()
-            .expect("build jobs lock")
-            .insert(id, job.clone());
+        if let Err(error) = self.register(&job, from) {
+            let _ = std::fs::remove_dir_all(&workspace);
+            return Err(error);
+        }
         Ok(job)
     }
 
@@ -681,12 +760,15 @@ impl BuildManager {
         Ok(job)
     }
 
-    pub fn start_theme(self: &Arc<Self>, request: ThemeJobRequest) -> Result<BuildJob> {
+    pub fn start_theme(
+        self: &Arc<Self>,
+        request: ThemeJobRequest,
+        select: impl FnOnce(&str) -> ThemeSelection + Send + 'static,
+    ) -> Result<BuildJob> {
         if request.prompt.trim().is_empty() {
             anyhow::bail!("describe the theme you want");
         }
         self.check_can_start()?;
-        self.prune_jobs(1, None);
         let id = uuid::Uuid::new_v4().simple().to_string();
         let workspace = self.paths.workshop_dir.join("jobs").join(&id);
         std::fs::create_dir_all(&workspace)?;
@@ -702,6 +784,7 @@ impl BuildManager {
             ),
         )?;
         let job = BuildJob {
+            agent_owner: None,
             id: id.clone(),
             prompt: request.prompt.clone(),
             base_digest: None,
@@ -711,21 +794,27 @@ impl BuildManager {
             module_id: None,
             workspace: workspace.to_string_lossy().to_string(),
             kind: "theme".into(),
+            theme: Some(ThemeJob {
+                id: request.theme_id.clone(),
+                selection: None,
+            }),
             progress: Default::default(),
             started_at: util::now_iso(),
             finished_at: None,
             session_id: None,
             recovered: false,
         };
-        self.jobs
-            .write()
-            .expect("build jobs lock")
-            .insert(id.clone(), job.clone());
-        self.persist(&job);
+        if let Err(error) = self.register(&job, None) {
+            let _ = std::fs::remove_dir_all(&workspace);
+            return Err(error);
+        }
         let manager = Arc::clone(self);
         tokio::spawn(async move {
             let runner = Arc::clone(&manager);
-            if let Err(error) = runner.run_theme(id.clone(), workspace, request).await {
+            if let Err(error) = runner
+                .run_theme(id.clone(), workspace, request, select)
+                .await
+            {
                 manager.update(&id, |job| {
                     job.status = "failed".into();
                     job.error = Some(format!("{error:#}"));
@@ -736,12 +825,16 @@ impl BuildManager {
         Ok(job)
     }
 
-    pub fn start_agent(self: &Arc<Self>, prompt: String, root: String) -> Result<BuildJob> {
+    pub(crate) fn start_agent(
+        self: &Arc<Self>,
+        prompt: String,
+        root: String,
+        owner: uuid::Uuid,
+    ) -> Result<BuildJob> {
         if prompt.trim().is_empty() {
             anyhow::bail!("describe what the agent should do");
         }
         self.check_can_start()?;
-        self.prune_jobs(1, None);
         let root = std::path::PathBuf::from(shellexpand_home(&root));
         let root = root.canonicalize().context("agent root does not exist")?;
         if !root.is_dir() {
@@ -752,6 +845,7 @@ impl BuildManager {
         }
         let id = uuid::Uuid::new_v4().simple().to_string();
         let job = BuildJob {
+            agent_owner: Some(owner),
             id: id.clone(),
             prompt: prompt.clone(),
             base_digest: None,
@@ -761,17 +855,14 @@ impl BuildManager {
             module_id: None,
             workspace: root.to_string_lossy().to_string(),
             kind: "agent".into(),
+            theme: None,
             progress: Default::default(),
             started_at: util::now_iso(),
             finished_at: None,
             session_id: None,
             recovered: false,
         };
-        self.jobs
-            .write()
-            .expect("build jobs lock")
-            .insert(id.clone(), job.clone());
-        self.persist(&job);
+        self.register(&job, None)?;
         let manager = Arc::clone(self);
         tokio::spawn(async move {
             let runner = Arc::clone(&manager);
@@ -811,6 +902,7 @@ impl BuildManager {
         id: String,
         workspace: PathBuf,
         request: ThemeJobRequest,
+        select: impl FnOnce(&str) -> ThemeSelection,
     ) -> Result<()> {
         self.update(&id, |job| {
             job.status = "running".into();
@@ -846,7 +938,13 @@ impl BuildManager {
             color_scheme,
             &css,
         )?;
+        // Publication succeeded even if another client changed the selection
+        // or the subsequent config write failed. Never rerun the agent for it.
+        let selection = select(&request.theme_id);
         self.update(&id, |job| {
+            if let Some(theme) = &mut job.theme {
+                theme.selection = Some(selection);
+            }
             job.status = "succeeded".into();
             job.finished_at = Some(util::now_iso());
         });
@@ -1010,34 +1108,23 @@ impl BuildManager {
     }
 
     fn update(&self, id: &str, change: impl FnOnce(&mut BuildJob)) {
-        let job = {
-            let mut jobs = self.jobs.write().expect("build jobs lock");
-            let Some(job) = jobs.get_mut(id) else {
-                return;
-            };
+        let mut jobs = self.jobs.write().expect("build jobs lock");
+        if let Some(job) = jobs.get_mut(id) {
             change(job);
-            job.clone()
-        };
-        self.persist(&job);
+            self.persist(job);
+        }
     }
 
     fn observe_output(&self, id: &str, line: &str) {
         let Some(session) = session_id_from_line(line) else {
             return;
         };
-        let mut new_session = false;
+        let mut jobs = self.jobs.write().expect("build jobs lock");
+        if let Some(job) = jobs.get_mut(id)
+            && job.session_id.as_deref() != Some(session.as_str())
         {
-            let mut jobs = self.jobs.write().expect("build jobs lock");
-            let Some(job) = jobs.get_mut(id) else {
-                return;
-            };
-            if job.session_id.as_deref() != Some(session.as_str()) {
-                job.session_id = Some(session);
-                new_session = true;
-            }
-        }
-        if new_session && let Some(job) = self.get(id) {
-            self.persist(&job);
+            job.session_id = Some(session);
+            self.persist(job);
         }
     }
 }
@@ -1116,7 +1203,11 @@ fn timeout_after(seconds: u64) -> Option<Duration> {
 }
 
 fn write_job(path: &Path, job: &BuildJob) -> Result<()> {
-    util::write_atomic(path, &serde_json::to_vec_pretty(job)?)
+    let mut record = serde_json::to_value(job)?;
+    if let Some(owner) = job.agent_owner {
+        record["agent_owner"] = serde_json::json!(owner);
+    }
+    util::write_atomic(path, &serde_json::to_vec_pretty(&record)?)
 }
 
 fn load_jobs(dir: &Path) -> HashMap<String, BuildJob> {
@@ -1398,6 +1489,8 @@ mod tests {
     fn loads_persisted_jobs_and_marks_interrupted_work_interrupted() {
         let dir = tempfile::tempdir().expect("temp dir");
         let running = BuildJob {
+            agent_owner: None,
+            theme: None,
             progress: Default::default(),
             id: "running-job".into(),
             installed: false,
@@ -1468,6 +1561,8 @@ mod tests {
     fn migrates_legacy_restart_failures_to_interrupted() {
         let dir = tempfile::tempdir().expect("temp dir");
         let job = BuildJob {
+            agent_owner: None,
+            theme: None,
             id: "legacy-job".into(),
             progress: Default::default(),
             installed: false,
@@ -1550,7 +1645,11 @@ entry = "ui/index.html"
         let manager = test_manager(&paths);
         manager.set_agent(crate::config::Config::load_or_create(&paths).unwrap().agent);
         let error = manager
-            .start_agent(REQUEST.into(), root.path().display().to_string())
+            .start_agent(
+                REQUEST.into(),
+                root.path().display().to_string(),
+                uuid::Uuid::new_v4(),
+            )
             .unwrap_err();
         assert!(error.to_string().contains("Settings → Agents"));
         assert!(manager.jobs.read().unwrap().is_empty());
@@ -1861,13 +1960,10 @@ entry = "ui/index.html"
             .unwrap();
         std::fs::write(Path::new(&job.workspace).join("ui/index.html"), "updated").unwrap();
         let manager = test_manager(&paths);
-        assert!(
-            manager
-                .recover_build(&job.id, modules.clone())
-                .await
-                .is_err()
-        );
-        let failed = manager.get(&job.id).unwrap();
+        let failed = manager
+            .recover_build(&job.id, modules.clone())
+            .await
+            .unwrap();
         assert!(failed.installed && failed.recovered);
         assert_eq!(failed.status, "failed");
         assert!(
@@ -2028,6 +2124,8 @@ entry = "ui/index.html"
         std::fs::create_dir_all(&jobs_dir).unwrap();
 
         let job = |id: &str, status: &str, kind: &str| BuildJob {
+            agent_owner: None,
+            theme: None,
             progress: Default::default(),
             id: id.into(),
             installed: false,
@@ -2045,8 +2143,10 @@ entry = "ui/index.html"
         };
         let finished = job("finished-build", "succeeded", "module");
         let other = job("other-build", "failed", "edit");
+        let interrupted = job("unfinished", "running", "edit");
+        let review = job("pending", "review", "module");
         let theme = job("finished-theme", "succeeded", "theme");
-        for entry in [&finished, &other, &theme] {
+        for entry in [&finished, &other, &theme, &interrupted, &review] {
             std::fs::create_dir_all(&entry.workspace).unwrap();
             std::fs::write(Path::new(&entry.workspace).join("TASK.md"), "done").unwrap();
             std::fs::write(
@@ -2064,6 +2164,13 @@ entry = "ui/index.html"
             Vec::new(),
         ));
         let manager = BuildManager::new(paths, AgentConfig::default(), sidecars);
+        let owner = uuid::Uuid::new_v4();
+        for id in ["finished-build", "other-build", "finished-theme", "missing"] {
+            assert_eq!(
+                manager.module_agent_job(id, owner).unwrap_err().to_string(),
+                "agent job not found"
+            );
+        }
         let active = job("running-build", "running", "module");
         std::fs::create_dir_all(&active.workspace).unwrap();
         manager
@@ -2084,8 +2191,21 @@ entry = "ui/index.html"
             manager.remove_build("finished-theme"),
             Err(RemoveBuildError::NotFound)
         ));
-        assert!(manager.remove_build("finished-build").is_ok());
+        assert!(
+            manager
+                .clear_builds(Some(&[finished.id.clone(), interrupted.id.clone()]))
+                .is_err()
+        );
+        assert_eq!(
+            manager
+                .clear_builds(Some(std::slice::from_ref(&finished.id)))
+                .unwrap(),
+            1
+        );
         assert_eq!(manager.clear_finished_builds(), 1);
+        assert_eq!(manager.get("unfinished").unwrap().status, "interrupted");
+        assert!(Path::new(&interrupted.workspace).exists());
+        assert!(Path::new(&review.workspace).exists());
         assert!(manager.get("other-build").is_none());
         assert!(manager.get("running-build").is_some());
         assert!(manager.get("finished-theme").is_some());
@@ -2096,5 +2216,31 @@ entry = "ui/index.html"
             assert!(!jobs_dir.join(format!("{id}.json")).exists());
         }
         assert!(jobs_dir.join("finished-theme.json").exists());
+        // Fill all but one slot with protected sessions. Only the theme
+        // history record may be pruned when the next job is admitted.
+        for i in 0..MAX_JOBS - 4 {
+            manager
+                .register(&job(&format!("pending-{i}"), "review", "module"), None)
+                .unwrap();
+        }
+        let next = job("last-slot", "queued", "module");
+        manager.register(&next, None).unwrap();
+        assert!(manager.get("finished-theme").is_none());
+        assert!(Path::new(&theme.workspace).exists());
+        let refused = job("no-slot", "queued", "module");
+        assert!(
+            manager
+                .register(&refused, None)
+                .unwrap_err()
+                .to_string()
+                .contains("history is full")
+        );
+        assert!(!jobs_dir.join("no-slot.json").exists());
+        assert!(jobs_dir.join("unfinished.json").exists());
+        assert!(Path::new(&interrupted.workspace).exists());
+        manager.remove_build("unfinished").unwrap();
+        manager.register(&refused, None).unwrap();
+        assert!(!Path::new(&interrupted.workspace).exists());
+        assert_eq!(manager.list().len(), MAX_JOBS);
     }
 }

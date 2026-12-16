@@ -143,11 +143,12 @@ Installed releases update from GitHub:
 
 ```bash
 orqella update check
-orqella update apply
+orqella update apply --review <review-id>
 ```
 
-The updater selects the archive for the current platform, verifies its SHA-256
-checksum, replaces the binary, refreshes existing Orqella skill copies, and restarts
+Review the machine and release returned by `check`, then pass its `review` ID.
+The updater verifies the signed SHA-256 hash of that exact platform archive,
+replaces the binary, refreshes existing Orqella skill copies, and restarts
 the service. It does not require a git checkout or Rust.
 
 The release archives include Linux, macOS (Intel and Apple Silicon), and Windows
@@ -351,8 +352,8 @@ independently.
 
 ## Release signing
 
-Daemon release archives are covered by `SHA256SUMS.txt`. When a release includes
-an update manifest, `ORQELLA_UPDATE.json` is signed with minisign using key ID
+Daemon updates require the final archive hashes in `ORQELLA_UPDATE.json`
+(schema 2), signed with minisign using key ID
 `9A2E5EEDF8E6E74F`:
 
 ```text

@@ -1,0 +1,18 @@
+{
+  "overview": [{ "button": "Cards" }],
+  "appsReturn": [{ "button": "Reopen module" }],
+  "settings": [{ "button": "Modules" }, { "button": "settings" }],
+  "workspace": [{ "button": "Dashboards" }, { "fill": "input[name=dashboard]", "value": "Fixture board" }, { "button": "Create dashboard" }],
+  "workspaceCard": [{ "click": "article:has(h2:text-is('Fixture board')) summary:text('Cards on')" },
+    { "check": "article:has(h2:text-is('Fixture board')) input[value=sample]" }, { "button": "Save cards" }],
+  "workspaceSync": [{ "click": "article:has(h2:text-is('Fixture board')) summary:text-is('Sync')" }, { "button": "Sync to all machines" }],
+  "administration": [{ "button": "Modules" }, { "button": "Manage" },
+    { "fill": "input[name=caption]", "value": "Fixture caption" }, { "button": "Save settings" }],
+  "administrationGrant": [{ "button": "Manage" }, { "check": "input[value='app.open']" }, { "button": "Save permissions" }],
+  "administrationDisable": [{ "button": "Manage" }, { "button": "disable" }],
+  "build": [{ "button": "Build review" }, { "fill": "textarea[name=request]", "value": "Create the fixture" },
+    { "button": "Start reviewed build" }],
+  "buildReview": [{ "button": "Review changes" }],
+  "buildApply": [{ "button": "Apply reviewed build" }],
+  "remote": [{ "select": "select[aria-label=Machine]", "value": "peer" }, { "button": "Modules" }, { "button": "page" }]
+}

@@ -1,4 +1,6 @@
 use crate::config::{Config, Paths};
+use crate::shells::store::{self as shells, Omission, Registry};
+use crate::util::sync_dir;
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
@@ -73,7 +75,19 @@ fn create_archive(
 }
 
 pub fn create_backup(paths: &Paths, destination: &Path) -> Result<PathBuf> {
+    Ok(create_backup_reviewed(paths, destination, false)?.0)
+}
+
+const OMISSIONS: &str = "shell/omissions.json";
+
+/// The omission report is metadata, never a second source of registry policy.
+pub fn create_backup_reviewed(
+    paths: &Paths,
+    destination: &Path,
+    omit_damaged_shells: bool,
+) -> Result<(PathBuf, Vec<String>)> {
     let _lock = restore_lock(paths)?;
+    let _shell_lock = crate::shells::store::lock(paths)?;
     recover_locked(paths)?;
     if !paths.config_file.is_file() {
         bail!(
@@ -81,7 +95,19 @@ pub fn create_backup(paths: &Paths, destination: &Path) -> Result<PathBuf> {
             paths.config_file.display()
         );
     }
-    create_archive(destination, |zip| {
+    let mut registry = Registry::read(paths)?;
+    let omitted = registry.verified_subset(paths);
+    let descriptions = omitted
+        .iter()
+        .map(Omission::description)
+        .collect::<Result<Vec<_>>>()?;
+    if !omit_damaged_shells && !omitted.is_empty() {
+        bail!(
+            "cannot verify dashboard releases:\n{}\nRepair them or use backup create --omit-damaged-shells for a partial backup.",
+            descriptions.join("\n")
+        );
+    }
+    let output = create_archive(destination, |zip| {
         let options = deflated();
         add_file(zip, options, "config.toml", &paths.config_file)?;
         add_file(
@@ -143,9 +169,58 @@ pub fn create_backup(paths: &Paths, destination: &Path) -> Result<PathBuf> {
             "module-signing.key",
             &paths.data_dir.join("module-signing.key"),
         )?;
-        add_tree(zip, options, "shell", &paths.shell_dir(), &[])?;
+        let shell = paths.shell_dir();
+        add_file(
+            zip,
+            options,
+            "shell/current.json",
+            &shell.join("current.json"),
+        )?;
+        if !omitted.is_empty() {
+            let report = serde_json::to_vec(&omitted)?;
+            if report.len() > shells::MAX_REGISTRY_BYTES {
+                bail!("dashboard omission report exceeds 16 MiB");
+            }
+            write_bytes(zip, options, OMISSIONS, &report)?;
+        }
+        if shell.join("registry-v2.json").try_exists()? {
+            let bytes = serde_json::to_vec(&registry)?;
+            Registry::decode(&bytes)?;
+            write_bytes(zip, options, "shell/registry-v2.json", &bytes)?;
+        }
+        add_tree(zip, options, "shell/bundles", &shell.join("bundles"), &[])?;
+        for item in registry.products.values() {
+            for release in &item.releases {
+                let folder = format!("generations/{}", release.generation);
+                let root = shell.join(&folder);
+                // The initial scan may precede a long module-data copy.
+                // Archive exactly the verified bytes, never a later reopen.
+                let files = shells::verified_files(&root, &item.origin, release)?;
+                let mut add = |relative: &str, bytes: &[u8]| {
+                    write_bytes(zip, options, &format!("shell/{folder}/{relative}"), bytes)
+                };
+                add("manifest.json", &serde_json::to_vec(&release.manifest)?)?;
+                if item.origin != shells::Origin::Local {
+                    let mut bytes = Vec::new();
+                    let limit = crate::shells::MAX_METADATA_BYTES * 4;
+                    crate::util::open_read_beneath(&root, Path::new("proof.json"))?
+                        .take(limit as u64 + 1)
+                        .read_to_end(&mut bytes)?;
+                    if bytes.len() > limit {
+                        bail!("publisher proof exceeds size limit");
+                    }
+                    serde_json::from_slice::<shells::Proof>(&bytes)?
+                        .verify(&item.origin, &release.manifest)?;
+                    add("proof.json", &bytes)?;
+                }
+                for (path, bytes) in files {
+                    add(&format!("web/{path}"), &bytes)?;
+                }
+            }
+        }
         Ok(())
-    })
+    })?;
+    Ok((output, descriptions))
 }
 
 pub fn create_support_bundle(
@@ -172,6 +247,18 @@ pub fn create_support_bundle_with_source(
 ) -> Result<PathBuf> {
     let files = support_files(paths, include_source)?;
     let mut redacted = config.clone();
+    redacted.server.web_dir = config.server.web_dir.as_ref().map(|_| "[redacted]".into());
+    for field in [
+        &mut redacted.shell.repository,
+        &mut redacted.shell.public_key,
+        &mut redacted.update.repository,
+        &mut redacted.update.public_key,
+    ] {
+        if !field.is_empty() {
+            *field = "[redacted]".into();
+        }
+    }
+    redacted.agent = config.agent.known_settings();
     redacted.peer_token = Some("[redacted]".into());
     for peer in &mut redacted.peers {
         peer.token = "[redacted]".into();
@@ -191,6 +278,19 @@ pub fn create_support_bundle_with_source(
     doctor.push_str(&format!("config: {}\n", paths.config_file.display()));
     doctor.push_str(&format!("data: {}\n", paths.data_dir.display()));
     doctor.push_str(&format!("dashboard: {}\n", config.server.dashboard));
+    match crate::shells::store::Registry::read(paths) {
+        Ok(registry) => {
+            let shell = crate::shells::resolve(paths, config);
+            let installs = registry.products.values();
+            doctor.push_str(&format!(
+                "shell: {:?} {} (embedded {}, schema {}); {} installations, {} pinned, {} revoked\n",
+                shell.source, shell.version, shell.bundled_version, crate::shells::BUNDLE_SCHEMA,
+                registry.products.len(), installs.clone().filter(|item| item.pinned).count(),
+                installs.filter(|item| item.revoked).count()
+            ));
+        }
+        Err(_) => doctor.push_str("shell: invalid registry; offline reset available\n"),
+    }
     doctor.push_str(&format!("origin: {}\n", config.origin()));
     doctor.push_str(&format!(
         "git: {}\n",
@@ -356,6 +456,11 @@ fn redact_log(text: &str) -> String {
         "x-orqella-admin-token",
         "x-orqella-module-token",
         "x-orqella-peer-token",
+        "https://",
+        "http://",
+        "__orqella_",
+        "shell.update",
+        "automatic shell update failed",
     ];
     text.lines()
         .map(|line| {
@@ -467,6 +572,8 @@ pub struct BackupSummary {
     pub has_dashboards: bool,
     pub has_audit: bool,
     pub has_signing_key: bool,
+    pub shell_releases: usize,
+    pub shell_omissions: Vec<String>,
 }
 
 #[derive(Debug, Default, Clone)]
@@ -476,6 +583,7 @@ pub struct RestoreReport {
     pub modules: Vec<String>,
     pub module_data_files: usize,
     pub custom_themes: usize,
+    pub shell_notes: Vec<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -510,12 +618,58 @@ pub fn inspect_backup(path: &Path) -> Result<BackupSummary> {
     let label = path.display().to_string();
     let mut archive = open_archive(path)?;
     let planned = plan_restore(&mut archive, &label)?;
+    let shell_omissions = validate_shell_inventory(&mut archive, &planned, true)?;
     validate_stores(&planned, &label, |entry| {
         let mut bytes = Vec::new();
-        archive.by_index(entry.index)?.read_to_end(&mut bytes)?;
+        archive
+            .by_index(entry.index)?
+            .take(entry.size.saturating_add(1))
+            .read_to_end(&mut bytes)?;
+        if bytes.len() as u64 != entry.size {
+            bail!("unexpected size for {}", entry.relative.display());
+        }
         Ok(bytes)
     })?;
-    Ok(summarize(&planned))
+    Ok(BackupSummary {
+        shell_omissions,
+        ..summarize(&planned)
+    })
+}
+
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct ShellDamage {
+    pub releases: Vec<String>,
+    pub protected_review: Option<String>,
+    revision: uuid::Uuid,
+}
+
+impl ShellDamage {
+    fn check(paths: &Paths, registry: &mut Registry) -> Result<Self> {
+        use sha2::{Digest, Sha256};
+        let omitted = registry.verified_subset(paths);
+        let revision = registry.revision;
+        let protected_review = if omitted.iter().any(Omission::protected) {
+            let review = serde_json::to_vec(&("shell.quarantine.v1", revision, &omitted))?;
+            Some(hex::encode(Sha256::digest(review)))
+        } else {
+            None
+        };
+        Ok(Self {
+            revision,
+            protected_review,
+            releases: omitted
+                .iter()
+                .map(Omission::description)
+                .collect::<Result<_>>()?,
+        })
+    }
+}
+
+pub fn review_shell_damage(paths: &Paths) -> Result<ShellDamage> {
+    let _lock = restore_lock(paths)?;
+    let _shell_lock = shells::lock(paths)?;
+    recover_locked(paths)?;
+    ShellDamage::check(paths, &mut Registry::read(paths)?)
 }
 
 /// Replace the local configuration, themes, module store, modules, and module
@@ -524,15 +678,50 @@ pub fn inspect_backup(path: &Path) -> Result<BackupSummary> {
 /// Stage each replacement on its own filesystem. Keep every displaced target
 /// until all the swaps have committed, including removals of optional files.
 pub fn restore_backup(paths: &Paths, source: &Path) -> Result<RestoreReport> {
+    restore_backup_reviewed(paths, source, None)
+}
+
+pub fn restore_backup_reviewed(
+    paths: &Paths,
+    source: &Path,
+    quarantine: Option<(&ShellDamage, Option<&str>)>,
+) -> Result<RestoreReport> {
     let _lock = restore_lock(paths)?;
+    let _shell_lock = crate::shells::store::lock(paths)?;
     recover_locked(paths)?;
     let label = source.display().to_string();
     let mut archive = open_archive(source)?;
     let planned = plan_restore(&mut archive, &label)?;
-    let summary = summarize(&planned);
+    // Restore verifies the bytes again from the staged tree before commit.
+    let omissions = validate_shell_inventory(&mut archive, &planned, false)?;
+    let mut current = Registry::read(paths).context("cannot verify destination shell policy")?;
+    let default = current.default.clone();
+    let damage = ShellDamage::check(paths, &mut current)?;
+    match quarantine {
+        Some((review, confirmation))
+            if review != &damage || confirmation != damage.protected_review.as_deref() =>
+        {
+            bail!(
+                "damaged dashboard review changed or missing protected confirmation; review again"
+            );
+        }
+        None if !damage.releases.is_empty() => {
+            bail!(
+                "repair damaged dashboard releases or review quarantine:\n{}",
+                damage.releases.join("\n")
+            );
+        }
+        _ => {}
+    }
+    let mut summary = summarize(&planned);
     let mut transaction = Transaction::prepare(paths, &planned)?;
     let mut directories = BTreeSet::new();
     for entry in &planned {
+        if entry.relative == Path::new(OMISSIONS) {
+            summary.files -= 1;
+            summary.bytes -= entry.size;
+            continue;
+        }
         let target = transaction.staged_file(&entry.relative)?;
         let parent = target.parent().context("missing restore parent")?;
         fs::create_dir_all(parent)?;
@@ -544,12 +733,15 @@ pub fn restore_backup(paths: &Paths, source: &Path) -> Result<RestoreReport> {
                 break;
             }
         }
-        let mut zip_file = archive
+        let zip_file = archive
             .by_index(entry.index)
             .with_context(|| format!("could not read {} from {label}", entry.relative.display()))?;
         let mut output = create_private_file(&target)?;
-        let size = std::io::copy(&mut zip_file, &mut output)
-            .with_context(|| format!("could not extract {}", entry.relative.display()))?;
+        let size = std::io::copy(
+            &mut zip_file.take(entry.size.saturating_add(1)),
+            &mut output,
+        )
+        .with_context(|| format!("could not extract {}", entry.relative.display()))?;
         if size != entry.size {
             bail!("unexpected size for {}", entry.relative.display());
         }
@@ -562,12 +754,93 @@ pub fn restore_backup(paths: &Paths, source: &Path) -> Result<RestoreReport> {
     validate_stores(&planned, &label, |entry| {
         Ok(fs::read(transaction.staged_file(&entry.relative)?)?)
     })?;
+    let mut shell_notes = shells::reconcile_restore(
+        paths,
+        &current,
+        current.default != default,
+        &transaction.staged_file(Path::new("shell"))?,
+        &mut directories,
+    )?;
+    shell_notes.extend(
+        omissions
+            .into_iter()
+            .map(|s| format!("Not included in this backup: {s}")),
+    );
+    if !damage.releases.is_empty() {
+        transaction.quarantine_shell(paths)?;
+        shell_notes.push(format!(
+            "Previous dashboard store retained in shell-quarantine/{}/",
+            transaction.journal.id
+        ));
+        shell_notes.extend(
+            damage
+                .releases
+                .into_iter()
+                .map(|s| format!("Damaged copy set aside: {s}")),
+        );
+    }
+    crate::modules::store::reconcile_restored_grants(
+        &transaction.staged_file(Path::new("state.json"))?,
+        &transaction.staged_file(Path::new("modules"))?,
+    )?;
+    // A backup cannot point the destination at a development directory,
+    // authorize a new update signer, or turn on automatic installation.
+    let config_path = transaction.staged_file(Path::new("config.toml"))?;
+    let mut config: toml::Value = toml::from_str(&fs::read_to_string(&config_path)?)?;
+    let mut changed = false;
+    if let Some(server) = config.get_mut("server").and_then(toml::Value::as_table_mut) {
+        changed |= server.remove("web_dir").is_some();
+    }
+    let destination = fs::read_to_string(&paths.config_file)
+        .ok()
+        .and_then(|text| toml::from_str::<toml::Value>(&text).ok());
+    for (section, fields) in [
+        ("update", &["repository", "public_key"][..]),
+        ("shell", &["repository", "public_key", "auto_apply"][..]),
+    ] {
+        let local = destination.as_ref().and_then(|cfg| cfg.get(section));
+        let table = config.as_table_mut().context("invalid configuration")?;
+        if !table.contains_key(section) && local.is_none() {
+            continue;
+        }
+        let restored = table
+            .entry(section)
+            .or_insert_with(|| toml::Value::Table(Default::default()))
+            .as_table_mut()
+            .context("invalid update policy")?;
+        for field in fields {
+            let prior = local.and_then(|settings| settings.get(*field));
+            if restored.get(*field) != prior {
+                if let Some(value) = prior {
+                    restored.insert((*field).into(), value.clone());
+                } else {
+                    restored.remove(*field);
+                }
+                changed = true;
+            }
+        }
+        if section == "shell"
+            && local
+                .and_then(|s| s.get("auto_check"))
+                .and_then(toml::Value::as_bool)
+                == Some(false)
+        {
+            restored.insert("auto_check".into(), toml::Value::Boolean(false));
+            changed = true;
+        }
+    }
+    if changed {
+        let rendered = toml::to_string_pretty(&config)?;
+        toml::from_str::<Config>(&rendered).context("invalid destination update policy")?;
+        crate::util::write_atomic(&config_path, rendered.as_bytes())?;
+    }
     // Flush nested entries before their parents and the journal.
     for directory in directories.iter().rev() {
         sync_dir(directory)?;
     }
     transaction.commit(paths)?;
     Ok(RestoreReport {
+        shell_notes,
         files: summary.files,
         bytes: summary.bytes,
         modules: summary.modules,
@@ -593,7 +866,13 @@ fn restore_lock(paths: &Paths) -> Result<fs::File> {
 /// Call immediately after Paths::discover(), before loading or creating config.
 pub fn recover_interrupted_restore(paths: &Paths) -> Result<()> {
     let _lock = restore_lock(paths)?;
-    recover_locked(paths)
+    let _shell_lock = crate::shells::store::lock(paths)?;
+    recover_locked(paths)?;
+    // A damaged shell registry must not block startup or the offline reset.
+    if let Err(error) = crate::shells::store::recover_publication(paths) {
+        tracing::warn!(%error, "shell cleanup deferred; retaining generations");
+    }
+    Ok(())
 }
 
 fn recover_locked(paths: &Paths) -> Result<()> {
@@ -614,6 +893,8 @@ struct Journal {
     id: uuid::Uuid,
     original: BTreeSet<String>,
     incoming: BTreeSet<String>,
+    #[serde(default)]
+    quarantine_shell: bool,
 }
 
 struct Swap {
@@ -687,6 +968,7 @@ impl Transaction {
                 id: uuid::Uuid::new_v4(),
                 original: BTreeSet::new(),
                 incoming,
+                quarantine_shell: false,
             },
             swaps: Vec::new(),
             cleanup: true,
@@ -718,6 +1000,15 @@ impl Transaction {
     }
 
     fn from_journal(paths: &Paths, journal: Journal) -> Result<Self> {
+        if journal.quarantine_shell
+            && !paths
+                .data_dir
+                .join("shell-quarantine")
+                .symlink_metadata()?
+                .is_dir()
+        {
+            bail!("unsafe restore quarantine");
+        }
         let swaps = Self::targets(paths, &journal);
         for swap in &swaps {
             if !fs::symlink_metadata(&swap.stage)?.is_dir() {
@@ -744,6 +1035,29 @@ impl Transaction {
         Ok(path)
     }
 
+    fn quarantine_shell(&mut self, paths: &Paths) -> Result<()> {
+        let root = shells::quarantine_dir(paths)?;
+        if root.join(self.journal.id.to_string()).try_exists()?
+            || !self.journal.original.contains("shell")
+        {
+            bail!("cannot reserve dashboard quarantine");
+        }
+        self.journal.quarantine_shell = true;
+        Ok(())
+    }
+
+    // Move the old store in one rename. A durable journal still rolls it
+    // back on interruption; a committed restore never cleans up quarantine.
+    fn previous(&self, swap: &Swap) -> PathBuf {
+        if self.journal.quarantine_shell && swap.name == "shell" {
+            swap.target
+                .with_file_name("shell-quarantine")
+                .join(self.journal.id.to_string())
+        } else {
+            swap.stage.join("old")
+        }
+    }
+
     fn publish(&mut self, paths: &Paths) -> Result<()> {
         for swap in &self.swaps {
             sync_dir(&swap.stage)?;
@@ -761,8 +1075,9 @@ impl Transaction {
 
     fn install(&self, swap: &Swap) -> Result<()> {
         if self.journal.original.contains(swap.name) {
-            fs::rename(&swap.target, swap.stage.join("old"))?;
-            sync_dir(&swap.stage)?;
+            let old = self.previous(swap);
+            fs::rename(&swap.target, &old)?;
+            sync_dir(old.parent().context("missing previous store parent")?)?;
         }
         if swap.directory || self.journal.incoming.contains(swap.name) {
             fs::rename(swap.stage.join("new"), &swap.target)?;
@@ -794,7 +1109,7 @@ impl Transaction {
         // An old path exists iff the original was moved and hasn't yet been
         // restored. Originals that never existed must also be absent on retry.
         for swap in self.swaps.iter().rev() {
-            let old = swap.stage.join("old");
+            let old = self.previous(swap);
             let had_original = self.journal.original.contains(swap.name);
             let displaced = old.try_exists()?;
             let installed_new = !had_original
@@ -808,7 +1123,8 @@ impl Transaction {
                     )?;
                 }
                 if displaced {
-                    fs::rename(old, &swap.target)?;
+                    fs::rename(&old, &swap.target)?;
+                    sync_dir(old.parent().context("missing previous store parent")?)?;
                 }
             } else if had_original && !swap.target.try_exists()? {
                 bail!("missing previous {}", swap.target.display());
@@ -831,12 +1147,6 @@ impl Transaction {
         }
         Ok(())
     }
-}
-
-fn sync_dir(_directory: &Path) -> Result<()> {
-    #[cfg(unix)]
-    fs::File::open(_directory)?.sync_all()?;
-    Ok(())
 }
 
 fn open_archive(path: &Path) -> Result<ZipArchive<std::fs::File>> {
@@ -882,6 +1192,124 @@ fn plan_restore(archive: &mut ZipArchive<std::fs::File>, label: &str) -> Result<
         bail!("{label} is not an Orqella backup: it has no config.toml");
     }
     Ok(planned)
+}
+
+// Check the exact file list before extraction. Backups must not supply cached
+// update reviews, unreferenced generations, temporary files, or locks.
+fn validate_shell_inventory(
+    archive: &mut ZipArchive<fs::File>,
+    entries: &[PlannedEntry],
+    inspect: bool,
+) -> Result<Vec<String>> {
+    use crate::shells::MAX_METADATA_BYTES;
+    use crate::shells::store::{Origin, Proof, Registry};
+    let mut files = entries
+        .iter()
+        .filter(|entry| entry.kind == EntryKind::Shell)
+        .map(|entry| (entry.relative.clone(), entry))
+        .collect::<BTreeMap<_, _>>();
+    files.remove(Path::new("shell/current.json"));
+    files.retain(|path, _| !path.starts_with("shell/bundles"));
+    let mut report = None;
+    let mut omissions = Vec::new();
+    if let Some(record) = files.remove(Path::new(OMISSIONS)) {
+        if record.size > shells::MAX_REGISTRY_BYTES as u64
+            || !files.contains_key(Path::new("shell/registry-v2.json"))
+        {
+            bail!("invalid dashboard omission report");
+        }
+        let mut bytes = Vec::new();
+        archive
+            .by_index(record.index)?
+            .take(record.size + 1)
+            .read_to_end(&mut bytes)?;
+        if bytes.len() as u64 != record.size {
+            bail!("unexpected dashboard omission report size");
+        }
+        report = Some(serde_json::from_slice::<Vec<Omission>>(&bytes)?);
+    }
+    if let Some(record) = files.remove(Path::new("shell/registry-v2.json")) {
+        if record.size > crate::shells::store::MAX_REGISTRY_BYTES as u64 {
+            bail!("backup shell registry exceeds 16 MiB");
+        }
+        let mut bytes = Vec::new();
+        archive
+            .by_index(record.index)?
+            .take(record.size + 1)
+            .read_to_end(&mut bytes)?;
+        if bytes.len() as u64 != record.size {
+            bail!("unexpected shell registry size");
+        }
+        let registry = Registry::decode(&bytes)?;
+        if let Some(report) = report {
+            Omission::validate_report(&report, &registry)?;
+            omissions = report
+                .iter()
+                .map(Omission::description)
+                .collect::<Result<_>>()?;
+        }
+        for item in registry.products.values() {
+            for release in &item.releases {
+                let folder =
+                    PathBuf::from("shell/generations").join(release.generation.to_string());
+                let mut require = |path: &str, size: Option<usize>| -> Result<Vec<u8>> {
+                    let entry = files
+                        .remove(&folder.join(path))
+                        .context("missing shell generation file")?;
+                    let max = if path == "proof.json" {
+                        MAX_METADATA_BYTES * 4
+                    } else {
+                        MAX_METADATA_BYTES
+                    };
+                    if size.map_or(entry.size > max as u64, |size| size as u64 != entry.size) {
+                        bail!(
+                            "wrong size for shell generation file {}",
+                            entry.relative.display()
+                        );
+                    }
+                    let mut bytes = Vec::new();
+                    if inspect {
+                        archive
+                            .by_index(entry.index)?
+                            .take(entry.size + 1)
+                            .read_to_end(&mut bytes)?;
+                        if bytes.len() as u64 != entry.size {
+                            bail!("invalid shell file length: {}", entry.relative.display());
+                        }
+                    }
+                    Ok(bytes)
+                };
+                let metadata = require("manifest.json", None)?;
+                if inspect
+                    && serde_json::from_slice::<crate::shells::ShellManifest>(&metadata)?
+                        != release.manifest
+                {
+                    bail!("backup shell manifest mismatch");
+                }
+                if item.origin != Origin::Local {
+                    let proof = require("proof.json", None)?;
+                    if inspect {
+                        serde_json::from_slice::<Proof>(&proof)?
+                            .verify(&item.origin, &release.manifest)?;
+                    }
+                }
+                let mut tree = BTreeMap::new();
+                for asset in &release.manifest.assets {
+                    let bytes = require(&format!("web/{}", asset.path), Some(asset.size))?;
+                    if inspect {
+                        tree.insert(asset.path.clone(), bytes.into());
+                    }
+                }
+                if inspect {
+                    release.manifest.verify_files(&tree)?;
+                }
+            }
+        }
+    }
+    if let Some(path) = files.keys().next() {
+        bail!("unexpected shell file in backup: {}", path.display());
+    }
+    Ok(omissions)
 }
 
 /// Reject absolute paths, traversal, and names that mean something different
@@ -952,7 +1380,14 @@ fn summarize(planned: &[PlannedEntry]) -> BackupSummary {
                 }
             }
             EntryKind::ModuleData | EntryKind::Retained => summary.module_data_files += 1,
-            EntryKind::Shell => {}
+            EntryKind::Shell => {
+                if entry.relative.starts_with("shell/generations")
+                    && entry.relative.components().count() == 4
+                    && entry.relative.ends_with("manifest.json")
+                {
+                    summary.shell_releases += 1;
+                }
+            }
         }
     }
     summary.modules = modules.into_iter().collect();
@@ -995,6 +1430,7 @@ fn validate_stores(
                     && (path.ends_with("storage.json") || path.ends_with("snapshot.json")) => {}
             EntryKind::Shell
                 if path == Path::new("shell/current.json")
+                    || path == Path::new("shell/registry-v2.json")
                     || (path.starts_with("shell/bundles")
                         && depth == 4
                         && path.ends_with("manifest.json")) => {}
@@ -1050,11 +1486,25 @@ fn validate_store(entry: &PlannedEntry, bytes: &[u8]) -> Result<()> {
         EntryKind::ModuleData | EntryKind::Retained => {
             serde_json::from_slice::<serde_json::Map<String, serde_json::Value>>(bytes)?;
         }
+        EntryKind::Shell if entry.relative == Path::new("shell/registry-v2.json") => {
+            crate::shells::store::Registry::decode(bytes)?;
+        }
         EntryKind::Shell => {
             let version = if entry.relative.ends_with("current.json") {
                 serde_json::from_slice::<ShellPointer>(bytes)?.version
             } else {
-                serde_json::from_slice::<crate::shells::ShellManifest>(bytes)?.version
+                // Legacy backup metadata may be restored for an explicit
+                // one-time import, but never loaded as a current bundle.
+                #[derive(Deserialize)]
+                struct ArchivedManifest {
+                    schema: u32,
+                    version: String,
+                }
+                let archived: ArchivedManifest = serde_json::from_slice(bytes)?;
+                if archived.schema != 1 {
+                    serde_json::from_slice::<crate::shells::ShellManifest>(bytes)?;
+                }
+                archived.version
             };
             crate::shells::parse_version(&version).context("invalid shell version")?;
         }
@@ -1133,11 +1583,15 @@ mod tests {
         std::fs::write(paths.data_dir.join("audit.jsonl"), "secret prompt\n").unwrap();
         std::fs::write(
             paths.data_dir.join("update.log"),
-            "started\nmodule token=abc123\nfinished\n",
+            "started\nmodule token=abc123\nfailed https://private-feed.invalid/releases/\nfinished\n",
         )
         .unwrap();
         std::fs::write(module.join("sidecar.log"), "ready\nAuthorization: secret\n").unwrap();
         let mut config = Config::default();
+        config.server.web_dir = Some("/private-preview".into());
+        config.shell.repository = "https://private-feed.invalid/releases/".into();
+        config.shell.public_key = "private-publisher".into();
+        config.update.repository = "private-org/core".into();
         config.agent.args = vec!["--token".into(), "agent-arg-secret".into()];
         config
             .agent
@@ -1191,6 +1645,22 @@ mod tests {
         assert!(!config_text.contains("agent-secret"));
         assert!(!config_text.contains("agent-arg-secret"));
         assert!(!config_text.contains("proxy-secret"));
+        for private in [
+            "private-feed",
+            "private-publisher",
+            "private-preview",
+            "private-org",
+        ] {
+            assert!(!config_text.contains(private));
+        }
+        let mut doctor = String::new();
+        archive
+            .by_name("doctor.txt")
+            .unwrap()
+            .read_to_string(&mut doctor)
+            .unwrap();
+        assert!(doctor.contains("schema 2"));
+        assert!(!doctor.contains("private-"));
         assert!(config_text.contains("[redacted]"));
         let mut update_log = String::new();
         archive
@@ -1200,6 +1670,7 @@ mod tests {
             .unwrap();
         assert!(update_log.contains("started"));
         assert!(!update_log.contains("abc123"));
+        assert!(!update_log.contains("private-feed"));
         let mut sidecar_log = String::new();
         archive
             .by_name("logs/modules/demo/sidecar.log")
@@ -1261,6 +1732,91 @@ mod tests {
             );
         }
         assert!(!names.iter().any(|name| name.ends_with("sidecar.log")));
+    }
+
+    #[tokio::test]
+    async fn unsupported_backend_grants_are_removed_before_restore_commit_and_on_rescan() {
+        use crate::modules::store::ModuleStore;
+        let root = tempfile::tempdir().unwrap();
+        let source = paths(&root.path().join("source"));
+        let target = paths(&root.path().join("target"));
+        source.ensure().unwrap();
+        target.ensure().unwrap();
+        fs::write(&source.config_file, "theme = 'signal'\n").unwrap();
+        let directory = source.module_dir("demo");
+        fs::create_dir_all(&directory).unwrap();
+        fs::write(directory.join("index.html"), "<p>Page</p>").unwrap();
+        let supported = r#"schema=1
+id="demo"
+name="Demo"
+version="1.0.0"
+entry="index.html"
+permissions=["storage", "backend", "mcp"]
+[backend]
+kind="sidecar"
+command=["demo"]
+"#;
+        let other = if cfg!(windows) { "linux" } else { "windows" };
+        let unsupported = format!("{supported}platforms=['{other}']\n");
+        fs::write(directory.join("module.toml"), &unsupported).unwrap();
+        let original = serde_json::json!({"future": 1, "modules": {"demo": {
+            "future": 2, "granted_permissions": ["storage","backend","mcp"]
+        }}});
+        fs::write(&source.state_file, original.to_string()).unwrap();
+        let archive = root.path().join("portable.zip");
+        create_backup(&source, &archive).unwrap();
+        restore_backup(&target, &archive).unwrap();
+        let saved: serde_json::Value =
+            serde_json::from_slice(&fs::read(&target.state_file).unwrap()).unwrap();
+        assert_eq!(saved["future"], 1);
+        assert_eq!(saved["modules"]["demo"]["future"], 2);
+        assert_eq!(
+            saved["modules"]["demo"]["granted_permissions"],
+            serde_json::json!(["storage"])
+        );
+        assert_eq!(
+            saved["modules"]["demo"]["pending_permissions"],
+            serde_json::json!(["backend", "mcp"])
+        );
+        // Also handle a portable home moved without going through backup.
+        let store = ModuleStore::load(source.clone()).await.unwrap();
+        let view = store.list().remove(0);
+        assert!(!view.manifest.backend_supported);
+        for permission in ["backend", "mcp"] {
+            assert!(
+                store
+                    .set_permissions_checked(
+                        "demo",
+                        vec![permission.into()],
+                        Some(&view.permission_revision),
+                        true
+                    )
+                    .is_err()
+            );
+            assert!(
+                store
+                    .set_permissions("demo", vec![permission.into()])
+                    .is_err()
+            );
+        }
+        assert_eq!(store.list()[0].granted_permissions, ["storage"]);
+        fs::write(directory.join("module.toml"), supported).unwrap();
+        store.rescan().unwrap();
+        let view = store.list().remove(0);
+        assert!(view.manifest.backend_supported);
+        assert_eq!(view.granted_permissions, ["storage"]);
+        assert_eq!(view.pending_permissions, ["backend", "mcp"]);
+        store
+            .set_permissions_checked(
+                "demo",
+                vec!["storage".into(), "backend".into(), "mcp".into()],
+                Some(&view.permission_revision),
+                true,
+            )
+            .unwrap();
+        fs::write(directory.join("module.toml"), unsupported).unwrap();
+        store.rescan().unwrap();
+        assert_eq!(store.list()[0].granted_permissions, ["storage"]);
     }
 
     #[test]
@@ -1514,6 +2070,8 @@ mod tests {
             ("retained-modules/demo/id/snapshot.json", "{}"),
             ("module-signing.key", "deadbeef"),
             ("shell/current.json", r#"{"version":3}"#),
+            ("shell/checks/embedded.json", "{}"),
+            ("shell/generations/orphan/manifest.json", "{}"),
         ] {
             create_archive(&source, |zip| {
                 write_bytes(zip, deflated(), "config.toml", b"theme='signal'")?;
@@ -1530,6 +2088,7 @@ mod tests {
 
     fn transaction_fixture(paths: &Paths) -> Transaction {
         fs::write(&paths.config_file, "original").unwrap();
+        crate::shells::store::reset(paths).unwrap();
         fs::write(paths.config_dir.join("theme.css"), "original theme").unwrap();
         fs::write(paths.modules_dir.join("sentinel"), "original module").unwrap();
         let entries: Vec<_> = ["config.toml", "state.json"]
@@ -1556,6 +2115,9 @@ mod tests {
     }
 
     fn assert_original(paths: &Paths) {
+        let registry = crate::shells::store::Registry::read(paths).unwrap();
+        assert!(registry.suppress_development);
+        assert!(!registry.overrides);
         assert_eq!(fs::read_to_string(&paths.config_file).unwrap(), "original");
         assert_eq!(
             fs::read_to_string(paths.config_dir.join("theme.css")).unwrap(),
@@ -1580,6 +2142,89 @@ mod tests {
         assert!(tx.commit(&paths).unwrap_err().to_string().contains("shell"));
         drop(tx);
         assert_original(&paths);
+    }
+
+    #[test]
+    fn omission_metadata_cannot_claim_duplicates_or_invent_protected_copies() {
+        let root = tempfile::tempdir().unwrap();
+        let paths = paths(root.path());
+        paths.ensure().unwrap();
+        fs::write(&paths.config_file, "original").unwrap();
+        let file = root.path().join("partial.zip");
+        let row = serde_json::json!({
+            "key": "a".repeat(64), "product": "example", "version": "1.0.0",
+            "generation": uuid::Uuid::new_v4(), "active": false, "known_good": false, "pinned": false
+        });
+        let mut pinned = row.clone();
+        pinned["pinned"] = true.into();
+        let mut invalid = row.clone();
+        invalid["product"] = "untrusted\nmessage".into();
+        for rows in [vec![], vec![row.clone(), row], vec![pinned], vec![invalid]] {
+            create_archive(&file, |zip| {
+                write_bytes(zip, deflated(), "config.toml", b"theme='signal'")?;
+                write_bytes(
+                    zip,
+                    deflated(),
+                    "shell/registry-v2.json",
+                    &serde_json::to_vec(&Registry::default())?,
+                )?;
+                write_bytes(zip, deflated(), OMISSIONS, &serde_json::to_vec(&rows)?)
+            })
+            .unwrap();
+            assert!(inspect_backup(&file).is_err());
+            assert!(restore_backup(&paths, &file).is_err());
+            assert_eq!(fs::read(&paths.config_file).unwrap(), b"original");
+        }
+    }
+
+    #[test]
+    fn interrupted_quarantine_restores_the_original_shell_tree() {
+        let root = tempfile::tempdir().unwrap();
+        let paths = Paths::from_root(root.path()).unwrap();
+        let mut tx = transaction_fixture(&paths);
+        fs::write(paths.shell_dir().join("damaged"), "keep").unwrap();
+        tx.quarantine_shell(&paths).unwrap();
+        let old = paths
+            .data_dir
+            .join("shell-quarantine")
+            .join(tx.journal.id.to_string());
+        tx.publish(&paths).unwrap();
+        for swap in &tx.swaps {
+            tx.install(swap).unwrap();
+        }
+        drop(tx);
+        assert!(old.join("damaged").exists());
+        recover_interrupted_restore(&paths).unwrap();
+        assert_original(&paths);
+        assert!(!old.exists());
+        assert_eq!(
+            fs::read(paths.shell_dir().join("damaged")).unwrap(),
+            b"keep"
+        );
+    }
+
+    #[test]
+    fn restart_after_shell_swap_recovers_destination_policy_and_data() {
+        let root = tempfile::tempdir().unwrap();
+        let paths = Paths::from_root(root.path()).unwrap();
+        let mut tx = transaction_fixture(&paths);
+        let before = crate::shells::store::Registry::read(&paths)
+            .unwrap()
+            .revision;
+        tx.publish(&paths).unwrap();
+        for swap in &tx.swaps {
+            tx.install(swap).unwrap();
+        }
+        drop(tx);
+        assert!(!paths.shell_dir().join("registry-v2.json").exists());
+        recover_interrupted_restore(&paths).unwrap();
+        assert_original(&paths);
+        assert_eq!(
+            crate::shells::store::Registry::read(&paths)
+                .unwrap()
+                .revision,
+            before
+        );
     }
 
     #[test]

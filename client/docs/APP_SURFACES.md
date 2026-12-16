@@ -12,9 +12,14 @@ The desktop client keeps the hub's existing app-surface contract: a module calls
   loopback port, and registers the name over mDNS with `dns-sd`. Cookies and
   localStorage remain host-scoped per app. The client needs no `/etc/hosts`
   entry and no sudo; core's Safari/browser hosts management is separate.
-- The shell receives an injected resolver and iframe shim. The shim rewrites
-  both the `src` property and `setAttribute("src", …)`, including legacy
-  `/p/<mount>` and `/n/<node>/p/<mount>` URLs.
+- The gateway installs [adapter 1](../../docs/shell/WIRE.md) before dashboard
+  scripts. `resolveApp({node, mount, host}, signal)` obtains a loopback origin.
+  The shell requests scoped app access and calls `registerFrame` with the
+  connected iframe and leased origin before navigating. Dispose the registration
+  after failure, cancellation or closure. The gateway rejects path-based apps.
+- For one-use login links the shell waits for both the frame load and hub
+  delivery confirmation within 15 seconds. On failure, return to the launcher
+  for a new link. A delivered response does not establish login success.
 - Upstream `Host`, `Origin`, `Referer`, `Location`, and cookie `Domain` values
   are rewritten.
 - The shell CSP `frame-src` covers the gateway's whole app-origin allocation
@@ -24,10 +29,14 @@ The desktop client keeps the hub's existing app-surface contract: a module calls
   microphone, camera, display capture, fullscreen, and clipboard. Apps can send
   native notifications with
   `parent.postMessage({ type: "orqella:notify", title, body }, "*")` when
-  embedded.
+  embedded. Both the source window and registered origin must match.
 - HTTP, WebSocket, and SSE are streamed through the gateway.
 
-## Verified
+## Previous native checks
+
+Repeat these on each supported OS with the new adapter. The
+[gateway browser tests](../../shell-kit/conformance/desktop.test.mjs) exercise
+the production gateway with Chromium and simulated native callbacks.
 
 - OpenCode loads on `127.0.0.2` with its project/session list.
 - Home Assistant loads on `127.0.0.3` and reaches its login form.

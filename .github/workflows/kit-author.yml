@@ -1,0 +1,35 @@
+name: Independent dashboard author
+on:
+  workflow_call:
+permissions:
+  contents: read
+jobs:
+  author:
+    runs-on: ubuntu-24.04
+    steps:
+      # Deliberately no checkout. Only the compiled daemon and distributed
+      # tarball are available to the example, its build and the wire host.
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: shell-author-inputs
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: "22"
+      - name: Prepare browser and verified inputs
+        run: |
+          npm install --prefix "$RUNNER_TEMP/browser" --no-save playwright
+          "$RUNNER_TEMP/browser/node_modules/.bin/playwright" install --with-deps chromium
+          chmod +x release/orqella
+          mkdir kit
+          (cd shell-kit && sha256sum -c *.tar.gz.sha256)
+          tar -xzf shell-kit/*.tar.gz -C kit
+      - name: Build, run and verify from public inputs
+        working-directory: kit
+        run: |
+          export PLAYWRIGHT_MODULE="$RUNNER_TEMP/browser/node_modules/playwright/index.mjs"
+          export ORQELLA_TEST_DAEMON="$GITHUB_WORKSPACE/release/orqella"
+          "$ORQELLA_TEST_DAEMON" shell init "$RUNNER_TEMP/starter" --id org.example.starter --name Starter
+          node conformance/run.mjs "$ORQELLA_TEST_DAEMON" "$RUNNER_TEMP/starter" core
+          ORQELLA="$ORQELLA_TEST_DAEMON" sh examples/atlas/build.sh . "$RUNNER_TEMP/atlas"
+          ORQELLA="$ORQELLA_TEST_DAEMON" sh examples/atlas/check.sh . "$RUNNER_TEMP"/atlas/dist/*.tar.gz
+          node --test --test-concurrency=1 conformance/{atlas,reader,wire,runner}.test.mjs

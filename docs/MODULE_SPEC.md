@@ -85,6 +85,21 @@ A daemon with no dashboard document seeds one ordinary, deletable dashboard name
 
 `[[config.fields]]` declares values that are rendered automatically on the Settings page. Supported field types are `boolean`, `number`, `text`, and `select` (with `options = [{ value, label }]`). Values are stored by the daemon and delivered to the module as `context.config`. The host validates types, numeric bounds, and select options before saving.
 
+Use stable keys. Labels and help can change without losing values. Numeric
+defaults must be finite and within the inclusive bounds; positive `step` is
+an input increment. Select option values must be unique and include the
+string default. On an update from the same source, compatible settings carry
+over. New keys use defaults; removed keys disappear; invalid values reset to
+the new default. Renaming a key counts as removal plus addition. Document
+these changes in your release notes.
+
+Orqella keeps displaced values privately alongside that code rollback point,
+outside the served and exported tree. An explicit rollback on the same
+installation restores the listed keys after validating them against the
+restored schema. Other compatible settings keep their current values.
+Switching sources or reinstalling starts fresh. Code history pruning also
+expires the displaced values. Restoring code does not undo data migrations.
+
 ### Node scope
 
 - `node` — the page acts on the selected machine.
@@ -179,14 +194,14 @@ module. Overview cards use this to hand off to their full page.
 ### `modules.open`
 
 No permission. Opens any installed module page on a named machine:
-`{ "module": "system", "node": "studio", "node_name": "studio", "path": "/" }`.
-The shell switches the machine selector, then opens the page. It fails when the
+`{ "module": "system", "node": "studio", "path": "/" }`.
+The shell checks the page before switching machines. It fails when the
 machine is offline or the target module is missing, disabled, has no page, or
 receives an unsafe path. Pass `wake: true` to allow an offline machine to use
-the shell's standard cancellable wake flow first. `node_name` is an optional
-unique-name fallback for
-cards rendered from a peer, whose inventory uses peer-relative node IDs; the
-shell also accepts the peer's machine id as a navigation alias. This is navigation only
+the shell's standard cancellable wake flow first. IDs are relative to the
+module's own daemon; display names never select machines. Peer links require
+matching verified routes before Wake and live verification after Wake.
+This is navigation only
 and does not grant access to the target module's data. Older shells do not
 implement it.
 
@@ -271,6 +286,16 @@ When `backend.kind = "sidecar"`:
 The sidecar is a real local process running as the logged-in user. The daemon policy controls sandboxing and memory limits by default. A module may set `[backend] sandbox = false` when it needs local desktop, keyring, model, or setup access; this is a trusted-code decision because the sidecar runs unsandboxed as the logged-in user. The permission review shows the unsandboxed warning in the `backend` permission description; checking `backend` accepts it. On Linux, sandboxing uses bubblewrap with a read-only system filesystem, a writable module directory, private `/tmp`, and an address-space limit. On macOS, sandboxing uses a sandbox-exec profile. On Windows, the Job Object applies lifecycle and memory limits but not filesystem isolation. Memory limits also apply to unsandboxed Linux and Windows sidecars; macOS has no per-sidecar memory cap. Every current first-party module opts out of filesystem sandboxing. A module that sets `[backend] sandbox = false` does not require bubblewrap; the daemon only requires it when the module requests sandboxing.
 
 `backend.platforms` is an optional allow-list (`linux`, `macos`, `windows`). On hosts outside the list the sidecar is not started; the module still installs and its non-backend surfaces continue to work. Modules should hide backend-only UI on those hosts.
+
+The destination reports its OS and architecture as `backend_platform`, the
+declared OS list as `backend_platforms`, and `backend_supported` in the
+dashboard inventory. A sidecar needs both an allowed OS and either a matching
+artifact or a fallback command. Unsupported machines refuse Restart and
+new `backend` and `mcp` grants. Installation, backup restore and rescanning
+a portable home remove both grants there. A later supported version needs
+fresh approval. Other declared permissions are independently reviewable.
+An unavailable executable or failed health check on a supported platform
+does not revoke a grant.
 
 ### Python setup
 

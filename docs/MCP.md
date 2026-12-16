@@ -32,6 +32,14 @@ Profiles are capability filters, not separate credentials. All three use the
 private `<data>/admin.token` capability. Use `ORQELLA_MCP_TOKEN` to point the
 gateway at a different daemon with `--url`.
 
+For `orqella_module_configure`, `values` is a nonempty patch. For example,
+`{"id":"weather","node":"studio","values":{"compact":false}}` leaves other
+settings alone. The tool reads the current revision at call time, so it can
+replace a supplied field changed since an earlier inspection. If another
+write wins during the call, inspect the module again before trying again.
+Unsupported targets receive no write. A `sidecar_error` means the edit
+committed but the process could not restart.
+
 ## Client configuration
 
 Print a ready-to-paste OpenCode snippet:
@@ -173,10 +181,10 @@ clients never receive that token.
 | --- | --- |
 | `orqella_module_install` | Install from an index id, local folder, or git URL; returns the module summary and page path. Relative local paths resolve against the directory where the MCP client launched `orqella mcp`; use an absolute path if the client starts it elsewhere. |
 | `orqella_module_control` | `enable`, `disable`, `restart`, or `checkpoint` a module. |
-| `orqella_module_configure` | Save declared module settings after schema validation. |
+| `orqella_module_configure` | Send only changed keys in `values`. Reads the current revision on the selected machine and submits one checked patch. |
 | `orqella_build_start` | Start the configured headless agent on a build or edit job; returns a job handle. |
 | `orqella_dashboard_edit` | Create/rename a dashboard or show/hide a card on one. The gateway reads the current document and sends its revision with the edit. On conflict, inspect `orqella_dashboards` again before retrying. Raw layout editing stays in the UI. |
-| `orqella_shell_update` | Check the shell release repository or install the newest compatible signed bundle with `confirm: true`. |
+| `orqella_shell_update` | Check a machine's default shell or install its exact reviewed signed bundle. |
 
 ### Admin profile
 
@@ -184,7 +192,7 @@ clients never receive that token.
 | --- | --- |
 | `orqella_module_update` | Update from the git upstream (signature-gated). |
 | `orqella_node_wake` | Send wake-on-LAN to a peer. |
-| `orqella_update` | Check for a release, or apply one with `confirm: true`. |
+| `orqella_update` | Check for a signed daemon release, or queue the exact reviewed release. |
 
 ## Module-contributed tools
 
@@ -281,7 +289,12 @@ The gateway follows the daemon trust model:
   text that attempts prompt injection; hosts should treat it as data.
 - `orqella_module_install` with `allow_unsigned = true` requires the admin
   profile. Git installs and updates are signature-gated by default.
-- `orqella_update` and `orqella_shell_update` require `confirm: true` to apply.
+- `orqella_update` and `orqella_shell_update` require `confirm: true` and the
+  `review` returned by `action: "check"` (`result.review` for a peer).
+  Show the target and exact release first. `accepted` means queued.
+  For shell checks, show `below_previous_high` when present: the offered
+  release is older than one previously installed and requires manual review.
+  Check status after an uncertain write; never automatically repeat it.
 
 ## Troubleshooting
 

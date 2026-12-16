@@ -21,7 +21,7 @@ const MAX_PAIRED_DEVICES: usize = 256;
 const CLAIM_ATTEMPT_WINDOW: Duration = Duration::from_secs(60);
 const MAX_CLAIM_ATTEMPTS: usize = 30;
 
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[derive(Debug, Serialize, Deserialize, Default)]
 pub(crate) struct PairingData {
     #[serde(default)]
     version: u32,
@@ -29,8 +29,10 @@ pub(crate) struct PairingData {
     devices: Vec<PairedDevice>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Serialize, Deserialize)]
 struct PairedDevice {
+    #[serde(skip)]
+    generation: Generation,
     machine_id: String,
     name: String,
     kind: String,
@@ -49,8 +51,118 @@ struct PairedDevice {
     revoked_at: Option<String>,
 }
 
+// Only this record owns the sender. Replacing or revoking a pairing drops it,
+// waking all existing streams, even if the same machine pairs again immediately.
+#[derive(Debug)]
+struct Generation {
+    id: uuid::Uuid,
+    live: tokio::sync::watch::Sender<()>,
+}
+
+impl Default for Generation {
+    fn default() -> Self {
+        Self {
+            id: uuid::Uuid::new_v4(),
+            live: tokio::sync::watch::channel(()).0,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct PairLease {
+    pub machine_id: String,
+    pub id: uuid::Uuid,
+    live: tokio::sync::watch::Receiver<()>,
+}
+
+impl PairLease {
+    pub fn valid(&self) -> bool {
+        self.live.has_changed().is_ok()
+    }
+
+    pub async fn revoked(mut self) {
+        let _ = self.live.changed().await;
+    }
+}
+
+impl PairedDevice {
+    fn lease(&self) -> PairLease {
+        PairLease {
+            machine_id: self.machine_id.clone(),
+            id: self.generation.id,
+            live: self.generation.live.subscribe(),
+        }
+    }
+}
+
+/// A dashboard cookie has its own lifetime even when minted by a pairing.
+/// Never expose the cookie itself in a capability or a detached task.
+#[derive(Debug, Clone)]
+pub(crate) enum AccessLease {
+    Peer(PairLease),
+    Session {
+        id: uuid::Uuid,
+        expires: Instant,
+        live: tokio::sync::watch::Receiver<()>,
+        pair: Option<PairLease>,
+    },
+}
+
+impl AccessLease {
+    pub fn id(&self) -> uuid::Uuid {
+        match self {
+            Self::Peer(pair) => pair.id,
+            Self::Session { id, .. } => *id,
+        }
+    }
+
+    fn pairing(&self) -> Option<&PairLease> {
+        match self {
+            Self::Peer(pair) => Some(pair),
+            Self::Session { pair, .. } => pair.as_ref(),
+        }
+    }
+
+    pub fn valid(&self) -> bool {
+        if let Self::Session { expires, live, .. } = self
+            && (*expires <= Instant::now() || live.has_changed().is_err())
+        {
+            return false;
+        }
+        self.pairing().is_none_or(PairLease::valid)
+    }
+
+    pub async fn revoked(self) {
+        match self {
+            Self::Peer(pair) => pair.revoked().await,
+            Self::Session {
+                expires,
+                mut live,
+                pair,
+                ..
+            } => {
+                tokio::select! {
+                    _ = live.changed() => {},
+                    _ = tokio::time::sleep(expires.saturating_duration_since(Instant::now())) => {},
+                    _ = async { if let Some(pair) = pair { pair.revoked().await } }, if pair.is_some() => {},
+                }
+            }
+        }
+    }
+}
+
+tokio::task_local! {
+    pub(crate) static REQUEST_ACCESS: Option<AccessLease>;
+}
+
+pub(crate) fn current_access() -> Option<AccessLease> {
+    REQUEST_ACCESS.try_with(Clone::clone).ok().flatten()
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct PairedDeviceView {
+    pub revision: uuid::Uuid,
+    pub current: bool,
     pub machine_id: String,
     pub name: String,
     pub kind: String,
@@ -85,6 +197,7 @@ pub struct PairingCode {
 
 #[derive(Debug, Clone)]
 struct PendingPair {
+    issuer: Option<AccessLease>,
     target_machine_id: String,
     target_name: String,
     expires: Instant,
@@ -92,7 +205,7 @@ struct PendingPair {
 
 #[derive(Debug, Clone)]
 struct PendingNative {
-    machine_id: String,
+    lease: PairLease,
     expires: Instant,
 }
 
@@ -152,6 +265,7 @@ impl PairingStore {
     pub fn start_pairing(&self, machine_id: &str, name: &str) -> PairingCode {
         let code = random_code();
         let pending = PendingPair {
+            issuer: current_access(),
             target_machine_id: machine_id.to_string(),
             target_name: name.to_string(),
             expires: Instant::now() + PAIR_CODE_TTL,
@@ -177,44 +291,18 @@ impl PairingStore {
         else {
             return Ok(None);
         };
-        if pending.expires <= Instant::now() {
+        if pending.expires <= Instant::now() || pending.issuer.is_some_and(|lease| !lease.valid()) {
             return Ok(None);
         }
         let token = random_token();
-        let token_hash = hash_token(&token);
-        let now = crate::util::now_iso();
-        let mut data = self.data.write().expect("pairing data lock");
-        if let Some(existing) = data
-            .devices
-            .iter_mut()
-            .find(|device| device.machine_id == source.machine_id)
-        {
-            existing.name = source.name.clone();
-            existing.kind = source.kind.clone();
-            existing.transport = source.transport.clone();
-            existing.token_hash = token_hash.clone();
-            existing.token = Some(token.clone());
-            existing.source_url = source.url.clone();
-            existing.last_seen_at = Some(now.clone());
-            existing.revoked_at = None;
-        } else {
-            if data.devices.len() >= MAX_PAIRED_DEVICES {
-                return Ok(None);
-            }
-            data.devices.push(PairedDevice {
-                machine_id: source.machine_id.clone(),
-                name: source.name.clone(),
-                kind: source.kind.clone(),
-                transport: source.transport.clone(),
-                token_hash,
-                token: Some(token.clone()),
-                source_url: source.url.clone(),
-                created_at: now.clone(),
-                last_seen_at: Some(now),
-                revoked_at: None,
-            });
-        }
-        self.save(&data)?;
+        self.register_peer(
+            &source.machine_id,
+            &source.name,
+            &source.kind,
+            &source.transport,
+            &token,
+            source.url.as_deref(),
+        )?;
         Ok(Some(PairingClaim {
             target_machine_id: pending.target_machine_id,
             target_name: pending.target_name,
@@ -241,16 +329,25 @@ impl PairingStore {
         let token_hash = hash_token(token);
         let now = crate::util::now_iso();
         let mut data = self.data.write().expect("pairing data lock");
+        if data
+            .devices
+            .iter()
+            .any(|device| device.token_hash == token_hash)
+        {
+            anyhow::bail!("pairing requires a fresh token");
+        }
+        let saved_token = (kind == "hub").then(|| token.to_string());
         if let Some(existing) = data
             .devices
             .iter_mut()
             .find(|device| device.machine_id == machine_id)
         {
+            existing.generation = Generation::default();
             existing.name = name.to_string();
             existing.kind = kind.to_string();
             existing.transport = transport.to_string();
             existing.token_hash = token_hash;
-            existing.token = Some(token.to_string());
+            existing.token = saved_token;
             existing.source_url = source_url.map(str::to_string);
             existing.last_seen_at = Some(now);
             existing.revoked_at = None;
@@ -259,12 +356,13 @@ impl PairingStore {
                 anyhow::bail!("too many paired devices");
             }
             data.devices.push(PairedDevice {
+                generation: Generation::default(),
                 machine_id: machine_id.to_string(),
                 name: name.to_string(),
                 kind: kind.to_string(),
                 transport: transport.to_string(),
                 token_hash,
-                token: Some(token.to_string()),
+                token: saved_token,
                 source_url: source_url.map(str::to_string),
                 created_at: now.clone(),
                 last_seen_at: Some(now),
@@ -277,24 +375,37 @@ impl PairingStore {
     /// Revoke every paired device token. Used when the local peer secret is
     /// rotated.
     pub fn revoke_all(&self) -> Result<usize> {
+        self.pending.write().expect("pairing pending lock").clear();
+        self.revoke_matching(None)
+    }
+
+    pub fn revoke(&self, machine_id: &str) -> Result<usize> {
+        self.revoke_matching(Some(machine_id))
+    }
+
+    fn revoke_matching(&self, machine_id: Option<&str>) -> Result<usize> {
         let mut data = self.data.write().expect("pairing data lock");
         let now = crate::util::now_iso();
         let mut revoked = 0;
         for device in &mut data.devices {
-            if device.revoked_at.is_none() {
+            if device.revoked_at.is_none() && machine_id.is_none_or(|id| device.machine_id == id) {
+                device.generation = Generation::default();
                 device.revoked_at = Some(now.clone());
                 device.token = None;
                 revoked += 1;
             }
         }
-        if revoked > 0 {
-            self.save(&data)?;
-        }
+        // Fail closed in memory on persistence error; a retry must save again.
+        self.save(&data)?;
         Ok(revoked)
     }
 
     /// Verify a per-pair token used by a peer API request.
     pub fn verify_peer_token(&self, token: &str) -> Option<String> {
+        self.peer_lease(token).map(|lease| lease.machine_id)
+    }
+
+    pub(crate) fn peer_lease(&self, token: &str) -> Option<PairLease> {
         let hash = hash_token(token);
         let data = self.data.read().expect("pairing data lock");
         data.devices
@@ -303,17 +414,44 @@ impl PairingStore {
                 device.revoked_at.is_none()
                     && constant_time_eq(device.token_hash.as_bytes(), hash.as_bytes())
             })
-            .map(|device| device.machine_id.clone())
+            .map(PairedDevice::lease)
+    }
+
+    pub(crate) fn generation(&self, id: uuid::Uuid) -> Option<PairLease> {
+        self.data
+            .read()
+            .expect("pairing data lock")
+            .devices
+            .iter()
+            .find(|device| device.revoked_at.is_none() && device.generation.id == id)
+            .map(PairedDevice::lease)
+    }
+
+    pub(crate) fn route_lease(
+        &self,
+        peer: &crate::config::PeerConfig,
+    ) -> Result<Option<PairLease>> {
+        if !peer.is_pair_route() {
+            return Ok(None);
+        }
+        let lease = self
+            .peer_lease(&peer.token)
+            .filter(|lease| lease.machine_id == peer.machine_id)
+            .ok_or_else(|| anyhow::anyhow!("pairing is no longer active"))?;
+        Ok(Some(lease))
     }
 
     /// List paired devices without token material.
     pub fn list(&self) -> Vec<PairedDeviceView> {
+        let current = current_access().and_then(|lease| lease.pairing().map(|pair| pair.id));
         self.data
             .read()
             .expect("pairing data lock")
             .devices
             .iter()
             .map(|device| PairedDeviceView {
+                revision: device.generation.id,
+                current: current == Some(device.generation.id),
                 machine_id: device.machine_id.clone(),
                 name: device.name.clone(),
                 kind: device.kind.clone(),
@@ -326,29 +464,16 @@ impl PairingStore {
             .collect()
     }
 
-    /// Revoke a paired device and its token.
-    pub fn revoke(&self, machine_id: &str) -> bool {
-        let mut data = self.data.write().expect("pairing data lock");
-        let Some(device) = data
-            .devices
-            .iter_mut()
-            .find(|device| device.machine_id == machine_id)
-        else {
-            return false;
-        };
-        device.revoked_at = Some(crate::util::now_iso());
-        device.token = None;
-        !self.save(&data).is_err()
-    }
-
     /// Mint a one-time native-session code for a paired desktop token.
     pub fn start_native(&self, token: &str) -> Option<PairingCode> {
-        let machine_id = self.verify_peer_token(token)?;
+        let lease = self.peer_lease(token)?;
         let code = random_code();
-        self.native.write().expect("native pending lock").insert(
+        let mut native = self.native.write().expect("native pending lock");
+        native.retain(|_, entry| entry.expires > Instant::now() && entry.lease.valid());
+        native.insert(
             code.clone(),
             PendingNative {
-                machine_id,
+                lease,
                 expires: Instant::now() + NATIVE_CODE_TTL,
             },
         );
@@ -358,14 +483,13 @@ impl PairingStore {
         })
     }
 
-    /// Consume a native-session code. Returns the paired machine id.
-    pub fn claim_native(&self, code: &str) -> Option<String> {
+    pub(crate) fn claim_native(&self, code: &str) -> Option<PairLease> {
         let pending = self
             .native
             .write()
             .expect("native pending lock")
             .remove(code.trim())?;
-        (pending.expires > Instant::now()).then_some(pending.machine_id)
+        (pending.expires > Instant::now() && pending.lease.valid()).then_some(pending.lease)
     }
 
     fn save(&self, data: &PairingData) -> Result<()> {
@@ -388,7 +512,7 @@ fn hash_token(token: &str) -> String {
     hex::encode(Sha256::digest(token.as_bytes()))
 }
 
-fn constant_time_eq(left: &[u8], right: &[u8]) -> bool {
+pub(crate) fn constant_time_eq(left: &[u8], right: &[u8]) -> bool {
     if left.len() != right.len() {
         return false;
     }
@@ -508,7 +632,10 @@ mod tests {
             .expect("claim");
         let native = store.start_native(&claim.token).expect("native code");
         assert_eq!(
-            store.claim_native(&native.code).as_deref(),
+            store
+                .claim_native(&native.code)
+                .map(|lease| lease.machine_id)
+                .as_deref(),
             Some("desktop-1")
         );
         assert!(store.claim_native(&native.code).is_none());
@@ -523,11 +650,53 @@ mod tests {
             .claim(&code.code, &source("source-1", "hub"))
             .expect("claim result")
             .expect("claim");
-        assert!(store.revoke("source-1"));
+        assert_eq!(store.revoke("source-1").unwrap(), 1);
         assert!(store.verify_peer_token(&claim.token).is_none());
         let reloaded = PairingStore::load(store.path.clone());
         assert!(reloaded.verify_peer_token(&claim.token).is_none());
         assert!(reloaded.list()[0].revoked);
+    }
+
+    #[tokio::test]
+    async fn replacing_a_pair_invalidates_its_pending_proofs_and_media() {
+        let (_root, store) = store();
+        let pair = || {
+            store
+                .claim(
+                    &store.start_pairing("target", "Target").code,
+                    &source("desk", "desktop"),
+                )
+                .unwrap()
+                .unwrap()
+        };
+        let first = pair();
+        let native = store.start_native(&first.token).unwrap();
+        let (invite, local, remote) = REQUEST_ACCESS
+            .scope(
+                store.peer_lease(&first.token).map(AccessLease::Peer),
+                async {
+                    (
+                        store.start_pairing("target", "Target"),
+                        crate::media::issue("video", 60),
+                        crate::media::issue_for("node:video", 60, "opaque"),
+                    )
+                },
+            )
+            .await;
+        let resolve = |id| store.generation(id).map(AccessLease::Peer);
+        assert!(crate::media::authorize(resolve, &local, "video").is_some());
+        assert!(crate::media::authorize(resolve, &remote, "node:video").is_some());
+        let second = pair();
+        assert!(store.start_native(&second.token).is_some());
+        assert!(store.claim_native(&native.code).is_none());
+        assert!(
+            store
+                .claim(&invite.code, &source("other", "hub"))
+                .unwrap()
+                .is_none()
+        );
+        assert!(crate::media::authorize(resolve, &local, "video").is_none());
+        assert!(crate::media::authorize(resolve, &remote, "node:video").is_none());
     }
 
     #[test]

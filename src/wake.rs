@@ -58,7 +58,9 @@ pub struct WakeCache {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct WakeCacheEntry {
-    pub name: String,
+    /// Local route binding, never a display name. Old unbound records cannot
+    /// authorize wake after migration, re-pairing or a route replacement.
+    pub binding: String,
     pub updated_at: i64,
     #[serde(default)]
     pub interfaces: Vec<WakeInterface>,
@@ -84,42 +86,39 @@ impl WakeCache {
         Ok(())
     }
 
-    pub fn record(&mut self, node: &str, name: &str, interfaces: Vec<WakeInterface>) {
+    pub fn record(&mut self, node: &str, binding: &str, interfaces: Vec<WakeInterface>) {
         self.nodes.insert(
             node.to_string(),
             WakeCacheEntry {
-                name: name.to_string(),
+                binding: binding.to_string(),
                 updated_at: chrono::Utc::now().timestamp(),
                 interfaces,
             },
         );
     }
 
-    pub fn entry(&self, node: &str, name: &str) -> Option<&WakeCacheEntry> {
-        self.nodes.get(node).or_else(|| {
-            self.nodes.values().find(|entry| {
-                !entry.name.is_empty() && !name.is_empty() && entry.name.eq_ignore_ascii_case(name)
-            })
+    pub fn entry(&self, node: &str, binding: &str) -> Option<&WakeCacheEntry> {
+        self.nodes.get(node).filter(|entry| {
+            let age = chrono::Utc::now()
+                .timestamp()
+                .saturating_sub(entry.updated_at);
+            !binding.is_empty()
+                && entry.binding == binding
+                && (0..CACHE_MAX_AGE_SECS).contains(&age)
         })
     }
 
-    pub fn interfaces(&self, node: &str, name: &str) -> Vec<WakeInterface> {
-        self.entry(node, name)
-            .map(|entry| entry.interfaces.clone())
-            .unwrap_or_default()
-    }
-
-    pub fn is_fresh(&self, node: &str) -> bool {
-        self.nodes
-            .get(node)
+    pub fn is_fresh(&self, node: &str, binding: &str) -> bool {
+        self.entry(node, binding)
             .map(|entry| chrono::Utc::now().timestamp() - entry.updated_at < CACHE_FRESH_SECS)
             .unwrap_or(false)
     }
 
     fn prune(&mut self) {
         let now = chrono::Utc::now().timestamp();
-        self.nodes
-            .retain(|_, entry| now - entry.updated_at < CACHE_MAX_AGE_SECS);
+        self.nodes.retain(|_, entry| {
+            (0..CACHE_MAX_AGE_SECS).contains(&now.saturating_sub(entry.updated_at))
+        });
     }
 }
 
@@ -454,7 +453,7 @@ mod tests {
     }
 
     #[test]
-    fn caches_interfaces_by_node_and_name() {
+    fn caches_interfaces_by_machine_and_verified_route_only() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("wake.json");
         let mut cache = WakeCache::default();
@@ -470,9 +469,17 @@ mod tests {
         );
         cache.save(&path).unwrap();
         let loaded = WakeCache::load(&path);
-        assert_eq!(loaded.interfaces("link-abc", "").len(), 1);
-        assert_eq!(loaded.interfaces("link-new", "SteamDeck").len(), 1);
-        assert!(loaded.is_fresh("link-abc"));
+        assert_eq!(
+            loaded
+                .entry("link-abc", "steamdeck")
+                .unwrap()
+                .interfaces
+                .len(),
+            1
+        );
+        assert!(loaded.entry("link-new", "steamdeck").is_none());
+        assert!(loaded.entry("link-abc", "different-route").is_none());
+        assert!(loaded.is_fresh("link-abc", "steamdeck"));
     }
 
     #[test]
@@ -488,9 +495,9 @@ mod tests {
     fn cache_misses_and_expiry_are_safe() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("wake.json");
-        assert!(WakeCache::load(&path).interfaces("missing", "").is_empty());
+        assert!(WakeCache::load(&path).entry("missing", "").is_none());
         let mut cache = WakeCache::default();
-        assert!(!cache.is_fresh("missing"));
+        assert!(!cache.is_fresh("missing", "binding"));
         cache.record(
             "link-old",
             "Old",
@@ -503,11 +510,11 @@ mod tests {
         );
         // A cache entry with a timestamp in the past is stale.
         cache.nodes.get_mut("link-old").unwrap().updated_at = 0;
-        assert!(!cache.is_fresh("link-old"));
+        assert!(cache.entry("link-old", "Old").is_none());
         let mut bad = path.clone();
         bad.set_extension("bad");
         std::fs::write(&bad, "{not json").unwrap();
-        assert!(WakeCache::load(&bad).interfaces("link-old", "").is_empty());
+        assert!(WakeCache::load(&bad).entry("link-old", "Old").is_none());
     }
 
     #[test]
@@ -538,8 +545,8 @@ mod tests {
         );
         cache.save(&path).unwrap();
         let loaded = WakeCache::load(&path);
-        assert!(!loaded.is_fresh("link-old"));
-        assert!(loaded.is_fresh("link-new"));
+        assert!(!loaded.is_fresh("link-old", "Old"));
+        assert!(loaded.is_fresh("link-new", "New"));
     }
 
     #[test]

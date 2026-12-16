@@ -116,15 +116,15 @@ pub async fn probe_peer(state: Arc<AppState>, id: &str) -> Option<peers::PeerHea
 /// send a wake-on-LAN packet after the peer has gone to sleep.
 pub async fn refresh_wake_cache(state: Arc<AppState>) {
     for machine in state.machine_views() {
-        if state.wake_cache_fresh(&machine.id) {
-            continue;
-        }
         if !machine.online {
             continue;
         }
         let Some(peer) = state.resolve_peer(&machine.id) else {
             continue;
         };
+        if state.wake_cache_fresh(&peer) {
+            continue;
+        }
         let Some(url) = state.peer_url(&peer) else {
             continue;
         };
@@ -133,6 +133,9 @@ pub async fn refresh_wake_cache(state: Arc<AppState>) {
         else {
             continue;
         };
+        if value["machine_id"].as_str() != Some(peer.effective_machine_id()) {
+            continue;
+        }
         let Some(interfaces) = value.get("interfaces").cloned() else {
             continue;
         };
@@ -140,7 +143,7 @@ pub async fn refresh_wake_cache(state: Arc<AppState>) {
         else {
             continue;
         };
-        if let Err(error) = state.record_wake_interfaces(&peer.id, &peer.name, interfaces) {
+        if let Err(error) = state.record_wake_interfaces(&peer, interfaces) {
             tracing::warn!(%error, peer = %peer.name, "could not cache wake-on-LAN interfaces");
         }
     }
@@ -355,7 +358,7 @@ mod coverage_tests {
                 let read = socket.read(&mut request).await.unwrap();
                 let request = String::from_utf8_lossy(&request[..read]);
                 let body = if request.contains("/api/v1/peer/wake") {
-                    r#"{"interfaces":[{"name":"enp6s0","mac":"aa:bb:cc:dd:ee:ff","ip":"192.168.68.10","netmask":"255.255.255.0","broadcast":"192.168.68.255"}]}"#
+                    r#"{"machine_id":"peer-test","interfaces":[{"name":"enp6s0","mac":"aa:bb:cc:dd:ee:ff","ip":"192.168.68.10","netmask":"255.255.255.0","broadcast":"192.168.68.255"}]}"#
                 } else {
                     r#"{"ok":true}"#
                 };
@@ -408,7 +411,7 @@ mod coverage_tests {
         );
 
         refresh_wake_cache(Arc::clone(&state)).await;
-        assert!(state.wake_cache_fresh("peer-test"));
+        assert!(state.wake_cache_fresh(&state.resolve_peer("peer-test").unwrap()));
         let cache = std::fs::read_to_string(paths.data_dir.join("wake.json")).unwrap();
         assert!(cache.contains("enp6s0"));
         assert!(cache.contains("aa:bb:cc:dd:ee:ff"));

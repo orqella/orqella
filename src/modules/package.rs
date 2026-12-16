@@ -197,6 +197,7 @@ entry = "ui/index.html"
         .unwrap();
         let manifest = Manifest::load(root.path()).unwrap();
         let module = InstalledModule {
+            access: Default::default(),
             manifest,
             root: root.path().to_path_buf(),
             state: ModuleState::default(),
@@ -248,6 +249,7 @@ entry = "ui/index.html"
         .unwrap();
         let manifest = Manifest::load(root.path()).unwrap();
         let module = InstalledModule {
+            access: Default::default(),
             manifest,
             root: root.path().to_path_buf(),
             state: ModuleState::default(),
