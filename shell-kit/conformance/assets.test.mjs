@@ -5,6 +5,49 @@ import { join } from "node:path";
 import { test } from "node:test";
 import { machine } from "./fleet.mjs";
 
+test("late imports stay pinned through a live update and expire without serving new bytes", { timeout: 30000 }, async t => {
+  const { chromium } = await import(process.env.PLAYWRIGHT_MODULE || "playwright");
+  const hub = await machine(t, { web: "preview/web" });
+  hub.shell("init", "config/preview", "--id", "org.example.chunks", "--name", "Chunks");
+  const web = join(hub.home, "config/preview/web");
+  await writeFile(join(web, "index.html"), '<input aria-label="Draft"><script type="module" src="/assets/start.js"></script>');
+  await writeFile(join(web, "start.js"), `
+    window.readChunk = async () => (await import("./lazy.js")).value;
+    window.dispatchEvent(new Event("orqella:shell-ready"));`);
+  const change = n => writeFile(join(web, "lazy.js"), `export const value = ${n};`);
+  await change(0);
+  const browser = await chromium.launch({ executablePath: process.env.CHROMIUM_PATH });
+  t.after(() => browser.close());
+  const profile = await browser.newContext();
+  profile.setDefaultTimeout(5000);
+  const old = await profile.newPage();
+  await hub.unlock(old);
+  await old.getByLabel("Draft").fill("unsaved");
+  const chunk = page => page.locator('script[src$="/start.js"]').evaluate(s => new URL("./lazy.js", s.src).href);
+  const original = await chunk(old);
+  const current = await profile.newPage();
+  for (let i = 1; i <= 8; i++) {
+    await change(i);
+    await current.goto(hub.origin);
+    assert.notEqual(await chunk(current), original);
+    await current.waitForFunction(() => !!window.readChunk);
+    assert.equal(await current.evaluate(() => window.readChunk()), i);
+    if (i === 1) assert.equal(await old.evaluate(() => window.readChunk()), 0);
+  }
+  // A cached import can still run in its original document. A cache miss
+  // must ask for a reload rather than silently mixing generations.
+  assert.equal(await old.evaluate(() => window.readChunk()), 0);
+  assert.equal(await old.getByLabel("Draft").inputValue(), "unsaved");
+  const expired = await profile.request.get(original);
+  assert.equal(expired.status(), 404);
+  assert.equal(expired.headers()["cache-control"], "no-store");
+  assert.match(await expired.text(), /Reload the dashboard/);
+  await old.reload();
+  await old.waitForFunction(() => !!window.readChunk);
+  assert.equal(await old.evaluate(() => window.readChunk()), 8);
+  assert.equal(await chunk(old), await chunk(current));
+});
+
 test("one entry: pinned imports, styles, font, worker and inert secondary documents", { timeout: 60000 }, async t => {
   const { chromium } = await import(process.env.PLAYWRIGHT_MODULE || "playwright");
   const hub = await machine(t);

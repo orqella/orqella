@@ -88,6 +88,8 @@ jobs:
           export CHROMIUM_PATH
           export ORQELLA_TEST_DAEMON="$PWD/target/release/orqella"
           export ORQELLA_SDK="$PWD/src/assets/sdk.js"
+          git -C web fetch --no-tags --depth=1 origin 530ecc08a1558c0684dd64605031712f9f661ee4
+          bash tests/legacy-shell.sh
           (cd web && node --test --test-reporter=tap tests/*.test.mjs) | tee "$RUNNER_TEMP/official.tap"
           grep -qx '# skipped 0' "$RUNNER_TEMP/official.tap"
           cargo build --locked --manifest-path client/Cargo.toml -p orqella-desktop-gateway --example conformance
