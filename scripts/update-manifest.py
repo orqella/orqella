@@ -7,6 +7,13 @@ import sys
 from datetime import datetime, timezone
 
 
+def unique_fields(pairs):
+    fields = dict(pairs)
+    if len(fields) != len(pairs):
+        raise SystemExit("duplicate manifest field")
+    return fields
+
+
 def inventory(directory, version):
     archives = []
     for suffix in ("linux-x86_64.tar.gz", "macos-x86_64.tar.gz",
@@ -36,8 +43,11 @@ def main(action, directory, version, commit, channel):
             json.dump(expected, handle, indent=2, sort_keys=True)
             handle.write("\n")
     elif action == "verify":
-        manifest = json.loads(path.read_text(encoding="utf-8"))
-        if any(manifest.get(key) != value for key, value in expected.items()):
+        manifest = json.loads(path.read_text(encoding="utf-8"), object_pairs_hook=unique_fields)
+        if (not isinstance(manifest, dict) or type(manifest.get("schema")) is not int
+                or not isinstance(manifest.get("published_at"), str)
+                or not isinstance(manifest.get("notes", ""), str)
+                or any(manifest.get(key) != value for key, value in expected.items())):
             raise SystemExit("signed release metadata or archive hashes do not match")
     else:
         raise SystemExit("expected create or verify")

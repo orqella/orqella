@@ -14,13 +14,11 @@ Release tags are independent:
 Daemon and Desktop workflows can also be dispatched manually with an existing tag. The version
 in `Cargo.toml` (daemon) or `client/Cargo.toml` (desktop) must match the tag.
 The daemon workflow publishes `SHA256SUMS.txt`; the desktop workflow adds
-`SHA256SUMS.txt` after all matrix jobs finish. The daemon workflow can sign the
-update manifest itself: when `MINISIGN_PRIVATE_KEY` is configured it signs a
-fresh `ORQELLA_UPDATE.json` for the tagged commit **after** building all
-four archives. It verifies these hashes again before publishing. A manifest
-committed before the builds is never used. When `ORQELLA_UPDATE_PUBLIC_KEY`
-is configured, a missing CI signature fails publication; if neither signing
-secret is configured, binary assets can be published for offline signing.
+`SHA256SUMS.txt` after all matrix jobs finish. All daemon downloads stay in
+an unpublished draft until the final four archives match a signed schema 2
+manifest verified with the tagged `release/orqella-update.pub`. Sign in CI
+or [offline](#offline-signing). Missing, incorrect or stale signatures block
+the entire release. Never publish a draft manually or replace an existing release.
 
 Desktop releases sign macOS with a Developer ID certificate and notarize with
 Apple. Windows desktop bundles and the daemon/CLI Windows assets are signed
@@ -53,13 +51,12 @@ against the three downloaded files before advancing any runtime pins.
 
 Expected secrets:
 
-- Daemon update manifest: `ORQELLA_UPDATE_PUBLIC_KEY` in `orqella/orqella`
-  (required for verification), plus `MINISIGN_PRIVATE_KEY` and
+- Daemon update manifest: `MINISIGN_PRIVATE_KEY` and
   `MINISIGN_PASSWORD` to sign in CI. `MINISIGN_PRIVATE_KEY` is the secret-key
   file content or a base64-encoded copy; the password may be empty when the
   key is unencrypted.
-- Shell: `MINISIGN_SECRET_KEY` in the `orqella-shell` repository (the same
-  offline key may sign daemon and shell manifests)
+- Shell: `MINISIGN_SECRET_KEY` in the `orqella-shell` repository matching
+  `scripts/orqella-update.pub`, checked against core's official public key.
 - macOS: `APPLE_CERTIFICATE`, `APPLE_CERTIFICATE_PASSWORD`,
   `APPLE_SIGNING_IDENTITY`, `APPLE_API_KEY`, `APPLE_API_KEY_P8`,
   `APPLE_API_ISSUER`, `APPLE_TEAM_ID`
@@ -178,7 +175,12 @@ orqella-<version>-windows-x86_64.zip
 Orqella-Setup-<version>-windows-x86_64.exe
 install.sh
 SHA256SUMS.txt
+ORQELLA_UPDATE.json
+ORQELLA_UPDATE.json.minisig
 ```
+
+Every binary, combined setup and `install.sh` has an individual `.sha256`
+file as well. The one-command installer consumes the archive's sidecar.
 
 The Windows setup is a per-user NSIS installer that bundles the daemon with the
 reviewed, checksum-pinned Desktop setup. It installs both apps, adds the
@@ -203,7 +205,6 @@ Add these repository secrets once (Settings → Secrets and variables → Action
 
 - `MINISIGN_PRIVATE_KEY` — the minisign secret-key file, or its base64
 - `MINISIGN_PASSWORD` — the key passphrase; leave empty for an unencrypted key
-- `ORQELLA_UPDATE_PUBLIC_KEY` — the matching public key
 
 The private key may remain encrypted. The workflow writes it to a temporary
 file, signs on a pseudo-terminal, and never prints the passphrase. Secrets are
@@ -216,32 +217,37 @@ git tag v0.8.0
 git push origin v0.8.0
 ```
 
-The `sign` job attaches `ORQELLA_UPDATE.json` and its `.minisig` to the
-release. Use a protected `release` environment for the workflow if the secret
-needs an approval gate.
+Build jobs upload binaries only to the draft and send checksum receipts to
+the staging job. Staging checks all four builds and the combined installer
+against their receipts, then adds the install script and checksums. When
+configured, CI signs a fresh manifest over the verified archives. Publication
+independently downloads the entire draft and checks the tag, draft ID, exact
+asset set, staging digest, individual checksums, signature, signed version
+comment, commit and archive hashes. A changed draft stops publication.
+Run `bash tests/release-draft.sh` for a local rehearsal with synthetic assets
+and disposable keys.
 
 ### Offline signing
 
-Transfer the four reviewed final archives from the tagged build to the
-signing machine. Use a checkout of that tag. Keep the private key offline.
-Do not substitute checksums downloaded from a release page for the builds.
+Without `MINISIGN_PRIVATE_KEY`, staging leaves a draft and **Verify and
+publish signed draft** fails until both proof files are present. Inspect
+the run, review the staged binaries against their build receipts and transfer
+the four final archives to the signing machine. Use a clean checkout of the
+tag and the existing official key. Do not sign a downloaded checksum list.
 
 ```bash
-# One-time, offline. Back up the secret key and commit/publish only the .pub.
-minisign -G -p orqella-update.pub -s orqella-update.key
-
 export ARCHIVE_DIR=/path/to/reviewed-builds
-scripts/release-sign.sh orqella-update.key
-ORQELLA_UPDATE_PUBLIC_KEY=orqella-update.pub scripts/release-verify.sh
+scripts/release-sign.sh /offline/orqella-update.key
+ORQELLA_UPDATE_PUBLIC_KEY=release/orqella-update.pub scripts/release-verify.sh
 ```
 
-Transfer only the manifest and signature back. Verify against the final
-archives again and attach both files to the same release. For a signing
-host with publication access, the combined command is:
-
-```bash
-ORQELLA_UPDATE_PUBLIC_KEY=orqella-update.pub scripts/attach-update-manifest.sh v0.8.0 orqella-update.key
-```
+Transfer only the manifest and signature back. In the repository's release
+editor, confirm the tag and draft ID match the staging run. Attach
+`ORQELLA_UPDATE.json` and `ORQELLA_UPDATE.json.minisig` to that **draft**
+and save it as a draft. In Actions, rerun only the failed publication job
+in the original run. Never rebuild or replace a binary under the signature.
+If the run expired or verification failed, stop and investigate before
+starting a new candidate.
 
 For the official shell channel, `build.rs` embeds the base64 key
 from `release/orqella-update.pub` as `ORQELLA_BUILTIN_UPDATE_PUBLIC_KEY`.

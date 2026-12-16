@@ -2,7 +2,7 @@ name: Release Orqella
 
 # Public releases are cut from tags. A tag release builds the daemon/CLI for
 # Linux, macOS (Intel and Apple Silicon), and Windows, publishes SHA-256
-# checksums, and attaches the signed update manifest when one is present.
+# checksums, and requires a signed update manifest before publishing.
 # Windows binaries and the combined setup are Authenticode-signed with Azure
 # Artifact Signing; see docs/WINDOWS_SIGNING.md for the required release
 # environment secrets and variables.
@@ -18,10 +18,10 @@ on:
         type: string
 
 permissions:
-  contents: write
+  contents: read
 
 concurrency:
-  group: release-orqella-${{ github.ref }}
+  group: release-orqella-${{ inputs.tag || github.ref_name }}
   cancel-in-progress: false
 
 env:
@@ -39,7 +39,7 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           submodules: recursive
-          ref: ${{ env.RELEASE_TAG }}
+          ref: refs/tags/${{ env.RELEASE_TAG }}
           persist-credentials: false
       - id: version
         name: Read and validate version
@@ -70,80 +70,40 @@ jobs:
     with:
       commit: ${{ needs.prepare.outputs.commit }}
 
-  sign:
-    name: Sign update manifest
-    needs: [prepare, build]
+  draft:
+    name: Open an unpublished release for this run
+    needs: [prepare, platform-checks]
     permissions:
-      contents: read
+      contents: write
     runs-on: ubuntu-24.04
+    outputs:
+      id: ${{ steps.create.outputs.id }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
-          submodules: recursive
           ref: ${{ needs.prepare.outputs.commit }}
           persist-credentials: false
-      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
-        with:
-          path: archives
-          pattern: orqella-*-*64
-          merge-multiple: true
-      - name: Install minisign
-        run: sudo apt-get update && sudo apt-get install -y minisign
-      - name: Sign or verify the update manifest
-        id: manifest
+      - id: create
         env:
-          ARCHIVE_DIR: archives
-          VERSION: ${{ needs.prepare.outputs.version }}
-          ORQELLA_UPDATE_PUBLIC_KEY: ${{ secrets.ORQELLA_UPDATE_PUBLIC_KEY }}
-          MINISIGN_PRIVATE_KEY: ${{ secrets.MINISIGN_PRIVATE_KEY }}
-          MINISIGN_PASSWORD: ${{ secrets.MINISIGN_PASSWORD }}
-        shell: bash
+          GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          if [ -n "${MINISIGN_PRIVATE_KEY}" ]; then
-            if [ -z "${ORQELLA_UPDATE_PUBLIC_KEY}" ]; then
-              echo "ORQELLA_UPDATE_PUBLIC_KEY is required when MINISIGN_PRIVATE_KEY signs releases" >&2
-              exit 1
-            fi
-            key="${RUNNER_TEMP}/orqella-update.key"
-            umask 077
-            trap 'rm -f "$key" "$key.decoded"' EXIT
-            printf '%s\n' "${MINISIGN_PRIVATE_KEY}" > "${key}"
-            if ! grep -q '^untrusted comment:' "${key}"; then
-              # Also accept a base64-encoded copy of the key file.
-              if base64 -d "${key}" > "${key}.decoded" 2>/dev/null &&
-                grep -q '^untrusted comment:' "${key}.decoded"; then
-                mv "${key}.decoded" "${key}"
-              else
-                echo "MINISIGN_PRIVATE_KEY is not a minisign secret-key file" >&2
-                exit 1
-              fi
-            fi
-            chmod 600 "${key}"
-            MINISIGN_SECRET_KEY="${key}" scripts/release-sign.sh
-            scripts/release-verify.sh
-            echo "present=true" >> "$GITHUB_OUTPUT"
-            exit 0
-          fi
-          if [ -n "${ORQELLA_UPDATE_PUBLIC_KEY}" ]; then
-            echo "ORQELLA_UPDATE_PUBLIC_KEY is configured, so this release must include a signed ORQELLA_UPDATE.json and .minisig." >&2
-            echo "Set MINISIGN_PRIVATE_KEY to sign in CI, or sign the built artifacts offline; see docs/RELEASE.md." >&2
+          if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
+            echo "Refusing to reuse an existing release or draft" >&2
             exit 1
           fi
-          echo "No update manifest is configured; publishing checksum-only assets."
-          echo "present=false" >> "$GITHUB_OUTPUT"
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
-        if: steps.manifest.outputs.present == 'true'
-        with:
-          name: orqella-update-manifest
-          path: |
-            archives/ORQELLA_UPDATE.json
-            archives/ORQELLA_UPDATE.json.minisig
-          if-no-files-found: error
+          options=()
+          if [[ $RELEASE_TAG == *-* ]]; then options+=(--prerelease); fi
+          gh release create "$RELEASE_TAG" --draft --verify-tag --generate-notes \
+            --title "Orqella $RELEASE_TAG" --notes-file release/install.md "${options[@]}"
+          id=$(gh release view "$RELEASE_TAG" --json databaseId,isDraft |
+            jq -er 'select(.isDraft == true) | .databaseId')
+          [[ $id =~ ^[0-9]+$ ]]
+          echo "id=$id" >> "$GITHUB_OUTPUT"
 
   build:
     name: Build ${{ matrix.platform }}
-    needs: [prepare, platform-checks]
+    needs: [prepare, draft]
     environment: release
     permissions:
       contents: write
@@ -274,6 +234,8 @@ jobs:
         with:
           path: .
           format: cyclonedx-json
+          upload-release-assets: false
+          upload-artifact: false
           output-file: target/orqella-${{ matrix.platform }}.cdx.json
       - name: Package (Unix)
         if: matrix.os != 'windows-2022'
@@ -340,18 +302,27 @@ jobs:
           Remove-Item -Recurse -Force "dist/$asset"
           (Get-FileHash "dist/$asset.zip" -Algorithm SHA256).Hash.ToLower() + "  $asset.zip" |
             Set-Content "dist/$asset.zip.sha256"
+      - name: Stage archive privately
+        shell: bash
+        env:
+          DRAFT_ID: ${{ needs.draft.outputs.id }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          bash scripts/release-draft.sh check
+          gh release upload "$RELEASE_TAG" "dist/orqella-${RELEASE_TAG#v}-${{ matrix.platform }}.${{ matrix.archive }}"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: orqella-${{ matrix.platform }}
-          path: dist/*
+          path: dist/*.sha256
           if-no-files-found: error
 
   windows-installer:
     name: Build Windows setup
-    needs: [prepare, build]
+    needs: [prepare, draft, build]
     environment: release
     permissions:
-      contents: read
+      contents: write
       id-token: write
     runs-on: windows-2022
     outputs:
@@ -376,6 +347,18 @@ jobs:
       - name: Install NSIS
         shell: pwsh
         run: choco install nsis --version=3.10 --yes --no-progress
+      - name: Verify the staged Windows daemon against its build receipt
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          DRAFT_ID: ${{ needs.draft.outputs.id }}
+        run: |
+          set -euo pipefail
+          bash scripts/release-draft.sh check
+          archive="orqella-${RELEASE_TAG#v}-windows-x86_64.zip"
+          gh release download "$RELEASE_TAG" --dir dist/windows --pattern "$archive"
+          cd dist/windows
+          sha256sum "$archive" | cmp - <(tr -d '\r' < "$archive.sha256")
       - name: Unpack the daemon
         id: daemon
         shell: pwsh
@@ -433,116 +416,81 @@ jobs:
           & $makensis @nsisArgs installer/windows/orqella.nsi
           if ($LASTEXITCODE -ne 0) { throw "makensis failed" }
           & "$env:GITHUB_WORKSPACE\scripts\sign-windows.ps1" $outfile
+          $signature = Get-AuthenticodeSignature -FilePath $outfile
+          if ($signature.Status -ne "Valid" -or !$signature.TimeStamperCertificate) {
+            throw "Invalid or untimestamped combined installer"
+          }
           $hash = (Get-FileHash $outfile -Algorithm SHA256).Hash.ToLower()
           "$hash  $name" | Set-Content "dist\$name.sha256"
           "digest=$hash" >> $env:GITHUB_OUTPUT
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
-        with:
-          name: orqella-windows-setup
-          path: |
-            dist/*.exe
-            dist/*.sha256
-          if-no-files-found: error
+      - name: Stage the signed setup privately
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          DRAFT_ID: ${{ needs.draft.outputs.id }}
+        run: |
+          set -euo pipefail
+          bash scripts/release-draft.sh check
+          gh release upload "$RELEASE_TAG" "dist/Orqella-Setup-${RELEASE_TAG#v}-windows-x86_64.exe"
 
-  publish:
-    name: Publish GitHub release
-    needs: [prepare, sign, build, windows-installer]
+  stage:
+    name: Verify draft against builds and prepare signing
+    needs: [prepare, draft, build, windows-installer]
+    permissions:
+      contents: write
     runs-on: ubuntu-24.04
+    outputs:
+      digest: ${{ steps.inventory.outputs.digest }}
+    env:
+      GH_TOKEN: ${{ github.token }}
+      DRAFT_ID: ${{ needs.draft.outputs.id }}
+      ARCHIVE_DIR: artifacts
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
-          submodules: recursive
           ref: ${{ needs.prepare.outputs.commit }}
           persist-credentials: false
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
-          path: artifacts
+          path: receipts
+          pattern: orqella-*-*64
           merge-multiple: true
-      - name: Require the exact combined setup from the signing job
-        working-directory: artifacts
+      - name: Match the archives, signed installer and tagged install script
+        id: inventory
         env:
-          EXPECTED: ${{ needs.windows-installer.outputs.digest }}
-          VERSION: ${{ needs.prepare.outputs.version }}
+          SETUP_DIGEST: ${{ needs.windows-installer.outputs.digest }}
         run: |
           set -euo pipefail
-          setup="Orqella-Setup-$VERSION-windows-x86_64.exe"
-          test -s "$setup"
-          test "$EXPECTED" = "$(sha256sum "$setup" | cut -d ' ' -f1)"
-          test "$EXPECTED  $setup" = "$(tr -d '\r' < "$setup.sha256")"
-      - name: Add checksums and update manifest
-        shell: bash
-        run: |
-          set -euo pipefail
-          if [ -f install.sh ]; then
-            cp install.sh artifacts/install.sh
-            (cd artifacts && sha256sum install.sh > install.sh.sha256)
-          fi
-          cat artifacts/*.sha256 > artifacts/SHA256SUMS.txt
-      - name: Verify final signed daemon archives
+          sudo apt-get update
+          sudo apt-get install -y minisign
+          bash scripts/release-draft.sh stage
+      - name: Sign with the official key or wait for offline signature
         env:
-          ORQELLA_UPDATE_PUBLIC_KEY: ${{ secrets.ORQELLA_UPDATE_PUBLIC_KEY }}
-          ARCHIVE_DIR: artifacts
-        run: |
-          if [ -n "$ORQELLA_UPDATE_PUBLIC_KEY" ] || [ -f artifacts/ORQELLA_UPDATE.json ]; then
-            sudo apt-get update && sudo apt-get install -y minisign
-            scripts/release-verify.sh
-          fi
-      - name: Publish GitHub release
+          MINISIGN_PRIVATE_KEY: ${{ secrets.MINISIGN_PRIVATE_KEY }}
+          MINISIGN_PASSWORD: ${{ secrets.MINISIGN_PASSWORD }}
+        run: bash scripts/release-draft.sh sign
+
+  publish:
+    name: Verify and publish signed draft
+    needs: [prepare, draft, stage]
+    permissions:
+      contents: write
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: refs/tags/${{ env.RELEASE_TAG }}
+          persist-credentials: false
+      - name: Require the tested binaries and official signature
         env:
           GH_TOKEN: ${{ github.token }}
-        shell: bash
+          DRAFT_ID: ${{ needs.draft.outputs.id }}
+          EXPECTED: ${{ needs.stage.outputs.digest }}
+          COMMIT: ${{ needs.prepare.outputs.commit }}
+          ARCHIVE_DIR: artifacts
         run: |
           set -euo pipefail
-          prerelease=""
-          case "${RELEASE_TAG}" in
-            *-rc*|*-beta*|*-alpha*) prerelease="--prerelease" ;;
-          esac
-          body=$(cat <<'EOF'
-          ## Install
-
-          Linux and macOS, one command:
-
-          ```bash
-          curl -fsSL https://orqella.io/install.sh | sh
-          ```
-
-          The installer verifies the release checksums, installs the daemon,
-          CLI, desktop app, and per-user service, and waits for the dashboard.
-          It does not use sudo or require Rust.
-
-          Windows: download `Orqella-Setup-<version>-windows-x86_64.exe` from
-          this release. It installs the daemon, CLI, desktop app,
-          and startup entry for the current user. The Windows archive binary and the combined
-          setup are Authenticode-signed.
-
-          Launch Orqella Desktop or run `orqella open`. On first launch you
-          can set up AI tools and Tailscale remote access or skip both.
-
-          Manual archives are also attached. Verify them against
-          `SHA256SUMS.txt`. The archives include the README, license, changelog,
-          and an SBOM.
-
-          Once signed archive hashes are available, review the release and use the returned review ID:
-
-          ```bash
-          orqella update check
-          orqella update apply --review <review-id>
-          ```
-
-          The updater selects the archive for the current platform, verifies
-          its SHA-256 checksum, replaces the binary, and restarts the daemon.
-          It does not require a git checkout or Rust.
-          EOF
-          )
-          if gh release view "${RELEASE_TAG}" --repo "${GITHUB_REPOSITORY}" >/dev/null 2>&1; then
-            gh release upload "${RELEASE_TAG}" artifacts/* --repo "${GITHUB_REPOSITORY}" --clobber
-            gh release edit "${RELEASE_TAG}" --repo "${GITHUB_REPOSITORY}" --draft=false
-          else
-            gh release create "${RELEASE_TAG}" artifacts/* \
-              --repo "${GITHUB_REPOSITORY}" \
-              --title "Orqella ${RELEASE_TAG}" \
-              --notes "${body}" \
-              --generate-notes \
-              --verify-tag \
-              ${prerelease}
-          fi
+          test "$(git rev-parse HEAD)" = "$COMMIT"
+          sudo apt-get update
+          sudo apt-get install -y minisign
+          bash scripts/release-draft.sh publish

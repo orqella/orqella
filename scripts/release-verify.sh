@@ -46,4 +46,9 @@ if [[ "${VERSION:-$declared}" != "$declared" ]]; then
   echo "tag version differs from the release commit" >&2
   exit 1
 fi
+for path in "$MANIFEST" "$SIGNATURE"; do
+  [[ ! -L $path && $(wc -c < "$path") -le 262144 ]] || exit 1
+done
+# The updater checks the signed comment as well as the JSON version.
+test "$(sed -n '3p' "$SIGNATURE")" = "trusted comment: version:$declared commit:$commit channel:${CHANNEL:-stable}"
 python3 "$ROOT/scripts/update-manifest.py" verify "$ARCHIVE_DIR" "$declared" "$commit" "${CHANNEL:-stable}"

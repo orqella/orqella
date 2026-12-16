@@ -151,6 +151,12 @@ for the daemon release. Pin its version and SHA-256 in the tagged daemon
 checkout. Missing or unverified inputs or an absent combined installer block
 the entire daemon release, including other platforms.
 
+Every public daemon release requires an official signature covering the
+final archives **before** any downloads are published. CI or an offline
+signer can sign the reviewed builds. Keep the binaries in a private draft
+until the publication job verifies them against the original build receipts
+and the signed manifest. Do not publish checksum-only releases.
+
 At cutover the standalone official dashboard tests against a reviewed core
 commit, including its SDK and **existing** embedded fallback, and a pinned
 Connect commit. Verify the signed kit before extraction. Run the standalone
