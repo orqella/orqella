@@ -58,7 +58,9 @@ async function consumer(t, peer) {
   const page = await browser.newPage();
   page.setDefaultTimeout(6000);
   await hub.unlock(page);
-  await page.waitForFunction(() => !!window.find);
+  // window.find exists in Chromium even before the fixture finishes
+  // connecting. Wait for the last helper installed after both clients.
+  await page.waitForFunction(() => typeof window.mountPair === "function");
   return { page, hub };
 }
 
