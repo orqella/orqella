@@ -147,8 +147,11 @@ async function visit(page, hub, node, atlas, isolated) {
   await voiceCard.locator("#voiceStatus.bad").waitFor();
   await grant(page, hub, node, "voice-assistant", ["backend", "media.record"]);
   if (atlas) {
-    await page.getByRole("button", { name: "Modules", exact: true }).click();
+    // Leave the focused recording frame by keyboard. A pointer click during
+    // scroll-to-view can land in the old card before Chromium repaints.
+    await page.getByRole("button", { name: "Modules", exact: true }).press("Enter");
     const row = page.locator("article", { hasText: "voice-assistant · " });
+    await row.waitFor();
     assert.equal(await row.getByRole("button", { name: "page", exact: true }).count(), 0);
     await row.getByRole("button", { name: "settings", exact: true }).click();
   } else {
