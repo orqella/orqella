@@ -282,13 +282,21 @@ jobs:
             }
             Write-Host "Signed: $($file.FullName)"
           }
-      - name: Notarize and staple the macOS DMG
+      - name: Notarize the target DMG and verify the shipped macOS app
         if: matrix.os == 'macos-15'
         shell: bash
+        env:
+          PLATFORM: ${{ matrix.platform }}
         run: |
           set -euo pipefail
-          dmg="$(find client/target -type f -name '*.dmg' -path '*/bundle/dmg/*' | head -1)"
-          test -n "${dmg}" || { echo "::error::no DMG was produced"; exit 1; }
+          arch=${PLATFORM#macos-}
+          root="client/target/${arch/arm64/aarch64}-apple-darwin/release/bundle"
+          shopt -s nullglob
+          images=("$root"/dmg/*.dmg)
+          archives=("$root"/macos/*.app.tar.gz)
+          test "${#images[@]}" = 1
+          test "${#archives[@]}" = 1
+          dmg=${images[0]}
           # Tauri notarizes and staples the .app but only signs the DMG. Submit
           # the DMG as well so the download itself carries a ticket.
           xcrun notarytool submit "${dmg}" \
@@ -297,15 +305,21 @@ jobs:
             --issuer "${APPLE_API_ISSUER}" \
             --wait
           xcrun stapler staple "${dmg}"
+          codesign --verify --verbose=2 "$dmg"
           xcrun stapler validate "${dmg}"
-      - name: Verify the macOS signature and ticket
-        if: matrix.os == 'macos-15'
-        shell: bash
-        run: |
-          set -euo pipefail
-          app="$(find client/target -type d -name 'Orqella Desktop.app' -path '*/bundle/macos/*' | head -1)"
-          test -n "${app}" || { echo "::error::no app bundle was produced"; exit 1; }
+          spctl --assess --type open --context context:primary-signature --verbose=4 "$dmg"
+          # Validate the actual updater payload, not a neighboring build.
+          unpack=$(mktemp -d)
+          trap 'rm -rf "$unpack"' EXIT
+          tar -xzf "${archives[0]}" -C "$unpack"
+          app="$unpack/Orqella Desktop.app"
+          diff -qr "$root/macos/Orqella Desktop.app" "$app"
+          executable=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleExecutable' "$app/Contents/Info.plist")
+          lipo "$app/Contents/MacOS/$executable" -verify_arch "$arch"
           codesign --verify --deep --strict --verbose=2 "${app}"
+          codesign -dvvv "$app" 2>&1 | tee "$unpack/signature.txt"
+          grep -q '^Authority=Developer ID Application:' "$unpack/signature.txt"
+          grep -q '^Timestamp=' "$unpack/signature.txt"
           spctl --assess --type execute --verbose=4 "${app}"
           xcrun stapler validate "${app}"
 
