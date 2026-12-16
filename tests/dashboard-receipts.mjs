@@ -2,7 +2,7 @@
 // the receipt, after the real server has finished writing the response.
 import assert from "node:assert/strict";
 import { once } from "node:events";
-import { readFile } from "node:fs/promises";
+import { readFile, writeFile } from "node:fs/promises";
 import { createServer } from "node:http";
 import { join } from "node:path";
 import test from "node:test";
@@ -225,6 +225,59 @@ test("a lost theme generation receipt produces one theme and no replay across re
   assert.deepEqual(await restored.status(job), result);
   assert.deepEqual(await events(observer.read), accepted);
   assert.deepEqual(await buildWorkshop(observer.hub, "local").list(), []);
+});
+
+test("newer theme selection survives late publication and restart interrupts only the unfinished job", async t => {
+  const fixture = await machine(t, { buildAgent: `
+    const fs = require("node:fs");
+    const job = require("node:path").basename(process.cwd());
+    const parent = process.ppid;
+    fs.appendFileSync(__dirname + "/started", job + "\\n");
+    const timer = setInterval(() => {
+      if (process.ppid !== parent || !fs.existsSync(__dirname)) process.exit(1);
+      if (!fs.existsSync(__dirname + "/release-" + job)) return;
+      clearInterval(timer);
+      fs.copyFileSync("base.css", "theme.css");
+    }, 25);
+    setTimeout(() => process.exit(1), 15000).unref();
+  ` });
+  const { hub } = await client(t, fixture);
+  const themes = themeAdmin(hub);
+  const started = () => readFile(join(fixture.home, "started"), "utf8").catch(() => "");
+  async function generate(catalog, prompt) {
+    const job = await themes.generate(catalog, prompt);
+    for (let i = 0; i < 100 && !(await started()).includes(job.id); i++) await delay(50);
+    assert.equal((await themes.status(job.id)).status, "running");
+    assert.ok((await started()).includes(job.id));
+    return job;
+  }
+  const initial = await themes.catalog();
+  const first = await generate(initial, "Late theme");
+  const other = initial.themes.find(item => item.id !== initial.selected).id;
+  const observer = themeAdmin((await client(t, fixture)).hub);
+  await observer.select(await observer.catalog(), other);
+  await writeFile(join(fixture.home, "release-" + first.id), "");
+  let completed = await themes.status(first.id);
+  for (let i = 0; i < 100 && completed.status === "running"; i++) {
+    await delay(50);
+    completed = await themes.status(first.id);
+  }
+  assert.deepEqual([completed.status, completed.selection], ["succeeded", "superseded"]);
+  const next = await generate(await themes.catalog(), "Interrupted theme");
+  await fixture.restart();
+  const reopened = await client(t, fixture);
+  const restored = themeAdmin(reopened.hub);
+  const interrupted = await restored.status(next.id);
+  assert.equal(interrupted.status, "interrupted");
+  assert.equal(interrupted.selection, null);
+  assert.match(interrupted.error, /theme picker/);
+  assert.doesNotMatch(interrupted.error, /Recover result|module/);
+  assert.deepEqual(await restored.status(first.id), completed);
+  const catalog = await restored.catalog();
+  assert.equal(catalog.selected, other);
+  assert.deepEqual(catalog.themes.filter(item => item.custom).map(item => item.id), [first.themeId]);
+  assert.deepEqual(await buildWorkshop(reopened.hub, "local").list(), []);
+  assert.equal(await started(), first.id + "\n" + next.id + "\n");
 });
 
 test("a stale or cancelled disconnect cannot remove a replacement pairing", async t => {

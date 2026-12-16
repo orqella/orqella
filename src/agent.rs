@@ -97,10 +97,13 @@ fn can_prune(job: &BuildJob) -> bool {
 
 const RESTART_INTERRUPTED_PREFIX: &str = "Orqella restarted before this agent job finished";
 
-fn interrupted_message() -> String {
-    format!(
-        "{RESTART_INTERRUPTED_PREFIX}; the harness session may still be running. Use Recover result to validate and install a completed module."
-    )
+fn interrupted_message(job: &BuildJob) -> String {
+    let guidance = match job.kind.as_str() {
+        "module" | "edit" => "Use Recover result to validate and install a completed module.",
+        "theme" => "Check the theme picker before generating another theme.",
+        _ => "Check the agent session and workspace before starting another job.",
+    };
+    format!("{RESTART_INTERRUPTED_PREFIX}; the harness session may still be running. {guidance}")
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1234,25 +1237,27 @@ fn load_jobs(dir: &Path) -> HashMap<String, BuildJob> {
         // Older releases rewrote interrupted jobs as failed at startup. Keep
         // them distinct so the shell can offer a recovery action instead of
         // reporting a success as a failure.
-        let was_restart_failure = job.status == "failed"
+        let restart_message = matches!(job.status.as_str(), "failed" | "interrupted")
             && job
                 .error
                 .as_deref()
                 .is_some_and(|error| error.starts_with(RESTART_INTERRUPTED_PREFIX));
+        let repair_interruption = restart_message
+            && (job.status == "failed" || job.error.as_ref() != Some(&interrupted_message(&job)));
         if was_active && job.installed {
             job.status = "failed".into();
             job.error = Some("Installed · needs attention: Orqella restarted before sidecar startup was confirmed. Check the module and its log.".into());
             job.finished_at = Some(util::now_iso());
-        } else if was_active || was_restart_failure {
+        } else if was_active || repair_interruption {
             job.status = "interrupted".into();
-            job.error = Some(interrupted_message());
+            job.error = Some(interrupted_message(&job));
             if job.finished_at.is_none() {
                 job.finished_at = Some(util::now_iso());
             }
         }
         jobs.insert(job.id.clone(), job.clone());
         // Rewrite old job files so agent output is not retained on disk.
-        if was_active || was_restart_failure || had_log {
+        if was_active || repair_interruption || had_log {
             let _ = write_job(&entry.path(), &job);
         }
     }
@@ -1513,6 +1518,15 @@ mod tests {
             finished_at: Some("2026-11-11T20:10:00.000Z".into()),
             ..running.clone()
         };
+        let agent = BuildJob {
+            id: "agent-job".into(),
+            kind: "agent".into(),
+            agent_owner: Some(uuid::Uuid::new_v4()),
+            status: "interrupted".into(),
+            error: Some(interrupted_message(&running)),
+            ..running.clone()
+        };
+        write_job(&dir.path().join("agent-job.json"), &agent).unwrap();
         std::fs::write(
             dir.path().join("running-job.json"),
             serde_json::to_vec(&{
@@ -1529,7 +1543,12 @@ mod tests {
         )
         .expect("write");
         let jobs = load_jobs(dir.path());
-        assert_eq!(jobs.len(), 2);
+        assert_eq!(jobs.len(), 3);
+        let repaired = load_jobs(dir.path());
+        let restored_agent = &repaired["agent-job"];
+        assert_eq!(restored_agent.agent_owner, agent.agent_owner);
+        let message = restored_agent.error.as_deref().unwrap();
+        assert!(message.contains("workspace") && !message.contains("Recover result"));
         let restored = jobs.get("running-job").expect("running job");
         assert_eq!(restored.status, "interrupted");
         assert_eq!(restored.session_id.as_deref(), Some("ses_123"));
