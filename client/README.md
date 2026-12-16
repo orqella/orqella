@@ -206,11 +206,12 @@ port is occupied it falls back to the next free loopback port.
   `127.0.0.1` on `lo0`. The client registers each app hostname over mDNS with
   `dns-sd`, so the desktop client needs **no `/etc/hosts` change and no sudo**.
   (Core may still offer hosts entries for its Safari/browser dashboard; that is
-  separate from this client.) Apple Silicon and signing/notarization are still
-  pending.
+  separate from this client.) Verify the signed and notarized candidate on
+  both Intel and Apple Silicon before promotion.
 - **Windows:** NSIS per-user installer with embedded WebView2 bootstrapper;
   installs to `%LOCALAPPDATA%\Orqella Desktop` so it does not collide with the
-  daemon's `%LOCALAPPDATA%\orqella` data. Authenticode signing is pending.
+  daemon's `%LOCALAPPDATA%\orqella` data. Both setup and MSI require
+  timestamped Authenticode signatures.
 
 ## Repository layout
 

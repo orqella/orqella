@@ -6,9 +6,9 @@ Release tags are independent:
 
 | Product | Tag | Workflow | Assets |
 | --- | --- | --- | --- |
-| Daemon / CLI | `v0.8.0` | `.github/workflows/release.yml` | Linux x86_64, macOS Intel/Apple Silicon, Windows x86_64, Windows combined setup, `install.sh` |
-| Desktop | `desktop-v0.2.1` | `.github/workflows/release-desktop.yml` | Tauri bundles for Linux, macOS, Windows |
-| Shell | `shell-v0.2.0` | `orqella-shell` `.github/workflows/release.yml` | Signed shell bundle, checksum, `ORQELLA_SHELL_V2.json` |
+| Daemon / CLI | `v<version>` | `.github/workflows/release.yml` | Linux x86_64, macOS Intel/Apple Silicon, Windows x86_64, Windows combined setup, `install.sh` |
+| Desktop | `desktop-v<version>` | `.github/workflows/release-desktop.yml` | Tauri bundles for Linux, macOS, Windows |
+| Shell | `shell-v<version>` | `orqella-shell` `.github/workflows/release.yml` | Signed shell bundle, checksum, `ORQELLA_SHELL_V2.json` |
 | Shell Kit and runner | `shell-kit-v0.1.0` | `.github/workflows/release-shell-kit.yml` | Versioned tarball, `.sha256` and `.sha256.minisig` |
 
 Daemon and Desktop workflows can also be dispatched manually with an existing tag. The version
@@ -148,17 +148,8 @@ resuming promotion.
 For a new Windows pair, release Desktop first, [review and commit the
 installer pin](WINDOWS_SIGNING.md#review-the-desktop-pair), then tag the
 daemon. When reusing an existing Desktop release, test it against the new
-daemon and commit a pin for that daemon version. Example tag formats:
-
-```bash
-# Desktop
-git tag desktop-v0.2.1
-git push origin desktop-v0.2.1
-
-# Daemon / CLI, after Windows pair review
-git tag v0.8.0
-git push origin v0.8.0
-```
+daemon and commit a pin for that daemon version. Use the tag formats above
+on the exact tested commits. Never reuse or move a published tag.
 
 The website reads published GitHub releases through
 `website/scripts/fetch_releases.py`; no version is hard-coded in the marketing site.
@@ -235,12 +226,7 @@ The private key may remain encrypted. The workflow writes it to a temporary
 file, signs on a pseudo-terminal, and never prints the passphrase. Secrets are
 available to tag and default-branch workflows, not fork pull requests, but any
 workflow with access can read them; restrict who can push tags and edit
-workflows. With the secrets in place, cutting a release is just the tag:
-
-```bash
-git tag v0.8.0
-git push origin v0.8.0
-```
+workflows. Push the reviewed tag only after the release checks and sign-off.
 
 Build jobs upload binaries only to the draft and send checksum receipts to
 the staging job. Staging checks all four builds and the combined installer
@@ -297,8 +283,9 @@ cargo build -p orqella-desktop
 
 Installers are built from `client/desktop/src-tauri` with `cargo tauri build`
 after installing the Tauri CLI and platform packaging dependencies. The release
-workflow uses `tauri-apps/tauri-action` and the tag version. Signed release and
-updater keys stay outside the repository.
+workflow runs the pinned CLI with `tauri build --ci` and locked dependencies.
+Native jobs stage the final signed files in the private draft. Only the
+verified publication job promotes it. Keep signing keys outside the repository.
 
 ## Manual smoke test
 

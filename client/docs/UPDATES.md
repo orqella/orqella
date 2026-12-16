@@ -2,7 +2,7 @@
 
 ## Flow
 
-**Settings → Updates** checks the signed Tauri updater manifest configured in
+**Settings → Updates** checks the Tauri updater feed configured in
 `tauri.conf.json`. The commands are gated by the compile-time
 `ORQELLA_DESKTOP_UPDATER` environment variable: preview builds leave it unset
 and show "Release updates are not configured in this preview build." instead of
@@ -33,15 +33,15 @@ after the in-window settings change:
 - The install command compiles behind the same updater plugin and emits
   progress/installed events.
 
-A full download/install/relaunch run requires a hosted, signed updater manifest
-and a private signing key, which are not in this repository. That remains a
-release-environment step.
+A full download/install/relaunch run requires a hosted manifest and signed
+payloads. The private key is needed only for signing. The signatures cover
+the downloaded bytes and version, not the JSON release notes.
 
 ## Requirements
 
 - Keep the updater private key outside the repository.
-- Publish `latest.json` plus platform artifacts at
-  `https://orqella.io/desktop/latest.json`. The website build copies the
-  manifest from the newest published `desktop-v*` release.
+- Publish `latest.json` with the platform artifacts in the [single verified
+  release](RELEASE.md). The website copies the newest stable `desktop-v*`
+  manifest to `https://orqella.io/desktop/latest.json`.
 - Build release binaries with `ORQELLA_DESKTOP_UPDATER=1`.
 - Validate the signature before shipping a beta.

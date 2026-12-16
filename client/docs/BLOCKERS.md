@@ -6,8 +6,9 @@ development environment. Code paths are implemented unless stated otherwise.
 ## Platform signing
 
 macOS Developer ID signing/notarization and Windows Authenticode signing are
-wired into the release workflows and verified in CI. See
-`../docs/WINDOWS_SIGNING.md` and `RELEASE.md`. Clean-device smoke tests still
+wired into the [release workflow](../../.github/workflows/release-desktop.yml).
+See [Windows signing](../../docs/WINDOWS_SIGNING.md) and [release checks](RELEASE.md).
+Native signing and clean-device smoke tests still
 need real Mac and Windows hardware.
 
 ## Signed update/beta hosting
