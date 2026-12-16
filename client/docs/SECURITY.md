@@ -113,6 +113,13 @@
   the probe and WebView. Each redeems its code at `POST /__orqella/native-session`,
   independently of Serve browser policy. Neither the device token nor the
   probe cookie enters the page.
+- Verify the probe session before loading remote documents, then monitor the
+  WebView's own session after exchange. Public health is not identity proof.
+  Losing the session withdraws the gateway, including live streams and
+  upgraded sockets. Retry a selected paired hub with backoff capped at one
+  minute, checking both identities before reopening. Disconnect and hub changes
+  invalidate outstanding attempts. A rejected token, changed installation or
+  publisher sign-out must not trigger automatic sign-in.
 - Paired devices require an HTTPS tailnet URL. Plain HTTP is accepted only for
   loopback addresses used by tests and the local daemon.
 

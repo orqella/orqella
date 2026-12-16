@@ -308,6 +308,10 @@ restart, denial and offline probes until the original identity is proven.
 Require **fresh native proof** after Direct withdrawal or loss of verified
 identity. End affected sessions, live connections and pending native codes.
 Keep the pairing so a verified client can reconnect without a pairing code.
+Desktop retries while the paired hub remains selected, backing off to once
+per minute. Disconnect, switching hubs or quitting stops retries. Never
+automatically sign back in after revocation or a change of installation.
+Reopening the verified hub can discard unsaved WebView edits.
 Keep the discovered machine-to-node bindings locally across restarts, with
 display names for offline rows. Do not transfer them in backups or Sync.
 Only a verified new pairing may replace an established binding.

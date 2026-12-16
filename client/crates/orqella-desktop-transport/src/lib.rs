@@ -590,6 +590,19 @@ pub async fn pair_tailnet(
     })
 }
 
+/// The hub no longer accepts this pairing. A paused Direct route instead
+/// returns a conflict and may be retried after node verification.
+#[derive(Debug)]
+pub struct PairingRejected;
+
+impl std::fmt::Display for PairingRejected {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("The hub no longer accepts this pairing. Pair this machine again.")
+    }
+}
+
+impl std::error::Error for PairingRejected {}
+
 /// Mint a one-time native unlock code. The token never enters the WebView.
 pub async fn native_unlock_code(hub: &TailnetHub) -> Result<NativeCode> {
     let base = hub_base_url(&hub.base_url)?;
@@ -605,10 +618,13 @@ pub async fn native_unlock_code(hub: &TailnetHub) -> Result<NativeCode> {
         .await
         .with_context(|| format!("request a native unlock code from {base}"))?;
     let status = response.status();
-    let body = response.text().await.unwrap_or_default();
-    if !status.is_success() {
-        bail!("hub rejected the paired token ({status}): {}", body.trim());
+    if status == reqwest::StatusCode::UNAUTHORIZED {
+        return Err(PairingRejected.into());
     }
+    if !status.is_success() {
+        bail!("hub rejected the paired token ({status})");
+    }
+    let body = response.text().await?;
     serde_json::from_str(&body).context("invalid native unlock response")
 }
 

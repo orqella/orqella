@@ -3,10 +3,11 @@ use gtk::prelude::*;
 
 use anyhow::{Context, Result};
 use orqella_desktop_gateway::{
-    AppOriginConfig, FullscreenSetter, Gateway, GatewayConfig, SettingsOpener, Upstream,
+    AppOriginConfig, FullscreenSetter, Gateway, GatewayConfig, SessionHealth, SettingsOpener,
+    Upstream,
 };
 use orqella_desktop_transport::{
-    DEFAULT_SERVE_PORT, DiscoveredHub, SystemTailnetPeer, TailnetHub,
+    DEFAULT_SERVE_PORT, DiscoveredHub, PairingRejected, SystemTailnetPeer, TailnetHub,
     TailnetStatus as DaemonTailnetStatus, discover_tailnet_hubs, hub_base_url,
     local_tailnet_status, native_unlock_code, pair_tailnet, probe_hub_candidates,
     probe_system_tailnet, verified_hub,
@@ -1022,17 +1023,33 @@ pub fn run() {
                     && profile.mode == "tailnet"
                     && let Some(target) = profile.last_target.clone()
                 {
-                    match connect_tailnet_inner(
+                    let session = state.session.load(Ordering::SeqCst);
+                    match connect_target(
                         &handle,
-                        state.clone(),
-                        target,
+                        &state,
+                        &target,
                         !settings_requested,
+                        session,
                     )
                     .await
                     {
                         Ok(_) => connected = true,
                         Err(error) => {
-                            tracing::warn!(error = %format!("{error:#}"), "could not restore Tailscale Direct session")
+                            tracing::warn!(error = %format!("{error:#}"), "could not restore Tailscale Direct session");
+                            if ensure_session_current(&state, session).is_err() {
+                                return;
+                            }
+                            if profile.hubs.iter().any(|hub| hub.id == target
+                                && hub.auth == HubAuth::Paired && !hub.tailnet_node_id.is_empty()) {
+                                if retry_delay(0, true, &error).is_none() {
+                                    stop_auto_connect(&handle, &state).await;
+                                } else {
+                                    *state.mode.lock().await = "reconnecting".into();
+                                    show_settings_for(&handle, &state);
+                                    retry_selected(&handle, &state, session, Some(&target), true).await;
+                                    return;
+                                }
+                            }
                         }
                     }
                 }
@@ -2680,6 +2697,17 @@ async fn connect_tailnet_inner(
     target_id: String,
     navigate: bool,
 ) -> Result<StatusPayload> {
+    let session = state.session.load(Ordering::SeqCst);
+    connect_target(app, &state, &target_id, navigate, session).await
+}
+
+async fn connect_target(
+    app: &tauri::AppHandle,
+    state: &Arc<AppState>,
+    target_id: &str,
+    navigate: bool,
+    session: u64,
+) -> Result<StatusPayload> {
     let saved = {
         let profile = state.profile.lock().await;
         profile
@@ -2689,7 +2717,7 @@ async fn connect_tailnet_inner(
             .cloned()
             .context("saved machine is no longer available")?
     };
-    connect_saved_hub(app, &state, saved, navigate).await
+    connect_saved_hub(app, state, saved, navigate, session).await
 }
 
 async fn connect_saved_hub(
@@ -2697,8 +2725,9 @@ async fn connect_saved_hub(
     state: &Arc<AppState>,
     mut saved: SavedHub,
     navigate: bool,
+    session: u64,
 ) -> Result<StatusPayload> {
-    let session = state.session.load(Ordering::SeqCst);
+    ensure_session_current(state, session)?;
     saved.tailnet_url = saved.verified_url(&current_peers().await)?;
     ensure_session_current(state, session)?;
     let token = saved.token();
@@ -2711,7 +2740,7 @@ async fn connect_saved_hub(
         .context("machine URL has no host")?
         .to_string();
     let port = parsed.port_or_known_default().unwrap_or(443);
-    let hub_info = probe_hub(&saved, &token).await?;
+    let (hub_info, probe_cookie) = probe_hub(&saved, &token).await?;
     saved.verify_current_address().await?;
     let _switch = state.switch.lock().await;
     ensure_session_current(state, session)?;
@@ -2723,7 +2752,7 @@ async fn connect_saved_hub(
             .find(|hub| hub.id == saved.id)
             .context("saved machine is no longer available")?;
         if !hub.machine_id.is_empty() && hub.machine_id != hub_info.config.machine_id {
-            anyhow::bail!("This hub's machine ID changed. Pair the new installation separately.");
+            return Err(InstallationChanged.into());
         }
         hub.machine_id = hub_info.config.machine_id.clone();
     }
@@ -2733,7 +2762,7 @@ async fn connect_saved_hub(
         &saved.id,
         &host,
         port,
-        Some(&saved.tailnet_url),
+        Some((probe_cookie, saved.auth)),
         &hub_info,
     )
     .await?;
@@ -2793,6 +2822,7 @@ async fn connect_tailnet_hub_inner(
     name: Option<String>,
     navigate: bool,
 ) -> Result<StatusPayload> {
+    let session = state.session.load(Ordering::SeqCst);
     let base = verified_hub(&current_peers().await, &url, Some(&node_id))?.url;
     let parsed = url::Url::parse(&base).context("invalid hub URL")?;
     let host = parsed
@@ -2847,7 +2877,7 @@ async fn connect_tailnet_hub_inner(
         }
         saved
     };
-    connect_saved_hub(app, &state, saved, navigate).await
+    connect_saved_hub(app, &state, saved, navigate, session).await
 }
 
 fn valid_dns_label(value: &str) -> bool {
@@ -3013,7 +3043,7 @@ async fn start_gateway(
     profile_key: &str,
     upstream_host: &str,
     upstream_port: u16,
-    tailnet_url: Option<&str>,
+    remote: Option<(String, HubAuth)>,
     hub: &HubInfo,
 ) -> Result<()> {
     let (ports, namespace) = {
@@ -3037,13 +3067,8 @@ async fn start_gateway(
         tracing::warn!(host = %canonical, "hub canonical host is outside the supported namespace");
         "orqella.localhost".to_string()
     };
-    let upstream = match tailnet_url {
-        Some(url) => {
-            let parsed = url::Url::parse(url).context("invalid tailnet hub URL")?;
-            let host = parsed.host_str().context("tailnet hub URL has no host")?;
-            let port = parsed.port_or_known_default().unwrap_or(443);
-            Upstream::https(host, port)
-        }
+    let upstream = match &remote {
+        Some(_) => Upstream::https(upstream_host, upstream_port),
         None => Upstream::http(canonical.clone(), upstream_host, upstream_port)
             .with_canonical_port(hub.config.port.unwrap_or(9477)),
     };
@@ -3055,16 +3080,21 @@ async fn start_gateway(
 
     let mut last_error = None;
     for port in ports {
-        match Gateway::start(GatewayConfig {
+        let config = GatewayConfig {
             bind: IpAddr::from([127, 0, 0, 1]),
             port,
             shell_host: canonical.clone(),
             upstream: upstream.clone(),
             app_origins: app_origins.clone(),
             origin_namespace: namespace,
-        })
-        .await
-        {
+        };
+        let started = match &remote {
+            Some((probe, auth)) => {
+                Gateway::start_verified(config, probe.clone(), *auth == HubAuth::Paired).await
+            }
+            None => Gateway::start(config).await,
+        };
+        match started {
             Ok(gateway) => {
                 // Commit the lease before any WebView can visit the origin.
                 let persisted = {
@@ -3249,6 +3279,60 @@ fn resumed_or_network_changed(elapsed: Duration, network_changed: bool) -> bool 
     network_changed || elapsed > Duration::from_secs(30)
 }
 
+fn retry_delay(attempt: u32, paired: bool, error: &anyhow::Error) -> Option<Duration> {
+    if error.is::<PairingRejected>()
+        || error.is::<InstallationChanged>()
+        || (!paired && attempt >= 2)
+    {
+        return None;
+    }
+    Some(Duration::from_secs((2u64 << attempt.min(5)).min(60)))
+}
+
+async fn stop_auto_connect(app: &tauri::AppHandle, state: &AppState) {
+    let mut profile = state.profile.lock().await;
+    profile.auto_connect = false;
+    if let Err(error) = save_profile(app, &profile) {
+        tracing::warn!(%error, "could not save disconnected profile");
+    }
+}
+
+async fn retry_selected(
+    app: &tauri::AppHandle,
+    state: &Arc<AppState>,
+    session: u64,
+    target: Option<&str>,
+    paired: bool,
+) {
+    let mut attempt = 0u32;
+    loop {
+        if ensure_session_current(state, session).is_err() {
+            return;
+        }
+        let navigate = !state.settings_open.load(Ordering::SeqCst);
+        let result = match target {
+            Some(id) => connect_target(app, state, id, navigate, session).await,
+            None => connect_local_inner(app, state.clone(), navigate).await,
+        };
+        let Err(error) = result else { return };
+        tracing::warn!(attempt, error = %format!("{error:#}"), "Orqella reconnect attempt failed");
+        let Some(delay) = retry_delay(attempt, paired, &error) else {
+            break;
+        };
+        attempt = attempt.saturating_add(1);
+        tokio::time::sleep(delay).await;
+    }
+    let _switch = state.switch.lock().await;
+    if ensure_session_current(state, session).is_ok() {
+        stop_gateway(state).await;
+        *state.mode.lock().await = "disconnected".into();
+        if target.is_some() {
+            stop_auto_connect(app, state).await;
+            show_settings_for(app, state);
+        }
+    }
+}
+
 fn begin_health_monitor(
     app: tauri::AppHandle,
     state: Arc<AppState>,
@@ -3291,17 +3375,18 @@ fn begin_health_monitor(
             if *state.mode.lock().await != mode {
                 return;
             }
-            let Some(base_url) = state
+            let Some((base_url, watch)) = state
                 .gateway
                 .lock()
                 .await
                 .as_ref()
-                .map(|gateway| gateway.base_url.clone())
+                .map(|gateway| (gateway.base_url.clone(), gateway.session_watch()))
             else {
                 return;
             };
             // A healthy HTTP endpoint at a recycled name is not proof that
             // it is still the active hub. Stop the old gateway before retry.
+            let mut paired = false;
             let verified = if let Some(id) = &target {
                 let saved = state
                     .profile
@@ -3312,7 +3397,10 @@ fn begin_health_monitor(
                     .find(|h| &h.id == id)
                     .cloned();
                 match saved {
-                    Some(saved) => saved.verify_current_address().await.is_ok(),
+                    Some(saved) => {
+                        paired = saved.auth == HubAuth::Paired;
+                        saved.verify_current_address().await.is_ok()
+                    }
                     None => false,
                 }
             } else {
@@ -3321,19 +3409,31 @@ fn begin_health_monitor(
             if ensure_session_current(&state, session).is_err() {
                 return;
             }
-            let healthy = verified
+            let health = if !verified {
+                SessionHealth::Lost
+            } else if let Some(watch) = &watch {
+                watch.check().await
+            } else if mode == "local"
                 && loopback_http_client()
                     .get(format!("{base_url}healthz"))
                     .timeout(Duration::from_secs(4))
                     .send()
                     .await
-                    .is_ok_and(|response| response.status().is_success());
-            if healthy {
+                    .is_ok_and(|response| response.status().is_success())
+            {
+                SessionHealth::Active
+            } else {
+                SessionHealth::Unreachable
+            };
+            if matches!(
+                health,
+                SessionHealth::Active | SessionHealth::ReconnectRequired
+            ) {
                 failures = 0;
                 continue;
             }
             failures += 1;
-            if verified && failures < 3 {
+            if health == SessionHealth::Unreachable && failures < 3 {
                 continue;
             }
             {
@@ -3341,47 +3441,20 @@ fn begin_health_monitor(
                 if ensure_session_current(&state, session).is_err() {
                     return;
                 }
-                if !verified {
+                if target.is_some() {
                     stop_gateway(&state).await;
+                }
+                // Never turn a publisher sign-out into a silent login when
+                // the connection goes away with the challenge still open.
+                if watch.is_some_and(|watch| watch.requires_confirmation()) {
+                    *state.mode.lock().await = "disconnected".into();
+                    stop_auto_connect(&app, &state).await;
+                    show_settings_for(&app, &state);
+                    return;
                 }
                 *state.mode.lock().await = "reconnecting".into();
             }
-            let reconnect_navigate = !state.settings_open.load(Ordering::SeqCst);
-            for attempt in 0..3u32 {
-                let result = match mode.as_str() {
-                    "tailnet" => {
-                        if let Some(target) = target.clone() {
-                            connect_tailnet_inner(&app, state.clone(), target, reconnect_navigate)
-                                .await
-                        } else {
-                            return;
-                        }
-                    }
-                    _ => connect_local_inner(&app, state.clone(), reconnect_navigate).await,
-                };
-                if result.is_ok() {
-                    return;
-                }
-                if let Err(error) = result {
-                    tracing::warn!(
-                        attempt,
-                        error = %format!("{error:#}"),
-                        "Orqella reconnect attempt failed"
-                    );
-                }
-                tokio::time::sleep(Duration::from_secs(2u64 << attempt.min(3))).await;
-                if state.session.load(Ordering::SeqCst) != session {
-                    return;
-                }
-            }
-            let _switch = state.switch.lock().await;
-            if ensure_session_current(&state, session).is_err() {
-                return;
-            }
-            if mode == "tailnet" {
-                stop_gateway(&state).await;
-            }
-            *state.mode.lock().await = "disconnected".into();
+            retry_selected(&app, &state, session, target.as_deref(), paired).await;
             return;
         }
     });
@@ -3426,7 +3499,18 @@ struct HubProxy {
     host: Option<String>,
 }
 
-async fn probe_hub(saved: &SavedHub, token: &str) -> Result<HubInfo> {
+#[derive(Debug)]
+struct InstallationChanged;
+
+impl std::fmt::Display for InstallationChanged {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Cannot verify the saved machine ID. Pair a new installation separately.")
+    }
+}
+
+impl std::error::Error for InstallationChanged {}
+
+async fn probe_hub(saved: &SavedHub, token: &str) -> Result<(HubInfo, String)> {
     let base = hub_base_url(&saved.tailnet_url)?;
     let client = reqwest::Client::builder()
         .timeout(Duration::from_secs(4))
@@ -3454,7 +3538,7 @@ async fn probe_hub(saved: &SavedHub, token: &str) -> Result<HubInfo> {
     let cookie = session_cookie(session.headers()).context("hub did not issue a session cookie")?;
     let response = client
         .get(format!("{base}/api/v1/info"))
-        .header(reqwest::header::COOKIE, cookie)
+        .header(reqwest::header::COOKIE, &cookie)
         .send()
         .await?;
     if !response.status().is_success() {
@@ -3464,9 +3548,9 @@ async fn probe_hub(saved: &SavedHub, token: &str) -> Result<HubInfo> {
     if info.config.machine_id.trim().is_empty()
         || (!saved.machine_id.is_empty() && saved.machine_id != info.config.machine_id)
     {
-        anyhow::bail!("Cannot verify the saved machine ID. Pair a new installation separately.");
+        return Err(InstallationChanged.into());
     }
-    Ok(info)
+    Ok((info, cookie))
 }
 
 fn session_cookie(headers: &reqwest::header::HeaderMap) -> Option<String> {
@@ -3854,6 +3938,27 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn paired_retry_outlives_a_long_outage_but_stops_on_revocation_or_replacement() {
+        let offline = anyhow::anyhow!("offline");
+        assert_eq!(retry_delay(0, true, &offline), Some(Duration::from_secs(2)));
+        assert_eq!(
+            retry_delay(3, true, &offline),
+            Some(Duration::from_secs(16))
+        );
+        assert_eq!(
+            retry_delay(u32::MAX, true, &offline),
+            Some(Duration::from_secs(60))
+        );
+        assert_eq!(retry_delay(2, false, &offline), None);
+        let revoked = anyhow::Error::from(PairingRejected).context("request a native unlock code");
+        assert_eq!(retry_delay(0, true, &revoked), None);
+        let state = AppState::default();
+        let selected = state.session.load(Ordering::SeqCst);
+        state.session.fetch_add(1, Ordering::SeqCst);
+        assert!(ensure_session_current(&state, selected).is_err());
+    }
+
+    #[tokio::test]
     async fn saved_hub_probe_authenticates_before_info_and_stops_on_denial() {
         use axum::http::{HeaderMap, Method, StatusCode, Uri};
         use axum::response::IntoResponse;
@@ -3924,7 +4029,8 @@ mod tests {
             ]
         );
         saved.machine_id = "previous-install".into();
-        assert!(probe_hub(&saved, &saved.token()).await.is_err());
+        let changed = probe_hub(&saved, &saved.token()).await.unwrap_err();
+        assert_eq!(retry_delay(0, true, &changed), None);
         saved.auth = HubAuth::Tailscale;
         assert!(probe_hub(&saved, "").await.is_err());
         task.abort();

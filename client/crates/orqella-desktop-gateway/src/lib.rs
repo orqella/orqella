@@ -254,6 +254,83 @@ pub struct Gateway {
     shutdown: Option<oneshot::Sender<()>>,
     task: Option<JoinHandle<()>>,
     manager: Arc<AppOriginManager>,
+    live: Option<tokio::sync::watch::Sender<()>>,
+}
+
+/// Check the session issued by the installation Desktop authenticated, even
+/// when another daemon is answering /healthz at exactly the same Serve URL.
+#[derive(Clone)]
+pub struct SessionWatch {
+    client: reqwest::Client,
+    url: String,
+    current: Arc<RwLock<(String, bool)>>,
+    paired: bool,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum SessionHealth {
+    Active,
+    ReconnectRequired,
+    Lost,
+    Unreachable,
+}
+
+impl SessionWatch {
+    fn observe_exchange(&self, headers: &HeaderMap) {
+        if let Some(cookie) = headers
+            .get_all(SET_COOKIE)
+            .iter()
+            .filter_map(|v| v.to_str().ok())
+            .filter_map(|v| v.split(';').next())
+            .find(|s| {
+                s.strip_prefix("orqella_session=")
+                    .is_some_and(|v| !v.is_empty())
+            })
+        {
+            *self.current.write().expect("remote session") = (cookie.to_owned(), false);
+        }
+    }
+
+    pub fn requires_confirmation(&self) -> bool {
+        self.current.read().expect("remote session").1
+    }
+
+    pub async fn check(&self) -> SessionHealth {
+        #[derive(Deserialize)]
+        struct Status {
+            privileged: bool,
+            tailnet: bool,
+            reconnect_required: bool,
+        }
+        let cookie = self.current.read().expect("remote session").0.clone();
+        let response = self
+            .client
+            .get(&self.url)
+            .header(COOKIE, &cookie)
+            .timeout(Duration::from_secs(4))
+            .send()
+            .await;
+        let result = match response {
+            Ok(response) if response.status() == StatusCode::OK => {
+                match response.json::<Status>().await {
+                    Ok(status) if status.reconnect_required => SessionHealth::ReconnectRequired,
+                    Ok(status) if status.privileged && status.tailnet => SessionHealth::Active,
+                    _ => SessionHealth::Lost,
+                }
+            }
+            Ok(response) if response.status().is_client_error() => SessionHealth::Lost,
+            _ => SessionHealth::Unreachable,
+        };
+        let mut current = self.current.write().expect("remote session");
+        if current.0 != cookie {
+            // A later exchange won the race. Don't withdraw its session.
+            return SessionHealth::Unreachable;
+        }
+        if result == SessionHealth::ReconnectRequired {
+            current.1 = true;
+        }
+        result
+    }
 }
 
 struct AppListener {
@@ -280,6 +357,8 @@ impl Drop for AppListener {
 }
 
 struct AppOriginManager {
+    live: tokio::sync::watch::Receiver<()>,
+    remote: Option<SessionWatch>,
     client: reqwest::Client,
     upstream: Upstream,
     shell_host: String,
@@ -666,6 +745,24 @@ impl AppOriginManager {
 impl Gateway {
     /// Start the shell gateway.
     pub async fn start(config: GatewayConfig) -> Result<Self> {
+        Self::start_inner(config, None).await
+    }
+
+    /// Keep the authenticated probe private until the WebView exchanges
+    /// its own proof. Neither cookie is injected into browser requests.
+    pub async fn start_verified(
+        config: GatewayConfig,
+        probe: String,
+        paired: bool,
+    ) -> Result<Self> {
+        Self::start_inner(config, Some((probe, paired))).await
+    }
+
+    pub fn session_watch(&self) -> Option<SessionWatch> {
+        self.manager.remote.clone()
+    }
+
+    async fn start_inner(config: GatewayConfig, probe: Option<(String, bool)>) -> Result<Self> {
         if !config.bind.is_loopback() {
             bail!("the gateway must bind to a loopback address");
         }
@@ -684,7 +781,15 @@ impl Gateway {
         let settings_opener = Arc::new(RwLock::new(None));
         let notification_sender = Arc::new(RwLock::new(None));
         let fullscreen_setter = Arc::new(RwLock::new(None));
+        let (live, receiver) = tokio::sync::watch::channel(());
         let manager = Arc::new(AppOriginManager {
+            live: receiver,
+            remote: probe.map(|(cookie, paired)| SessionWatch {
+                client: client.clone(),
+                url: format!("{}/__orqella/session", config.upstream.http_base()),
+                current: Arc::new(RwLock::new((cookie, false))),
+                paired,
+            }),
             client: client.clone(),
             upstream: config.upstream.clone(),
             shell_host: config.shell_host.clone(),
@@ -725,6 +830,7 @@ impl Gateway {
         *csp_app_sources.write().expect("csp app sources") =
             app_origin_frame_sources(local_addr.port(), config.origin_namespace);
         let gateway = Self {
+            live: Some(live),
             base_url: format!("http://{local_addr}/"),
             local_addr,
             shim_path,
@@ -808,6 +914,7 @@ impl Gateway {
 
     /// Stop all listeners. Safe to call more than once.
     pub async fn stop(mut self) {
+        self.live.take();
         if let Some(shutdown) = self.shutdown.take() {
             let _ = shutdown.send(());
         }
@@ -827,6 +934,7 @@ impl Gateway {
 
 impl Drop for Gateway {
     fn drop(&mut self) {
+        self.live.take();
         if let Some(shutdown) = self.shutdown.take() {
             let _ = shutdown.send(());
         }
@@ -1161,7 +1269,12 @@ async fn proxy(State(state): State<Arc<ProxyState>>, mut request: Request) -> Re
         request = Request::from_parts(parts, body);
         return proxy_websocket(state, ws, request).await;
     }
-    proxy_http(state, request).await
+    let mut live = state.manager.live.clone();
+    tokio::select! {
+        biased;
+        _ = live.changed() => StatusCode::SERVICE_UNAVAILABLE.into_response(),
+        response = proxy_http(state, request) => response,
+    }
 }
 
 async fn proxy_http(state: Arc<ProxyState>, request: Request) -> Response {
@@ -1177,6 +1290,48 @@ async fn proxy_http(state: Arc<ProxyState>, request: Request) -> Response {
         || path
             .strip_prefix("/__orqella/ui/")
             .is_some_and(|key| !key.is_empty() && !key.contains('/'));
+    let exchange = state.shell
+        && parts.method == Method::POST
+        && matches!(
+            path,
+            "/__orqella/native-session" | "/__orqella/tailnet-session"
+        );
+    if state.shell
+        && let Some(watch) = &state.manager.remote
+    {
+        // A paired session must not silently fall back to browser identity.
+        if exchange
+            && watch.paired
+            && path == "/__orqella/tailnet-session"
+            && !parts.headers.contains_key("x-orqella-reconnect")
+        {
+            return StatusCode::UNAUTHORIZED.into_response();
+        }
+        if is_shell_document || exchange {
+            let allowed = match watch.check().await {
+                SessionHealth::Active => true,
+                SessionHealth::ReconnectRequired => {
+                    let current = watch.current.read().expect("remote session");
+                    parts
+                        .headers
+                        .get(COOKIE)
+                        .is_some_and(|v| v == current.0.as_str())
+                        && (!exchange
+                            || (path == "/__orqella/tailnet-session"
+                                && parts.headers.contains_key("x-orqella-reconnect")))
+                }
+                _ => false,
+            };
+            if !allowed {
+                return (
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    [(CACHE_CONTROL, "no-store")],
+                    "Desktop is verifying the saved hub. Open connection settings to switch hubs.",
+                )
+                    .into_response();
+            }
+        }
+    }
     let path = parts
         .uri
         .path_and_query()
@@ -1219,6 +1374,12 @@ async fn proxy_http(state: Arc<ProxyState>, request: Request) -> Response {
 
     let status = response.status();
     let mut headers = response.headers().clone();
+    if exchange
+        && status.is_success()
+        && let Some(watch) = &state.manager.remote
+    {
+        watch.observe_exchange(&headers);
+    }
     clean_response_headers(&mut headers);
     if !state.shell {
         rewrite_app_response_headers(
@@ -1279,7 +1440,10 @@ async fn proxy_http(state: Arc<ProxyState>, request: Request) -> Response {
         }
     }
 
-    let body = Body::from_stream(response.bytes_stream());
+    let mut live = state.manager.live.clone();
+    let body = Body::from_stream(response.bytes_stream().take_until(async move {
+        let _ = live.changed().await;
+    }));
     let mut output = Response::new(body);
     *output.status_mut() = status;
     *output.headers_mut() = headers;
@@ -1319,12 +1483,17 @@ async fn proxy_websocket(
     let upstream_url = format!("{}{}", state.upstream.ws_base(), path);
     debug!("gateway WebSocket upgrade");
 
+    // Upgraded sockets outlive the listener unless explicitly cancelled.
+    let mut live = state.manager.live.clone();
     ws.on_upgrade(move |client| async move {
-        if bridge_websocket(client, upstream_url, headers, upstream_origin)
-            .await
-            .is_err()
-        {
-            debug!("gateway WebSocket bridge ended");
+        tokio::select! {
+            biased;
+            _ = live.changed() => {},
+            result = bridge_websocket(client, upstream_url, headers, upstream_origin) => {
+                if result.is_err() {
+                    debug!("gateway WebSocket bridge ended");
+                }
+            }
         }
     })
 }
@@ -2062,8 +2231,160 @@ mod tests {
             tokio_tungstenite::tungstenite::Message::Text("ping".into())
         );
 
-        gateway.stop().await;
+        let mut stream = client
+            .get(format!("{}soak/event", gateway.base_url))
+            .send()
+            .await
+            .unwrap()
+            .bytes_stream();
+        assert!(stream.next().await.unwrap().is_ok());
+        tokio::time::timeout(Duration::from_secs(2), async {
+            gateway.stop().await;
+            assert!(!matches!(
+                socket.next().await,
+                Some(Ok(tokio_tungstenite::tungstenite::Message::Text(_)))
+            ));
+            assert!(!matches!(stream.next().await, Some(Ok(_))));
+        })
+        .await
+        .expect("gateway withdrawal must close live sockets and streams");
         upstream_task.abort();
+    }
+
+    #[tokio::test]
+    async fn verified_gateway_tracks_webview_proof_and_preserves_explicit_reconnect() {
+        use std::sync::atomic::AtomicU8;
+        let phase = Arc::new(AtomicU8::new(0));
+        let observed = phase.clone();
+        let app = Router::new()
+            .route("/", get(|| async { "dashboard" }))
+            .route("/healthz", get(|| async { "ok" }))
+            .route(
+                "/__orqella/session",
+                get(move |headers: HeaderMap| {
+                    let phase = observed.load(Ordering::SeqCst);
+                    async move {
+                        let cookie = headers[COOKIE].to_str().unwrap();
+                        let active = match phase {
+                            0 => cookie == "orqella_session=probe",
+                            1 => cookie == "orqella_session=webview",
+                            3 => cookie == "orqella_session=fresh",
+                            _ => false,
+                        };
+                        axum::Json(serde_json::json!({
+                            "privileged":active,"tailnet":true,
+                            "reconnect_required":phase == 2 && cookie == "orqella_session=webview"
+                        }))
+                    }
+                }),
+            )
+            .route(
+                "/__orqella/native-session",
+                post(|headers: HeaderMap| async move {
+                    assert!(!headers.contains_key(COOKIE));
+                    (
+                        [(SET_COOKIE, "orqella_session=webview; HttpOnly; Secure")],
+                        "ok",
+                    )
+                }),
+            )
+            .route(
+                "/__orqella/tailnet-session",
+                post(|headers: HeaderMap| async move {
+                    assert_eq!(headers[COOKIE], "orqella_session=webview");
+                    assert_eq!(headers["x-orqella-reconnect"], "confirmed");
+                    (
+                        [(SET_COOKIE, "orqella_session=fresh; HttpOnly; Secure")],
+                        "ok",
+                    )
+                }),
+            );
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let task = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let gateway = Gateway::start_verified(
+            GatewayConfig {
+                port: 0,
+                upstream: Upstream::http("orqella.localhost", "127.0.0.1", port),
+                ..GatewayConfig::local(0)
+            },
+            "orqella_session=probe".into(),
+            true,
+        )
+        .await
+        .unwrap();
+        let watch = gateway.session_watch().unwrap();
+        let client = reqwest::Client::new();
+        let base = &gateway.base_url;
+        assert_eq!(watch.check().await, SessionHealth::Active);
+        let session = client
+            .post(format!("{base}__orqella/native-session"))
+            .send()
+            .await
+            .unwrap();
+        let cookie = session.headers()[SET_COOKIE]
+            .to_str()
+            .unwrap()
+            .split(';')
+            .next()
+            .unwrap();
+        phase.store(1, Ordering::SeqCst);
+        assert_eq!(watch.check().await, SessionHealth::Active);
+        phase.store(2, Ordering::SeqCst);
+        assert_eq!(watch.check().await, SessionHealth::ReconnectRequired);
+        assert!(watch.requires_confirmation());
+        assert_eq!(
+            client.get(base).send().await.unwrap().status(),
+            StatusCode::SERVICE_UNAVAILABLE
+        );
+        assert_eq!(
+            client
+                .get(base)
+                .header(COOKIE, cookie)
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::OK
+        );
+        let exchange = || {
+            client
+                .post(format!("{base}__orqella/tailnet-session"))
+                .header(COOKIE, cookie)
+        };
+        assert_eq!(
+            exchange().send().await.unwrap().status(),
+            StatusCode::UNAUTHORIZED
+        );
+        assert_eq!(
+            exchange()
+                .header("x-orqella-reconnect", "confirmed")
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::OK
+        );
+        phase.store(3, Ordering::SeqCst);
+        assert_eq!(watch.check().await, SessionHealth::Active);
+        assert!(!watch.requires_confirmation());
+        phase.store(4, Ordering::SeqCst);
+        assert_eq!(
+            client
+                .get(format!("{base}healthz"))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::OK
+        );
+        assert_eq!(watch.check().await, SessionHealth::Lost);
+        assert_eq!(
+            client.get(base).send().await.unwrap().status(),
+            StatusCode::SERVICE_UNAVAILABLE
+        );
+        gateway.stop().await;
+        task.abort();
     }
 
     #[tokio::test]

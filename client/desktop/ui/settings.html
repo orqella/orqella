@@ -393,7 +393,9 @@
       $("localSection").hidden = status.mode === "local";
       $("connection").textContent = status.mode === "local" ? "Local daemon" :
         status.mode === "tailnet" ? "Tailscale Direct connection" :
+        status.mode === "reconnecting" ? "Reconnecting… Choose Disconnect to stop trying." :
         status.mode === "disconnected" ? "Disconnected" : status.mode;
+      $("close").hidden = !connected || !status.shell_url;
       await listTailnetMachines();
       setMode(connected);
       if (status.mode === "starting" || status.mode === "reconnecting") {
