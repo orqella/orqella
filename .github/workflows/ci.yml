@@ -22,6 +22,9 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           submodules: recursive
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: "22"
       - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
         with:
           components: rustfmt, clippy
@@ -97,7 +100,8 @@ jobs:
           export ORQELLA_TEST_DESKTOP="$PWD/client/target/debug/examples/conformance"
           export ORQELLA_TEST_MODULES="$RUNNER_TEMP/shell-products"
           bash tests/fetch-shell-products.sh "$ORQELLA_TEST_MODULES" "$RUNNER_TEMP/public-kit/conformance/products.json"
-          ORQELLA_CONNECT_REPORT="$PWD/web/tests/connect-report.json" python3 web/scripts/package.py
+          SOURCE_REVISION=$(git rev-parse HEAD:web) SOURCE_DATE_EPOCH=$(git -C web show -s --format=%ct HEAD) \
+            ORQELLA_CONNECT_REPORT="$PWD/web/tests/connect-report.json" python3 web/scripts/package.py
           export ORQELLA_OFFICIAL_PACKAGE="$PWD/web/dist/orqella-shell-$(node -p "require('./web/package.json').version").tar.gz"
           "$ORQELLA_TEST_DAEMON" shell verify "$ORQELLA_OFFICIAL_PACKAGE"
           cd "$RUNNER_TEMP/public-kit"
@@ -115,6 +119,15 @@ jobs:
           node --test --test-reporter=tap --test-concurrency=4 conformance/*.test.mjs | tee "$RUNNER_TEMP/kit.tap"
           grep -qx '# skipped 0' "$RUNNER_TEMP/kit.tap"
           grep -qx '# todo 0' "$RUNNER_TEMP/kit.tap"
+      - name: Offline upgrade and rollback from the schema 1 baseline
+        if: github.event_name == 'workflow_dispatch'
+        run: |
+          set -euo pipefail
+          sudo apt-get install -y bubblewrap
+          kit="$RUNNER_TEMP/public-kit"
+          ORQELLA="$PWD/target/release/orqella" sh "$kit/examples/atlas/build.sh" "$kit" "$RUNNER_TEMP/atlas"
+          bash tests/check-cutover.sh "$PWD/target/release/orqella" \
+            web/dist/orqella-shell-*.tar.gz "$RUNNER_TEMP"/atlas/dist/*.tar.gz
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: official-matrix
