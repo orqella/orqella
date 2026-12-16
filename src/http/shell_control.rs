@@ -33,8 +33,46 @@ pub(super) fn js(source: &'static str) -> Response {
         .into_response()
 }
 
-pub(super) async fn script() -> Response {
-    js(include_str!("../assets/control.js"))
+// Only compress the two fixed, public chooser modules. Neither contains
+// session data. Reuse the encoded bytes without caching anything on clients.
+fn chooser_js(
+    headers: &HeaderMap,
+    source: &'static str,
+    compressed: &'static std::sync::OnceLock<Option<Vec<u8>>>,
+) -> Response {
+    use std::io::Write;
+
+    let mut response = js(source);
+    response
+        .headers_mut()
+        .insert(header::VARY, HeaderValue::from_static("Accept-Encoding"));
+    // Browsers offer bare gzip. Keep identity for transports that strip
+    // encodings, wildcards and weighted offers (in particular gzip;q=0).
+    let gzip = headers
+        .get_all(header::ACCEPT_ENCODING)
+        .iter()
+        .filter_map(|value| value.to_str().ok())
+        .flat_map(|value| value.split(','))
+        .any(|coding| coding.trim().eq_ignore_ascii_case("gzip"));
+    if gzip
+        && let Some(bytes) = compressed.get_or_init(|| {
+            let mut encoder =
+                flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+            encoder.write_all(source.as_bytes()).ok()?;
+            encoder.finish().ok()
+        })
+    {
+        response
+            .headers_mut()
+            .insert(header::CONTENT_ENCODING, HeaderValue::from_static("gzip"));
+        *response.body_mut() = Body::from(bytes.as_slice());
+    }
+    response
+}
+
+pub(super) async fn script(headers: HeaderMap) -> Response {
+    static COMPRESSED: std::sync::OnceLock<Option<Vec<u8>>> = std::sync::OnceLock::new();
+    chooser_js(&headers, include_str!("../assets/control.js"), &COMPRESSED)
 }
 
 pub(super) fn reconnect(challenge: uuid::Uuid) -> Response {
@@ -56,8 +94,13 @@ pub(super) fn reconnect(challenge: uuid::Uuid) -> Response {
 pub(super) async fn reconnect_script() -> Response {
     js(include_str!("../assets/reconnect.js"))
 }
-pub(super) async fn session() -> Response {
-    js(include_str!("../../shell-kit/kit.js"))
+pub(super) async fn session(headers: HeaderMap) -> Response {
+    static COMPRESSED: std::sync::OnceLock<Option<Vec<u8>>> = std::sync::OnceLock::new();
+    chooser_js(
+        &headers,
+        include_str!("../../shell-kit/kit.js"),
+        &COMPRESSED,
+    )
 }
 pub(super) async fn shortcut() -> Response {
     js(include_str!("../assets/shortcut.js"))

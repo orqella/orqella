@@ -447,6 +447,47 @@ async fn node_only_mode_bypasses_the_chooser_and_dev_override_but_keeps_platform
 }
 
 #[tokio::test]
+async fn chooser_compression_preserves_scripts_and_identity_only_transports() {
+    use std::io::Read;
+
+    let harness = Harness::new().await;
+    for (path, source) in [
+        (
+            "/__orqella/control.js",
+            include_str!("../src/assets/control.js"),
+        ),
+        ("/__orqella/session.js", include_str!("../shell-kit/kit.js")),
+    ] {
+        for offer in ["identity", "deflate, GZip, br", "gzip;q=0, *", "gzip"] {
+            let mut headers = HeaderMap::new();
+            headers.insert(header::HOST, HeaderValue::from_static(HOST));
+            headers.insert(header::ACCEPT_ENCODING, HeaderValue::from_static(offer));
+            let response = harness.request(Method::GET, path, headers, None).await;
+            assert_eq!(response.status(), StatusCode::OK);
+            assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
+            assert_eq!(response.headers()[header::VARY], "Accept-Encoding");
+            let (parts, body) = response.into_parts();
+            let bytes = to_bytes(body, source.len()).await.unwrap();
+            assert_eq!(
+                parts.headers[header::CONTENT_LENGTH],
+                bytes.len().to_string()
+            );
+            if matches!(offer, "identity" | "gzip;q=0, *") {
+                assert!(!parts.headers.contains_key(header::CONTENT_ENCODING));
+                assert_eq!(&bytes[..], source.as_bytes());
+            } else {
+                assert_eq!(parts.headers[header::CONTENT_ENCODING], "gzip");
+                let mut decoded = String::new();
+                flate2::read::GzDecoder::new(&bytes[..])
+                    .read_to_string(&mut decoded)
+                    .unwrap();
+                assert_eq!(decoded, source);
+            }
+        }
+    }
+}
+
+#[tokio::test]
 async fn only_pinned_static_shell_bytes_are_reusable_across_launches() {
     let harness = Harness::new().await;
     let web = harness.paths.config_dir.join("web");

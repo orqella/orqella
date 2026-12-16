@@ -22,5 +22,6 @@ wait "$first" || result=1
 cat "$tmp/first.tap"
 if [[ -n ${PLAYWRIGHT_MODULE:-} ]]; then
   node tests/dashboard-skew.mjs "$tmp/target/release/orqella" "$@" || result=1
+  node tests/dashboard-budget.mjs "$tmp/target/release/orqella" "$1" || result=1
 fi
 exit "$result"
