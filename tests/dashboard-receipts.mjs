@@ -4,6 +4,7 @@ import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import { join } from "node:path";
 import test from "node:test";
+import { setTimeout as delay } from "node:timers/promises";
 import { pathToFileURL } from "node:url";
 
 const kit = pathToFileURL(join(process.env.ORQELLA_SHELL_KIT, "kit.js"));
@@ -153,4 +154,104 @@ test("lost receipts: reconcile settings, paired devices and a reviewed job witho
   assert.deepEqual((await reopened.read("nodes/local/build")).map(job => job.id), [jobs[0].id]);
   assert.equal((await reopened.read("pairing")).devices[0].revoked, true);
   assert.equal((await reopened.read("info")).config.theme, other);
+});
+
+test("a stale or cancelled disconnect cannot remove a replacement pairing", async t => {
+  const peer = await machine(t, { machineId: "studio" });
+  const source = await machine(t);
+  const { hub, writes, read, lose } = await client(t, source);
+  const studio = await client(t, peer);
+  const info = await read("info");
+  const pair = async () => {
+    const { code } = await startPairing(studio.hub);
+    await connectPairing(hub, { code, target_url: peer.origin });
+    const devices = await pairedDevices(hub);
+    assert.equal(devices.length, 1);
+    assert.equal(devices[0].machine_id, "studio");
+    return devices[0];
+  };
+  const previous = await pair();
+  const replacement = await pair();
+  assert.notEqual(replacement.revision, previous.revision);
+  const before = writes.length;
+  await assert.rejects(revokePairing(hub, {}, replacement), { code: "unsupported" });
+  await assert.rejects(revokePairing(hub, info, replacement, AbortSignal.abort()), { code: "cancelled" });
+  await assert.rejects(connectPairing(hub, { code: "ignored", target_url: peer.origin + "/path" }), { code: "field" });
+  assert.equal(writes.length, before);
+  await assert.rejects(revokePairing(hub, info, previous), { status: 409 });
+  const target = hub.target("studio");
+  const probe = async () => (await target.probe()).find(n => n.id === "studio");
+  assert.equal((await probe()).online, true);
+  await peer.stop();
+  const offline = await probe();
+  assert.equal(offline.online, false);
+  assert.ok(!offline.access_denied);
+  await peer.restart();
+  assert.equal((await probe()).online, true);
+  const resumed = await client(t, peer);
+  const peerInfo = await resumed.read("info");
+  const [reverse] = await pairedDevices(resumed.hub);
+  await resumed.lose("pairing/revoke", () => revokePairing(resumed.hub, peerInfo, reverse));
+  const denied = await probe();
+  assert.equal(denied.access_denied, true);
+  assert.equal(denied.wake, false);
+  assert.equal(hub.state.phase, "authorized");
+  await lose("pairing/revoke", () => revokePairing(hub, info, replacement));
+  await assert.rejects(target.probe(), { status: 404 });
+  assert.equal((await hub.target("local").modules())[0].id, "sample");
+});
+
+test("lost peer Build apply and cleanup receipts preserve installed code, pending review and grants", async t => {
+  const peer = await machine(t, { buildAgent });
+  const source = await machine(t, { peer });
+  const { hub, lose, writes } = await client(t, source);
+  const local = buildWorkshop(hub, "local");
+  const remote = buildWorkshop(hub, "peer");
+  const path = "nodes/peer/build/workshop";
+  async function review(prompt) {
+    const { id } = await remote.start({ prompt, review: true });
+    for (let attempt = 0; attempt < 100; attempt++) {
+      const job = (await remote.list()).find(item => item.id === id);
+      if (job.status === "review") return job;
+      assert.ok(["queued", "running"].includes(job.status), job.status);
+      await delay(50);
+    }
+    assert.fail("Peer Build never reached review");
+  }
+  const job = await review("Create a test module");
+  const pending = await review("Keep this draft");
+  const comparison = await remote.compare(job);
+  const before = writes.length;
+  await assert.rejects(local.compare(job), { code: "target" });
+  await assert.rejects(comparison.apply(AbortSignal.abort()), { name: "AbortError" });
+  assert.equal(writes.length, before);
+  await lose(path, () => comparison.apply(), "unconfirmed");
+  await assert.rejects(comparison.apply(), { code: "stale" });
+  assert.equal(writes.length, before + 1);
+  const snapshot = await remote.list();
+  assert.equal(snapshot.find(item => item.id === job.id).installed, true);
+  assert.equal(snapshot.find(item => item.id === pending.id).status, "review");
+  const installed = await hub.target("peer").detail("fixture");
+  assert.deepEqual(installed.pending_permissions, ["app.open"]);
+  assert.deepEqual(installed.granted_permissions, []);
+  assert.deepEqual(await local.list(), []);
+  assert.deepEqual((await hub.target("local").modules()).map(item => item.id), ["sample"]);
+  await lose(path, () => remote.clearFinished(snapshot), "unconfirmed");
+  await peer.restart();
+  const observer = await client(t, peer);
+  assert.deepEqual((await observer.read("nodes/local/build")).map(item => [item.id, item.status]),
+    [[pending.id, "review"]]);
+  const saved = (await observer.read("modules")).find(item => item.id === "fixture");
+  // Live leases rotate on restart. Compare continuity on the same peer route,
+  // then check the new instance against the independently unlocked destination.
+  const resumed = await hub.target("peer").detail("fixture");
+  assert.ok(installed.manifest.resume_id);
+  assert.equal(resumed.manifest.resume_id, installed.manifest.resume_id);
+  assert.notEqual(saved.instance_id, installed.instance_id);
+  assert.equal(saved.instance_id, resumed.instance_id);
+  assert.deepEqual(saved.granted_permissions, []);
+  await source.restart();
+  await assert.rejects(remote.discard(pending), { status: 401 });
+  assert.equal(hub.state.phase, "locked");
+  assert.deepEqual((await observer.read("nodes/local/build")).map(item => item.id), [pending.id]);
 });
