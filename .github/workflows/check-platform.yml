@@ -17,6 +17,7 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           ref: ${{ inputs.commit }}
+          submodules: recursive
           persist-credentials: false
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
@@ -34,7 +35,9 @@ jobs:
           tar -xzf target/shell-kit/*.tar.gz -C "$RUNNER_TEMP/candidate"
           bash contracts/shell/released.sh "$RUNNER_TEMP/candidate"
           cd "$RUNNER_TEMP/candidate"
-          node --test conformance/{session,compare,traffic,dispatch,actions,client}.test.mjs
+          node --test --test-reporter=tap conformance/{session,compare,traffic,dispatch,actions,client}.test.mjs | tee "$RUNNER_TEMP/fast.tap"
+          grep -qx '# skipped 0' "$RUNNER_TEMP/fast.tap"
+          grep -qx '# todo 0' "$RUNNER_TEMP/fast.tap"
       - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
       - name: Check locked dependency policy
         env:
@@ -45,3 +48,20 @@ jobs:
           if [[ "$DESKTOP" == true ]]; then cd client; fi
           cargo audit
           cargo deny --config "$GITHUB_WORKSPACE/deny.toml" check --hide-inclusion-graph
+      - name: Test packaged Atlas and embedded recovery through the Desktop gateway
+        if: inputs.desktop
+        run: |
+          set -euo pipefail
+          bash tests/desktop-release.sh
+          cargo build --release --locked
+          cargo build --locked --manifest-path client/Cargo.toml -p orqella-desktop-gateway --example conformance
+          npm install --prefix "$RUNNER_TEMP/browser" --ignore-scripts --save-exact playwright@1.64.1
+          npm audit --prefix "$RUNNER_TEMP/browser" --audit-level=high
+          "$RUNNER_TEMP/browser/node_modules/.bin/playwright" install --with-deps chromium
+          export PLAYWRIGHT_MODULE="$RUNNER_TEMP/browser/node_modules/playwright/index.mjs"
+          export ORQELLA_TEST_DAEMON="$PWD/target/release/orqella"
+          export ORQELLA_TEST_DESKTOP="$PWD/client/target/debug/examples/conformance"
+          node --test --test-reporter=tap "$RUNNER_TEMP/candidate/conformance/desktop.test.mjs" | tee "$RUNNER_TEMP/desktop.tap"
+          grep -qx '# skipped 0' "$RUNNER_TEMP/desktop.tap"
+          grep -qx '# todo 0' "$RUNNER_TEMP/desktop.tap"
+          grep -Eq '^# pass [1-9][0-9]*$' "$RUNNER_TEMP/desktop.tap"

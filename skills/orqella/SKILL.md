@@ -47,6 +47,8 @@ Core docs (`docs/<FILE>.md`):
 - `MODULE_AGENT.md` — module build/edit loop and validation. Also printed by
   `orqella module guide`.
 - `HOST_API.md` — `window.orqella` calls, context, app handoff, and hooks.
+- `shell/AUTHOR.md` and `shell/WIRE.md` — independent dashboards, kit and adapter 1.
+- `SHELL.md` and `RECOVERY.md` — selection, approval, repair and offline reset.
 - `MCP.md` — `orqella mcp`, agent profiles, and module-contributed tools.
 - `THEME.md` — theme tokens and the CSS contract.
 - `MODULE_REPOS.md` — git install, update, checkpoint, export, and import.
@@ -129,31 +131,28 @@ curl -fsSL https://orqella.io/install.sh | sh
 ```
 
 The installer verifies SHA-256 checksums, installs for the current user, and
-does not need Rust, Git, or `sudo`. It also installs the Agent Harness module,
-connects an existing OpenCode, Claude Code, Codex, or Gemini CLI, installs this
-skill for coding agents, and offers to install OpenCode with a free default
-model when no coding agent is found. Add `--dry-run` to print the resolved
-versions and URLs first:
+does not need Rust, Git, or `sudo`. By default it skips modules, coding agents,
+skills and Tailscale setup. Add `--dry-run` to print the resolved versions
+and URLs first:
 
 ```bash
 curl -fsSL https://orqella.io/install.sh | sh -s -- --dry-run
 ```
 
-Skip the module with `--no-agent-harness`. Install OpenCode without prompting
-with `--opencode`, or never offer it with `--no-opencode`. The equivalent
-environment variables are `ORQELLA_NO_AGENT_HARNESS` and `ORQELLA_OPENCODE`
-(`ask`, `install`, or `skip`).
+For optional Agent Harness setup use `orqella setup`. This grants the
+first-party permissions unless you pass `--no-grant` to review them yourself.
+The first install can seed a detected agent. Reruns preserve the saved
+conversation default and startup destination. Build uses separate settings.
 
 On Windows, download the combined Orqella setup from
 https://orqella.io/#download; it installs the daemon, CLI, desktop app, and
-startup entry together. Its components page includes the Agent Harness
-workspace and an optional OpenCode install.
+startup entry together. Optional integrations are separate.
 
 Source builds require Rust stable, Git, and Python 3.11+ if you use Python
 sidecars. Build and run from a checkout:
 
 ```bash
-git clone https://github.com/orqella/orqella.git
+git clone --recurse-submodules https://github.com/orqella/orqella.git
 cd orqella
 cargo build --release
 ./target/release/orqella serve
@@ -219,7 +218,11 @@ orqella shell reset            # embedded default, disable overrides; works offl
 The official [`orqella-shell`](https://github.com/orqella/orqella-shell)
 is embedded for recovery. Independent dashboard products can be installed
 under `<data>/shell/` without a restart. Each one has full dashboard access.
-Use `/__orqella/recovery` to choose, repair or revoke a product. Add
+Use `/__orqella/recovery` or Ctrl/⌘+Shift+Period to choose, repair or revoke
+a product. **Use once** is temporary. **Use on this client** is scoped to
+the current profile and hub. **Make hub default** affects other users
+following that hub. **Open official UI once** bypasses live development
+overrides. Revocation signs out sessions which loaded that product. Add
 `--activate` to both local install commands to change the hub default.
 **Shells and recovery** can enable background checks
 for signed shells other than the hub default. Automatic installation is a
@@ -347,7 +350,10 @@ Local folder installs are copied into the module store and initialized as a git
 repository when needed; they are not signature-gated. Git URL installs and git
 updates verify a trusted publisher signature by default; pass
 `--allow-unsigned` only for code you trust. The dashboard asks for confirmation
-before retrying an unsigned install or update.
+before installing unsigned code. It can approve an unfamiliar verified
+signer for a single release without trusting future changes. A bad signature
+always fails. A signer change at the same source preserves data and settings
+but resets permissions and agent-job ownership.
 
 Private git modules need credentials that git itself can use, such as an SSH
 agent or a token embedded in the URL. The daemon disables credential helpers
@@ -355,8 +361,9 @@ and terminal prompts.
 
 Updates fast-forward from the module's `origin`, refuse a dirty checkout, and
 preserve the module's `data/` directory. A checkpoint commits locally without
-pushing. `module remove` deletes the installed checkout, including its runtime
-`data/`; back that up first if it matters.
+pushing. `module remove` removes the checkout and retains runtime data and
+host storage privately. Inspect `orqella module history` before explicitly
+restoring a retained copy.
 
 ## Build a module
 
@@ -466,8 +473,13 @@ degrade gracefully. Do not use dependencies to share source code.
   `client` is `desktop`, `mobile`, or `browser`.
 - Persist module preferences with `storage.get` / `storage.set`, not shell
   localStorage.
-- For node-aware calls, pass `context.node?.id || "local"`; never hard-code a
-  machine name or peer ID.
+- `context.nodes` contains only the current machine. Use `nodes.list` with
+  `nodes.read` for discovery. `context.node.id` is `"local"` even on a peer.
+  For peer resource URLs use `context.module.remote_node`.
+- Listen to `window.orqella.onContext` for grant changes or `context.paused`.
+  Keep edits while paused and never replay a submission on reconnect.
+- For nested module HTML use `<iframe data-orqella-src="details.html"></iframe>`
+  or `await window.orqella.loadFrame(frame, "details.html", { signal })`.
 - Provide loading, empty, error, and narrow-screen states.
 
 Minimal page:
@@ -506,7 +518,8 @@ window.orqella.ready(async (context) => {
 For a module WebSocket, connect to
 `ws://<host>/m/<id>/ws/<path>` (or `/n/<node>/m/<id>/ws/<path>` for a remote
 module). The SDK adds `__orqella_ws` automatically. Modules that create sockets
-inside a Worker or bypass the SDK must append `context.ws_token` themselves.
+inside a Worker or bypassing the SDK must append a nonempty `context.ws_token`
+themselves in opaque mode. In isolated mode the broker attaches credentials.
 The daemon proxies the socket only when the module has the `backend` permission
 and its sidecar is running.
 
@@ -590,6 +603,8 @@ Host APIs:
 | `media.record.start` / `media.record.stop` | `media.record` | Trusted-shell microphone bridge. |
 
 Stable hooks are `agent.prompt` and `conversation.open`, both requiring `agent`.
+By job ID, modules can inspect or reopen only jobs they initiated. Revocation
+cuts off access but lets an accepted job finish. Never resubmit automatically.
 `agent.prompt` starts the configured default agent, optionally waits for a
 conversation ID, and can return an `open` payload. `conversation.open` reopens a
 job or session in the configured viewer. Preset defaults point at the Agent
@@ -608,7 +623,7 @@ ticket and the shell starts the browser download itself; modules never receive
 the download URL. Use it for files, or stream a zip from the sidecar for a
 folder or multi-file selection.
 
-Sensitive permissions (`backend`, `downloads`, `agent`, `media.record`,
+Sensitive permissions (`backend`, `mcp`, `downloads`, `agent`, `media.record`,
 `app.open`, `node.proxy:*`, and `node.proxy.manage:*`) are not auto-granted.
 Install or update, then review and save
 the permission sheet in Settings → Modules before the module can use them.
@@ -705,12 +720,12 @@ may keep its session running.
 
 ## Dashboards, settings, and themes
 
-Settings has five tabs:
+In the official dashboard, Settings includes:
 
 - **General** — daemon settings, theme, Tailscale Direct, machines, and module
   installation/creation.
-- **Agents** — the daemon's headless default agent, the default agent for new
-  conversations, workspace behavior, and the embedded agent registry.
+- **Agents** — Build configuration and the Agent Harness module's standard
+  settings editor for its registry, conversation default and startup destination.
 - **Dashboards** — create, rename, and delete custom dashboards.
 - **Modules** — select a module, enable/disable it, open it, export or remove
   it, review permissions, edit generated settings, inspect repository state,
@@ -813,6 +828,9 @@ await window.orqella.call("app.open", {
 });
 ```
 
+Keep `handoff` private. The host requires both a load and hub-confirmed
+delivery within 15 seconds. Delivery does not prove login acceptance.
+On failure, reopen the launcher for a fresh link. Never replay the old one.
 `path` and `handoff` are validated same-origin paths. `path` may contain
 `{server_key}`, which the daemon replaces with the URL-safe base64 of the final
 app origin. Apps must be root-relative and same-origin on their app origin.

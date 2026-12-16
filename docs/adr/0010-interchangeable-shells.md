@@ -151,6 +151,12 @@ for the daemon release. Pin its version and SHA-256 in the tagged daemon
 checkout. Missing or unverified inputs or an absent combined installer block
 the entire daemon release, including other platforms.
 
+Use a single Desktop release workflow. Complete all native signing,
+notarization, stapling and updater signing before publication. Verify the
+combined draft against the original platform builds and the Desktop updater
+key. Corrections after publication require a new Desktop version, never
+replacement archives, signatures, checksums or updater metadata.
+
 Every public daemon release requires an official signature covering the
 final archives **before** any downloads are published. CI or an offline
 signer can sign the reviewed builds. Keep the binaries in a private draft
@@ -163,6 +169,13 @@ Connect commit. Verify the signed kit before extraction. Run the standalone
 tests and conformance suite on the packaged candidate before signing it.
 Only then advance the daemon's embedded pin. This avoids requiring either
 project to build against an unpublished future revision of the other.
+
+Website and mobile compatibility checks build a locked daemon, kit and
+both dashboard fixtures from a reviewed public core commit with its recorded
+embedded revision. Pin the uncompressed kit tar and the two manifests in
+each client repository. Verify all packaged assets before testing the shipped
+adapter. Keep checks of actual signed downloads in release acceptance, so
+routine site deployments do not depend on release download availability.
 
 Offer an explicit one-time import of compatible schema 1 packages. Verify
 the original tree, convert a staged copy and validate it as a new package.

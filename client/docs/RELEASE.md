@@ -21,10 +21,18 @@ target/release/bundle/appimage/Orqella Desktop_0.2.1_amd64.AppImage
 ## Signing
 
 - macOS: Developer ID certificate, hardened runtime, notarization, stapling.
-- Windows: Authenticode certificate and signed installer.
-- Linux: publish checksums and, if AppImage, a signed update manifest.
-- Updater: private signing key must remain outside the repository; public key is
-  in `tauri.conf.json`.
+- Windows: verify timestamped Authenticode on both NSIS and MSI.
+- Linux: sign the AppImage, deb and rpm for the updater.
+- Updater: keep the private key outside the repository. Verify each updater
+  payload and its signed version with the public key in `tauri.conf.json`.
+
+Use [one release run](../../.github/workflows/release-desktop.yml) for all
+four targets. Staple the Mac DMGs before staging. Keep the draft private
+until [verification](../../scripts/desktop-release.py) matches every build
+receipt, signature and updater entry. A failed run cannot authorize manual
+publication. Never replace a published asset; correct it in a new release.
+See the [release gates](../../docs/RELEASE.md#dashboard-release-stop-conditions)
+and [Windows installer pairing](../../docs/WINDOWS_SIGNING.md#review-the-desktop-pair).
 
 ## Smoke matrix
 
@@ -38,6 +46,9 @@ target/release/bundle/appimage/Orqella Desktop_0.2.1_amd64.AppImage
 8. Notification permission and test.
 9. Microphone/Voice Assistant.
 10. Update check and signed update install.
+11. Run the same official and Atlas archives. Use native recovery with a
+    broken selected UI, then open the embedded copy with no update service.
+    Check focus, zoom, reduced motion, fullscreen exit and scoped downloads.
 
 ## Blocking release items
 

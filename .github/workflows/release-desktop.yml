@@ -30,7 +30,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: release-desktop-${{ github.ref }}
+  group: release-desktop-${{ inputs.tag || github.ref_name }}
   cancel-in-progress: false
 
 env:
@@ -47,7 +47,7 @@ jobs:
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
-          ref: ${{ env.RELEASE_TAG }}
+          ref: refs/tags/${{ env.RELEASE_TAG }}
           persist-credentials: false
       - id: version
         name: Read and validate version
@@ -55,6 +55,7 @@ jobs:
         run: |
           set -euo pipefail
           version="$(sed -n 's/^version = "\(.*\)"/\1/p' client/Cargo.toml | head -1)"
+          test "$version" = "$(jq -er .version client/desktop/src-tauri/tauri.conf.json)"
           expected="desktop-v${version}"
           if [ "${RELEASE_TAG}" != "${expected}" ]; then
             echo "tag ${RELEASE_TAG} does not match client/Cargo.toml ${expected}" >&2
@@ -78,23 +79,32 @@ jobs:
     permissions:
       contents: write
     needs: [prepare, platform-checks]
+    outputs:
+      id: ${{ steps.create.outputs.id }}
     runs-on: ubuntu-24.04
     steps:
       - name: Create the draft release once
+        id: create
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           VERSION: ${{ needs.prepare.outputs.version }}
         run: |
           set -euo pipefail
           if gh release view "${RELEASE_TAG}" --repo "${GITHUB_REPOSITORY}" >/dev/null 2>&1; then
-            echo "release ${RELEASE_TAG} already exists"
-            exit 0
+            echo "Refusing to reuse an existing Desktop release or draft" >&2
+            exit 1
           fi
-          gh release create "${RELEASE_TAG}" \
+          options=()
+          if [[ $VERSION == *-* ]]; then options+=(--prerelease); fi
+          gh release create "${RELEASE_TAG}" "${options[@]}" \
             --repo "${GITHUB_REPOSITORY}" \
-            --draft \
+            --draft --verify-tag \
             --title "Orqella Desktop v${VERSION}" \
             --notes $'Orqella Desktop bundles for Linux, macOS, and Windows.\n\nmacOS builds are signed with a Developer ID certificate and notarized by Apple. Windows builds are Authenticode-signed. Verify downloads with `SHA256SUMS.txt`.'
+          id=$(gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --json databaseId,isDraft |
+            jq -er 'select(.isDraft == true) | .databaseId')
+          [[ $id =~ ^[0-9]+$ ]]
+          echo "id=$id" >> "$GITHUB_OUTPUT"
 
   build:
     name: Build ${{ matrix.platform }}
@@ -247,37 +257,15 @@ jobs:
             echo "TAURI_SIGNING_PRIVATE_KEY is required for a GA desktop release" >&2
             exit 1
           }
-      - id: tauri
-        name: Build and publish desktop bundles
+      - name: Build and sign Desktop bundles
         timeout-minutes: 45
-        uses: tauri-apps/tauri-action@1deb371b0cd8bd54025b384f1cd735e725c4060f # v1.0.0
+        working-directory: client/desktop/src-tauri
+        shell: bash
         env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           ORQELLA_DESKTOP_UPDATER: "1"
-          # Required for the Tauri updater manifest and signatures. Configure
-          # these repository secrets before the first GA desktop release.
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
-        with:
-          tagName: desktop-v__VERSION__
-          releaseName: "Orqella Desktop v__VERSION__"
-          releaseBody: |
-            Orqella Desktop bundles for Linux, macOS, and Windows.
-
-            macOS builds are signed with a Developer ID certificate and
-            notarized by Apple. Windows builds are Authenticode-signed.
-            Verify downloads with `SHA256SUMS.txt`.
-          releaseDraft: true
-          prerelease: ${{ contains(needs.prepare.outputs.tag, '-rc') || contains(needs.prepare.outputs.tag, '-beta') || contains(needs.prepare.outputs.tag, '-alpha') }}
-          projectPath: client/desktop/src-tauri
-          tauriScript: tauri
-          args: ${{ matrix.args }}
-          generateReleaseNotes: true
-          # The checksums job merges one complete updater manifest after every
-          # platform has uploaded its assets. Per-platform manifests would
-          # overwrite each other and publish a partial platform set.
-          uploadUpdaterJson: false
-          uploadUpdaterSignatures: true
+        run: tauri build --ci ${{ matrix.args }} -- --locked
       - name: Verify Windows signatures
         if: matrix.os == 'windows-2022'
         shell: pwsh
@@ -288,7 +276,8 @@ jobs:
           if (-not $files) { throw "no Windows bundles were produced" }
           foreach ($file in $files) {
             $signature = Get-AuthenticodeSignature -FilePath $file.FullName
-            if ($signature.Status -ne "Valid") {
+            if ($signature.Status -ne "Valid" -or !$signature.TimeStamperCertificate -or
+                $signature.SignerCertificate.Subject -notmatch "Griffin ONeill") {
               throw "$($file.FullName) is not validly signed: $($signature.Status)"
             }
             Write-Host "Signed: $($file.FullName)"
@@ -296,8 +285,6 @@ jobs:
       - name: Notarize and staple the macOS DMG
         if: matrix.os == 'macos-15'
         shell: bash
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -euo pipefail
           dmg="$(find client/target -type f -name '*.dmg' -path '*/bundle/dmg/*' | head -1)"
@@ -311,7 +298,6 @@ jobs:
             --wait
           xcrun stapler staple "${dmg}"
           xcrun stapler validate "${dmg}"
-          gh release upload "${RELEASE_TAG}" "${dmg}" --repo "${GITHUB_REPOSITORY}" --clobber
       - name: Verify the macOS signature and ticket
         if: matrix.os == 'macos-15'
         shell: bash
@@ -323,84 +309,47 @@ jobs:
           spctl --assess --type execute --verbose=4 "${app}"
           xcrun stapler validate "${app}"
 
-  checksums:
-    name: Publish desktop checksums
-    permissions:
-      contents: write
-    needs: [prepare, build]
-    runs-on: ubuntu-24.04
-    steps:
-      - name: Download release assets
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with:
+          python-version: "3.12"
+      - name: Stage final signed files in this run's private draft
+        shell: bash
         env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: gh release download "${RELEASE_TAG}" --repo "${GITHUB_REPOSITORY}" --dir assets
-      - name: Merge the updater manifest
-        working-directory: assets
-        env:
-          VERSION: ${{ needs.prepare.outputs.version }}
-        run: |
-          python3 - <<'PY'
-          import json
-          import os
-          from datetime import datetime, timezone
-          from pathlib import Path
-
-          mapping = {
-              "darwin-aarch64": "Orqella.Desktop_{version}_aarch64.app.tar.gz",
-              "darwin-aarch64-app": "Orqella.Desktop_{version}_aarch64.app.tar.gz",
-              "darwin-x86_64": "Orqella.Desktop_{version}_x64.app.tar.gz",
-              "darwin-x86_64-app": "Orqella.Desktop_{version}_x64.app.tar.gz",
-              "linux-x86_64": "Orqella.Desktop_{version}_amd64.AppImage",
-              "linux-x86_64-appimage": "Orqella.Desktop_{version}_amd64.AppImage",
-              "linux-x86_64-deb": "Orqella.Desktop_{version}_amd64.deb",
-              "linux-x86_64-rpm": "Orqella.Desktop-{version}-1.x86_64.rpm",
-              "windows-x86_64": "Orqella.Desktop_{version}_x64_en-US.msi",
-              "windows-x86_64-msi": "Orqella.Desktop_{version}_x64_en-US.msi",
-              "windows-x86_64-nsis": "Orqella.Desktop_{version}_x64-setup.exe",
-          }
-          version = os.environ["VERSION"]
-          repository = os.environ["GITHUB_REPOSITORY"]
-          tag = os.environ["RELEASE_TAG"]
-          platforms = {}
-          for platform, template in mapping.items():
-              asset = template.format(version=version)
-              signature = Path(f"{asset}.sig").read_text().strip()
-              platforms[platform] = {
-                  "signature": signature,
-                  "url": f"https://github.com/{repository}/releases/download/{tag}/{asset}",
-              }
-          manifest = {
-              "version": version,
-              "notes": (
-                  "Orqella Desktop bundles for Linux, macOS, and Windows.\n\n"
-                  "macOS builds are signed with a Developer ID certificate and\n"
-                  "notarized by Apple. Windows builds are Authenticode-signed.\n"
-                  "Verify downloads with `SHA256SUMS.txt`."
-              ),
-              "pub_date": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
-              "platforms": dict(sorted(platforms.items())),
-          }
-          Path("latest.json").write_text(json.dumps(manifest, indent=2) + "\n")
-          PY
-      - name: Write SHA256SUMS.txt
-        working-directory: assets
-        run: |
-          set -euo pipefail
-          sha256sum * > ../SHA256SUMS.txt
-      - name: Upload checksums and manifest
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: |
-          gh release upload "${RELEASE_TAG}" SHA256SUMS.txt assets/latest.json --repo "${GITHUB_REPOSITORY}" --clobber
+          GH_TOKEN: ${{ github.token }}
+          DRAFT_ID: ${{ needs.prepare-release.outputs.id }}
+          COMMIT: ${{ needs.prepare.outputs.commit }}
+        run: python scripts/desktop-release.py stage ${{ matrix.platform }}
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: desktop-receipt-${{ matrix.platform }}
+          path: receipts/${{ matrix.platform }}.json
+          if-no-files-found: error
 
   publish:
     name: Publish desktop release
     permissions:
       contents: write
-    needs: [prepare, build, checksums]
+    needs: [prepare, prepare-release, build]
     runs-on: ubuntu-24.04
     steps:
-      - name: Publish draft release
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: refs/tags/${{ env.RELEASE_TAG }}
+          persist-credentials: false
+      - name: Require the original tested tag
+        run: test "$(git rev-parse HEAD)" = "${{ needs.prepare.outputs.commit }}"
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          path: receipts
+          pattern: desktop-receipt-*
+          merge-multiple: true
+      - name: Verify build receipts and updater signatures before publication
         env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: gh release edit "${RELEASE_TAG}" --repo "${GITHUB_REPOSITORY}" --draft=false
+          GH_TOKEN: ${{ github.token }}
+          DRAFT_ID: ${{ needs.prepare-release.outputs.id }}
+          COMMIT: ${{ needs.prepare.outputs.commit }}
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y minisign
+          python3 scripts/desktop-release.py publish

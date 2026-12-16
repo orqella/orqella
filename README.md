@@ -137,6 +137,24 @@ true` to serve the same gateway over Streamable HTTP at `/mcp`, using a
 dedicated bearer token. See [`docs/MCP.md`](docs/MCP.md) for client
 configuration, the tool surface, and the module contract.
 
+### Choose a dashboard
+
+Open **Shells and recovery** or press Ctrl/⌘+Shift+Period. **Use once**
+opens a dashboard for this visit. **Use on this client** saves it for this
+profile and hub. **Make hub default** affects everyone following the hub.
+Only approve code you trust with full dashboard access. Module permissions
+are separate.
+
+For a blank page, open `/__orqella/recovery` on the hub and choose **Open
+official UI once**. If the service is stopped, `orqella shell reset` on
+the hub restores the embedded default and disables client overrides. See
+[recovery and repair](docs/RECOVERY.md#dashboard-releases).
+
+To [build your own dashboard](docs/shell/AUTHOR.md), start with the
+versioned Shell Kit or implement the [wire contract](docs/shell/WIRE.md).
+Dashboards can ship independently of the daemon. Review a signed update
+with `orqella shell check`, then use `orqella shell update --review ID`.
+
 ### Updates
 
 Installed releases update from GitHub:

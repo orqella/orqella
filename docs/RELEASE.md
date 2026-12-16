@@ -25,6 +25,14 @@ Apple. Windows desktop bundles and the daemon/CLI Windows assets are signed
 with Azure Artifact Signing; see `docs/WINDOWS_SIGNING.md` for the required
 release environment secrets and variables. Tauri updater signing is separate
 and uses `TAURI_SIGNING_PRIVATE_KEY` and `TAURI_SIGNING_PRIVATE_KEY_PASSWORD`.
+Use only `release-desktop.yml` to publish Desktop. Each platform uploads
+its final files to one private draft after native checks, with a separate
+hash receipt for the publishing job. That job verifies the original tag,
+exact inventory, receipts and version-bound signatures using the Desktop
+updater public key, then checks the combined `latest.json` and checksums
+before publication. Rehearse with `bash tests/desktop-release.sh`. If a
+draft fails verification, leave it unpublished. Never sign or replace Mac
+archives on a public release. Ship corrections as a new Desktop version.
 
 The shell repository runs its own release workflow. Pin an independently
 buildable core commit with its existing embedded recovery copy and a Connect
@@ -48,6 +56,23 @@ for an offline rehearsal with disposable keys. For a reviewed local build,
 `MINISIGN_SECRET_KEY=/absolute/path/to/key bash scripts/shell-kit-sign.sh 0.1.0 target/shell-kit`
 signs the same checksum once. Follow the [verification instructions](../shell-kit/README.md#verify-a-release)
 against the three downloaded files before advancing any runtime pins.
+
+Website CI, Pages and both mobile release workflows use the public core
+commit in each consumer's `.github/platform.json`. In a clean recursive
+checkout of that commit run `bash tests/check-client.sh connect ../website`
+or `bash tests/check-client.sh mobile ../mobile`. Review the SHA-256 of
+the uncompressed kit tar and each exact dashboard manifest when advancing
+the pin. The check builds with the locked dependencies, verifies the kit
+and package contents, runs the shipped adapters and rejects skipped tests.
+These builds do not fetch release binaries.
+
+For release acceptance, independently download the published daemon, kit
+and dashboard packages. Verify the signed hashes and package manifests
+before extraction or installation. Compare them to the approved candidates,
+then repeat the [author walkthrough](shell/AUTHOR.md) without source
+checkouts and the [client checks](../shell-kit/README.md#run-a-candidate-offline)
+on the minimum and current supported platforms. Record actual Connect and
+device results alongside simulations.
 
 Expected secrets:
 
@@ -324,7 +349,7 @@ updater keys stay outside the repository.
     checkout from its configured origin.
 19. Run `orqella update check` against a published release newer than the
     running build. Confirm it selects the platform archive and reports the
-    version. Run `orqella update apply --review <review-id>`, confirm the checksum verifies, the
+    version. Run `orqella update apply --review <review-id>`, confirm the signed hash verifies, the
     binary is replaced, the service restarts, and `/healthz` returns the new
     version. Verify a release without signed archive hashes is refused.
 20. On a clean Linux or macOS VM, run `install.sh --dry-run`, then run the
@@ -342,7 +367,18 @@ updater keys stay outside the repository.
     run `orqella setup` and confirm the registry probes it, the default
     conversation opens it, and the headless default agent works. On a machine
     with no coding agent, run `orqella setup --install-opencode` and confirm
-    the free model is selected and a session answers a prompt.
+    the free model is selected and a session answers a prompt. Change the
+    conversation default and startup destination in the Agent Harness
+    settings editor. Rerun setup; verify both choices and the independent
+    Build configuration survive.
+23. With both dashboard products, test a module edit from another device,
+    a failed Sync destination and an offline conflict. Compare both layout
+    profiles, pins and grants on return. Verify simultaneous Connect tabs
+    stay on different hubs and worker replacement requires reconnect.
+24. Verify each supported native client on real hardware, including app
+    handoff, return navigation, download or explicit refusal, suspend,
+    reconnect, module focus and recovery. Confirm each client still opens
+    the embedded copy when the update service is down.
 
 ## Security review
 
@@ -360,7 +396,6 @@ updater keys stay outside the repository.
 - A signed module index and publisher key rotation. The current index pins
   immutable commits and tree digests over HTTPS; the index repository is the
   trust root.
-- A signed desktop updater channel and hosted `latest.json`.
 - Full typed API error taxonomy.
 - macOS/Windows sidecar containment verification; Windows filesystem isolation.
 - Windows 11 module validation.
