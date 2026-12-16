@@ -250,7 +250,7 @@ such as `defaultVisible` or the active route into a definition.
 Finish pending writes first. A stale source revision returns 409 before any
 fan-out. Visibility, order and geometry prefer destination-specific entries,
 then local defaults; unrelated peers' keys are omitted. Each destination
-receives bare IDs, omits missing modules, resets absent profiles to `{}`,
+receives bare IDs, omits missing modules, resets absent profiles to defaults,
 and replaces one dashboard by ID or case-insensitive name. A match on two
 different rows skips that destination with a rename instruction. Other
 dashboards survive; replaced IDs lose stale recents and layouts. Successful
@@ -267,6 +267,16 @@ modules is not a failure. The reference expires on a newer Sync for that
 dashboard, a document revision change or a daemon restart. A 409 requires
 review and a new explicit Sync. A timeout may mean that machines already
 applied the snapshot; check their state before repeating a write.
+
+**Extensions stay on their own hub.** Sync transfers only the dashboard ID,
+name, visibility and documented layout fields. This includes only `width`
+and `height` inside sizes and `x` and `y` inside positions. The destination
+keeps its own unknown definition and profile fields for the same dashboard
+ID, and its own nested fields for retained local cards, even when standard
+geometry resets. Matching by name alone never transfers those extensions to
+a different ID. Sync replies omit local extensions. If combining the new
+layout and retained fields exceeds a limit, the destination refuses the
+write and keeps its previous document.
 
 **Recipes.** `orqella.dashboard-recipe` version 1 carries anonymous `machines`
 with `modules` (ID and sanitized release version) and a top-level `layout`

@@ -15,6 +15,9 @@ const MAX_PINS: usize = 512;
 const MAX_PIN_CHANGES: usize = 2 * MAX_PINS;
 const MAX_PIN_KEY_LEN: usize = 240;
 const LAYOUT_PROFILES: [&str; 2] = ["desktop", "mobile"];
+const LAYOUT_FIELDS: [&str; 5] = ["order", "fullWidth", "sizes", "positions", "columns"];
+const GEOMETRY: [(&str, [&str; 2]); 2] =
+    [("sizes", ["width", "height"]), ("positions", ["x", "y"])];
 /// Fresh daemons seed one ordinary, deletable dashboard. The client treats
 /// this id as the auto-show dashboard for overview cards, so newly installed
 /// modules with `overview_default = true` appear without a manual pick.
@@ -331,6 +334,73 @@ pub(super) struct DashboardSyncPayload {
     pub layouts: BTreeMap<String, Value>,
 }
 
+// Project both outgoing and incoming layouts, including peers whose versions
+// know more fields. Never send opaque metadata (even inside a geometry entry).
+fn strip_sync_extensions(layout: &mut Value) {
+    let Some(fields) = layout.as_object_mut() else {
+        return;
+    };
+    fields.retain(|name, _| LAYOUT_FIELDS.contains(&name.as_str()));
+    for (field, known) in GEOMETRY {
+        if let Some(entries) = fields.get_mut(field).and_then(Value::as_object_mut) {
+            entries.retain(|_, entry| {
+                let Some(values) = entry.as_object_mut() else {
+                    return false;
+                };
+                values.retain(|name, value| {
+                    known.contains(&name.as_str())
+                        && (value.is_number() || (name == "width" && value == "full"))
+                });
+                !values.is_empty()
+            });
+        }
+    }
+}
+
+// Normal edits preserve extensions on entries they update. Sync replaces all
+// known geometry, but a retained local card keeps its private metadata even
+// when the sender resets one of its profiles to defaults.
+fn preserve_layout_extensions(old: &Value, next: &mut Value, retained: Option<&HashSet<String>>) {
+    let (Some(old), Some(next)) = (old.as_object(), next.as_object_mut()) else {
+        return;
+    };
+    for (name, value) in old {
+        if !LAYOUT_FIELDS.contains(&name.as_str()) {
+            next.entry(name.clone()).or_insert_with(|| value.clone());
+        }
+    }
+    for (field, known) in GEOMETRY {
+        let Some(original) = old.get(field).and_then(Value::as_object) else {
+            continue;
+        };
+        for (card, entry) in original {
+            let Some(previous) = entry.as_object() else {
+                continue;
+            };
+            if retained.is_some_and(|cards| cards.contains(card))
+                && previous.keys().any(|k| !known.contains(&k.as_str()))
+                && let Some(entries) = next
+                    .entry(field)
+                    .or_insert_with(|| json!({}))
+                    .as_object_mut()
+            {
+                entries.entry(card.clone()).or_insert_with(|| json!({}));
+            }
+            if let Some(updated) = next
+                .get_mut(field)
+                .and_then(|v| v.get_mut(card))
+                .and_then(Value::as_object_mut)
+            {
+                for (key, value) in previous {
+                    if !known.contains(&key.as_str()) {
+                        updated.entry(key.clone()).or_insert_with(|| value.clone());
+                    }
+                }
+            }
+        }
+    }
+}
+
 // Project before the peer request. A peer receives only bare, target-local
 // keys, even when it predates scoped layout support. Preserve target order
 // first and append hub cards that have no explicit target order.
@@ -360,15 +430,10 @@ impl DashboardSyncPayload {
         out.layouts
             .retain(|profile, _| LAYOUT_PROFILES.contains(&profile.as_str()));
         for layout in out.layouts.values_mut() {
+            strip_sync_extensions(layout);
             let Some(fields) = layout.as_object_mut() else {
                 continue;
             };
-            fields.retain(|name, _| {
-                matches!(
-                    name.as_str(),
-                    "order" | "fullWidth" | "sizes" | "positions" | "columns"
-                )
-            });
             for name in ["order", "fullWidth"] {
                 if let Some(list) = fields.get_mut(name).and_then(Value::as_array_mut) {
                     let mut seen = HashSet::new();
@@ -551,7 +616,8 @@ fn apply_synced_dashboard(
         }
     }
     let mut filtered_layouts = BTreeMap::new();
-    for (profile, layout) in layouts {
+    for (profile, mut layout) in layouts {
+        strip_sync_extensions(&mut layout);
         let mut referenced = HashSet::new();
         collect_layout_ids(&layout, &mut referenced);
         omitted.extend(referenced.into_iter().filter(|id| !installed.contains(id)));
@@ -606,17 +672,30 @@ fn apply_synced_dashboard(
     let dashboards = normalize(dashboards)?;
     let replaced = removed_ids.first().cloned();
 
+    // The response reports only the public projection, never local fields.
+    let mut stored = filtered_layouts.clone();
+    if document.dashboards.iter().any(|d| d.id == id)
+        && let Some(previous) = document.layouts.get(&id)
+    {
+        let mut retained: HashSet<_> = visible.keys().cloned().collect();
+        for layout in stored.values() {
+            collect_layout_ids(layout, &mut retained);
+        }
+        for (profile, old) in previous {
+            let next = stored.entry(profile.clone()).or_insert_with(|| json!({}));
+            preserve_layout_extensions(old, next, Some(&retained));
+            validate_layout(profile, next)?;
+        }
+    }
     let next_revision = document.revision.saturating_add(1);
     document.layouts.remove(&id);
     document.layout_revisions.remove(&id);
-    if !filtered_layouts.is_empty() {
-        let revisions = filtered_layouts
+    if !stored.is_empty() {
+        let revisions = stored
             .keys()
             .map(|profile| (profile.clone(), next_revision))
             .collect();
-        document
-            .layouts
-            .insert(id.clone(), filtered_layouts.clone());
+        document.layouts.insert(id.clone(), stored);
         document.layout_revisions.insert(id.clone(), revisions);
     }
     document.layouts_initialized = true;
@@ -1131,37 +1210,8 @@ pub(super) async fn save_layout(
     };
     // Older full-profile writers know only the standard geometry fields.
     // Preserve extension fields while allowing explicit resets of known data.
-    if let Some(previous) = document.layouts.get(&id).and_then(|p| p.get(&profile))
-        && let Some(old) = previous.as_object()
-        && let Some(next) = body.layout.as_object_mut()
-    {
-        for (name, value) in old {
-            if !matches!(
-                name.as_str(),
-                "order" | "columns" | "fullWidth" | "sizes" | "positions"
-            ) {
-                next.entry(name.clone()).or_insert_with(|| value.clone());
-            }
-        }
-        for (field, known) in [("sizes", ["width", "height"]), ("positions", ["x", "y"])] {
-            let (Some(original), Some(entries)) = (
-                old.get(field).and_then(Value::as_object),
-                next.get_mut(field).and_then(Value::as_object_mut),
-            ) else {
-                continue;
-            };
-            for (card, entry) in entries {
-                if let Some(updated) = entry.as_object_mut()
-                    && let Some(previous) = original.get(card).and_then(Value::as_object)
-                {
-                    for (key, value) in previous {
-                        if !known.contains(&key.as_str()) {
-                            updated.entry(key.clone()).or_insert_with(|| value.clone());
-                        }
-                    }
-                }
-            }
-        }
+    if let Some(previous) = document.layouts.get(&id).and_then(|p| p.get(&profile)) {
+        preserve_layout_extensions(previous, &mut body.layout, None);
         if let Err(error) = validate_layout(&profile, &body.layout) {
             return (StatusCode::BAD_REQUEST, error).into_response();
         }
@@ -1615,6 +1665,82 @@ mod tests {
             source.for_target("new").layouts["mobile"]["sizes"],
             json!({"a":{"height":2}})
         );
+    }
+
+    #[test]
+    fn sync_keeps_extensions_local_even_when_a_profile_is_reset() {
+        let mut doc = DashboardDocument::default();
+        let cards = installed(&["a", "b"]);
+        let payload: DashboardSyncPayload = serde_json::from_value(json!({
+            "id":"ops", "name":"Ops", "visible":{"a":true},
+            "layouts":{"desktop":{
+                "private":"source", "order":["a"],
+                "sizes":{"a":{"height":3,"width":"full","secret":1}},
+                "positions":{"a":{"x":1,"y":2,"secret":2}}
+            }, "mobile":{}}
+        }))
+        .unwrap();
+        let public = payload.for_target("desk");
+        assert_eq!(
+            public.layouts["desktop"],
+            json!({
+                "order":["a"], "sizes":{"a":{"height":3,"width":"full"}}, "positions":{"a":{"x":1,"y":2}}
+            })
+        );
+        // Also exercise a mixed-version sender that did not strip its fields.
+        let fresh = apply_synced_dashboard(&mut doc, payload.clone(), &cards).unwrap();
+        assert_eq!(fresh.layouts, public.layouts);
+        assert_eq!(doc.layouts["ops"], public.layouts);
+        doc.dashboards[0].extra.insert("private".into(), json!(7));
+        let local = doc.layouts.get_mut("ops").unwrap();
+        local.get_mut("desktop").unwrap()["sizes"]["a"]["secret"] = json!(9);
+        local.insert(
+            "mobile".into(),
+            json!({
+                "private":42, "order":["b","a"],
+                "positions":{"a":{"x":2,"y":4,"hint":8},"b":{"hint":1}}
+            }),
+        );
+        let report = apply_synced_dashboard(&mut doc, payload.clone(), &cards).unwrap();
+        assert_eq!(report.layouts, public.layouts);
+        assert_eq!(doc.dashboards[0].extra["private"], 7);
+        assert_eq!(doc.layouts["ops"]["desktop"]["sizes"]["a"]["secret"], 9);
+        assert_eq!(
+            doc.layouts["ops"]["mobile"],
+            json!({"private":42,"positions":{"a":{"hint":8}}})
+        );
+
+        let other = DashboardSyncPayload {
+            id: "other".into(),
+            ..payload
+        };
+        apply_synced_dashboard(&mut doc, other, &cards).unwrap();
+        assert!(doc.dashboards[0].extra.is_empty());
+        assert_eq!(doc.layouts["other"], public.layouts);
+        assert!(!doc.layouts.contains_key("ops"));
+    }
+
+    #[test]
+    fn sync_refuses_oversize_extension_merge_without_mutating_the_document() {
+        let mut doc = DashboardDocument::default();
+        let cards = installed(&["a"]);
+        let payload: DashboardSyncPayload = serde_json::from_value(json!({
+            "id":"ops","name":"Ops","layouts":{"desktop":{"sizes":{"a":{"height":2}}}}
+        }))
+        .unwrap();
+        apply_synced_dashboard(&mut doc, payload.clone(), &cards).unwrap();
+        let profile = doc
+            .layouts
+            .get_mut("ops")
+            .unwrap()
+            .get_mut("desktop")
+            .unwrap();
+        *profile = json!({"private":"x".repeat(MAX_LAYOUT_BYTES - 20)});
+        validate_layout("desktop", profile).unwrap();
+        let before = serde_json::to_value(&doc).unwrap();
+        let error = apply_synced_dashboard(&mut doc, payload, &cards).unwrap_err();
+        assert_eq!(error, "layout is too large");
+        assert_eq!(serde_json::to_value(&doc).unwrap(), before);
     }
 
     #[test]

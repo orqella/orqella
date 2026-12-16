@@ -313,6 +313,11 @@ in a single request. Sync replaces a concurrent edit committed before it;
 a later local edit must use the new revision. No destination preflight or
 automatic conflict copy is requested for this explicit replacement.
 
+Unknown fields are hub-local. Sync projects only standard fields in both
+directions, including nested card geometry. Keep the destination's extensions
+on a matching dashboard ID, its profiles and retained local cards. Do not
+transfer them on a name-only replacement, or discard them to fit a size limit.
+
 Recipe 1 machine slots can carry their own anonymous geometry. Require a
 different mapping when two copies would become the same destination card.
 Migration of official browser queues requires a recorded owner. Discard
