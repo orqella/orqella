@@ -178,8 +178,8 @@ pub struct GatewayConfig {
     pub upstream: Upstream,
     /// Full app surfaces to expose on isolated loopback origins.
     pub app_origins: Vec<AppOriginConfig>,
-    /// Second loopback octet used for dynamic (peer) app origins. Zero keeps
-    /// the historical `127.0.0.x` range; nonzero isolates peer apps by hub.
+    /// Second loopback octet for dynamic apps. Zero belongs to the local hub.
+    /// Keep all dynamic hosts distinct from saved 127.0.0.x app leases.
     pub origin_namespace: u8,
 }
 
@@ -318,13 +318,7 @@ fn app_origin_frame_sources(port: u16, origin_namespace: u8) -> Vec<String> {
     #[cfg(not(target_os = "macos"))]
     {
         (2u8..=254)
-            .map(|last| {
-                if origin_namespace == 0 {
-                    format!("http://127.0.0.{last}:{port}")
-                } else {
-                    format!("http://127.{origin_namespace}.{last}.1:{port}")
-                }
-            })
+            .map(|last| format!("http://127.{origin_namespace}.{last}.1:{port}"))
             .collect()
     }
 }
@@ -566,11 +560,7 @@ impl AppOriginManager {
             (0..253u16)
                 .find_map(|offset| {
                     let last = 2 + ((start + offset) % 253) as u8;
-                    let address = if self.origin_namespace == 0 {
-                        Ipv4Addr::new(127, 0, 0, last)
-                    } else {
-                        Ipv4Addr::new(127, self.origin_namespace, last, 1)
-                    };
+                    let address = Ipv4Addr::new(127, self.origin_namespace, last, 1);
                     let ip = IpAddr::V4(address);
                     (!listeners.contains_key(&ip)).then_some(ip)
                 })
@@ -2002,8 +1992,9 @@ mod tests {
         let sources = app_origin_frame_sources(19477, 0);
         #[cfg(not(target_os = "macos"))]
         {
-            assert!(sources.contains(&"http://127.0.0.2:19477".to_string()));
-            assert!(sources.contains(&"http://127.0.0.254:19477".to_string()));
+            assert!(sources.contains(&"http://127.0.2.1:19477".to_string()));
+            assert!(sources.contains(&"http://127.0.254.1:19477".to_string()));
+            assert!(!sources.iter().any(|s| s.starts_with("http://127.0.0.")));
             assert_eq!(sources.len(), 253);
             let length = sources.iter().map(|source| source.len() + 1).sum::<usize>();
             assert!(length < 8192, "frame-src is too large: {length} bytes");
@@ -2405,7 +2396,12 @@ mod tests {
                 "{origin}"
             );
         } else {
-            assert!(origin.starts_with("http://127."), "{origin}");
+            let host = url::Url::parse(origin).unwrap();
+            assert!(host.host_str().unwrap().starts_with("127.0."), "{origin}");
+            assert!(
+                !host.host_str().unwrap().starts_with("127.0.0."),
+                "{origin}"
+            );
         }
         let app = get_app_origin(&client, origin).await.text().await.unwrap();
         assert!(app.contains("host=newapp.orqella.localhost:"), "{app}");

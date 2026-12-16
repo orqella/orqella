@@ -490,6 +490,8 @@ fn write_diagnostics_bundle(path: &Path, diagnostics: &Diagnostics, logs: &str) 
 
 #[derive(Default)]
 struct AppState {
+    /// Serialize gateway replacement and origin allocation, not network probes.
+    switch: Mutex<()>,
     gateway: Mutex<Option<Gateway>>,
     mode: Mutex<String>,
     profile: Mutex<Profile>,
@@ -988,9 +990,15 @@ pub fn run() {
             let handle = app.handle().clone();
             tauri::async_runtime::spawn(async move {
                 let settings_requested = state.settings_open.load(Ordering::SeqCst);
-                if let Ok(profile) = load_profile(&handle) {
-                    tracing::info!("loaded desktop profile");
-                    *state.profile.lock().await = profile;
+                match load_profile(&handle) {
+                    Ok(profile) => *state.profile.lock().await = profile,
+                    Err(error) => {
+                        tracing::error!(%error, "could not load private desktop origins");
+                        state.profile.lock().await.unavailable = true;
+                        *state.mode.lock().await = "disconnected".into();
+                        show_settings(&handle);
+                        return;
+                    }
                 }
                 let profile = state.profile.lock().await.clone();
                 // A same-user daemon on this machine always wins: it is already
@@ -1601,6 +1609,8 @@ impl DownloadRecord {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct Profile {
+    #[serde(skip)]
+    unavailable: bool,
     /// Stable identity for this desktop installation when pairing with hubs.
     #[serde(default)]
     machine_id: String,
@@ -1611,6 +1621,15 @@ struct Profile {
     /// switches machines.
     #[serde(default)]
     shell_ports: BTreeMap<String, u16>,
+    #[serde(default)]
+    retired_ports: BTreeSet<u16>,
+    /// Peer app cookies are host-scoped, independently of the gateway port.
+    #[serde(default)]
+    namespaces: BTreeMap<String, u8>,
+    #[serde(default)]
+    retired_namespaces: BTreeSet<u8>,
+    #[serde(default)]
+    retired_app_ips: BTreeSet<u8>,
     #[serde(default)]
     mode: String,
     #[serde(default)]
@@ -1733,15 +1752,124 @@ impl SavedHub {
 impl Default for Profile {
     fn default() -> Self {
         Self {
+            unavailable: false,
             machine_id: uuid::Uuid::new_v4().to_string(),
             shell_port: default_shell_port(),
             shell_ports: BTreeMap::new(),
+            retired_ports: BTreeSet::new(),
+            namespaces: BTreeMap::new(),
+            retired_namespaces: BTreeSet::new(),
+            retired_app_ips: BTreeSet::new(),
             mode: "local".into(),
             last_target: None,
             last_target_name: None,
             auto_connect: false,
             hubs: Vec::new(),
             app_origins: BTreeMap::new(),
+        }
+    }
+}
+
+fn retire_duplicates<T: Copy + Ord>(values: impl Iterator<Item = T>, retired: &mut BTreeSet<T>) {
+    let mut seen = BTreeSet::new();
+    for value in values {
+        if !seen.insert(value) {
+            retired.insert(value);
+        }
+    }
+}
+
+impl Profile {
+    fn require_loaded(&self) -> Result<()> {
+        if self.unavailable {
+            anyhow::bail!(
+                "Cannot read the Desktop profile. Check profile.json and its permissions, then restart Desktop."
+            );
+        }
+        Ok(())
+    }
+
+    /// A shared origin has no trustworthy owner. Never assign it to the
+    /// first hub to reconnect, even if the other profile has been removed.
+    fn isolate_origins(&mut self) {
+        self.shell_ports
+            .entry("local".into())
+            .or_insert(self.shell_port);
+        for key in self.shell_ports.keys().filter(|key| *key != "local") {
+            // Older clients used this hash directly, without collision detection.
+            self.namespaces
+                .entry(key.clone())
+                .or_insert_with(|| profile_origin_namespace(key));
+        }
+        retire_duplicates(self.shell_ports.values().copied(), &mut self.retired_ports);
+        retire_duplicates(
+            self.namespaces.values().copied(),
+            &mut self.retired_namespaces,
+        );
+        retire_duplicates(
+            self.app_origins.values().map(|lease| lease.ip),
+            &mut self.retired_app_ips,
+        );
+        self.shell_ports
+            .retain(|_, port| !self.retired_ports.contains(port));
+        self.namespaces
+            .retain(|_, ns| *ns != 0 && !self.retired_namespaces.contains(ns));
+        self.app_origins.retain(|_, lease| {
+            (2..=254).contains(&lease.ip) && !self.retired_app_ips.contains(&lease.ip)
+        });
+    }
+
+    fn namespace(&mut self, key: &str) -> Result<u8> {
+        if key == "local" {
+            return Ok(0);
+        }
+        if let Some(&ns) = self.namespaces.get(key) {
+            return Ok(ns);
+        }
+        let ns = std::iter::once(profile_origin_namespace(key))
+            .chain(1..=254)
+            .find(|n| {
+                !self.retired_namespaces.contains(n) && !self.namespaces.values().any(|v| v == n)
+            })
+            .context("No isolated Desktop app origin is available")?;
+        self.namespaces.insert(key.into(), ns);
+        Ok(ns)
+    }
+
+    fn gateway_ports(&self, key: &str) -> Vec<u16> {
+        let preferred = self
+            .shell_ports
+            .get(key)
+            .copied()
+            .unwrap_or_else(|| {
+                if key == "local" {
+                    self.shell_port
+                } else {
+                    self.shell_port.saturating_add(1000)
+                }
+            })
+            .max(1024);
+        (preferred..=u16::MAX)
+            .chain(1024..preferred)
+            .filter(|port| {
+                !self.retired_ports.contains(port)
+                    && !self
+                        .shell_ports
+                        .iter()
+                        .any(|(owner, used)| owner != key && port == used)
+            })
+            .take(20)
+            .collect()
+    }
+
+    fn remember_port(&mut self, key: &str, port: u16) {
+        if let Some(old) = self.shell_ports.insert(key.into(), port)
+            && old != port
+        {
+            self.retired_ports.insert(old);
+        }
+        if key == "local" {
+            self.shell_port = port;
         }
     }
 }
@@ -1781,16 +1909,34 @@ fn retain_tailnet_hubs(profile: &mut Profile) -> bool {
         .map(|hub| hub.id.clone())
         .collect::<BTreeSet<_>>();
     let before_ports = profile.shell_ports.len();
-    profile
-        .shell_ports
-        .retain(|key, _| key == "local" || hub_ids.contains(key));
+    profile.shell_ports.retain(|key, port| {
+        let keep = key == "local" || hub_ids.contains(key);
+        if !keep {
+            profile.retired_ports.insert(*port);
+        }
+        keep
+    });
     let before_origins = profile.app_origins.len();
-    profile.app_origins.retain(|key, _| {
-        key.split('|')
+    let before_namespaces = profile.namespaces.len();
+    profile.namespaces.retain(|key, ns| {
+        if hub_ids.contains(key) {
+            return true;
+        }
+        profile.retired_namespaces.insert(*ns);
+        false
+    });
+    profile.app_origins.retain(|key, lease| {
+        let keep = key
+            .split('|')
             .next()
-            .is_some_and(|profile_key| profile_key == "local" || hub_ids.contains(profile_key))
+            .is_some_and(|profile_key| profile_key == "local" || hub_ids.contains(profile_key));
+        if !keep {
+            profile.retired_app_ips.insert(lease.ip);
+        }
+        keep
     });
     let mut changed = profile.hubs.len() != before_hubs
+        || profile.namespaces.len() != before_namespaces
         || profile.shell_ports.len() != before_ports
         || profile.app_origins.len() != before_origins;
     if profile.mode == "remote" {
@@ -1811,7 +1957,7 @@ fn retain_tailnet_hubs(profile: &mut Profile) -> bool {
 
 fn load_profile(app: &tauri::AppHandle) -> Result<Profile> {
     let path = profile_path(app)?;
-    if !path.exists() {
+    if !path.try_exists()? {
         return Ok(Profile::default());
     }
     let _ = set_private_file(&path);
@@ -1822,6 +1968,7 @@ fn load_profile(app: &tauri::AppHandle) -> Result<Profile> {
         profile.machine_id = uuid::Uuid::new_v4().to_string();
         changed = true;
     }
+    profile.isolate_origins();
     changed |= retain_tailnet_hubs(&mut profile);
     if changed {
         save_profile(app, &profile)?;
@@ -1830,9 +1977,22 @@ fn load_profile(app: &tauri::AppHandle) -> Result<Profile> {
 }
 
 fn save_profile(app: &tauri::AppHandle, profile: &Profile) -> Result<()> {
+    profile.require_loaded()?;
     let path = profile_path(app)?;
-    write_private_file(&path, &serde_json::to_vec_pretty(profile)?)?;
-    Ok(())
+    let tmp = path.with_extension(format!("tmp.{}", uuid::Uuid::new_v4()));
+    let result = (|| -> Result<()> {
+        write_private_file(&tmp, &serde_json::to_vec_pretty(profile)?)?;
+        std::fs::File::options()
+            .write(true)
+            .open(&tmp)?
+            .sync_all()?;
+        std::fs::rename(&tmp, &path)?;
+        Ok(())
+    })();
+    if result.is_err() {
+        let _ = std::fs::remove_file(tmp);
+    }
+    result
 }
 
 #[derive(Debug, Serialize)]
@@ -1843,6 +2003,12 @@ struct StatusPayload {
 
 #[tauri::command]
 async fn desktop_status(state: tauri::State<'_, Arc<AppState>>) -> Result<StatusPayload, String> {
+    state
+        .profile
+        .lock()
+        .await
+        .require_loaded()
+        .map_err(|e| e.to_string())?;
     let mode = state.mode.lock().await.clone();
     let shell_url = state
         .gateway
@@ -1887,6 +2053,7 @@ async fn pair_tailnet_machine(
 ) -> Result<SavedHubPayload, String> {
     let machine_id = {
         let profile = state.profile.lock().await;
+        profile.require_loaded().map_err(|e| e.to_string())?;
         profile.machine_id.clone()
     };
     if machine_id.trim().is_empty() {
@@ -2195,6 +2362,7 @@ async fn disconnect_session(
     state: tauri::State<'_, Arc<AppState>>,
 ) -> Result<StatusPayload, String> {
     state.session.fetch_add(1, Ordering::SeqCst);
+    let _switch = state.switch.lock().await;
     stop_gateway(&state).await;
     *state.mode.lock().await = "disconnected".into();
     {
@@ -2475,6 +2643,7 @@ async fn connect_local_inner(
     let session = state.session.load(Ordering::SeqCst);
     tracing::info!("connect_local_inner: starting local session");
     let hub = probe_local_hub().await?;
+    let _switch = state.switch.lock().await;
     ensure_session_current(&state, session)?;
     start_gateway(app, &state, "local", "127.0.0.1", 9477, None, &hub).await?;
     if ensure_session_current(&state, session).is_err() {
@@ -2544,7 +2713,20 @@ async fn connect_saved_hub(
     let port = parsed.port_or_known_default().unwrap_or(443);
     let hub_info = probe_hub(&saved, &token).await?;
     saved.verify_current_address().await?;
+    let _switch = state.switch.lock().await;
     ensure_session_current(state, session)?;
+    {
+        let mut profile = state.profile.lock().await;
+        let hub = profile
+            .hubs
+            .iter_mut()
+            .find(|hub| hub.id == saved.id)
+            .context("saved machine is no longer available")?;
+        if !hub.machine_id.is_empty() && hub.machine_id != hub_info.config.machine_id {
+            anyhow::bail!("This hub's machine ID changed. Pair the new installation separately.");
+        }
+        hub.machine_id = hub_info.config.machine_id.clone();
+    }
     start_gateway(
         app,
         state,
@@ -2743,6 +2925,7 @@ async fn allocate_app_origins(
         .values()
         .map(|lease| lease.ip)
         .collect::<BTreeSet<_>>();
+    used.extend(&profile.retired_app_ips);
     let mut changed = false;
     let mut result = Vec::new();
     let browser_label = profile_browser_label(profile_key);
@@ -2833,6 +3016,14 @@ async fn start_gateway(
     tailnet_url: Option<&str>,
     hub: &HubInfo,
 ) -> Result<()> {
+    let (ports, namespace) = {
+        let mut profile = state.profile.lock().await;
+        profile.require_loaded()?;
+        (
+            profile.gateway_ports(profile_key),
+            profile.namespace(profile_key)?,
+        )
+    };
     stop_gateway(state).await;
     let canonical = hub
         .config
@@ -2862,37 +3053,29 @@ async fn start_gateway(
         .map(|(_, config)| config.clone())
         .collect::<Vec<_>>();
 
-    let preferred = {
-        let profile = state.profile.lock().await;
-        profile
-            .shell_ports
-            .get(profile_key)
-            .copied()
-            .unwrap_or_else(|| {
-                if profile_key == "local" {
-                    profile.shell_port
-                } else {
-                    profile.shell_port.saturating_add(1000)
-                }
-            })
-            .max(1024)
-    };
     let mut last_error = None;
-    for offset in 0..20u16 {
-        let Some(port) = preferred.checked_add(offset) else {
-            break;
-        };
+    for port in ports {
         match Gateway::start(GatewayConfig {
             bind: IpAddr::from([127, 0, 0, 1]),
             port,
             shell_host: canonical.clone(),
             upstream: upstream.clone(),
             app_origins: app_origins.clone(),
-            origin_namespace: profile_origin_namespace(profile_key),
+            origin_namespace: namespace,
         })
         .await
         {
             Ok(gateway) => {
+                // Commit the lease before any WebView can visit the origin.
+                let persisted = {
+                    let mut profile = state.profile.lock().await;
+                    profile.remember_port(profile_key, port);
+                    save_profile(app, &profile)
+                };
+                if let Err(error) = persisted {
+                    gateway.stop().await;
+                    return Err(error.context("could not save isolated Desktop origins"));
+                }
                 remember_app_origin_ports(app, state, &gateway, &app_origin_specs).await;
                 let settings_app = app.clone();
                 let settings_opener: SettingsOpener = Arc::new(move || {
@@ -2935,17 +3118,6 @@ async fn start_gateway(
                 *state.gateway_origin.lock().expect("gateway origin lock") =
                     Some(gateway.base_url.trim_end_matches('/').to_string());
                 *state.gateway.lock().await = Some(gateway);
-                if port != preferred {
-                    tracing::warn!(preferred, port, "preferred shell port was unavailable");
-                }
-                let mut profile = state.profile.lock().await;
-                profile.shell_ports.insert(profile_key.to_string(), port);
-                if profile_key == "local" {
-                    profile.shell_port = port;
-                }
-                if let Err(error) = save_profile(app, &profile) {
-                    tracing::warn!(%error, "could not save shell port");
-                }
                 return Ok(());
             }
             Err(error) => {
@@ -3164,13 +3336,16 @@ fn begin_health_monitor(
             if verified && failures < 3 {
                 continue;
             }
-            if ensure_session_current(&state, session).is_err() {
-                return;
+            {
+                let _switch = state.switch.lock().await;
+                if ensure_session_current(&state, session).is_err() {
+                    return;
+                }
+                if !verified {
+                    stop_gateway(&state).await;
+                }
+                *state.mode.lock().await = "reconnecting".into();
             }
-            if !verified {
-                stop_gateway(&state).await;
-            }
-            *state.mode.lock().await = "reconnecting".into();
             let reconnect_navigate = !state.settings_open.load(Ordering::SeqCst);
             for attempt in 0..3u32 {
                 let result = match mode.as_str() {
@@ -3198,6 +3373,10 @@ fn begin_health_monitor(
                 if state.session.load(Ordering::SeqCst) != session {
                     return;
                 }
+            }
+            let _switch = state.switch.lock().await;
+            if ensure_session_current(&state, session).is_err() {
+                return;
             }
             if mode == "tailnet" {
                 stop_gateway(&state).await;
@@ -3230,6 +3409,8 @@ impl HubInfo {
 
 #[derive(Debug, Clone, Default, Deserialize)]
 struct HubConfig {
+    #[serde(default)]
+    machine_id: String,
     #[serde(default)]
     canonical_host: Option<String>,
     #[serde(default)]
@@ -3279,7 +3460,13 @@ async fn probe_hub(saved: &SavedHub, token: &str) -> Result<HubInfo> {
     if !response.status().is_success() {
         anyhow::bail!("hub returned {}", response.status());
     }
-    response.json::<HubInfo>().await?.validate_api()
+    let info = response.json::<HubInfo>().await?.validate_api()?;
+    if info.config.machine_id.trim().is_empty()
+        || (!saved.machine_id.is_empty() && saved.machine_id != info.config.machine_id)
+    {
+        anyhow::bail!("Cannot verify the saved machine ID. Pair a new installation separately.");
+    }
+    Ok(info)
 }
 
 fn session_cookie(headers: &reqwest::header::HeaderMap) -> Option<String> {
@@ -3539,6 +3726,69 @@ mod tests {
     }
 
     #[test]
+    fn shared_desktop_origins_are_retired_for_both_hubs_across_restart() {
+        let mut profile: Profile = serde_json::from_str(r#"{
+            "shell_ports":{"local":19477,"left":20477,"right":20477,"other":20478},
+            "namespaces":{"left":7,"right":7,"other":8},
+            "app_origins":{"left|app|host":{"ip":3},"right|app|host":{"ip":3},"other|app|host":{"ip":4}}
+        }"#).unwrap();
+        profile.isolate_origins();
+        assert_eq!(profile.gateway_ports("local")[0], 19477);
+        assert_eq!(profile.gateway_ports("other")[0], 20478);
+        assert_eq!(profile.namespace("other").unwrap(), 8);
+        assert_eq!(profile.app_origins.len(), 1);
+        assert_eq!(profile.app_origins["other|app|host"].ip, 4);
+        assert!(profile.retired_app_ips.contains(&3));
+        let mut namespaces = BTreeSet::from([0, 7, 8]);
+        let mut ports = BTreeSet::from([19477, 20477, 20478]);
+        for key in ["right", "left", "new"] {
+            let port = profile.gateway_ports(key)[0];
+            assert!(ports.insert(port));
+            profile.remember_port(key, port);
+            assert!(namespaces.insert(profile.namespace(key).unwrap()));
+        }
+        // A busy port forces a fallback. No other hub may inherit its data.
+        let old = profile.gateway_ports("left")[0];
+        let fallback = profile.gateway_ports("left")[1];
+        profile.remember_port("left", fallback);
+        let mut profile: Profile =
+            serde_json::from_slice(&serde_json::to_vec(&profile).unwrap()).unwrap();
+        profile.isolate_origins();
+        assert_eq!(profile.gateway_ports("left")[0], fallback);
+        assert!(
+            profile
+                .gateway_ports("next")
+                .iter()
+                .all(|port| !ports.contains(port) && *port != fallback)
+        );
+        assert!(profile.retired_ports.contains(&old));
+        assert!(profile.retired_ports.contains(&20477));
+        assert!(namespaces.insert(profile.namespace("next").unwrap()));
+    }
+
+    #[test]
+    fn legacy_namespace_collisions_are_resolved_before_either_hub_reopens() {
+        let mut profile = Profile::default();
+        let mut hashes = BTreeMap::new();
+        for index in 0..255 {
+            let key = format!("profile-{index}");
+            let ns = profile_origin_namespace(&key);
+            if let Some(other) = hashes.insert(ns, key.clone()) {
+                profile.shell_ports.insert(other.clone(), 21000);
+                profile.shell_ports.insert(key.clone(), 21001);
+                profile.isolate_origins();
+                let a = profile.namespace(&key).unwrap();
+                let b = profile.namespace(&other).unwrap();
+                assert_ne!(a, b);
+                assert_ne!(a, ns);
+                assert_ne!(b, ns);
+                return;
+            }
+        }
+        panic!("expected collision in the 254 legacy namespaces");
+    }
+
+    #[test]
     fn default_profiles_get_a_stable_pairing_identity() {
         let first = Profile::default();
         let second = Profile::default();
@@ -3621,7 +3871,8 @@ mod tests {
                     if path == "/api/v1/info" {
                         assert_eq!(headers["cookie"], "orqella_session=probe");
                         assert!(!headers.contains_key("authorization"));
-                        return Json(json!({"api_version":"1.1"})).into_response();
+                        return Json(json!({"api_version":"1.1","config":{"machine_id":"studio"}}))
+                            .into_response();
                     }
                     assert_eq!(headers["x-orqella"], "1");
                     assert!(!headers.contains_key("cookie"));
@@ -3672,9 +3923,11 @@ mod tests {
                 "GET /api/v1/info",
             ]
         );
-        task.abort();
-
+        saved.machine_id = "previous-install".into();
+        assert!(probe_hub(&saved, &saved.token()).await.is_err());
         saved.auth = HubAuth::Tailscale;
+        assert!(probe_hub(&saved, "").await.is_err());
+        task.abort();
         for status in [
             StatusCode::FORBIDDEN,
             StatusCode::OK,

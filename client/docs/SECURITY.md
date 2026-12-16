@@ -20,6 +20,11 @@
   real origin.
 - Loopback ports share a cookie jar. Only a shell session issued through the
   current gateway is forwarded to the hub, including on WebSocket requests.
+- Reserve each hub's loopback port and peer app address range in the private
+  profile before navigation. Skip other hubs' ports even when their listeners
+  are stopped. Retire conflicting assignments for all affected hubs without
+  reading or copying old browser data. Keep unambiguous assignments. If
+  Desktop cannot read or persist those reservations, connection stops.
 - Confines app framing to the shell origin with `frame-ancestors`, and marks
   app responses `Origin-Agent-Cluster: ?1` so sibling app subdomains cannot
   relax to one another with `document.domain`.
@@ -95,6 +100,9 @@
   or conflicting ID pauses the connection. Rediscover a saved address
   without a node ID, or pair again if the entry has a device credential.
   Discovery cannot reuse a paired token by matching a URL.
+- Check the authenticated hub machine ID before reopening its gateway. A
+  different installation on the same node needs a separate pairing and
+  origin; the existing entry keeps its original identity.
 - Candidate hubs must answer `/healthz` as Orqella. For discovered hubs the
   desktop must complete `POST /__orqella/tailnet-session` over Serve before
   reading hub configuration. The hub verifies the login and applies its

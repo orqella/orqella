@@ -93,6 +93,20 @@ dbus-update-activation-environment WAYLAND_DISPLAY XDG_RUNTIME_DIR GDK_BACKEND
 # Keep a keyboard attached between gestures, including before GTK starts.
 wtype -s 95000 -k F12 &
 sleep .2
+# Older clients could share a WebView origin across profiles. Exercise
+# startup migration before allowing even the embedded shell to run there.
+profile="$HOME/.config/io.orqella.desktop/profile.json"
+mkdir -p "$(dirname "$profile")"
+cat >"$profile" <<'JSON'
+{
+  "shell_port":19477,
+  "shell_ports":{"local":19477,"first":19477,"second":19478},
+  "hubs":[
+    {"id":"first","name":"First","tailnet_url":"https://first.test:9443","tailnet_node_id":"one","machine_id":"first-hub"},
+    {"id":"second","name":"Second","tailnet_url":"https://second.test:9443","tailnet_node_id":"two","machine_id":"second-hub"}
+  ]
+}
+JSON
 /orqella-desktop >client.log 2>&1 &
 client=$!
 expect() {
@@ -114,6 +128,11 @@ pad=()
 for key in {a..z} {0..9} F{1..15}; do pad+=(-p "$key"); done
 shortcut() { keys "${pad[@]}" -M ctrl -M shift -s 80 -k period -s 100 -m shift -m ctrl; }
 expect "desktop overview reduce normal"
+jq -e '.retired_ports == [19477] and .shell_ports.local == 19479 and
+  .shell_ports.second == 19478 and (.shell_ports | has("first") | not) and
+  [.hubs[].machine_id] == ["first-hub", "second-hub"]' "$profile" >/dev/null
+curl -fsS http://127.0.0.1:19479/healthz | jq -e .ok >/dev/null
+echo "Native Desktop retired the shared origin and preserved the independent profile"
 tabs=()
 for _ in {1..10}; do tabs+=(-k Tab -s 90); done
 keys "${tabs[@]}"
