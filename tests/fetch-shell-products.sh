@@ -5,7 +5,9 @@ export GIT_TERMINAL_PROMPT=0
 dest=${1:?new destination required}
 pins=${2:-shell-kit/conformance/products.json}
 mkdir "$dest"
-for id in terminal files vm-lab; do
+ids=$(jq -er 'keys | .[]' "$pins")
+while IFS= read -r id; do
+  [[ "$id" =~ ^[a-z0-9][a-z0-9-]*$ ]]
   repo=$(jq -er --arg id "$id" '.[$id].repository' "$pins")
   commit=$(jq -er --arg id "$id" '.[$id].commit' "$pins")
   [[ "$repo" =~ ^orqella/[a-z0-9-]+$ && "$commit" =~ ^[a-f0-9]{40}$ ]]
@@ -18,4 +20,4 @@ for id in terminal files vm-lab; do
   if [[ "$head" != "$commit" ]]; then
     echo "::notice::$repo has changed since the reviewed fixture. Review the pin before updating."
   fi
-done
+done <<< "$ids"

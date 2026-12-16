@@ -138,7 +138,10 @@ jobs:
           for engine in chromium firefox webkit; do
             ORQELLA_TEST_BROWSER="$engine" node --test tests/dashboard-browser.mjs
           done
-          ORQELLA_SHELL_KIT="$kit" node --test --test-concurrency=1 tests/dashboard-{direct,cycles}.mjs
+          export ORQELLA_TEST_MODULES="$RUNNER_TEMP/shell-products"
+          export ORQELLA_TEST_CARDS="$RUNNER_TEMP/card-products"
+          bash tests/fetch-shell-products.sh "$ORQELLA_TEST_CARDS" tests/card-products.json
+          ORQELLA_SHELL_KIT="$kit" node --test --test-concurrency=1 tests/dashboard-{cards,direct,cycles}.mjs
       - name: Offline upgrade and rollback from the schema 1 baseline
         if: github.event_name == 'workflow_dispatch'
         run: |

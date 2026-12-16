@@ -1,0 +1,12 @@
+{
+  "system": {
+    "repository": "orqella/orqella-system",
+    "commit": "986b3281a22d7dfebe49365db2b70bb70e62ed04",
+    "sha256": "fe938b170b48d1556fd7d77ce1e1a2197c4004a6121cce5935825ed92a109764"
+  },
+  "voice-assistant": {
+    "repository": "orqella/orqella-voice-assistant",
+    "commit": "7d7201988457c3805e45e9989bb493ee3bdd2c56",
+    "sha256": "721d27883274ab89267a7612d231ee0449266719b2dfdccb790028fa5e771563"
+  }
+}
