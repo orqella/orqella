@@ -1061,6 +1061,7 @@ fn socket_grant(
 async fn module_upgrade(
     (mut ws, headers): (WebSocketUpgrade, HeaderMap),
     mut request: Request<()>,
+    connector: Option<tokio_tungstenite::Connector>,
     grant: Option<AccessLease>,
     destination: Option<crate::pairing::PairLease>,
     lease: Option<ModuleLease>,
@@ -1106,7 +1107,10 @@ async fn module_upgrade(
         _ = access_revoked(grant.clone()) => return denied(),
         _ = access_revoked(destination.clone().map(AccessLease::Peer)) => return denied(),
         _ = backend_revoked(lease.clone()) => return denied(),
-        result = tokio::time::timeout(Duration::from_secs(15), tokio_tungstenite::connect_async(request)) => match result {
+        result = tokio::time::timeout(
+            Duration::from_secs(15),
+            tokio_tungstenite::connect_async_tls_with_config(request, None, false, connector),
+        ) => match result {
             Ok(Ok(pair)) => pair,
             Ok(Err(_)) => return StatusCode::BAD_GATEWAY.into_response(),
             Err(_) => return StatusCode::GATEWAY_TIMEOUT.into_response(),
@@ -1153,7 +1157,7 @@ async fn sidecar_upgrade(
     request
         .headers_mut()
         .insert("X-Orqella-Module-Token", token);
-    module_upgrade(ws, request, grant, None, Some(lease)).await
+    module_upgrade(ws, request, None, grant, None, Some(lease)).await
 }
 
 pub(super) async fn module_ws(
@@ -1402,7 +1406,15 @@ pub(super) async fn remote_module_ws(
         "X-Orqella-Backend-Grant",
         HeaderValue::from_str(&backend.unwrap_or_default().to_string()).expect("UUID header"),
     );
-    module_upgrade((ws, headers), request, grant, destination, None).await
+    module_upgrade(
+        (ws, headers),
+        request,
+        state.peer_ws_connector(),
+        grant,
+        destination,
+        None,
+    )
+    .await
 }
 
 pub(super) async fn peer_module_ws(

@@ -96,6 +96,8 @@ pub struct AppState {
     pub dashboards_lock: tokio::sync::Mutex<()>,
     pub(crate) dashboard_syncs: Mutex<HashMap<String, crate::http::dashboards::SyncAttempt>>,
     pub client: reqwest::Client,
+    #[cfg(test)]
+    pub(crate) test_peer_tls: std::sync::OnceLock<Arc<tokio_rustls::rustls::ClientConfig>>,
     /// Client for the module index and its release archives. Unlike the
     /// loopback client, it follows a small number of redirects for public
     /// release assets.
@@ -121,6 +123,16 @@ pub(crate) struct PeerFramePolicy {
 }
 
 impl AppState {
+    // Only a unit-test hub can supply a private trust root. Shipped clients
+    // always use the connector's normal certificate and name verification.
+    pub(crate) fn peer_ws_connector(&self) -> Option<tokio_tungstenite::Connector> {
+        #[cfg(test)]
+        if let Some(client) = self.test_peer_tls.get() {
+            return Some(tokio_tungstenite::Connector::Rustls(client.clone()));
+        }
+        None
+    }
+
     pub async fn new(paths: Paths, mut config: Config) -> Result<Arc<Self>> {
         tighten_runtime_permissions(&paths);
         let modules = Arc::new(ModuleStore::load(paths.clone()).await?);
@@ -223,6 +235,8 @@ impl AppState {
             dashboards_lock: tokio::sync::Mutex::new(()),
             dashboard_syncs: Mutex::new(HashMap::new()),
             client,
+            #[cfg(test)]
+            test_peer_tls: Default::default(),
             index_client,
             started: Instant::now(),
             admin_token,

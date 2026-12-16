@@ -143,6 +143,7 @@ pub(super) async fn remote_proxy(
             query
         );
         let token = peer.token.clone();
+        let connector = state.peer_ws_connector();
         return guarded_upgrade(ws, None, destination, move |socket| async move {
             let mut request = match target.as_str().into_client_request() {
                 Ok(request) => request,
@@ -155,7 +156,10 @@ pub(super) async fn remote_proxy(
                 "X-Orqella-App-Mode",
                 axum::http::HeaderValue::from_static("1"),
             );
-            if let Ok((upstream, _)) = tokio_tungstenite::connect_async(request).await {
+            if let Ok((upstream, _)) =
+                tokio_tungstenite::connect_async_tls_with_config(request, None, false, connector)
+                    .await
+            {
                 proxy::bridge(socket, upstream).await;
             }
         })

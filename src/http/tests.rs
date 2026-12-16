@@ -5,6 +5,9 @@ use super::updates::update_target_block;
 use super::*;
 use axum::http::HeaderValue;
 
+#[cfg(target_os = "linux")]
+mod peer_wss;
+
 #[test]
 fn documented_api_audiences_and_headers_match_the_router_guard() {
     for line in include_str!("../../contracts/shell/routes.txt").lines() {
