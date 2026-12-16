@@ -127,6 +127,13 @@ This authenticates author tools; it grants no dashboard publisher approval.
 Keep the independent Atlas project in `examples/atlas/` and ship its source
 in the archive. Exercise its own build from the extracted distribution in
 a clean directory, with only a daemon executable and public artifacts.
+Use `orqella/orqella-atlas` as the release-only GitHub repository for
+`io.orqella.examples.atlas`. Its `shell-vVERSION` tags and signed bundles
+form an independent update channel. Keep the implementation in core;
+the release repository does not maintain a second copy of the source.
+Sign Atlas with a dedicated minisign key held in a protected CI environment.
+Keep the official update key out of Atlas signing. Verify the public kit
+and daemon with the official key and approve Atlas separately on each hub.
 Use one Atlas archive for browser, Connect, Desktop, Android and iOS
 round trips. The same independent UI must switch back to official and
 preserve the workspace on each. Simulated adapters do not sign off devices.
