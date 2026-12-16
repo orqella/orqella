@@ -109,10 +109,23 @@ export async function exercise({ browser, name, path, manifest, driver, scenario
       await test("handoff", async () => {
         await steps("modules");
         const module = page.frameLocator("iframe:visible").getByText("local:page:sample:1.0.0", { exact: true });
-        const [confirmed] = await Promise.all([receipt("apps/handoff"), module.evaluate(() => {
+        // Chromium can evict the response body as the login frame closes.
+        // Observe the one real POST before handing its unchanged reply back
+        // to the page. A handoff ID is single-use: never replay the request.
+        const deliveries = [];
+        await page.route(`${hub.origin}/api/v1/apps/handoff`, async route => {
+          try {
+            const response = await route.fetch({ maxRedirects: 0 });
+            deliveries.push((await response.json()).delivered);
+            await route.fulfill({ response });
+          } catch {
+            await route.abort();
+          }
+        });
+        await Promise.all([receipt("apps/handoff"), module.evaluate(() => {
           void orqella.call("app.open", { mount: "demo", handoff: "/pair", path: "/destination" }).catch(() => {});
         })]);
-        assert.equal((await confirmed.json()).delivered, true);
+        assert.deepEqual(deliveries, [true]);
         await page.frameLocator('iframe[src*="demo.orqella.localhost"]:visible').getByText("Fixture application").waitFor();
         if (simulation) await page.waitForFunction(() => window.probeAppCount() === 1);
         assert.deepEqual(application.requests, [["/pair", ""], ["/destination", "fixture=ok"]]);
