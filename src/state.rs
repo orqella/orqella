@@ -69,6 +69,7 @@ pub struct AppState {
     pub fleet_auth: FleetAuth,
     pub fleet_cache: RwLock<Vec<FleetPeer>>,
     pub tailnet: RwLock<Option<Arc<TailnetManager>>>,
+    pub(crate) tailnet_lock: tokio::sync::Mutex<()>,
     pub tailnet_hosts: RwLock<HashSet<String>>,
     pub tailnet_origins: RwLock<HashSet<String>>,
     pub peer_health: RwLock<HashMap<String, PeerHealth>>,
@@ -191,6 +192,7 @@ impl AppState {
             fleet_auth: FleetAuth::new(),
             fleet_cache: RwLock::new(Vec::new()),
             tailnet: RwLock::new(None),
+            tailnet_lock: tokio::sync::Mutex::new(()),
             tailnet_hosts: RwLock::new(HashSet::new()),
             tailnet_origins: RwLock::new(HashSet::new()),
             peer_health: RwLock::new(HashMap::new()),
@@ -219,6 +221,7 @@ impl AppState {
             // console or a slow daemon; keep startup non-blocking.
             let tailnet_state = Arc::clone(&state);
             tokio::spawn(async move {
+                let _guard = tailnet_state.tailnet_lock.lock().await;
                 tailnet_state.start_tailnet().await;
             });
         }
@@ -284,7 +287,8 @@ impl AppState {
             })
     }
 
-    pub async fn start_tailnet(self: &Arc<Self>) {
+    // Startup and HTTP changes hold tailnet_lock across the config and route change.
+    pub(crate) async fn start_tailnet(self: &Arc<Self>) {
         if !self.config().tailnet.enabled {
             return;
         }
@@ -309,15 +313,22 @@ impl AppState {
     /// Refresh the discovered tailnet fleet without rebuilding the full
     /// Tailscale status. Used by the dashboard's explicit Refresh action.
     pub async fn refresh_fleet(&self) {
-        let status = self.tailnet_status();
+        let Some(manager) = self.tailnet.read().expect("tailnet lock").clone() else {
+            return;
+        };
+        let status = manager.status();
         if !status.running {
             return;
         }
         let fleet = crate::fleet::discover(self, &status).await;
-        if let Some(manager) = self.tailnet.read().expect("tailnet lock").clone() {
+        let active = self.tailnet.read().expect("tailnet lock");
+        if active
+            .as_ref()
+            .is_some_and(|current| Arc::ptr_eq(current, &manager))
+        {
             manager.set_fleet_status(&fleet);
+            self.set_fleet_peers(fleet);
         }
-        self.set_fleet_peers(fleet);
     }
 
     pub fn config(&self) -> Arc<Config> {

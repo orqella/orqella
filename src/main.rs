@@ -232,7 +232,7 @@ enum TailnetCommand {
     },
     /// Enable Direct and configure Orqella's Tailscale Serve entry.
     Enable,
-    /// Remove Orqella's Serve entry and disable Direct.
+    /// Disable Direct. Manual or shared Serve routes are left in place.
     Disable,
 }
 
@@ -951,6 +951,11 @@ async fn tailnet_command(paths: &Paths, config: &Config, command: TailnetCommand
             for line in tailnet_status_lines(&value) {
                 println!("{line}");
             }
+            if !enable {
+                println!(
+                    "hint        Manual or shared routes may still expose the hub. Remove forwarding in Tailscale to stop it."
+                );
+            }
         }
     }
     Ok(())
@@ -1017,7 +1022,9 @@ async fn pair_command(
     );
     if let Ok(tailnet) =
         daemon_json(paths, config, reqwest::Method::GET, "/api/v1/tailnet", None).await
-        && tailnet["serve_configured"].as_bool().unwrap_or(false)
+        && tailnet["running"] == true
+        && tailnet["error"].is_null()
+        && tailnet["serve_configured"] == true
     {
         println!(
             "url         {}",

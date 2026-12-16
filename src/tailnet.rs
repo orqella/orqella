@@ -122,7 +122,7 @@ impl TailnetManager {
                     else {
                         break;
                     };
-                    manager.refresh_and_ensure_serve(&state).await;
+                    manager.refresh_if_active(&state).await;
                 }
             });
             *manager.task.lock().expect("tailnet task lock") = Some(task);
@@ -141,12 +141,24 @@ impl TailnetManager {
         mark_fleet_peers(&mut status, fleet);
     }
 
-    pub async fn refresh(&self, state: &AppState) {
-        if !state.config().tailnet.enabled {
-            return;
+    pub async fn refresh_if_active(&self, state: &AppState) {
+        // A queued retry must not recreate the route after Disable or replacement.
+        let _guard = state.tailnet_lock.lock().await;
+        if state
+            .tailnet
+            .read()
+            .expect("tailnet lock")
+            .as_deref()
+            .is_some_and(|active| std::ptr::eq(active, self))
+        {
+            self.refresh_and_ensure_serve(state).await;
         }
-        let previous = self.status.read().expect("tailnet status lock").clone();
-        let mut status = match detect_status(&self.config).await {
+    }
+
+    // An explicit status read must notice a changed route immediately, without
+    // triggering automatic setup, writing peer routes, or probing the fleet.
+    pub(crate) async fn inspect(&self, state: &AppState) -> TailnetStatus {
+        let mut status = match detect_status(&self.config, state.config().server.port).await {
             Ok(status) => status,
             Err(error) => {
                 let mut status = TailnetStatus {
@@ -159,8 +171,8 @@ impl TailnetManager {
                 status
             }
         };
-        if status.error.is_some() && self.config.enabled {
-            preserve_transient_endpoints(&mut status, &previous);
+        if status.error.is_some() && status.dns_name.is_empty() && self.config.enabled {
+            preserve_transient_endpoints(&mut status, &self.status());
         }
         status.enabled = self.config.enabled;
         status.machine_id = state.config().machine_id.clone();
@@ -169,6 +181,15 @@ impl TailnetManager {
             status.serve_url = format_serve_url(&status.dns_name, self.config.serve_port);
         }
         mark_paired_peers(&mut status, &state.config().peers);
+        mark_fleet_peers(&mut status, &state.fleet_peers());
+        status
+    }
+
+    async fn refresh(&self, state: &AppState) {
+        if !state.config().tailnet.enabled {
+            return;
+        }
+        let mut status = self.inspect(state).await;
         let updates = route_updates(&state.config().peers, &status);
         if !updates.is_empty()
             && let Err(error) = state.update_config(|config| {
@@ -203,13 +224,14 @@ impl TailnetManager {
     /// Refresh status and retry the owned Serve entry when Tailscale was not
     /// ready at startup. Without this, a failed startup setup leaves the hub
     /// unreachable until the daemon restarts.
-    pub async fn refresh_and_ensure_serve(&self, state: &AppState) {
+    async fn refresh_and_ensure_serve(&self, state: &AppState) {
         self.refresh(state).await;
         if !self.config.auto_serve {
             return;
         }
         let status = self.status();
         if status.running
+            && status.error.is_none()
             && !status.serve_configured
             && let Err(error) = self.enable_serve(state).await
         {
@@ -218,19 +240,15 @@ impl TailnetManager {
         }
     }
 
-    pub async fn enable_serve(&self, state: &AppState) -> Result<()> {
+    async fn enable_serve(&self, state: &AppState) -> Result<()> {
         let port = self.config.serve_port;
         if port == 0 || port == 443 {
             bail!("choose a dedicated Tailscale Serve port other than 443");
         }
         let daemon_port = state.config().server.port;
-        let output = run_tailscale(&["serve", "status", "--json"]).await?;
-        serde_json::from_str::<Value>(&output).context("Tailscale Serve status was not JSON")?;
-        if serve_port_configured(&output, port) && !serve_port_owned_by(&output, port, daemon_port)
-        {
-            bail!(
-                "Tailscale Serve port {port} is already used by another service; choose a different serve_port"
-            );
+        if check_serve(&self.status().dns_name, port, daemon_port).await? {
+            self.refresh(state).await;
+            return Ok(());
         }
         run_tailscale(&[
             "serve",
@@ -245,26 +263,28 @@ impl TailnetManager {
     }
 
     pub async fn disable_serve(&self, state: &AppState) -> Result<()> {
+        if !self.config.auto_serve {
+            return Ok(());
+        }
         let port = self.config.serve_port;
         if port == 0 || port == 443 {
             bail!("refusing to remove a Serve entry on the shared HTTPS port");
         }
         let daemon_port = state.config().server.port;
+        let dns = probe().await.dns_name;
         let output = match run_tailscale(&["serve", "status", "--json"]).await {
             Ok(output) => output,
             Err(error) if is_missing_binary(&error) => return Ok(()),
             Err(error) => return Err(error),
         };
-        serde_json::from_str::<Value>(&output).context("Tailscale Serve status was not JSON")?;
-        if !serve_port_configured(&output, port) {
-            return Ok(());
-        }
-        if !serve_port_owned_by(&output, port, daemon_port) {
-            tracing::warn!(port, "leaving another app's Tailscale Serve entry in place");
+        if serve_route(&output, &dns, port, daemon_port)? != ServeRoute::Dedicated {
             return Ok(());
         }
         run_tailscale(&["serve", "--yes", &format!("--https={port}"), "off"]).await?;
-        self.refresh(state).await;
+        let output = run_tailscale(&["serve", "status", "--json"]).await?;
+        if serve_route(&output, &dns, port, daemon_port)? != ServeRoute::Free {
+            bail!("could not confirm removal of the Tailscale Serve route on port {port}");
+        }
         Ok(())
     }
 
@@ -274,14 +294,14 @@ impl TailnetManager {
     }
 }
 
-pub async fn detect_status(config: &TailnetConfig) -> Result<TailnetStatus> {
+async fn detect_status(config: &TailnetConfig, daemon_port: u16) -> Result<TailnetStatus> {
     let output = run_tailscale(&["status", "--json"]).await?;
     let value: Value = serde_json::from_str(&output).context("Tailscale status was not JSON")?;
     let mut status = parse_status(&value, config);
-    status.serve_configured = match run_tailscale(&["serve", "status", "--json"]).await {
-        Ok(output) => serve_port_configured(&output, config.serve_port),
-        Err(_) => false,
-    };
+    match check_serve(&status.dns_name, config.serve_port, daemon_port).await {
+        Ok(configured) => status.serve_configured = configured,
+        Err(error) => status.error = Some(error.to_string()),
+    }
     Ok(status)
 }
 
@@ -377,52 +397,91 @@ fn parse_whois(value: &Value) -> TailnetIdentity {
     }
 }
 
-fn serve_port_configured(output: &str, port: u16) -> bool {
-    let Ok(value) = serde_json::from_str::<Value>(output) else {
-        return false;
-    };
-    let port = port.to_string();
-    ["TCP", "Web"].iter().any(|section| {
-        value
-            .get(*section)
-            .and_then(Value::as_object)
-            .is_some_and(|entries| {
-                entries.keys().any(|key| {
-                    key == &port || key.rsplit_once(':').is_some_and(|(_, tail)| tail == port)
-                })
-            })
-    })
+#[derive(Debug, PartialEq, Eq)]
+enum ServeRoute {
+    Free,
+    Dedicated,
+    Conflict,
 }
 
-fn serve_port_owned_by(output: &str, port: u16, daemon_port: u16) -> bool {
-    if !serve_port_configured(output, port) {
-        return false;
+pub(crate) async fn check_serve(dns: &str, port: u16, daemon_port: u16) -> Result<bool> {
+    if dns.is_empty() {
+        bail!("Tailscale has not reported this hub's DNS name");
     }
-    let Ok(value) = serde_json::from_str::<Value>(output) else {
-        return false;
-    };
-    let Some(web) = value.get("Web").and_then(Value::as_object) else {
-        return false;
-    };
-    let port = port.to_string();
-    web.iter().any(|(key, entry)| {
-        let matches_port =
-            key == &port || key.rsplit_once(':').is_some_and(|(_, tail)| tail == port);
-        matches_port && json_contains_string(entry, &format!("127.0.0.1:{daemon_port}"))
-    })
+    let output = run_tailscale(&["serve", "status", "--json"]).await?;
+    match serve_route(&output, dns, port, daemon_port)? {
+        ServeRoute::Free => Ok(false),
+        ServeRoute::Dedicated => Ok(true),
+        ServeRoute::Conflict => bail!(
+            "Tailscale Serve port {port} is shared or points elsewhere; choose a dedicated serve_port"
+        ),
+    }
 }
 
-fn json_contains_string(value: &Value, needle: &str) -> bool {
-    match value {
-        Value::String(text) => text.contains(needle),
-        Value::Array(values) => values
-            .iter()
-            .any(|value| json_contains_string(value, needle)),
-        Value::Object(values) => values
+// `serve ... off` acts on the entire port. Only the single HTTPS root proxy
+// created by Orqella is eligible; even another path on that port is a conflict.
+fn serve_route(output: &str, dns: &str, port: u16, daemon_port: u16) -> Result<ServeRoute> {
+    let value: Value =
+        serde_json::from_str(output).context("Tailscale Serve status was not JSON")?;
+    if value.is_null() {
+        return Ok(ServeRoute::Free);
+    }
+    let port = port.to_string();
+    let matches = |key: &str| key.rsplit(':').next() == Some(port.as_str());
+    let occupied = |config: &Value| -> Result<bool> {
+        let config = config
+            .as_object()
+            .context("invalid Tailscale Serve status")?;
+        let mut found = false;
+        for section in ["TCP", "Web", "AllowFunnel"] {
+            if let Some(entries) = config.get(section) {
+                found |= entries
+                    .as_object()
+                    .context("invalid Tailscale Serve map")?
+                    .keys()
+                    .any(|key| matches(key));
+            }
+        }
+        Ok(found)
+    };
+    if let Some(foreground) = value.get("Foreground") {
+        for config in foreground
+            .as_object()
+            .context("invalid foreground Serve status")?
             .values()
-            .any(|value| json_contains_string(value, needle)),
-        _ => false,
+        {
+            if occupied(config)? {
+                return Ok(ServeRoute::Conflict);
+            }
+        }
     }
+    if !occupied(&value)? {
+        return Ok(ServeRoute::Free);
+    }
+    let mut web = value["Web"]
+        .as_object()
+        .into_iter()
+        .flatten()
+        .filter(|(key, _)| matches(key));
+    let Some((host, entry)) = web.next() else {
+        return Ok(ServeRoute::Conflict);
+    };
+    let target = format!("http://127.0.0.1:{daemon_port}");
+    let proxy = entry["Handlers"]["/"]["Proxy"].as_str().unwrap_or_default();
+    let dedicated = !dns.is_empty()
+        && web.next().is_none()
+        && host.eq_ignore_ascii_case(&format!("{dns}:{port}"))
+        && value["TCP"][&port] == serde_json::json!({"HTTPS":true})
+        && !value["AllowFunnel"]
+            .as_object()
+            .is_some_and(|entries| entries.keys().any(|key| matches(key)))
+        && proxy.strip_suffix('/').unwrap_or(proxy) == target
+        && *entry == serde_json::json!({"Handlers":{"/":{"Proxy":proxy}}});
+    Ok(if dedicated {
+        ServeRoute::Dedicated
+    } else {
+        ServeRoute::Conflict
+    })
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -516,7 +575,6 @@ fn mark_fleet_peers(status: &mut TailnetStatus, fleet: &[crate::fleet::FleetPeer
 fn preserve_transient_endpoints(status: &mut TailnetStatus, previous: &TailnetStatus) {
     status.dns_name = previous.dns_name.clone();
     status.serve_url = previous.serve_url.clone();
-    status.serve_configured = previous.serve_configured;
 }
 
 fn parse_status(value: &Value, config: &TailnetConfig) -> TailnetStatus {
@@ -879,7 +937,7 @@ mod tests {
         preserve_transient_endpoints(&mut status, &previous);
         assert_eq!(status.dns_name, previous.dns_name);
         assert_eq!(status.serve_url, previous.serve_url);
-        assert!(status.serve_configured);
+        assert!(!status.serve_configured);
     }
 
     #[test]
@@ -906,32 +964,66 @@ mod tests {
     }
 
     #[test]
-    fn detects_the_orqella_serve_port_without_touching_other_entries() {
-        assert!(serve_port_configured(
+    fn distinguishes_empty_serve_state_from_unreadable_or_occupied_ports() {
+        let route = |output| serve_route(output, "desk.example", 9443, 9477);
+        for empty in ["null", "{}", r#"{"TCP":{"443":{"HTTPS":true}}}"#] {
+            assert_eq!(route(empty).unwrap(), ServeRoute::Free);
+        }
+        for invalid in ["not json", "[]", r#"{"Web":[]}"#, r#"{"TCP":false}"#] {
+            assert!(route(invalid).is_err());
+        }
+        for used in [
             r#"{"TCP":{"9443":{"HTTPS":true}}}"#,
-            9443
-        ));
-        assert!(serve_port_configured(
-            r#"{"Web":{"desk.tailnet-name.ts.net:9443":{"Handlers":{}}}}"#,
-            9443
-        ));
-        assert!(!serve_port_configured(
-            r#"{"TCP":{"443":{"HTTPS":true}}}"#,
-            9443
-        ));
-        assert!(!serve_port_configured("{}", 9443));
-        assert!(!serve_port_configured("not json", 9443));
+            r#"{"Web":{"desk.example:9443":{"Handlers":{}}}}"#,
+            r#"{"Foreground":{"session":{"TCP":{"9443":{"HTTPS":true}}}}}"#,
+        ] {
+            assert_eq!(route(used).unwrap(), ServeRoute::Conflict);
+        }
     }
 
     #[test]
-    fn detects_another_app_on_the_orqella_serve_port() {
-        let ours = r#"{"TCP":{"9443":{"HTTPS":true}},"Web":{"desk.tailnet-name.ts.net:9443":{"Handlers":{"/":{"Proxy":"http://127.0.0.1:9477"}}}}}"#;
-        assert!(serve_port_owned_by(ours, 9443, 9477));
-        let other = r#"{"TCP":{"9443":{"HTTPS":true}},"Web":{"desk.tailnet-name.ts.net:9443":{"Handlers":{"/":{"Proxy":"http://127.0.0.1:8080"}}}}}"#;
-        assert!(!serve_port_owned_by(other, 9443, 9477));
-        let cross_port = r#"{"Web":{"host:9443":{"Handlers":{"/":{"Proxy":"http://127.0.0.1:8080"}}},"host:8443":{"Handlers":{"/":{"Proxy":"http://127.0.0.1:9477"}}}}}"#;
-        assert!(!serve_port_owned_by(cross_port, 9443, 9477));
-        assert!(!serve_port_owned_by("{}", 9443, 9477));
+    fn serve_requires_an_exclusive_https_root_proxy_to_this_daemon() {
+        let route = |v: &Value| serve_route(&v.to_string(), "desk.example", 9443, 9477).unwrap();
+        let ours = json!({
+            "TCP":{"9443":{"HTTPS":true}, "443":{"HTTPS":true}},
+            "Web":{
+                "desk.example:9443":{"Handlers":{"/":{"Proxy":"http://127.0.0.1:9477"}}},
+                "desk.example:443":{"Handlers":{"/":{"Text":"other"}}}
+            }
+        });
+        assert_eq!(route(&ours), ServeRoute::Dedicated);
+        let mut slash = ours.clone();
+        slash["Web"]["desk.example:9443"]["Handlers"]["/"]["Proxy"] =
+            json!("http://127.0.0.1:9477/");
+        assert_eq!(route(&slash), ServeRoute::Dedicated);
+        for replacement in [
+            json!({"Proxy":"http://127.0.0.1:94770"}),
+            json!({"Proxy":"http://127.0.0.1:9477/app"}),
+            json!({"Text":"http://127.0.0.1:9477"}),
+            json!({"Proxy":"http://127.0.0.1:9477","Path":"/tmp"}),
+        ] {
+            let mut other = ours.clone();
+            other["Web"]["desk.example:9443"]["Handlers"]["/"] = replacement;
+            assert_eq!(route(&other), ServeRoute::Conflict);
+        }
+        for (key, value) in [
+            ("TCP", json!({"9443":{"HTTP":true}})),
+            (
+                "Web",
+                json!({"other.example:9443":ours["Web"]["desk.example:9443"]}),
+            ),
+            ("AllowFunnel", json!({"desk.example:9443":true})),
+        ] {
+            let mut other = ours.clone();
+            other[key] = value;
+            assert_eq!(route(&other), ServeRoute::Conflict);
+        }
+        let mut shared = ours.clone();
+        shared["Web"]["other.example:9443"] = json!({"Handlers":{}});
+        assert_eq!(route(&shared), ServeRoute::Conflict);
+        let mut shared = ours;
+        shared["Web"]["desk.example:9443"]["Handlers"]["/docs"] = json!({"Text":"docs"});
+        assert_eq!(route(&shared), ServeRoute::Conflict);
     }
 
     #[test]

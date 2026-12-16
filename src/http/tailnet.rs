@@ -1,7 +1,13 @@
 use super::*;
 
 pub(super) async fn tailnet_status(State(state): State<Arc<AppState>>) -> Response {
-    Json(state.tailnet_status()).into_response()
+    let _guard = state.tailnet_lock.lock().await;
+    let manager = state.tailnet.read().expect("tailnet lock").clone();
+    let status = match manager {
+        Some(manager) => manager.inspect(&state).await,
+        None => state.tailnet_status(),
+    };
+    Json(status).into_response()
 }
 
 pub(super) async fn tailnet_peers(State(state): State<Arc<AppState>>) -> Response {
@@ -87,6 +93,7 @@ pub(super) async fn tailnet_identity(
 }
 
 pub(super) async fn tailnet_enable(State(state): State<Arc<AppState>>) -> Response {
+    let _guard = state.tailnet_lock.lock().await;
     if let Err(error) = state.update_config(|config| {
         config.tailnet.enabled = true;
     }) {
@@ -97,6 +104,7 @@ pub(super) async fn tailnet_enable(State(state): State<Arc<AppState>>) -> Respon
 }
 
 pub(super) async fn tailnet_disable(State(state): State<Arc<AppState>>) -> Response {
+    let _guard = state.tailnet_lock.lock().await;
     let manager = state.tailnet.read().expect("tailnet lock").clone();
     if let Some(manager) = manager
         && let Err(error) = manager.disable_serve(&state).await

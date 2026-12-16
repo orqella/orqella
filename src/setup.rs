@@ -81,6 +81,7 @@ pub struct TailscaleReport {
     pub https_enabled: bool,
     /// Whether `[tailnet] enabled` is on for this Orqella install.
     pub direct_enabled: bool,
+    pub serve_configured: bool,
     /// The Serve URL Orqella would publish when Direct is enabled.
     pub serve_url: String,
     pub error: String,
@@ -258,6 +259,21 @@ pub async fn detect_tailscale(config: &Config) -> TailscaleReport {
     } else {
         format!("https://{}:{}", probe.dns_name, config.tailnet.serve_port)
     };
+    let mut error = probe.error.unwrap_or_default();
+    let serve_configured = if config.tailnet.enabled && probe.running {
+        crate::tailnet::check_serve(
+            &probe.dns_name,
+            config.tailnet.serve_port,
+            config.server.port,
+        )
+        .await
+        .unwrap_or_else(|err| {
+            error = err.to_string();
+            false
+        })
+    } else {
+        false
+    };
     TailscaleReport {
         installed: probe.installed,
         running: probe.running,
@@ -267,8 +283,9 @@ pub async fn detect_tailscale(config: &Config) -> TailscaleReport {
         dns_name: probe.dns_name,
         https_enabled: probe.https_enabled,
         direct_enabled: config.tailnet.enabled,
+        serve_configured,
         serve_url,
-        error: probe.error.unwrap_or_default(),
+        error,
     }
 }
 
@@ -315,10 +332,13 @@ pub fn tailscale_lines(report: &TailscaleReport) -> Vec<String> {
         lines.push("Enable          Tailscale admin → DNS → HTTPS certificates".into());
     }
     if report.direct_enabled {
-        if report.https_enabled && !report.serve_url.is_empty() {
+        if report.https_enabled && report.serve_configured {
             lines.push(format!("Direct          enabled · {}", report.serve_url));
         } else if report.https_enabled {
-            lines.push("Direct          enabled".into());
+            lines.push("Direct          enabled · Serve route not confirmed".into());
+            if !report.error.is_empty() {
+                lines.push(format!("Detail          {}", report.error));
+            }
         } else {
             lines.push("Direct          enabled · waiting for HTTPS certificates".into());
         }
@@ -334,7 +354,11 @@ pub fn tailscale_lines(report: &TailscaleReport) -> Vec<String> {
 
 /// True when Tailscale, HTTPS certificates, and Orqella Direct are configured.
 pub fn tailscale_ready(report: &TailscaleReport) -> bool {
-    report.installed && report.running && report.https_enabled && report.direct_enabled
+    report.installed
+        && report.running
+        && report.https_enabled
+        && report.direct_enabled
+        && report.serve_configured
 }
 
 /// Read the current setup state without installing modules, changing Orqella
@@ -1817,9 +1841,19 @@ mod tests {
         );
         assert!(!tailscale_ready(&report));
 
-        let ready = TailscaleReport {
+        let configured = TailscaleReport {
             direct_enabled: true,
             ..report
+        };
+        assert!(!tailscale_ready(&configured));
+        assert!(
+            tailscale_lines(&configured)
+                .join("\n")
+                .contains("Serve route not confirmed")
+        );
+        let ready = TailscaleReport {
+            serve_configured: true,
+            ..configured
         };
         let lines = tailscale_lines(&ready);
         assert!(

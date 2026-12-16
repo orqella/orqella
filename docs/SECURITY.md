@@ -289,6 +289,12 @@ there once on first start.
 - The hub's Serve endpoint is published on a dedicated HTTPS port (default
   9443). Tailscale supplies certificates, identity, ACLs, NAT traversal, and
   DERP; Orqella does not run a second control plane or relay.
+- `serve_configured` requires this machine's HTTPS name and a single root
+  proxy to the current loopback listener. Another service, shared paths or
+  an unverified route do not count. Direct can be enabled without being ready.
+  With `[tailnet] auto_serve = false`, Orqella only inspects Serve. Disabling
+  Direct stops the integration but leaves manual and shared routes intact.
+  Remove any remaining forwarding in Tailscale to stop exposing the hub.
 
 
 ## MCP gateway
