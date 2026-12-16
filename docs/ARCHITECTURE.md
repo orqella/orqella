@@ -267,6 +267,14 @@ login matches. Pair tokens remain for non-Tailscale and direct routes.
 For HTTPS peer routes the hub opens a certificate-verified `wss://` connection
 for module and app WebSockets. The hub's WebSocket client needs TLS support
 independently of its HTTP client, even when the dashboard connects over loopback.
+Each daemon waits up to 15 seconds for its upstream handshake before it
+accepts the downstream socket. The application chooses the subprotocol from
+the browser's ordered offers. A refusal, failed certificate check or timeout
+fails the upgrade without an intermediate `open` event or automatic retry.
+Before forwarding a remote app socket or its login cookies, the hub checks
+`apps.ws.accepted` on the exact authenticated peer route. A missing, incompatible
+or unavailable capability blocks only the socket. HTTP pages still load on
+older peers; update the destination daemon to enable live connections.
 
 The tailnet manager refreshes status, fleet discovery, and peer routes
 periodically, and the resume watchdog refreshes it after a system suspend.
@@ -283,7 +291,8 @@ public port or a router-forwarding rule.
 - Sidecar supervision and permission gating.
 - Tailscale peer health and remote metrics.
 - Tailscale resume detection and peer-route refresh.
-- Remote app host HTML proxy.
+- Remote app host HTML, cookie-authenticated sockets, subprotocol negotiation,
+  failed handshakes and loopback TLS with trust confined to a test hub.
 - Remote module pages, assets, RPC, and WebSocket bridges.
 
 ## Deferred

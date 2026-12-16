@@ -232,9 +232,13 @@ permission-checked RPC. `moduleOrigins=0` is the fail-closed kill switch.
   mount's canonical Orqella subdomain, upstream credentials are rejected, and
   each change is audited.
 - The proxy normalizes paths and strips hop-by-hop headers.
-- The daemon's `orqella_session` cookie and `X-Orqella-*` credentials are
-  stripped before an upstream app or peer sees a request; upstream
-  `Set-Cookie` headers cannot set the dashboard session cookie.
+- The proxy strips `orqella_session` and `orqella_app_access` on HTTP and
+  WebSocket requests. Upstreams cannot set either cookie. An authorized
+  app host can pass the application's own login cookies to the selected
+  machine and mount. A dashboard path-mode socket has no peer app cookie
+  jar. The hub authenticates the peer hop separately; the upstream app
+  never receives Orqella credentials. Remote app sockets require a fresh
+  `apps.ws.accepted` capability check with no browser cookies or app headers.
 - Host-based app origins provide a distinct browser origin for full applications.
 - A proxy mount can set `frame = true` to relax `X-Frame-Options` and CSP
   `frame-ancestors` from a trusted upstream so it can run in the Orqella app

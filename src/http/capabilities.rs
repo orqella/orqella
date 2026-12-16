@@ -3,6 +3,8 @@
 use super::*;
 use crate::shells;
 
+pub(super) const APP_SOCKET: &str = "apps.ws.accepted";
+
 #[derive(Serialize, Deserialize)]
 struct Support {
     api: String,
@@ -34,6 +36,7 @@ fn local() -> Support {
             "modules.ws",
             "modules.launch-target",
             "modules.launch-target.cached",
+            APP_SOCKET,
             "fs.dirs",
             "build.jobs",
             "build.workshop",
@@ -134,12 +137,13 @@ async fn remote(
     Ok(support)
 }
 
-pub(super) async fn reviewed_updates(
+pub(super) async fn supports(
     state: &AppState,
     peer: &crate::config::PeerConfig,
+    feature: &str,
 ) -> Result<bool> {
     match remote(state, peer).await {
-        Ok(support) => Ok(support.features.iter().any(|f| f == "updates.reviewed")),
+        Ok(support) => Ok(support.features.iter().any(|f| f == feature)),
         Err((StatusCode::OK, _)) => Ok(false),
         Err((_, reason)) => bail!("{reason}"),
     }

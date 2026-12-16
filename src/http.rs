@@ -822,7 +822,13 @@ async fn host_and_csrf(
         if module_websocket_path(path) && origin != "null" && !shell_origin_state(&state, origin) {
             return (StatusCode::FORBIDDEN, "origin is not allowed").into_response();
         }
-        if !origin_allowed_state(&state, origin) && !(origin == "null" && module_sandbox_path(path))
+        // A peer app carries the browser Origin already checked by its hub.
+        // The two hubs need not have the same canonical host. Require the
+        // independently verified daemon identity before accepting that relay.
+        if !origin_allowed_state(&state, origin)
+            && !(origin == "null" && module_sandbox_path(path))
+            && !(path.starts_with("/api/v1/peer/proxy/")
+                && peer_authorized(&state, request.headers()))
         {
             return (StatusCode::FORBIDDEN, "origin is not allowed").into_response();
         }
@@ -1000,21 +1006,86 @@ async fn access_revoked(access: Option<AccessLease>) {
     }
 }
 
-/// Capture the authorizing generation before Axum detaches the upgraded task.
-pub(crate) fn guarded_upgrade<F: Future<Output = ()> + Send + 'static>(
-    ws: WebSocketUpgrade,
+/// Complete every upstream handshake before announcing Open. Carry the
+/// authorizing generations across both connection setup and the detached task.
+pub(crate) async fn websocket_upgrade(
+    (mut ws, headers): (WebSocketUpgrade, HeaderMap),
+    mut request: Request<()>,
+    connector: Option<tokio_tungstenite::Connector>,
     grant: Option<AccessLease>,
     destination: Option<crate::pairing::PairLease>,
-    run: impl FnOnce(axum::extract::ws::WebSocket) -> F + Send + 'static,
+    lease: Option<ModuleLease>,
 ) -> Response {
+    // requested_protocols() is a set. Preserve the client's preference
+    // order on both hops and use the set only to verify the chosen value.
+    let mut offered = String::new();
+    for value in headers.get_all(header::SEC_WEBSOCKET_PROTOCOL) {
+        let Ok(protocols) = value.to_str() else {
+            return StatusCode::BAD_REQUEST.into_response();
+        };
+        for protocol in protocols.split(',').map(str::trim) {
+            if protocol.is_empty() {
+                return StatusCode::BAD_REQUEST.into_response();
+            }
+            if !offered.is_empty() {
+                offered.push_str(", ");
+            }
+            offered.push_str(protocol);
+            if offered.len() > 4096 {
+                return StatusCode::BAD_REQUEST.into_response();
+            }
+        }
+    }
+    if !offered.is_empty() {
+        let Ok(value) = HeaderValue::from_str(&offered) else {
+            return StatusCode::BAD_REQUEST.into_response();
+        };
+        request
+            .headers_mut()
+            .insert(header::SEC_WEBSOCKET_PROTOCOL, value);
+    }
+    async fn backend_revoked(lease: Option<ModuleLease>) {
+        match lease {
+            Some(lease) => lease.revoked().await,
+            None => std::future::pending().await,
+        }
+    }
     let caller = crate::pairing::current_access();
+    let destination = destination.map(AccessLease::Peer);
+    let denied = || StatusCode::FORBIDDEN.into_response();
+    let (upstream, response) = tokio::select! {
+        biased;
+        _ = access_revoked(caller.clone()) => return denied(),
+        _ = access_revoked(grant.clone()) => return denied(),
+        _ = access_revoked(destination.clone()) => return denied(),
+        _ = backend_revoked(lease.clone()) => return denied(),
+        result = tokio::time::timeout(
+            Duration::from_secs(15),
+            tokio_tungstenite::connect_async_tls_with_config(request, None, false, connector),
+        ) => match result {
+            Ok(Ok(pair)) => pair,
+            Ok(Err(_)) => return StatusCode::BAD_GATEWAY.into_response(),
+            Err(_) => return StatusCode::GATEWAY_TIMEOUT.into_response(),
+        }
+    };
+    let mut selected = response
+        .headers()
+        .get_all(header::SEC_WEBSOCKET_PROTOCOL)
+        .iter();
+    if let Some(protocol) = selected.next() {
+        if selected.next().is_some() || !ws.requested_protocols().any(|value| value == protocol) {
+            return StatusCode::BAD_GATEWAY.into_response();
+        }
+        ws.set_selected_protocol(protocol.clone());
+    }
     ws.on_upgrade(move |socket| async move {
         tokio::select! {
             biased;
             _ = access_revoked(caller) => {},
             _ = access_revoked(grant) => {},
-            _ = access_revoked(destination.map(AccessLease::Peer)) => {},
-            _ = run(socket) => {},
+            _ = access_revoked(destination) => {},
+            _ = backend_revoked(lease) => {},
+            _ = proxy::bridge(socket, upstream) => {},
         }
     })
 }

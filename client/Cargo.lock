@@ -2996,7 +2996,6 @@ dependencies = [
  "axum",
  "bytes",
  "futures-util",
- "http",
  "proptest",
  "reqwest 0.12.28",
  "serde",

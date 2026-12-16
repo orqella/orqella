@@ -213,7 +213,6 @@ pub async fn handle(
     // `workflows%2F<file>`, so forward the raw path instead and keep the
     // decoded value only for validation.
     let raw_rest = raw_proxy_rest(request.uri().path(), &mount).unwrap_or_else(|| rest.clone());
-    let host_mode = true;
     let (mut parts, body) = request.into_parts();
     if parts.headers.contains_key(header::UPGRADE) {
         if !config.websocket {
@@ -223,11 +222,13 @@ pub async fn handle(
             )
                 .into_response();
         }
-        let mut headers = parts.headers.clone();
-        strip_session_cookie(&mut headers);
-        let uri = parts.uri.clone();
+        // Privileged path-mode requests do not own an app cookie jar.
+        // Authenticated peer routes carry their hub's filtered app cookies.
+        if !host_mode && !parts.uri.path().starts_with("/api/v1/peer/proxy/") {
+            parts.headers.remove(header::COOKIE);
+        }
         return match WebSocketUpgrade::from_request_parts(&mut parts, &state).await {
-            Ok(ws) => proxy_websocket(ws, config, raw_rest, headers, uri).await,
+            Ok(ws) => proxy_websocket(ws, config, raw_rest, parts.headers, parts.uri).await,
             Err(_) => (StatusCode::BAD_REQUEST, "invalid websocket upgrade").into_response(),
         };
     }
@@ -235,7 +236,7 @@ pub async fn handle(
         state,
         config,
         raw_rest,
-        host_mode,
+        true,
         Request::from_parts(parts, body),
     )
     .await
@@ -395,47 +396,28 @@ async fn proxy_websocket(
         .and_then(|value| value.to_str().ok())
         .map(str::to_string);
     let origin = forwarded_origin(&config, browser_origin.as_deref());
-    crate::http::guarded_upgrade(ws, None, None, move |socket| async move {
-        let mut request = match ws_url.as_str().into_client_request() {
-            Ok(request) => request,
-            Err(error) => {
-                tracing::warn!(%error, "invalid websocket upstream request");
-                return;
-            }
-        };
-        if let Some(origin) = origin
-            && let Ok(value) = HeaderValue::from_str(&origin)
-        {
-            request.headers_mut().insert(header::ORIGIN, value);
-        }
-        for name in [
-            header::COOKIE,
-            header::USER_AGENT,
-            header::SEC_WEBSOCKET_PROTOCOL,
-        ] {
-            if let Some(value) = headers.get(&name) {
-                request.headers_mut().insert(name, value.clone());
-            }
-        }
-        let upstream = match tokio::time::timeout(
-            Duration::from_secs(15),
-            tokio_tungstenite::connect_async(request),
-        )
-        .await
-        {
-            Ok(Ok((stream, _response))) => stream,
-            Ok(Err(error)) => {
-                tracing::warn!(%error, "websocket upstream connection failed");
-                return;
-            }
-            Err(_) => {
-                tracing::warn!("websocket upstream connection timed out");
-                return;
-            }
-        };
-        bridge(socket, upstream).await;
-    })
-    .into_response()
+    let Ok(mut request) = ws_url.into_client_request() else {
+        return StatusCode::BAD_GATEWAY.into_response();
+    };
+    if let Some(origin) = origin
+        && let Ok(value) = HeaderValue::from_str(&origin)
+    {
+        request.headers_mut().insert(header::ORIGIN, value);
+    }
+    app_socket_headers(&headers, request.headers_mut());
+    crate::http::websocket_upgrade((ws, headers), request, None, None, None, None).await
+}
+
+/// Copy only application headers and strip the hub's private cookies.
+/// Origin is handled separately: only the destination mount can rewrite it.
+pub(crate) fn app_socket_headers(headers: &HeaderMap, upstream: &mut HeaderMap) {
+    for value in headers.get_all(header::COOKIE) {
+        upstream.append(header::COOKIE, value.clone());
+    }
+    strip_session_cookie(upstream);
+    if let Some(value) = headers.get(header::USER_AGENT) {
+        upstream.insert(header::USER_AGENT, value.clone());
+    }
 }
 
 pub(crate) async fn bridge(

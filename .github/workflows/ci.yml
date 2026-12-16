@@ -136,6 +136,7 @@ jobs:
           "$browser/.bin/playwright" install --with-deps firefox webkit
           export PLAYWRIGHT_MODULE="$browser/playwright/index.mjs"
           export ORQELLA_TEST_DAEMON="$PWD/target/release/orqella"
+          export ORQELLA_TEST_DESKTOP="$PWD/client/target/debug/examples/conformance"
           ORQELLA="$ORQELLA_TEST_DAEMON" sh "$kit/examples/atlas/build.sh" "$kit" "$RUNNER_TEMP/atlas"
           export ORQELLA_OFFICIAL_PACKAGE="$PWD/web/dist/orqella-shell-$(jq -er .version web/package.json).tar.gz"
           export ORQELLA_ATLAS_PACKAGE="$RUNNER_TEMP/atlas/dist/orqella-shell-$(jq -er .version "$kit/examples/atlas/shell.json").tar.gz"
@@ -145,7 +146,7 @@ jobs:
           export ORQELLA_TEST_MODULES="$RUNNER_TEMP/shell-products"
           export ORQELLA_TEST_CARDS="$RUNNER_TEMP/card-products"
           bash tests/fetch-shell-products.sh "$ORQELLA_TEST_CARDS" tests/card-products.json
-          ORQELLA_SHELL_KIT="$kit" node --test --test-concurrency=1 tests/dashboard-{cards,direct,cycles,shared,receipts}.mjs
+          ORQELLA_SHELL_KIT="$kit" node --test --test-concurrency=1 tests/dashboard-{apps,cards,direct,cycles,shared,receipts}.mjs
       - name: Offline upgrade and rollback from the schema 1 baseline
         if: github.event_name == 'workflow_dispatch'
         run: |

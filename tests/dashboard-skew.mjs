@@ -1,7 +1,10 @@
 // Run from check-cutover.sh with the same two binaries and packaged releases.
 // A symlink in a new temporary directory simulates an in-place binary upgrade.
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
+import { once } from "node:events";
 import { mkdtemp, rm, symlink, unlink } from "node:fs/promises";
+import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import test from "node:test";
@@ -33,6 +36,37 @@ async function selectPeer(page) {
   await page.locator("#railNode", { hasText: "Peer" }).waitFor();
 }
 
+async function appServer(t) {
+  const upgrades = [];
+  const app = createServer((_, res) => {
+    res.writeHead(200, { "Content-Type": "text/html", "Set-Cookie": "login=skew; Path=/; HttpOnly" })
+      .end("<p>HTTP app ready</p>");
+  });
+  app.on("upgrade", (req, socket) => {
+    upgrades.push([req.url, req.headers.cookie]);
+    socket.on("error", () => {});
+    const key = createHash("sha1").update(req.headers["sec-websocket-key"] +
+      "258EAFA5-E914-47DA-95CA-C5AB0DC85B11").digest("base64");
+    socket.write("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n" +
+      `Sec-WebSocket-Accept: ${key}\r\n\r\n`);
+    socket.end(Buffer.from([0x81, 2, 111, 107, 0x88, 0]));
+  });
+  app.listen(0, "127.0.0.1");
+  await once(app, "listening");
+  t.after(() => { app.closeAllConnections(); app.close(); });
+  return { port: app.address().port, upgrades };
+}
+
+async function appSocket(page) {
+  return page.evaluate(() => new Promise(resolve => {
+    const events = [];
+    const ws = new WebSocket(`ws://${location.host}/live`);
+    ws.onopen = () => events.push("open");
+    ws.onmessage = event => events.push(event.data);
+    ws.onclose = () => resolve(events);
+  }));
+}
+
 test("HTTP 1.1: upgrade either end with old tabs open and conflicting local/peer IDs",
   { timeout: 80000 }, async t => {
     const root = await mkdtemp(join(tmpdir(), "orqella-skew-"));
@@ -41,7 +75,8 @@ test("HTTP 1.1: upgrade either end with old tabs open and conflicting local/peer
     await symlink(previous, executable);
     process.env.ORQELLA_TEST_DAEMON = executable;
     const { machine } = await import("../shell-kit/conformance/fleet.mjs");
-    const oldPeer = await machine(t, { permissions, version: "2.0.0" });
+    const app = await appServer(t);
+    const oldPeer = await machine(t, { permissions, version: "2.0.0", apps: app.port });
     // The reverse pair's hub must stay on the old binary while its peer is
     // already upgraded. Start both old processes before replacing the link.
     const currentPeer = await machine(t, { permissions, version: "2.0.0" });
@@ -84,6 +119,18 @@ test("HTTP 1.1: upgrade either end with old tabs open and conflicting local/peer
       await client.locator("article", { hasText: id }).getByText("Use on this client").click();
     }
     assert.deepEqual(await read(page, hub, capabilities), { node: "peer", state: "unknown", support: null });
+    // Keep one signed-in app document alive across the peer upgrade.
+    const auth = await page.request.post(hub.origin + "/api/v1/apps/access", {
+      headers, data: { node: "peer", mount: "demo", host: "demo.peer.orqella.localhost" },
+    });
+    assert.equal(auth.status(), 200);
+    const { origin, code } = await auth.json();
+    const panel = await browser.newPage();
+    panel.setDefaultTimeout(8000);
+    await panel.goto(`${origin}/?__orqella_access=${code}`).catch(() => { throw Error("app launch failed"); });
+    await panel.getByText("HTTP app ready").waitFor();
+    assert.deepEqual(await appSocket(panel), []);
+    assert.deepEqual(app.upgrades, []);
     assert.equal((await peerModule(page, hub)).permission_revision, undefined);
     await selectPeer(page);
     await page.click("[data-view=settings]");
@@ -106,6 +153,10 @@ test("HTTP 1.1: upgrade either end with old tabs open and conflicting local/peer
     const evidence = await read(page, hub, capabilities);
     assert.equal(evidence.state, "known");
     assert.ok(evidence.support.features.includes("modules.permissions.reviewed"));
+    assert.ok(evidence.support.features.includes("apps.ws.accepted"));
+    assert.deepEqual(await appSocket(panel), ["open", "ok"]);
+    assert.deepEqual(app.upgrades, [["/live", "login=skew"]]);
+    await panel.close();
     assert.match((await peerModule(page, hub)).permission_revision, /^[a-f0-9]{64}$/);
     assert.ok(await page.isDisabled("#grantPermissions"));
     await page.click("#cancelPermissions");

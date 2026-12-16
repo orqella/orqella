@@ -9,12 +9,17 @@ use futures_util::{SinkExt, StreamExt};
 use orqella::config::{Config, Paths};
 use orqella::http::{AppState, router};
 use std::net::SocketAddr;
+use std::sync::Arc;
 use std::time::Duration;
 use tokio::net::TcpListener;
+use tokio::sync::Notify;
 use tokio_tungstenite::tungstenite::Message as WsMessage;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 
-async fn mock_ws(ws: WebSocketUpgrade) -> Response {
+async fn mock_ws(ws: WebSocketUpgrade, headers: HeaderMap) -> Response {
+    if headers.contains_key(header::COOKIE) {
+        return StatusCode::FORBIDDEN.into_response();
+    }
     ws.on_upgrade(|mut socket| async move {
         while let Some(Ok(message)) = socket.recv().await {
             match message {
@@ -28,6 +33,123 @@ async fn mock_ws(ws: WebSocketUpgrade) -> Response {
             }
         }
     })
+}
+
+async fn authenticated_ws(
+    mut ws: WebSocketUpgrade,
+    headers: HeaderMap,
+    OriginalUri(uri): OriginalUri,
+) -> Response {
+    if headers.get(header::COOKIE).and_then(|h| h.to_str().ok())
+        != Some("app=login; preference=dark")
+        || headers
+            .get(header::SEC_WEBSOCKET_PROTOCOL)
+            .and_then(|h| h.to_str().ok())
+            != Some("one, two")
+        || [
+            "x-orqella-peer-token",
+            "x-orqella-admin-token",
+            "x-orqella-app-mode",
+        ]
+        .iter()
+        .any(|name| headers.contains_key(*name))
+    {
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
+    let origin = headers[header::ORIGIN].to_str().unwrap();
+    let receipt = format!("{origin} {uri}");
+    ws.set_selected_protocol(HeaderValue::from_static("two"));
+    ws.on_upgrade(move |mut socket| async move {
+        socket.send(Message::Text(receipt.into())).await.unwrap();
+    })
+}
+
+async fn check_app_handshake(address: SocketAddr, node: &str, access: &str, expected_origin: &str) {
+    let (path, host) = if node == "local" {
+        ("/p/mock", "mock.orqella.localhost")
+    } else {
+        ("/n/node/p/mock", "mock.node.orqella.localhost")
+    };
+    let request = |endpoint: &str, cookie: &str| {
+        let mut request = format!("ws://{address}{path}/{endpoint}?file=a%2Fb")
+            .into_client_request()
+            .unwrap();
+        let headers = request.headers_mut();
+        headers.insert(header::HOST, host.parse().unwrap());
+        headers.insert(header::ORIGIN, format!("http://{host}").parse().unwrap());
+        headers.insert(
+            header::COOKIE,
+            format!("{cookie}; orqella_session=private; app=login; preference=dark")
+                .parse()
+                .unwrap(),
+        );
+        request
+    };
+    for (endpoint, cookie, status) in [
+        (
+            "authenticated",
+            "orqella_app_access=unrelated",
+            StatusCode::UNAUTHORIZED,
+        ),
+        ("refused", access, StatusCode::BAD_GATEWAY),
+        ("unoffered", access, StatusCode::BAD_GATEWAY),
+    ] {
+        let handshake = tokio_tungstenite::connect_async(request(endpoint, cookie)).await;
+        assert!(
+            matches!(handshake, Err(tokio_tungstenite::tungstenite::Error::Http(reply)) if reply.status() == status),
+            "{node} must refuse {endpoint} before Open"
+        );
+    }
+    let mut foreign = request("ws", access);
+    foreign.headers_mut().insert(
+        header::ORIGIN,
+        HeaderValue::from_static("https://untrusted.invalid"),
+    );
+    assert!(matches!(tokio_tungstenite::connect_async(foreign).await,
+        Err(tokio_tungstenite::tungstenite::Error::Http(reply)) if reply.status() == StatusCode::FORBIDDEN));
+    let mut valid = request("authenticated/a%2Fb", access);
+    valid.headers_mut().insert(
+        header::SEC_WEBSOCKET_PROTOCOL,
+        HeaderValue::from_static("one, two"),
+    );
+    let (mut socket, response) = tokio_tungstenite::connect_async(valid).await.unwrap();
+    assert_eq!(response.headers()[header::SEC_WEBSOCKET_PROTOCOL], "two");
+    let receipt = tokio::time::timeout(Duration::from_secs(3), socket.next())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        receipt,
+        WsMessage::text(format!("{expected_origin} /authenticated/a%2Fb?file=a%2Fb"))
+    );
+}
+
+async fn pending_upgrade(
+    addr: SocketAddr,
+    host: &str,
+    path: &str,
+    access: &str,
+    entered: &Notify,
+) -> tokio::task::JoinHandle<()> {
+    let mut request = format!("ws://{addr}{path}/pending")
+        .into_client_request()
+        .unwrap();
+    request
+        .headers_mut()
+        .insert(header::HOST, host.parse().unwrap());
+    request
+        .headers_mut()
+        .insert(header::COOKIE, access.parse().unwrap());
+    let attempt = tokio::spawn(async move {
+        assert!(matches!(tokio_tungstenite::connect_async(request).await,
+            Err(tokio_tungstenite::tungstenite::Error::Http(reply)) if reply.status() == StatusCode::FORBIDDEN));
+    });
+    tokio::time::timeout(Duration::from_secs(3), entered.notified())
+        .await
+        .expect("upstream saw the handshake");
+    assert!(!attempt.is_finished());
+    attempt
 }
 
 async fn mock_root() -> Response {
@@ -141,6 +263,10 @@ async fn mock_sse() -> Response {
 }
 
 async fn start_mock() -> (SocketAddr, tokio::task::JoinHandle<()>) {
+    mock_with_pending(Arc::default()).await
+}
+
+async fn mock_with_pending(entered: Arc<Notify>) -> (SocketAddr, tokio::task::JoinHandle<()>) {
     let app = Router::new()
         .route("/", get(mock_root))
         .route("/secret", get(|| async { "SECRET" }))
@@ -162,6 +288,22 @@ async fn start_mock() -> (SocketAddr, tokio::task::JoinHandle<()>) {
                 )
             }),
         )
+        .route("/authenticated/{*rest}", get(authenticated_ws))
+        .route(
+            "/pending",
+            get(move |_: WebSocketUpgrade| async move {
+                entered.notify_one();
+                std::future::pending::<StatusCode>().await
+            }),
+        )
+        .route(
+            "/unoffered",
+            get(|mut ws: WebSocketUpgrade| async move {
+                ws.set_selected_protocol(HeaderValue::from_static("unoffered"));
+                ws.on_upgrade(|_| async {})
+            }),
+        )
+        .route("/refused", get(|| async { StatusCode::FORBIDDEN }))
         .route("/ws", get(mock_ws));
     let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
     let address = listener.local_addr().unwrap();
@@ -414,7 +556,8 @@ async fn shell_revocation_ends_only_exposed_sessions_on_the_same_pair() {
 
 async fn check_disconnect(revoke_shell: bool) {
     use orqella::shells::{package, store};
-    let (mock, mock_task) = start_mock().await;
+    let entered = Arc::default();
+    let (mock, mock_task) = mock_with_pending(Arc::clone(&entered)).await;
     let temp = tempfile::tempdir().unwrap();
     let paths = test_paths_from(temp.path());
     paths.ensure().unwrap();
@@ -472,6 +615,12 @@ async fn check_disconnect(revoke_shell: bool) {
         ] {
             let mut request = format!("ws://{addr}/{path}").into_client_request().unwrap();
             request.headers_mut().insert(key, value.parse().unwrap());
+            if value == cookie {
+                request.headers_mut().insert(
+                    header::COOKIE,
+                    format!("{cookie}; dashboard=private").parse().unwrap(),
+                );
+            }
             if value == launched {
                 request.headers_mut().insert(
                     header::HOST,
@@ -514,6 +663,14 @@ async fn check_disconnect(revoke_shell: bool) {
         .unwrap()
         .bytes_stream();
     assert_eq!(live.next().await.unwrap().unwrap(), "data: live\n\n");
+    let pending = pending_upgrade(
+        addr,
+        "mock.orqella.localhost",
+        "/p/mock",
+        &app_cookies[0],
+        &entered,
+    )
+    .await;
     let revoke = if revoke_shell {
         // Access minted before the first product load must also be withdrawn.
         let project = temp.path().join("project");
@@ -556,6 +713,7 @@ async fn check_disconnect(revoke_shell: bool) {
         .error_for_status()
         .unwrap();
     tokio::time::timeout(Duration::from_secs(2), async {
+        pending.await.unwrap();
         assert!(live.next().await.is_none());
         let closed = if revoke_shell { 2 } else { 3 };
         for socket in &mut sockets[..closed] {
@@ -632,16 +790,20 @@ async fn proxies_websocket_frames_both_directions() {
         axum::serve(listener, app).await.unwrap();
     });
 
+    let access = app_cookie(orqella_address, "local", &proof).await;
+    check_app_handshake(
+        orqella_address,
+        "local",
+        &access,
+        "http://mock.orqella.localhost",
+    )
+    .await;
     let mut request = format!("ws://{orqella_address}/p/mock/ws")
         .into_client_request()
         .unwrap();
-    request.headers_mut().insert(
-        header::COOKIE,
-        app_cookie(orqella_address, "local", &proof)
-            .await
-            .parse()
-            .unwrap(),
-    );
+    request
+        .headers_mut()
+        .insert(header::COOKIE, access.parse().unwrap());
     request
         .headers_mut()
         .insert(header::HOST, "mock.orqella.localhost".parse().unwrap());
@@ -725,12 +887,14 @@ async fn remote_module_websocket_starts_tls_for_https_peer() {
 
 #[tokio::test]
 async fn proxies_remote_http_and_websocket_through_peer_api() {
-    let (mock, mock_task) = start_mock().await;
+    let entered = Arc::default();
+    let (mock, mock_task) = mock_with_pending(Arc::clone(&entered)).await;
     let node_temp = tempfile::tempdir().unwrap();
     let node_paths = test_paths_from(node_temp.path());
     node_paths.ensure().unwrap();
     let mut node_config = Config::default();
     node_config.server.port = 0;
+    node_config.server.canonical_host = "other.localhost".into();
     node_config.peer_token = Some("test-peer-token".into());
     node_config.proxy = vec![orqella::config::ProxyConfig {
         id: "mock".into(),
@@ -764,20 +928,28 @@ async fn proxies_remote_http_and_websocket_through_peer_api() {
         frame: false,
         rewrite_origin: false,
     }];
-    hub_config.peers = vec![orqella::config::PeerConfig {
-        id: "node".into(),
-        machine_id: "node".into(),
-        name: "node".into(),
-        transport: orqella::config::PeerTransport::Direct,
-        url: Some(format!("http://{node_address}")),
-        token: "test-peer-token".into(),
-        priority: 100,
-        tailnet_node_id: String::new(),
-    }];
     let hub_state = AppState::new(hub_paths, hub_config).await.unwrap();
+    hub_state
+        .pairing
+        .register_peer("node", "node", "hub", "direct", "test-peer-token", None)
+        .unwrap();
+    hub_state
+        .update_config(|config| {
+            config.peers.push(orqella::config::PeerConfig {
+                id: "pair-node".into(),
+                machine_id: "node".into(),
+                name: "node".into(),
+                transport: orqella::config::PeerTransport::Direct,
+                url: Some(format!("http://{node_address}")),
+                token: "test-peer-token".into(),
+                priority: 100,
+                tailnet_node_id: String::new(),
+            })
+        })
+        .unwrap();
     let hub_admin = hub_state.admin_token.clone();
     let hub_proof = hub_state.bootstrap_token.clone();
-    let hub_app = router(hub_state);
+    let hub_app = router(hub_state.clone());
     let hub_listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
     let hub_address = hub_listener.local_addr().unwrap();
     let hub_task = tokio::spawn(async move {
@@ -785,6 +957,15 @@ async fn proxies_remote_http_and_websocket_through_peer_api() {
     });
 
     let client = reqwest::Client::new();
+    let denied = client
+        .get(format!("http://{node_address}/api/v1/peer/proxy/mock/"))
+        .header("x-orqella-app-mode", "1")
+        .header("x-orqella-peer-token", "not-the-peer")
+        .header(header::ORIGIN, "http://mock.node.orqella.localhost")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(denied.status(), StatusCode::FORBIDDEN);
     let root = client
         .get(format!("http://{hub_address}/n/node/p/mock/"))
         .header("x-orqella-app-mode", "1")
@@ -796,6 +977,13 @@ async fn proxies_remote_http_and_websocket_through_peer_api() {
     assert!(root.text().await.unwrap().contains("mock upstream"));
 
     let remote_cookie = app_cookie(hub_address, "node", &hub_proof).await;
+    check_app_handshake(
+        hub_address,
+        "node",
+        &remote_cookie,
+        "http://mock.node.orqella.localhost",
+    )
+    .await;
     let wrong_target = client
         .get(format!("http://{hub_address}/p/mock/"))
         .header(header::HOST, "mock.orqella.localhost")
@@ -877,6 +1065,24 @@ async fn proxies_remote_http_and_websocket_through_peer_api() {
         other => panic!("unexpected remote websocket reply: {other:?}"),
     }
 
+    let pending = pending_upgrade(
+        hub_address,
+        "mock.node.orqella.localhost",
+        "/n/node/p/mock",
+        &remote_cookie,
+        &entered,
+    )
+    .await;
+    hub_state.pairing.revoke("node").unwrap();
+    tokio::time::timeout(Duration::from_secs(2), async {
+        pending.await.unwrap();
+        assert!(matches!(
+            socket.next().await,
+            None | Some(Err(_) | Ok(WsMessage::Close(_)))
+        ));
+    })
+    .await
+    .expect("withdrawing the destination must stop both handshakes and live sockets");
     mock_task.abort();
     node_task.abort();
     hub_task.abort();
@@ -907,11 +1113,10 @@ async fn rewrite_origin_presents_one_upstream_origin() {
     let task = tokio::spawn(async move {
         axum::serve(listener, app).await.unwrap();
     });
+    let access = app_cookie(actual, "local", &proof).await;
+    check_app_handshake(actual, "local", &access, &format!("http://{mock}")).await;
     let mut defaults = HeaderMap::new();
-    defaults.insert(
-        header::COOKIE,
-        app_cookie(actual, "local", &proof).await.parse().unwrap(),
-    );
+    defaults.insert(header::COOKIE, access.parse().unwrap());
     let client = reqwest::Client::builder()
         .default_headers(defaults)
         .build()

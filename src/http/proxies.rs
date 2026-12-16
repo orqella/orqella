@@ -127,6 +127,31 @@ pub(super) async fn remote_proxy(
                     return (StatusCode::BAD_REQUEST, "invalid websocket upgrade").into_response();
                 }
             };
+        // Older peers acknowledge the upgrade before the application can
+        // refuse it. Probe this exact route afresh without any app headers.
+        let supported = tokio::select! {
+            biased;
+            _ = access_revoked(crate::pairing::current_access()) => return StatusCode::FORBIDDEN.into_response(),
+            _ = access_revoked(destination.clone().map(AccessLease::Peer)) => return StatusCode::FORBIDDEN.into_response(),
+            result = capabilities::supports(&state, &peer, capabilities::APP_SOCKET) => result,
+        };
+        match supported {
+            Ok(true) => {}
+            Ok(false) => {
+                return (
+                    StatusCode::NOT_IMPLEMENTED,
+                    "update the peer to use app WebSockets",
+                )
+                    .into_response();
+            }
+            Err(_) => {
+                return (
+                    StatusCode::BAD_GATEWAY,
+                    "cannot verify peer app WebSocket support",
+                )
+                    .into_response();
+            }
+        }
         let query = parts
             .uri
             .query()
@@ -142,28 +167,32 @@ pub(super) async fn remote_proxy(
             raw_rest.trim_start_matches('/'),
             query
         );
-        let token = peer.token.clone();
-        let connector = state.peer_ws_connector();
-        return guarded_upgrade(ws, None, destination, move |socket| async move {
-            let mut request = match target.as_str().into_client_request() {
-                Ok(request) => request,
-                Err(_) => return,
-            };
-            if let Ok(value) = axum::http::HeaderValue::from_str(&token) {
-                request.headers_mut().insert("X-Orqella-Peer-Token", value);
-            }
-            request.headers_mut().insert(
-                "X-Orqella-App-Mode",
-                axum::http::HeaderValue::from_static("1"),
-            );
-            if let Ok((upstream, _)) =
-                tokio_tungstenite::connect_async_tls_with_config(request, None, false, connector)
-                    .await
-            {
-                proxy::bridge(socket, upstream).await;
-            }
-        })
-        .into_response();
+        let (Ok(mut upstream), Ok(token)) = (
+            target.into_client_request(),
+            HeaderValue::from_str(&peer.token),
+        ) else {
+            return StatusCode::BAD_GATEWAY.into_response();
+        };
+        let headers = upstream.headers_mut();
+        headers.insert("X-Orqella-Peer-Token", token);
+        headers.insert("X-Orqella-App-Mode", HeaderValue::from_static("1"));
+        if let Some(origin) = parts.headers.get(header::ORIGIN) {
+            headers.insert(header::ORIGIN, origin.clone());
+        }
+        // A privileged path-mode request is not an app cookie jar. Only the
+        // dedicated host has passed the exact machine/mount app-access check.
+        if host_mode {
+            proxy::app_socket_headers(&parts.headers, headers);
+        }
+        return websocket_upgrade(
+            (ws, parts.headers),
+            upstream,
+            state.peer_ws_connector(),
+            None,
+            destination,
+            None,
+        )
+        .await;
     }
     let query = request
         .uri()

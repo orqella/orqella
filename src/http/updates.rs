@@ -193,7 +193,7 @@ async fn request_peer(
     review: Option<&str>,
 ) -> Result<Value> {
     if op != "status" {
-        match capabilities::reviewed_updates(state, peer).await {
+        match capabilities::supports(state, peer, "updates.reviewed").await {
             Ok(true) => {}
             Ok(false) => return Ok(skipped("unsupported_peer")),
             Err(_) => return Ok(failure("Cannot verify update support on the destination.")),

@@ -12,7 +12,7 @@ use axum::extract::ws::{CloseFrame, Message as ClientMessage, WebSocket, WebSock
 use axum::extract::{FromRequestParts, Path, Request, State};
 use axum::http::header::{
     CACHE_CONTROL, CONNECTION, CONTENT_SECURITY_POLICY, CONTENT_TYPE, COOKIE, HOST, LOCATION,
-    ORIGIN, REFERER, SET_COOKIE, TRANSFER_ENCODING, UPGRADE,
+    ORIGIN, REFERER, SEC_WEBSOCKET_PROTOCOL, SET_COOKIE, TRANSFER_ENCODING, UPGRADE,
 };
 use axum::http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode};
 use axum::response::{IntoResponse, Response};
@@ -32,6 +32,7 @@ use tokio::net::TcpListener;
 use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
 use tokio_tungstenite::tungstenite::Message as UpstreamMessage;
+use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tracing::{debug, warn};
 use uuid::Uuid;
 
@@ -1629,7 +1630,7 @@ async fn proxy_http(state: Arc<ProxyState>, request: Request) -> Response {
 
 async fn proxy_websocket(
     state: Arc<ProxyState>,
-    ws: WebSocketUpgrade,
+    mut ws: WebSocketUpgrade,
     request: Request,
 ) -> Response {
     let (parts, _) = request.into_parts();
@@ -1656,17 +1657,40 @@ async fn proxy_websocket(
             request_host.as_deref(),
         );
     }
-    let upstream_origin = state.upstream_origin.clone();
-    let upstream_url = format!("{}{}", state.upstream.ws_base(), path);
-    debug!("gateway WebSocket upgrade");
-
-    // Upgraded sockets outlive the listener unless explicitly cancelled.
+    let Ok(mut upstream_request) =
+        format!("{}{}", state.upstream.ws_base(), path).into_client_request()
+    else {
+        return StatusCode::BAD_GATEWAY.into_response();
+    };
+    upstream_request.headers_mut().extend(headers);
+    // The hub may reject a module grant or wait for a peer application.
+    // Never announce Open to the WebView before its response arrives.
     let mut live = state.manager.live.clone();
+    let (upstream, response) = tokio::select! {
+        biased;
+        _ = live.changed() => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
+        result = tokio::time::timeout(
+            Duration::from_secs(15),
+            tokio_tungstenite::connect_async(upstream_request),
+        ) => match result {
+            Ok(Ok(pair)) => pair,
+            Ok(Err(_)) => return StatusCode::BAD_GATEWAY.into_response(),
+            Err(_) => return StatusCode::GATEWAY_TIMEOUT.into_response(),
+        },
+    };
+    let mut selected = response.headers().get_all(SEC_WEBSOCKET_PROTOCOL).iter();
+    if let Some(protocol) = selected.next() {
+        if selected.next().is_some() || !ws.requested_protocols().any(|offer| offer == protocol) {
+            return StatusCode::BAD_GATEWAY.into_response();
+        }
+        ws.set_selected_protocol(protocol.clone());
+    }
+    // Upgraded sockets outlive the listener unless explicitly cancelled.
     ws.on_upgrade(move |client| async move {
         tokio::select! {
             biased;
             _ = live.changed() => {},
-            result = bridge_websocket(client, upstream_url, headers, upstream_origin) => {
+            result = bridge_websocket(client, upstream) => {
                 if result.is_err() {
                     debug!("gateway WebSocket bridge ended");
                 }
@@ -1677,35 +1701,10 @@ async fn proxy_websocket(
 
 async fn bridge_websocket(
     client: WebSocket,
-    upstream_url: String,
-    headers: HeaderMap,
-    _upstream_origin: String,
+    upstream: tokio_tungstenite::WebSocketStream<
+        tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
+    >,
 ) -> Result<()> {
-    let mut request = http::Request::builder()
-        .method(Method::GET)
-        .uri(&upstream_url)
-        .body(())
-        .context("build upstream WebSocket request")?;
-    {
-        let target = request.headers_mut();
-        for (name, value) in headers.iter() {
-            target.insert(name.clone(), value.clone());
-        }
-        // `connect_async` uses a caller-supplied request as-is, so add the
-        // fresh client handshake headers ourselves.
-        target.insert("connection", HeaderValue::from_static("Upgrade"));
-        target.insert("upgrade", HeaderValue::from_static("websocket"));
-        target.insert("sec-websocket-version", HeaderValue::from_static("13"));
-        let key = tokio_tungstenite::tungstenite::handshake::client::generate_key();
-        target.insert(
-            "sec-websocket-key",
-            HeaderValue::from_str(&key).context("WebSocket key")?,
-        );
-    }
-    let (upstream, response) = tokio_tungstenite::connect_async(request)
-        .await
-        .context("connect upstream WebSocket")?;
-    debug!(status = ?response.status(), "gateway upstream WebSocket connected");
     let (mut client_tx, mut client_rx) = client.split();
     let (mut upstream_tx, mut upstream_rx) = upstream.split();
 
@@ -2773,6 +2772,38 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn disconnect_cancels_a_pending_websocket_before_open() {
+        use tokio::io::AsyncReadExt;
+        let hub = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let gateway = Gateway::start(GatewayConfig {
+            upstream: Upstream::http(
+                "orqella.localhost",
+                "127.0.0.1",
+                hub.local_addr().unwrap().port(),
+            ),
+            ..GatewayConfig::local(0)
+        })
+        .await
+        .unwrap();
+        let url = format!("ws://{}/m/terminal/ws/terminal", gateway.local_addr);
+        let attempt = tokio::spawn(tokio_tungstenite::connect_async(url));
+        tokio::time::timeout(Duration::from_secs(2), async {
+            let (mut stream, _) = hub.accept().await.unwrap();
+            let mut request = [0; 4];
+            stream.read_exact(&mut request).await.unwrap();
+            assert_eq!(&request, b"GET ");
+            gateway.stop().await;
+            assert!(
+                attempt.await.unwrap().is_err(),
+                "WebView observed a premature Open"
+            );
+            stream.read_to_end(&mut Vec::new()).await.unwrap();
+        })
+        .await
+        .expect("gateway withdrawal should not wait for the handshake timeout");
+    }
+
+    #[tokio::test]
     async fn gateway_starts_tls_for_module_websockets_to_https_hubs() {
         use tokio::io::AsyncReadExt;
 
@@ -2784,7 +2815,7 @@ mod tests {
         .await
         .unwrap();
         let url = format!("ws://{}/m/terminal/ws/terminal", gateway.local_addr);
-        let (_socket, _) = tokio_tungstenite::connect_async(url).await.unwrap();
+        let attempt = tokio::spawn(tokio_tungstenite::connect_async(url));
 
         // A wss:// URL alone does not prove the gateway sent a ClientHello.
         let mut prefix = [0; 6];
@@ -2796,6 +2827,9 @@ mod tests {
         .expect("expected a TLS handshake at the hub");
         assert_eq!(prefix[0], 0x16, "expected a TLS handshake record");
         assert_eq!(prefix[5], 0x01, "expected a ClientHello");
+        assert!(matches!(attempt.await.unwrap(),
+            Err(tokio_tungstenite::tungstenite::Error::Http(response))
+            if response.status() == StatusCode::BAD_GATEWAY));
         gateway.stop().await;
     }
 

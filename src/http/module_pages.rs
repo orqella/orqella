@@ -1056,81 +1056,6 @@ fn socket_grant(
     state.socket_grant(scope, &ws_token(uri)?)
 }
 
-// Establish the upstream first: a browser must not observe OPEN (or a
-// guessed subprotocol) when a peer or sidecar rejects the handshake.
-async fn module_upgrade(
-    (mut ws, headers): (WebSocketUpgrade, HeaderMap),
-    mut request: Request<()>,
-    connector: Option<tokio_tungstenite::Connector>,
-    grant: Option<AccessLease>,
-    destination: Option<crate::pairing::PairLease>,
-    lease: Option<ModuleLease>,
-) -> Response {
-    let mut offered = String::new();
-    // requested_protocols() is a set. Preserve the client's preference
-    // order on both hops and use the set only to verify the chosen value.
-    for value in headers.get_all(header::SEC_WEBSOCKET_PROTOCOL) {
-        let Ok(protocols) = value.to_str() else {
-            return StatusCode::BAD_REQUEST.into_response();
-        };
-        for protocol in protocols.split(',').map(str::trim) {
-            if protocol.is_empty() {
-                return StatusCode::BAD_REQUEST.into_response();
-            }
-            if !offered.is_empty() {
-                offered.push_str(", ");
-            }
-            offered.push_str(protocol);
-            if offered.len() > 4096 {
-                return StatusCode::BAD_REQUEST.into_response();
-            }
-        }
-    }
-    if !offered.is_empty() {
-        let Ok(value) = HeaderValue::from_str(&offered) else {
-            return StatusCode::BAD_REQUEST.into_response();
-        };
-        request
-            .headers_mut()
-            .insert(header::SEC_WEBSOCKET_PROTOCOL, value);
-    }
-    let denied = || StatusCode::FORBIDDEN.into_response();
-    async fn backend_revoked(lease: Option<ModuleLease>) {
-        match lease {
-            Some(lease) => lease.revoked().await,
-            None => std::future::pending().await,
-        }
-    }
-    let (upstream, response) = tokio::select! {
-        biased;
-        _ = access_revoked(crate::pairing::current_access()) => return denied(),
-        _ = access_revoked(grant.clone()) => return denied(),
-        _ = access_revoked(destination.clone().map(AccessLease::Peer)) => return denied(),
-        _ = backend_revoked(lease.clone()) => return denied(),
-        result = tokio::time::timeout(
-            Duration::from_secs(15),
-            tokio_tungstenite::connect_async_tls_with_config(request, None, false, connector),
-        ) => match result {
-            Ok(Ok(pair)) => pair,
-            Ok(Err(_)) => return StatusCode::BAD_GATEWAY.into_response(),
-            Err(_) => return StatusCode::GATEWAY_TIMEOUT.into_response(),
-        }
-    };
-    if let Some(protocol) = response.headers().get(header::SEC_WEBSOCKET_PROTOCOL) {
-        if !ws.requested_protocols().any(|value| value == protocol) {
-            return StatusCode::BAD_GATEWAY.into_response();
-        }
-        ws.set_selected_protocol(protocol.clone());
-    }
-    guarded_upgrade(ws, grant, destination, move |socket| async move {
-        tokio::select! {
-            biased;
-            _ = backend_revoked(lease) => {},
-            _ = proxy::bridge(socket, upstream) => {},
-        }
-    })
-}
-
 async fn sidecar_upgrade(
     ws: (WebSocketUpgrade, HeaderMap),
     state: Arc<AppState>,
@@ -1157,7 +1082,7 @@ async fn sidecar_upgrade(
     request
         .headers_mut()
         .insert("X-Orqella-Module-Token", token);
-    module_upgrade(ws, request, None, grant, None, Some(lease)).await
+    websocket_upgrade(ws, request, None, grant, None, Some(lease)).await
 }
 
 pub(super) async fn module_ws(
@@ -1406,7 +1331,7 @@ pub(super) async fn remote_module_ws(
         "X-Orqella-Backend-Grant",
         HeaderValue::from_str(&backend.unwrap_or_default().to_string()).expect("UUID header"),
     );
-    module_upgrade(
+    websocket_upgrade(
         (ws, headers),
         request,
         state.peer_ws_connector(),
