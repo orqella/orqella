@@ -185,6 +185,48 @@ test("lost receipts: reconcile settings, paired devices and a reviewed job witho
   assert.equal((await reopened.read("info")).config.theme, other);
 });
 
+test("a lost theme generation receipt produces one theme and no replay across restart", async t => {
+  const fixture = await machine(t, { buildAgent: `
+    const fs = require("node:fs");
+    fs.copyFileSync("base.css", "theme.css");
+    fs.writeFileSync("theme.json", JSON.stringify({ name: "Evening sky", color_scheme: "dark" }));
+  ` });
+  const { hub, read, writes, lose } = await client(t, fixture);
+  await setAudit(hub, true);
+  const themes = themeAdmin(hub);
+  const initial = await themes.catalog();
+  assert.equal(initial.themes.filter(theme => theme.custom).length, 0);
+  const before = writes.length;
+  await assert.rejects(themes.generate(initial, " "), { code: "field" });
+  await assert.rejects(themes.generate(initial, "Cancelled", AbortSignal.abort()), { name: "AbortError" });
+  assert.equal(writes.length, before);
+  await lose("config/theme/agent", () => themes.generate(initial, "Evening sky"), "unconfirmed");
+  // The response body is gone. With audit enabled an independent reader
+  // can match the generated ID and distinguish selection from publication.
+  const events = async read => (await read("audit")).events.filter(event => event.action === "theme.agent");
+  const accepted = await events(read);
+  assert.equal(accepted.length, 1);
+  const { job, theme } = accepted[0].detail;
+  let result = await themes.status(job);
+  for (let i = 0; i < 100 && ["queued", "running"].includes(result.status); i++) {
+    await delay(50);
+    result = await themes.status(job);
+  }
+  assert.deepEqual([result.status, result.themeId, result.selection], ["succeeded", theme, "applied"]);
+  assert.equal((await read("config/theme")).theme, theme);
+  await assert.rejects(themes.generate(initial, "Stale"), { status: 409 });
+  await fixture.restart();
+  await assert.rejects(themes.status(job), { status: 401 });
+  const observer = await client(t, fixture);
+  const restored = themeAdmin(observer.hub);
+  const catalog = await restored.catalog();
+  assert.equal(catalog.selected, theme);
+  assert.deepEqual(catalog.themes.filter(item => item.custom).map(item => item.id), [theme]);
+  assert.deepEqual(await restored.status(job), result);
+  assert.deepEqual(await events(observer.read), accepted);
+  assert.deepEqual(await buildWorkshop(observer.hub, "local").list(), []);
+});
+
 test("a stale or cancelled disconnect cannot remove a replacement pairing", async t => {
   const peer = await machine(t, { machineId: "studio" });
   const source = await machine(t);
