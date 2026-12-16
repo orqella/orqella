@@ -256,6 +256,12 @@ pub(super) async fn native_session(
     if code.is_empty() {
         return (StatusCode::BAD_REQUEST, "an activation code is required").into_response();
     }
+    // Serialize consumption and session issuance with Direct withdrawal.
+    let _direct = if state.pairing.native_uses_tailnet(code) {
+        Some(state.tailnet_lock.lock().await)
+    } else {
+        None
+    };
     let Some(lease) = state.pairing.claim_native(code) else {
         return (
             StatusCode::UNAUTHORIZED,

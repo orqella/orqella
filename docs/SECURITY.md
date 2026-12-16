@@ -257,12 +257,17 @@ permission-checked RPC. `moduleOrigins=0` is the fail-closed kill switch.
   On a Tailnet pairing claim, verify the source with Serve and `whois`,
   including when no reverse URL is requested. Check the node again when
   a paired peer uses its token and when issuing and redeeming a native
-  unlock code. A LAN pairing does not depend on Direct.
+  unlock code. Recheck the source of a paired native session, including
+  scoped app requests. Disabling Direct or losing verified identity ends
+  affected native sessions and streams. Reconnecting requires a new proof;
+  it does not revive the old cookie. A LAN pairing does not depend on Direct.
 - The hub stores machine ID, node ID, display name and any reservation
   for an old machine ID in private `fleet-bindings.json` in its data
   directory. Backup, restore and Sync exclude this file. After restart, a saved discovery is paused
   until its node and `/peer/info` identity match again. An unreadable file
-  pauses discovery rather than silently replacing remembered identities.
+  pauses Tailnet routes rather than silently replacing remembered identities.
+  A different machine ID pauses the route across restarts, offline probes
+  and access denials until the original machine ID is verified again.
   Pairing a new installation on a known node reserves the displaced machine
   ID. Discovery cannot reactivate it or redirect existing links.
 - WebSocket and HTTP header handling should be covered by upstream-specific tests.

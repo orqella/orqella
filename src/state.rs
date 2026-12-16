@@ -68,6 +68,7 @@ pub struct AppState {
     pub pairing: Arc<PairingStore>,
     pub fleet_auth: FleetAuth,
     pub fleet_cache: RwLock<Vec<FleetPeer>>,
+    pub(crate) fleet_verified: std::sync::atomic::AtomicBool,
     pub tailnet: RwLock<Option<Arc<TailnetManager>>>,
     pub(crate) tailnet_lock: tokio::sync::Mutex<()>,
     pub tailnet_hosts: RwLock<HashSet<String>>,
@@ -178,6 +179,9 @@ impl AppState {
         // Even with automatic discovery off, an explicit re-pairing can
         // retire an old binding. Only show discovered rows when opted in.
         let remembered = crate::fleet::remembered(&paths);
+        if let Err(error) = &remembered {
+            tracing::warn!(%error, "cannot read local fleet bindings; pausing Tailnet routes");
+        }
         let admin_token = load_or_create_admin_token(&paths)?;
         let bootstrap_token = load_or_create_bootstrap_token(&paths)?;
         let mcp_token = if config.mcp.enabled {
@@ -194,7 +198,8 @@ impl AppState {
             builder,
             pairing,
             fleet_auth: FleetAuth::new(),
-            fleet_cache: RwLock::new(remembered),
+            fleet_verified: std::sync::atomic::AtomicBool::new(remembered.is_ok()),
+            fleet_cache: RwLock::new(remembered.unwrap_or_default()),
             tailnet: RwLock::new(None),
             tailnet_lock: tokio::sync::Mutex::new(()),
             tailnet_hosts: RwLock::new(HashSet::new()),
@@ -312,6 +317,32 @@ impl AppState {
                 .collect(),
         );
         self.withdraw_invalid_routes();
+        self.withdraw_native_sessions(&self.tailnet_status());
+    }
+
+    /// Drop the session sender to wake idle streams and socket owners. A
+    /// recovered route may mint fresh proof, never revive a previous cookie.
+    pub(crate) fn withdraw_native_sessions(&self, status: &crate::tailnet::TailnetStatus) {
+        let enabled = self.config().tailnet.enabled;
+        let verified = |lease: &PairLease| {
+            lease.tailnet_node_id.as_deref().is_none_or(|node| {
+                enabled
+                    && status.verified_node(node).is_some()
+                    && self.binding_allows(&lease.machine_id, node)
+            })
+        };
+        self.sessions
+            .write()
+            .expect("session lock")
+            .retain(|_, session| session.pair.as_ref().is_none_or(verified));
+        self.pairing.retain_native_codes(verified);
+    }
+
+    pub(crate) fn end_session(&self, id: uuid::Uuid) {
+        self.sessions
+            .write()
+            .expect("session lock")
+            .retain(|_, session| session.id != id);
     }
 
     pub fn fleet_peers(&self) -> Vec<FleetPeer> {
@@ -406,16 +437,14 @@ impl AppState {
     }
 
     pub(crate) fn binding_allows(&self, machine: &str, node: &str) -> bool {
-        self.fleet_cache
-            .read()
-            .expect("fleet cache lock")
-            .iter()
-            .all(|p| {
-                p.id() != machine
-                    || (!p.reserved
-                        && p.node_id == node
-                        && p.error.as_deref() != Some(crate::fleet::CHANGED))
-            })
+        self.fleet_verified
+            .load(std::sync::atomic::Ordering::Acquire)
+            && self
+                .fleet_cache
+                .read()
+                .expect("fleet cache lock")
+                .iter()
+                .all(|p| p.id() != machine || (!p.reserved && !p.changed && p.node_id == node))
     }
 
     pub fn peer_url(&self, peer: &PeerConfig) -> Option<String> {
@@ -609,10 +638,10 @@ impl AppState {
                     && routes.iter().any(|p| p.transport == PeerTransport::Tailnet)
                 {
                     Some(
-                        if fleet.iter().any(|p| {
-                            p.id() == id
-                                && (p.reserved || p.error.as_deref() == Some(crate::fleet::CHANGED))
-                        }) {
+                        if fleet
+                            .iter()
+                            .any(|p| p.id() == id && (p.reserved || p.changed))
+                        {
                             crate::fleet::CHANGED
                         } else if routes.iter().any(|p| {
                             p.transport == PeerTransport::Tailnet && p.tailnet_node_id.is_empty()
@@ -688,7 +717,7 @@ impl AppState {
                 latency_ms: probe
                     .map(|health| health.latency_ms)
                     .unwrap_or(peer.latency_ms as u128),
-                error: if peer.reserved || peer.error.as_deref() == Some(crate::fleet::CHANGED) {
+                error: if peer.reserved || peer.changed {
                     Some(crate::fleet::CHANGED.into())
                 } else if denied {
                     Some(crate::peers::DENIED.into())
@@ -1257,6 +1286,50 @@ mod coverage_tests {
             .await
             .unwrap();
         assert!(restarted.resolve_peer("device").is_none());
+    }
+
+    #[tokio::test]
+    async fn withdrawing_direct_ends_native_streams_without_revoking_pairings_or_lan() {
+        let root = tempfile::tempdir().unwrap();
+        let paths = paths(root.path());
+        paths.ensure().unwrap();
+        let state = AppState::new(paths, Config::default()).await.unwrap();
+        state
+            .pairing
+            .register_bound(
+                &crate::pairing::PairingSource {
+                    machine_id: "desktop".into(),
+                    name: "Desktop".into(),
+                    kind: "desktop".into(),
+                    transport: "tailnet".into(),
+                    url: None,
+                },
+                "paired",
+                "original",
+                |_| Ok(()),
+            )
+            .unwrap();
+        state
+            .pairing
+            .register_peer("direct", "Desk", "desktop", "direct", "lan", None)
+            .unwrap();
+        let paired = state.issue_session(state.pairing.peer_lease("paired"));
+        let lan = state.issue_session(state.pairing.peer_lease("lan"));
+        let local = state.issue_session(None);
+        let lease = state.session_grant(&paired).unwrap();
+        let socket = crate::pairing::REQUEST_ACCESS
+            .scope(Some(lease.clone()), async { state.ws_token("sample") })
+            .await;
+        assert!(state.socket_grant("sample", &socket).is_some());
+        state.stop_tailnet();
+        tokio::time::timeout(Duration::from_secs(1), lease.revoked())
+            .await
+            .unwrap();
+        assert!(state.socket_grant("sample", &socket).is_none());
+        assert!(!state.session_valid(&paired));
+        assert!(state.session_valid(&lan));
+        assert!(state.session_valid(&local));
+        assert!(state.pairing.peer_lease("paired").unwrap().valid());
     }
 
     #[tokio::test]

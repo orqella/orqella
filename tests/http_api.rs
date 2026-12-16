@@ -3911,6 +3911,7 @@ async fn cached_fleet_peers_without_current_identity_are_visible_but_paused() {
     let harness = Harness::new().await;
     harness.state.set_fleet_peers(vec![FleetPeer {
         reserved: false,
+        changed: false,
         node_id: "n-fleet".into(),
         machine_id: "machine-fleet".into(),
         name: "Studio".into(),
@@ -4233,6 +4234,21 @@ esac
         claim(Some(url.clone())).await.status(),
         StatusCode::CONFLICT
     );
+    // A broken binding store cannot spend the invitation or replace a token.
+    let saved_bindings = fs::read(&bindings).unwrap();
+    fs::write(&bindings, b"broken").unwrap();
+    assert_eq!(
+        claim(Some(format!("https://localhost:{port}")))
+            .await
+            .status(),
+        StatusCode::INTERNAL_SERVER_ERROR
+    );
+    assert_eq!(fs::read(&bindings).unwrap(), b"broken");
+    assert_eq!(
+        hub.state.pairing.verify_peer_token("test-only").as_deref(),
+        Some("studio")
+    );
+    fs::write(&bindings, saved_bindings).unwrap();
     let response = claim(Some(format!("https://localhost:{port}"))).await;
     assert_eq!(response.status(), StatusCode::OK);
     let result = body_json(response).await;
@@ -4268,12 +4284,53 @@ esac
     assert_eq!(unlock().await.status(), StatusCode::CONFLICT);
     identity("original");
     assert_eq!(redeem(code).await.status(), StatusCode::UNAUTHORIZED);
+    let open_session = async || {
+        let response = redeem(body_json(unlock().await).await["code"].clone()).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let cookie = response.headers()[header::SET_COOKIE]
+            .to_str()
+            .unwrap()
+            .split(';')
+            .next()
+            .unwrap();
+        let mut session = headers.clone();
+        session.insert(header::COOKIE, HeaderValue::from_str(cookie).unwrap());
+        session
+    };
+    let info =
+        |session: &HeaderMap| hub.request(Method::GET, "/api/v1/info", session.clone(), None);
+    let session = open_session().await;
+    assert_eq!(info(&session).await.status(), StatusCode::OK);
+    identity("different");
+    assert_eq!(info(&session).await.status(), StatusCode::UNAUTHORIZED);
+    identity("original");
+    assert_eq!(info(&session).await.status(), StatusCode::UNAUTHORIZED);
+    let session = open_session().await;
+    let pending = body_json(unlock().await).await["code"].clone();
+    inventory("different", "localhost", true);
+    assert_eq!(body_json(refresh().await).await[1]["online"], false);
+    inventory("original", "localhost", true);
+    // The mock accepts only the original outbound token. Verify the reverse
+    // pairing with an authenticated incoming request instead.
+    assert_eq!(refresh().await.status(), StatusCode::OK);
+    assert_eq!(ping().await.status(), StatusCode::OK);
+    assert_eq!(info(&session).await.status(), StatusCode::UNAUTHORIZED);
+    assert_eq!(redeem(pending).await.status(), StatusCode::UNAUTHORIZED);
+    let session = open_session().await;
     assert_eq!(
-        redeem(body_json(unlock().await).await["code"].clone())
+        hub.json(Method::POST, "/api/v1/tailnet/disable", json!({}))
             .await
             .status(),
         StatusCode::OK
     );
+    assert_eq!(
+        hub.json(Method::POST, "/api/v1/tailnet/enable", json!({}))
+            .await
+            .status(),
+        StatusCode::OK
+    );
+    assert_eq!(info(&session).await.status(), StatusCode::UNAUTHORIZED);
+    assert_eq!(info(&open_session().await).await.status(), StatusCode::OK);
     let mut outside = hub.admin_headers();
     outside.remove("x-orqella-admin-token");
     outside.insert(
@@ -4298,6 +4355,24 @@ esac
         .to_string(),
     )
     .unwrap();
+    // Force the last local write to fail after accepting the new credential.
+    // The old token generation and both files must agree after rollback.
+    let paired_file = hub.paths.data_dir.join("paired-devices.json");
+    let saved_pair = fs::read(&paired_file).unwrap();
+    let saved_bindings = fs::read(&bindings).unwrap();
+    let saved_revision = hub.state.pairing.list()[0].revision;
+    let config_file = &hub.paths.config_file;
+    let held = config_file.with_extension("held");
+    fs::rename(config_file, &held).unwrap();
+    fs::create_dir(config_file).unwrap();
+    assert_eq!(connect().await.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    fs::remove_dir(config_file).unwrap();
+    fs::rename(&held, config_file).unwrap();
+    assert!(fs::read(&paired_file).unwrap() == saved_pair);
+    assert_eq!(fs::read(&bindings).unwrap(), saved_bindings);
+    assert_eq!(hub.state.pairing.list()[0].revision, saved_revision);
+    assert!(hub.state.pairing.verify_peer_token("fresh-pair").is_none());
+    assert_eq!(hub.state.config().peers[0].tailnet_node_id, "original");
     assert_eq!(connect().await.status(), StatusCode::OK);
     assert_eq!(
         serde_json::from_slice::<Value>(&fs::read(&bindings).unwrap()).unwrap()[0]["node_id"],
@@ -4320,6 +4395,30 @@ esac
     );
     assert!(!root.join("wrong-host").exists());
     assert_eq!(system().await.status(), StatusCode::BAD_GATEWAY);
+    // Losing the ability to probe is not evidence the original installation
+    // returned. A config route must not leak its token to the replacement.
+    let mut config = (*hub.state.config()).clone();
+    config.tailnet.enabled = false;
+    let restarted = AppState::new(hub.paths.clone(), config).await.unwrap();
+    assert!(restarted.fleet_peers()[0].changed);
+    drop(restarted);
+    inventory("replacement", "127.0.0.1", false);
+    assert_eq!(body_json(refresh().await).await[1]["wake"], false);
+    assert!(hub.state.resolve_peer("studio").unwrap().url.is_none());
+    inventory("replacement", "127.0.0.1", true);
+    fs::write(root.join("deny"), "").unwrap();
+    assert_eq!(body_json(refresh().await).await[1]["online"], false);
+    assert!(hub.state.resolve_peer("studio").unwrap().url.is_none());
+    fs::remove_file(root.join("deny")).unwrap();
+    fs::write(peer.join("info"), "{").unwrap();
+    assert_eq!(body_json(refresh().await).await[1]["online"], false);
+    assert_eq!(system().await.status(), StatusCode::BAD_GATEWAY);
+    assert!(!root.join("wrong-host").exists());
+    fs::write(
+        peer.join("info"),
+        r#"{"machine_id":"new-studio","name":"Studio"}"#,
+    )
+    .unwrap();
     fs::write(
         root.join("claim"),
         json!({

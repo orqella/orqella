@@ -303,6 +303,11 @@ contacting the old address, offering Wake or choosing a namesake. Resume
 when the original node is verified, including at a new DNS name. Require a
 fresh pairing for a replacement or unbound route. Keep independent verified
 routes available. Discovery must also confirm a renamed hub's machine ID.
+Once a different machine ID has been observed, keep the mismatch across
+restart, denial and offline probes until the original identity is proven.
+Require **fresh native proof** after Direct withdrawal or loss of verified
+identity. End affected sessions, live connections and pending native codes.
+Keep the pairing so a verified client can reconnect without a pairing code.
 Keep the discovered machine-to-node bindings locally across restarts, with
 display names for offline rows. Do not transfer them in backups or Sync.
 Only a verified new pairing may replace an established binding.
@@ -315,6 +320,9 @@ Standalone Desktop can use the system Tailscale node list when a local
 daemon is absent or Direct is off locally. Verify the remote hub before
 connecting or unlocking, including on automatic reconnect. Rediscover
 unbound entries or pair them again if they hold a device credential.
+Retire shared Desktop origins for **all** conflicting profiles. Never copy
+ambiguous browser storage to either hub or reuse a retired assignment.
+Preserve unambiguous origins, credentials and shared dashboard data.
 
 ## Shared workspace
 

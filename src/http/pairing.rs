@@ -72,11 +72,24 @@ pub(super) async fn pairing_source_matches(
     headers: &HeaderMap,
     lease: &crate::pairing::PairLease,
 ) -> bool {
+    native_source_matches(state, headers, lease, false).await
+}
+
+pub(super) async fn native_source_matches(
+    state: &AppState,
+    headers: &HeaderMap,
+    lease: &crate::pairing::PairLease,
+    app: bool,
+) -> bool {
     let Some(id) = lease.tailnet_node_id.as_deref() else {
         return lease.valid();
     };
     let host = host_name(headers).unwrap_or("");
-    if id.trim().is_empty() || !state.tailnet_host_allowed(host) {
+    // A scoped app grant uses its own canonical Host via the native gateway.
+    let valid_host = || {
+        state.tailnet_host_allowed(host) || (app && app_route_for_state(state, headers).is_some())
+    };
+    if id.trim().is_empty() || !valid_host() {
         return false;
     }
     state
@@ -85,7 +98,7 @@ pub(super) async fn pairing_source_matches(
         .await
         .is_ok_and(|source| source.node_id == id)
         && state.config().tailnet.enabled
-        && state.tailnet_host_allowed(host)
+        && valid_host()
         && state.tailnet_status().verified_node(id).is_some()
         && state.binding_allows(&lease.machine_id, id)
         && lease.valid()
@@ -192,11 +205,29 @@ pub(super) async fn pairing_claim(
     } else {
         String::new()
     };
+    let _direct = if source.transport == "tailnet" {
+        let lock = state.tailnet_lock.lock().await;
+        if !state.config().tailnet.enabled
+            || state.tailnet_status().verified_node(&node_id).is_none()
+        {
+            return UNVERIFIED.into_response();
+        }
+        Some(lock)
+    } else {
+        None
+    };
     let _guard = state.pairing_lock.lock().expect("pairing operation");
+    if route.is_some()
+        && source.transport == "tailnet"
+        && let Err(error) = crate::fleet::check_pairing(&state)
+    {
+        return (StatusCode::INTERNAL_SERVER_ERROR, error.to_string()).into_response();
+    }
     let claim = match state
         .pairing
-        .claim_bound(body.code.trim(), &source, &node_id)
-    {
+        .claim_bound(body.code.trim(), &source, &node_id, |token| {
+            upsert_pair_route(&state, &source, token, &node_id)
+        }) {
         Ok(Some(claim)) => claim,
         Ok(None) => {
             return (
@@ -209,17 +240,6 @@ pub(super) async fn pairing_claim(
             return (StatusCode::INTERNAL_SERVER_ERROR, error.to_string()).into_response();
         }
     };
-    if let Err(error) = upsert_pair_route(
-        &state,
-        &source.machine_id,
-        &source.name,
-        route,
-        &claim.token,
-        &source.transport,
-        node_id,
-    ) {
-        return (StatusCode::INTERNAL_SERVER_ERROR, error.to_string()).into_response();
-    }
     state.audit(
         "pairing.claim",
         json!({ "source_machine_id": source.machine_id, "kind": source.kind }),
@@ -273,6 +293,12 @@ pub(super) async fn pairing_connect(
     let Some(node_id) = pairing_node(&state, &transport, target_url).await else {
         return UNVERIFIED.into_response();
     };
+    if transport == "tailnet" {
+        let _guard = state.pairing_lock.lock().expect("pairing operation");
+        if let Err(error) = crate::fleet::check_pairing(&state) {
+            return (StatusCode::INTERNAL_SERVER_ERROR, error.to_string()).into_response();
+        }
+    }
     let source = PairingSource {
         machine_id: config.machine_id.clone(),
         name: local_name(),
@@ -357,6 +383,20 @@ pub(super) async fn pairing_connect(
     {
         return UNVERIFIED.into_response();
     }
+    let _direct = if source.transport == "tailnet" {
+        let lock = state.tailnet_lock.lock().await;
+        if !state.config().tailnet.enabled
+            || !state
+                .tailnet_status()
+                .node_for_url(target_url)
+                .is_some_and(|node| node.node_id == node_id && node.online)
+        {
+            return UNVERIFIED.into_response();
+        }
+        Some(lock)
+    } else {
+        None
+    };
     let _guard = state.pairing_lock.lock().expect("pairing operation");
     if crate::pairing::current_access().is_some_and(|lease| !lease.valid()) {
         return StatusCode::UNAUTHORIZED.into_response();
@@ -368,18 +408,12 @@ pub(super) async fn pairing_connect(
         transport: source.transport.clone(),
         url: Some(target_url.to_string()),
     };
-    if let Err(error) = state.pairing.register_bound(&destination, token, &node_id) {
-        return (StatusCode::INTERNAL_SERVER_ERROR, error.to_string()).into_response();
-    }
-    if let Err(error) = upsert_pair_route(
-        &state,
-        machine_id,
-        name,
-        Some(target_url),
-        token,
-        &source.transport,
-        node_id,
-    ) {
+    if let Err(error) = state
+        .pairing
+        .register_bound(&destination, token, &node_id, |token| {
+            upsert_pair_route(&state, &destination, token, &node_id)
+        })
+    {
         return (StatusCode::INTERNAL_SERVER_ERROR, error.to_string()).into_response();
     }
     state.audit(
@@ -504,6 +538,15 @@ pub(super) async fn pairing_native_start(
         )
             .into_response();
     };
+    let _direct = if state
+        .pairing
+        .peer_lease(token)
+        .is_some_and(|lease| lease.tailnet_node_id.is_some())
+    {
+        Some(state.tailnet_lock.lock().await)
+    } else {
+        None
+    };
     if !token_allowed(&state, &headers, token).await {
         return UNVERIFIED.into_response();
     }
@@ -519,14 +562,14 @@ pub(super) async fn pairing_native_start(
 
 fn upsert_pair_route(
     state: &AppState,
-    machine_id: &str,
-    name: &str,
-    url: Option<&str>,
+    source: &PairingSource,
     token: &str,
-    transport: &str,
-    tailnet_node_id: String,
+    tailnet_node_id: &str,
 ) -> anyhow::Result<()> {
-    let transport = match transport {
+    let machine_id = source.machine_id.as_str();
+    let name = source.name.as_str();
+    let url = source.url.as_deref().filter(|_| source.kind == "hub");
+    let transport = match source.transport.as_str() {
         "tailnet" => PeerTransport::Tailnet,
         _ => PeerTransport::Direct,
     };
@@ -539,10 +582,14 @@ fn upsert_pair_route(
     {
         return Ok(());
     }
-    if transport == PeerTransport::Tailnet && url.is_some() {
-        crate::fleet::rebind(state, machine_id, &tailnet_node_id, name)?;
-    }
-    state.update_config(|config| {
+    let previous = if transport == PeerTransport::Tailnet && url.is_some() {
+        let previous = state.fleet_peers();
+        crate::fleet::rebind(state, machine_id, tailnet_node_id, name)?;
+        Some(previous)
+    } else {
+        None
+    };
+    let result = state.update_config(|config| {
         config
             .peers
             .retain(|peer| !(peer.machine_id == machine_id && peer.is_pair_route()));
@@ -557,9 +604,22 @@ fn upsert_pair_route(
             url: Some(url.trim_end_matches('/').to_string()),
             token: token.to_string(),
             priority: transport.default_priority(),
-            tailnet_node_id,
+            tailnet_node_id: tailnet_node_id.to_string(),
         });
-    })
+    });
+    if let Some(previous) = previous {
+        if let Err(error) = &result
+            && let Err(rollback) = crate::fleet::publish(state, previous)
+        {
+            state
+                .fleet_verified
+                .store(false, std::sync::atomic::Ordering::Release);
+            state.withdraw_native_sessions(&state.tailnet_status());
+            anyhow::bail!("{error}; restoring Tailnet bindings failed: {rollback}");
+        }
+        state.withdraw_native_sessions(&state.tailnet_status());
+    }
+    result
 }
 
 fn valid_transport_url(value: &str, transport: &str) -> bool {

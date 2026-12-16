@@ -28,6 +28,10 @@ pub struct FleetPeer {
     /// pairing of this machine ID may reactivate its saved links.
     #[serde(default)]
     pub reserved: bool,
+    /// A positive ID mismatch survives inconclusive probes. Only a matching
+    /// /peer/info or explicit pairing can clear it.
+    #[serde(skip)]
+    pub changed: bool,
     /// Tailscale node id. Stable for the life of the device registration.
     pub node_id: String,
     /// Orqella machine id reported by the remote daemon.
@@ -69,12 +73,15 @@ struct Binding {
     name: String,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     reserved: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    changed: bool,
 }
 
 impl Binding {
     fn paused(self) -> FleetPeer {
         FleetPeer {
             reserved: self.reserved,
+            changed: self.changed,
             node_id: self.node_id,
             machine_id: self.machine_id,
             name: self.name,
@@ -111,19 +118,14 @@ fn read_bindings(paths: &crate::config::Paths) -> anyhow::Result<Vec<Binding>> {
     Ok(bindings)
 }
 
-pub(crate) fn remembered(paths: &crate::config::Paths) -> Vec<FleetPeer> {
-    match read_bindings(paths) {
-        Ok(bindings) => bindings.into_iter().map(Binding::paused).collect(),
-        Err(error) => {
-            tracing::warn!(%error, "cannot read local fleet bindings; pausing discovery");
-            Vec::new()
-        }
-    }
+pub(crate) fn remembered(paths: &crate::config::Paths) -> anyhow::Result<Vec<FleetPeer>> {
+    Ok(read_bindings(paths)?
+        .into_iter()
+        .map(Binding::paused)
+        .collect())
 }
 
-/// Called with pairing_lock held. Never publish a first sighting without
-/// saving its binding, or overwrite a damaged file as though it were empty.
-pub(crate) fn publish(state: &AppState, peers: Vec<FleetPeer>) -> anyhow::Result<()> {
+fn checked_bindings(state: &AppState) -> anyhow::Result<Vec<Binding>> {
     let previous = read_bindings(&state.paths)?;
     let cached = state.fleet_peers();
     anyhow::ensure!(
@@ -135,10 +137,23 @@ pub(crate) fn publish(state: &AppState, peers: Vec<FleetPeer>) -> anyhow::Result
                     && p.reserved == binding.reserved)),
         "local fleet bindings changed; restart to verify them"
     );
+    Ok(previous)
+}
+
+/// Reject an unreadable history before spending a one-time pairing code.
+pub(crate) fn check_pairing(state: &AppState) -> anyhow::Result<()> {
+    checked_bindings(state).map(|_| ())
+}
+
+/// Called with pairing_lock held. Never publish a first sighting without
+/// saving its binding, or overwrite a damaged file as though it were empty.
+pub(crate) fn publish(state: &AppState, peers: Vec<FleetPeer>) -> anyhow::Result<()> {
+    let previous = checked_bindings(state)?;
     let mut bindings: Vec<_> = peers
         .iter()
         .map(|peer| Binding {
             reserved: peer.reserved,
+            changed: peer.changed,
             machine_id: peer.id().to_string(),
             node_id: peer.node_id.clone(),
             name: peer.name.clone(),
@@ -152,6 +167,9 @@ pub(crate) fn publish(state: &AppState, peers: Vec<FleetPeer>) -> anyhow::Result
         )?;
     }
     state.set_fleet_peers(peers);
+    state
+        .fleet_verified
+        .store(true, std::sync::atomic::Ordering::Release);
     Ok(())
 }
 
@@ -168,6 +186,7 @@ pub(crate) fn rebind(
     // Preserve every displaced ID even if multiple reinstalls share a node.
     for peer in peers.iter_mut().filter(|p| p.node_id == node) {
         peer.reserved = true;
+        peer.changed = false;
         peer.online = false;
         peer.url.clear();
         peer.error = Some(crate::peers::PAUSED.into());
@@ -175,6 +194,7 @@ pub(crate) fn rebind(
     peers.push(
         Binding {
             reserved: false,
+            changed: false,
             machine_id: machine.to_string(),
             node_id: node.to_string(),
             name: name.to_string(),
@@ -422,6 +442,7 @@ fn fleet_peer_from_info(
     };
     FleetPeer {
         reserved: false,
+        changed: false,
         node_id: peer.node_id.clone(),
         machine_id,
         name: if info.name.trim().is_empty() {
@@ -494,6 +515,7 @@ pub async fn discover(state: &AppState, status: &TailnetStatus) -> Vec<FleetPeer
                 Ok(fleet) => match previous {
                     Some(old) if old.id() != fleet.id() => {
                         let mut old = pause(old);
+                        old.changed = true;
                         old.error = Some(CHANGED.into());
                         Some(old)
                     }
@@ -679,6 +701,7 @@ mod tests {
     fn fleet_peer_uses_machine_id_then_node_id() {
         let mut peer = FleetPeer {
             reserved: false,
+            changed: false,
             node_id: "n123".into(),
             machine_id: "machine-1".into(),
             name: "Studio".into(),

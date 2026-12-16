@@ -196,6 +196,7 @@ impl TailnetManager {
         // Withdraw stale addresses before any further I/O (including discovery).
         *self.status.write().expect("tailnet status lock") = status.clone();
         state.withdraw_invalid_routes();
+        state.withdraw_native_sessions(&status);
         status
     }
 
@@ -225,19 +226,27 @@ impl TailnetManager {
             tracing::warn!(%error, "could not persist refreshed Tailscale route URLs");
         }
         if status.running && config.tailnet.fleet {
-            let before = state.fleet_peers();
+            let mut before = state.fleet_peers();
             let fleet = crate::fleet::discover(state, &status).await;
             let _guard = state.pairing_lock.lock().expect("pairing operation");
             // An explicit pairing during the scan wins over the stale scan.
             if state.fleet_peers() == before
-                && let Err(error) = crate::fleet::publish(state, fleet)
+                && let Err(error) = crate::fleet::publish(state, fleet.clone())
             {
                 tracing::warn!(%error, "fleet identity check failed");
+                state
+                    .fleet_verified
+                    .store(false, std::sync::atomic::Ordering::Release);
+                for old in &mut before {
+                    old.changed |= fleet.iter().any(|p| p.changed && p.id() == old.id());
+                }
                 state.set_fleet_peers(before.into_iter().map(crate::fleet::pause).collect());
                 status.error =
                     Some("Cannot verify local fleet bindings. Check fleet-bindings.json.".into());
             }
             mark_fleet_peers(&mut status, &state.fleet_peers());
+            state.withdraw_native_sessions(&status);
+            state.withdraw_invalid_routes();
         }
         *self.status.write().expect("tailnet status lock") = status.clone();
         state.set_tailnet_endpoints(
@@ -1205,6 +1214,7 @@ mod tests {
             &mut status,
             &[crate::fleet::FleetPeer {
                 reserved: false,
+                changed: false,
                 node_id: "n456".into(),
                 machine_id: "machine-serv".into(),
                 name: "eoluSERV".into(),

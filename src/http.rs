@@ -892,9 +892,29 @@ async fn host_and_csrf(
     } else {
         initiator
     };
+    // A paired WebView cookie is not proof of the current Serve caller.
+    // Check app grants too, after resolving their owning dashboard session.
+    if let Some(
+        lease @ AccessLease::Session {
+            id,
+            pair: Some(pair),
+            ..
+        },
+    ) = &access
+        && pair.tailnet_node_id.is_some()
+        && (!pairing::native_source_matches(&state, request.headers(), pair, local_app_path).await
+            || !lease.valid())
+    {
+        state.end_session(*id);
+        return api_error(
+            StatusCode::UNAUTHORIZED,
+            "session_changed",
+            "Reconnect to verify this paired device.",
+        );
+    }
     let revoking = matches!(
         path,
-        "/api/v1/pairing/revoke" | "/api/v1/pairing/revoke-all"
+        "/api/v1/pairing/revoke" | "/api/v1/pairing/revoke-all" | "/api/v1/tailnet/disable"
     );
     let mut response = crate::pairing::REQUEST_ACCESS
         .scope(

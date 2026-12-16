@@ -21,7 +21,7 @@ const MAX_PAIRED_DEVICES: usize = 256;
 const CLAIM_ATTEMPT_WINDOW: Duration = Duration::from_secs(60);
 const MAX_CLAIM_ATTEMPTS: usize = 30;
 
-#[derive(Debug, Serialize, Deserialize, Default)]
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub(crate) struct PairingData {
     #[serde(default)]
     version: u32,
@@ -29,7 +29,7 @@ pub(crate) struct PairingData {
     devices: Vec<PairedDevice>,
 }
 
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 struct PairedDevice {
     #[serde(skip)]
     generation: Generation,
@@ -55,7 +55,7 @@ struct PairedDevice {
 
 // Only this record owns the sender. Replacing or revoking a pairing drops it,
 // waking all existing streams, even if the same machine pairs again immediately.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 struct Generation {
     id: uuid::Uuid,
     live: tokio::sync::watch::Sender<()>,
@@ -215,6 +215,7 @@ struct PendingNative {
 
 pub struct PairingStore {
     path: PathBuf,
+    mutation: std::sync::Mutex<()>,
     data: RwLock<PairingData>,
     pending: RwLock<HashMap<String, PendingPair>>,
     native: RwLock<HashMap<String, PendingNative>>,
@@ -240,6 +241,7 @@ impl PairingStore {
         };
         Self {
             path,
+            mutation: std::sync::Mutex::new(()),
             data: RwLock::new(data),
             pending: RwLock::new(HashMap::new()),
             native: RwLock::new(HashMap::new()),
@@ -287,7 +289,7 @@ impl PairingStore {
     /// Claim a target-side pairing code. Returns the target identity and the
     /// shared token the source must store.
     pub fn claim(&self, code: &str, source: &PairingSource) -> Result<Option<PairingClaim>> {
-        self.claim_bound(code, source, "")
+        self.claim_bound(code, source, "", |_| Ok(()))
     }
 
     pub(crate) fn claim_bound(
@@ -295,6 +297,7 @@ impl PairingStore {
         code: &str,
         source: &PairingSource,
         node_id: &str,
+        publish: impl FnOnce(&str) -> Result<()>,
     ) -> Result<Option<PairingClaim>> {
         let Some(pending) = self
             .pending
@@ -308,7 +311,7 @@ impl PairingStore {
             return Ok(None);
         }
         let token = random_token();
-        self.register_bound(source, &token, node_id)?;
+        self.register_bound(source, &token, node_id, publish)?;
         Ok(Some(PairingClaim {
             target_machine_id: pending.target_machine_id,
             target_name: pending.target_name,
@@ -337,6 +340,7 @@ impl PairingStore {
             },
             token,
             "",
+            |_| Ok(()),
         )
     }
 
@@ -345,6 +349,7 @@ impl PairingStore {
         source: &PairingSource,
         token: &str,
         node_id: &str,
+        publish: impl FnOnce(&str) -> Result<()>,
     ) -> Result<()> {
         let machine_id = source.machine_id.trim();
         let name = &source.name;
@@ -360,7 +365,11 @@ impl PairingStore {
         }
         let token_hash = hash_token(token);
         let now = crate::util::now_iso();
-        let mut data = self.data.write().expect("pairing data lock");
+        // Readers keep the old generation until all local writes succeed.
+        // Do not hold the data lock across route publication: a health probe
+        // may already own the route lock while checking a pairing lease.
+        let _mutation = self.mutation.lock().expect("pairing mutation");
+        let mut data = self.data.read().expect("pairing data lock").clone();
         if data
             .devices
             .iter()
@@ -403,7 +412,16 @@ impl PairingStore {
                 revoked_at: None,
             });
         }
-        self.save(&data)
+        self.save(&data)?;
+        if let Err(error) = publish(token) {
+            self.save(&self.data.read().expect("pairing data lock"))
+                .map_err(|rollback| {
+                    anyhow::anyhow!("{error}; restoring paired devices failed: {rollback}")
+                })?;
+            return Err(error);
+        }
+        *self.data.write().expect("pairing data lock") = data;
+        Ok(())
     }
 
     /// Revoke every paired device token. Used when the local peer secret is
@@ -418,6 +436,7 @@ impl PairingStore {
     }
 
     fn revoke_matching(&self, machine_id: Option<&str>) -> Result<usize> {
+        let _mutation = self.mutation.lock().expect("pairing mutation");
         let mut data = self.data.write().expect("pairing data lock");
         let now = crate::util::now_iso();
         let mut revoked = 0;
@@ -517,6 +536,14 @@ impl PairingStore {
         })
     }
 
+    pub(crate) fn native_uses_tailnet(&self, code: &str) -> bool {
+        self.native
+            .read()
+            .expect("native pending lock")
+            .get(code.trim())
+            .is_some_and(|pending| pending.lease.tailnet_node_id.is_some())
+    }
+
     pub(crate) fn claim_native(&self, code: &str) -> Option<PairLease> {
         let pending = self
             .native
@@ -524,6 +551,13 @@ impl PairingStore {
             .expect("native pending lock")
             .remove(code.trim())?;
         (pending.expires > Instant::now() && pending.lease.valid()).then_some(pending.lease)
+    }
+
+    pub(crate) fn retain_native_codes(&self, verified: impl Fn(&PairLease) -> bool) {
+        self.native
+            .write()
+            .expect("native pending lock")
+            .retain(|_, pending| verified(&pending.lease));
     }
 
     fn save(&self, data: &PairingData) -> Result<()> {
