@@ -3053,6 +3053,92 @@ mod tests {
     }
 
     #[test]
+    fn update_select_remove_and_backup_observe_one_revision() {
+        use crate::backup::{create_backup, inspect_backup};
+        use store::{Change, Origin, Publication, Registry};
+        let home = tempfile::tempdir().unwrap();
+        let paths = Paths::from_root(home.path()).unwrap();
+        std::fs::write(&paths.config_file, "config_version = 3\n").unwrap();
+        install_bundle_dir(&paths, bundle("1.0.0", "primary", PAGE).path()).unwrap();
+        let initial = Registry::read(&paths).unwrap();
+        let primary = initial.default;
+        let pinned = store::change(
+            &paths,
+            initial.revision,
+            Change::Pin {
+                key: primary.clone(),
+                enabled: true,
+            },
+        )
+        .unwrap();
+        let alternative = |version| {
+            let dir = bundle(version, version, PAGE);
+            let mut manifest = read_manifest(dir.path()).unwrap();
+            manifest.product.id = "other".into();
+            let files = package::collect(&dir.path().join("web"), false).unwrap();
+            (manifest, files)
+        };
+        let key = Origin::Local.identity("other");
+        let (first, files) = alternative("1.0.0");
+        store::install(
+            &paths,
+            &first,
+            files,
+            Publication::local(false, Some(pinned.revision)),
+        )
+        .unwrap();
+        let before = Registry::read(&paths).unwrap();
+        let protected = json!(pinned.products[&primary]);
+        assert_eq!(before.default, primary);
+        assert_eq!(json!(before.products[&primary]), protected);
+
+        let (next, files) = alternative("2.0.0");
+        let backup = home.path().join("race.zip");
+        let start = std::sync::Barrier::new(4);
+        let change = |action| {
+            start.wait();
+            store::change(&paths, before.revision, action).map(|_| ())
+        };
+        let results = std::thread::scope(|scope| {
+            let update = scope.spawn(|| {
+                start.wait();
+                store::install(
+                    &paths,
+                    &next,
+                    files,
+                    Publication::local(false, Some(before.revision)),
+                )
+            });
+            let select = scope.spawn(|| change(Change::Select { key: key.clone() }));
+            let remove = scope.spawn(|| change(Change::Remove { key: key.clone() }));
+            start.wait();
+            create_backup(&paths, &backup).unwrap();
+            [update, select, remove].map(|task| task.join().unwrap())
+        });
+        assert_eq!(results.iter().filter(|r| r.is_ok()).count(), 1);
+        for error in results.iter().filter_map(|r| r.as_ref().err()) {
+            assert!(error.is::<store::StaleRevision>(), "{error}");
+        }
+        let [update, select, remove] = results;
+        let after = Registry::read(&paths).unwrap();
+        assert_eq!(json!(after.products[&primary]), protected);
+        assert_eq!(&after.default, if select.is_ok() { &key } else { &primary });
+        if remove.is_ok() {
+            assert!(!after.products.contains_key(&key));
+        } else {
+            let expected = if update.is_ok() { next } else { first };
+            assert_eq!(after.active(&key).unwrap().manifest, expected);
+        }
+        // An archive may precede or follow the winner, but must contain
+        // exactly that snapshot's registry and all its verified generations.
+        inspect_backup(&backup).unwrap();
+        let mut zip = zip::ZipArchive::new(std::fs::File::open(backup).unwrap()).unwrap();
+        let archived: Value =
+            serde_json::from_reader(zip.by_name("shell/registry-v2.json").unwrap()).unwrap();
+        assert!(archived == json!(before) || archived == json!(after));
+    }
+
+    #[test]
     fn rollback_protects_known_good_and_prunes_only_after_publication() {
         use store::{Change, Registry};
         let home = tempfile::tempdir().unwrap();
