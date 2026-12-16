@@ -86,8 +86,15 @@
 
 - Discovery reads the local netmap with `tailscale status --json`; it does not
   read or log node keys, auth keys, or other credentials.
-- With a local daemon, discovery uses that daemon's `/api/v1/tailnet` peer list
-  and the same bootstrap token; it never joins Tailscale separately.
+- With local Direct enabled, discovery uses the authenticated daemon's
+  `/api/v1/tailnet` peer list. Standalone Desktop also works with system
+  Tailscale when there is no local daemon or local Direct is off.
+- Pairing, opening a discovered hub, reconnecting and obtaining a WebView
+  unlock code require a unique verified Tailscale node ID and address.
+  A rename follows the original device, retaining the Serve port. A missing
+  or conflicting ID pauses the connection. Rediscover a saved address
+  without a node ID, or pair again if the entry has a device credential.
+  Discovery cannot reuse a paired token by matching a URL.
 - Candidate hubs must answer `/healthz` as Orqella. For discovered hubs the
   desktop must complete `POST /__orqella/tailnet-session` over Serve before
   reading hub configuration. The hub verifies the login and applies its

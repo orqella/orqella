@@ -339,14 +339,16 @@
       root.append(label);
       for (const hub of hubs) {
         const tailscaleAuth = hub.auth === "tailscale";
-        const detail = `${hub.tailnet_url}${
-          tailscaleAuth ? " · Tailscale session"
-          : hub.has_tailnet_token ? " · paired" : " · token missing, pair again"}`;
+        const status = !hub.tailnet_node_id
+          ? (tailscaleAuth ? "discover again to verify" : "pair again to verify")
+          : tailscaleAuth ? "Tailscale session"
+          : hub.has_tailnet_token ? "paired" : "token missing, pair again";
+        const detail = `${hub.tailnet_url} · ${status}`;
         root.append(hubRow(
           hub.name,
           detail,
           "Connect",
-          !tailscaleAuth && !hub.has_tailnet_token,
+          !hub.tailnet_node_id || (!tailscaleAuth && !hub.has_tailnet_token),
           () => connectTailnetMachine(hub),
         ));
       }
@@ -354,7 +356,7 @@
   }
 
   function hubButtons() {
-    return [...document.querySelectorAll("#tailnetHubs button, #tailnetMachines button")];
+    return [...document.querySelectorAll("#tailnetHubs button:enabled, #tailnetMachines button:enabled")];
   }
 
   async function connectTailnetMachine(hub) {
@@ -375,7 +377,7 @@
     const buttons = hubButtons();
     buttons.forEach((button) => { button.disabled = true; });
     try {
-      await call("connect_tailnet_hub", { url: hub.url, name: hub.name });
+      await call("connect_tailnet_hub", { url: hub.url, nodeId: hub.node_id, name: hub.name });
       // Successful connections navigate the main window to the dashboard.
     } catch (error) {
       showError(error);

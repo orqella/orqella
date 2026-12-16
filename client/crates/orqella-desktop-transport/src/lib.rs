@@ -93,6 +93,7 @@ pub struct NativeCode {
 /// One peer in the local system Tailscale netmap.
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct SystemTailnetPeer {
+    pub node_id: String,
     pub hostname: String,
     pub dns_name: String,
     pub online: bool,
@@ -116,6 +117,7 @@ pub struct SystemTailnetStatus {
 /// A hub that answered the Orqella health check on the tailnet.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct DiscoveredHub {
+    pub node_id: String,
     pub name: String,
     pub url: String,
 }
@@ -155,6 +157,8 @@ struct TailscaleNetJson {
 
 #[derive(Debug, Clone, Default, Deserialize)]
 struct TailscaleNodeJson {
+    #[serde(rename = "ID", default)]
+    node_id: String,
     #[serde(rename = "HostName", default)]
     hostname: String,
     #[serde(rename = "DNSName", default)]
@@ -215,13 +219,11 @@ fn parse_system_tailnet_status(raw: &str) -> Result<SystemTailnetStatus> {
     let mut peers = value
         .peers
         .into_values()
-        .filter_map(|peer| {
-            let dns_name = peer.dns_name.trim().trim_end_matches('.').to_string();
-            (!dns_name.is_empty()).then(|| SystemTailnetPeer {
-                hostname: peer.hostname.trim().to_string(),
-                dns_name,
-                online: peer.online,
-            })
+        .map(|peer| SystemTailnetPeer {
+            node_id: peer.node_id,
+            hostname: peer.hostname.trim().to_string(),
+            dns_name: peer.dns_name.trim().trim_end_matches('.').to_string(),
+            online: peer.online,
         })
         .collect::<Vec<_>>();
     peers.sort_by(|left, right| left.dns_name.cmp(&right.dns_name));
@@ -350,35 +352,76 @@ pub async fn probe_system_tailnet() -> SystemTailnetStatus {
     }
 }
 
-/// Build candidate hub URLs from online peers. The hub probe then checks
-/// `/healthz` before treating one as an Orqella hub.
-pub fn hub_candidates(peers: &[SystemTailnetPeer], port: u16) -> Vec<DiscoveredHub> {
-    let mut seen = std::collections::BTreeSet::new();
-    let mut hubs = Vec::new();
-    for peer in peers {
-        if !peer.online {
-            continue;
-        }
-        let dns_name = peer.dns_name.trim().trim_end_matches('.');
-        if dns_name.is_empty() {
-            continue;
-        }
-        let url = format!("https://{dns_name}:{port}");
-        if !seen.insert(url.clone()) {
-            continue;
-        }
-        let name = peer.hostname.trim();
-        let name = if name.is_empty() {
-            dns_name.split('.').next().unwrap_or(dns_name)
-        } else {
-            name
-        };
-        hubs.push(DiscoveredHub {
-            name: name.to_string(),
-            url,
-        });
+/// A missing or offline duplicate still makes the netmap ambiguous.
+fn unique_peer(peers: &[SystemTailnetPeer], peer: &SystemTailnetPeer) -> bool {
+    let dns = peer.dns_name.trim_end_matches('.');
+    peer.online
+        && !peer.node_id.trim().is_empty()
+        && !dns.is_empty()
+        && dns
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-'))
+        && peers.iter().all(|other| {
+            std::ptr::eq(other, peer)
+                || (peer.node_id != other.node_id
+                    && !dns.eq_ignore_ascii_case(other.dns_name.trim_end_matches('.')))
+        })
+}
+
+/// Only a new, explicit pairing may look up a node by address. A saved
+/// connection follows its original ID, preserving the selected Serve port.
+pub fn verified_hub(
+    peers: &[SystemTailnetPeer],
+    base: &str,
+    pinned: Option<&str>,
+) -> Result<DiscoveredHub> {
+    let mut url = url::Url::parse(&hub_base_url(base)?)?;
+    if url.scheme() != "https" {
+        bail!("Tailscale hubs must use an HTTPS Serve URL");
     }
-    hubs
+    let host = url
+        .host_str()
+        .context("missing hub host")?
+        .trim_end_matches('.');
+    let peer = peers
+        .iter()
+        .find(|peer| match pinned {
+            Some(id) => peer.node_id == id,
+            None => peer
+                .dns_name
+                .trim_end_matches('.')
+                .eq_ignore_ascii_case(host),
+        })
+        .filter(|peer| unique_peer(peers, peer))
+        .context(
+            "Connection paused. Verify the original device is online in Tailscale, then reconnect.",
+        )?;
+    let dns = peer.dns_name.trim_end_matches('.');
+    url.set_host(Some(dns))?;
+    if !url.host_str().is_some_and(|h| h.eq_ignore_ascii_case(dns)) {
+        bail!("Invalid Tailscale address");
+    }
+    Ok(DiscoveredHub {
+        node_id: peer.node_id.clone(),
+        name: if peer.hostname.trim().is_empty() {
+            dns.split('.').next().unwrap_or(dns).to_string()
+        } else {
+            peer.hostname.trim().to_string()
+        },
+        url: url.origin().ascii_serialization(),
+    })
+}
+
+/// A health reply is not identity evidence. Filter before sending any probes.
+pub fn hub_candidates(peers: &[SystemTailnetPeer], port: u16) -> Vec<DiscoveredHub> {
+    peers
+        .iter()
+        .filter(|peer| peer.online)
+        .filter_map(|peer| {
+            let base = tailnet_url(&peer.dns_name, port).ok()?;
+            verified_hub(peers, &base, Some(&peer.node_id)).ok()
+        })
+        .collect()
 }
 
 async fn hub_answers_health(client: &reqwest::Client, url: &str) -> bool {
@@ -409,6 +452,7 @@ pub async fn probe_hub_candidates(peers: &[SystemTailnetPeer], port: u16) -> Vec
     }
     let client = match reqwest::Client::builder()
         .timeout(HUB_HEALTH_TIMEOUT)
+        .redirect(reqwest::redirect::Policy::none())
         .no_proxy()
         .build()
     {
@@ -817,11 +861,13 @@ mod coverage_tests {
             },
             "Peer": {
                 "nodekey:one": {
+                    "ID": "server-id",
                     "HostName": "eoluSERV",
                     "DNSName": "server.tailnet-name.ts.net.",
                     "Online": true
                 },
                 "nodekey:two": {
+                    "ID": "laptop-id",
                     "HostName": "eoluMSI",
                     "DNSName": "laptop.tailnet-name.ts.net.",
                     "Online": false
@@ -845,6 +891,7 @@ mod coverage_tests {
         assert_eq!(
             candidates,
             vec![DiscoveredHub {
+                node_id: "server-id".into(),
                 name: "eoluSERV".into(),
                 url: "https://server.tailnet-name.ts.net:9443".into(),
             }]
@@ -868,24 +915,50 @@ mod coverage_tests {
     }
 
     #[test]
+    fn saved_hub_follows_only_the_original_node_and_keeps_its_port() {
+        let old = "https://server.tailnet-name.ts.net:8443";
+        let mut peers = parse_system_tailnet_status(&system_status_fixture().to_string())
+            .unwrap()
+            .peers;
+        let pinned = verified_hub(&peers, old, None).unwrap().node_id;
+        assert_eq!(pinned, "server-id");
+        assert!(verified_hub(&peers, old, Some("")).is_err());
+        peers[1].node_id = "replacement".into();
+        assert!(verified_hub(&peers, old, Some(&pinned)).is_err());
+        peers[0].node_id = pinned.clone();
+        peers[0].online = true;
+        assert_eq!(
+            verified_hub(&peers, old, Some(&pinned)).unwrap().url,
+            "https://laptop.tailnet-name.ts.net:8443"
+        );
+        peers[1].node_id = pinned.clone();
+        peers[1].online = false;
+        assert!(verified_hub(&peers, old, Some(&pinned)).is_err());
+    }
+
+    #[test]
     fn candidate_hubs_skip_offline_and_duplicate_peers() {
         let peers = vec![
             SystemTailnetPeer {
+                node_id: "a".into(),
                 hostname: "a".into(),
                 dns_name: "a.tail.ts.net.".into(),
                 online: true,
             },
             SystemTailnetPeer {
+                node_id: "a-copy".into(),
                 hostname: "a-copy".into(),
                 dns_name: "a.tail.ts.net.".into(),
                 online: true,
             },
             SystemTailnetPeer {
+                node_id: "b".into(),
                 hostname: "b".into(),
                 dns_name: "b.tail.ts.net.".into(),
                 online: false,
             },
             SystemTailnetPeer {
+                node_id: "c".into(),
                 hostname: "".into(),
                 dns_name: "c.tail.ts.net.".into(),
                 online: true,
@@ -894,16 +967,11 @@ mod coverage_tests {
         let candidates = hub_candidates(&peers, 9443);
         assert_eq!(
             candidates,
-            vec![
-                DiscoveredHub {
-                    name: "a".into(),
-                    url: "https://a.tail.ts.net:9443".into(),
-                },
-                DiscoveredHub {
-                    name: "c".into(),
-                    url: "https://c.tail.ts.net:9443".into(),
-                },
-            ]
+            vec![DiscoveredHub {
+                node_id: "c".into(),
+                name: "c".into(),
+                url: "https://c.tail.ts.net:9443".into(),
+            },]
         );
     }
 
