@@ -205,9 +205,27 @@ test("System metrics, Voice Assistant capture and revocation, Files media and do
     for (const isolated of [false, true]) {
       for (const atlas of [false, true]) {
         const page = await browser.newPage();
+        const failures = [];
+        page.on("pageerror", error => failures.push(error.message));
+        page.on("requestfailed", request => failures.push(
+          `${new URL(request.url()).pathname}: ${request.failure()?.errorText}`));
+        page.on("response", response => {
+          if (response.status() >= 400) failures.push(`${new URL(response.url()).pathname}: ${response.status()}`);
+        });
         try { await visit(page, hub, node, atlas, isolated); }
         catch (error) {
           t.diagnostic(`${atlas ? "Atlas" : "Official"} · ${node} · ${isolated ? "isolated" : "direct"}`);
+          for (const frame of page.frames()) {
+            const status = await frame.evaluate(() => ({
+              path: location.pathname, ready: document.readyState,
+              status: document.querySelector("#state")?.textContent,
+              error: document.querySelector("#state:not(.ok)") && document.querySelector("#updated")?.textContent,
+              frames: [...document.querySelectorAll("iframe")].map(el => el.title),
+              module: window.orqella?.context?.module?.id,
+            })).catch(() => "detached");
+            t.diagnostic(JSON.stringify(status));
+          }
+          t.diagnostic(JSON.stringify(failures.slice(-10)));
           throw error;
         } finally { await page.close(); }
       }
