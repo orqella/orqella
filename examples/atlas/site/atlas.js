@@ -198,7 +198,7 @@ async function ensureOnline(id, signal) {
   signal.throwIfAborted();
   if (!status || status.access_denied || typeof status.online !== "boolean") throw new Error("Machine unavailable or access denied.");
   if (status.online) return false;
-  if (!status.wake) throw new Error("Machine offline. No verified wake route.");
+  if (!status.wake) throw new Error(status.error || "Machine offline. No verified wake route.");
   if (!await wakeDestination({ node: id, start: target.wake }, { signal })) return null;
   signal.throwIfAborted();
   return true;

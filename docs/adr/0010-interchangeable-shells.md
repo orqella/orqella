@@ -294,6 +294,21 @@ may still have external writers. Keep them, active jobs and pending reviews
 out of bulk cleanup and automatic pruning. At capacity, reject new jobs
 until a slot is available rather than evicting protected work.
 
+## Tailnet route continuity
+
+Bind manual Tailnet routes to a unique Tailscale node ID during pairing.
+Require Direct for those routes. Never fill in an absent ID later from a
+matching address. Retain a paused machine during uncertainty, without
+contacting the old address, offering Wake or choosing a namesake. Resume
+when the original node is verified, including at a new DNS name. Require a
+fresh pairing for a replacement or unbound route. Keep independent verified
+routes available. Discovery must also confirm a renamed hub's machine ID.
+
+Standalone Desktop can use the system Tailscale node list when a local
+daemon is absent or Direct is off locally. Verify the remote hub before
+connecting or unlocking, including on automatic reconnect. Rediscover
+unbound entries or pair them again if they hold a device credential.
+
 ## Shared workspace
 
 Card visibility, order, position and dimensions all use the same identity:

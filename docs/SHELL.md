@@ -340,6 +340,16 @@ return route. Use HTTP(S) origins only, HTTPS for tailnet. Do not persist
 codes or replay a failed claim. Review `GET /api/v1/pairing` on each hub if
 confirmation is lost. No shell needs the shared credential.
 
+For `tailnet`, enable Direct on both hubs and enter the full HTTPS address
+published by Tailscale. The hub binds the pairing to the verified node ID.
+An address change follows that ID, never a display name. During an identity
+conflict, a missing identity, or while Direct is off, the affected route is
+paused. Show the machine's `error` and allow a refresh; never offer Wake for
+an unverified destination. A verified second route can still be used. A
+returning original node resumes automatically. A replacement device or an
+old pairing without a node ID requires a fresh pairing. Direct LAN routes
+are independent of this setting.
+
 With `platform.features` containing `pairing.disconnect`, show active
 `devices` with name, machine ID, transport and `current` (this session).
 Confirm the specific row before `POST /api/v1/pairing/revoke` with its

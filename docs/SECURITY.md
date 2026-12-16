@@ -249,7 +249,11 @@ permission-checked RPC. `moduleOrigins=0` is the fail-closed kill switch.
   so the substitution does not widen access; leave it off for apps that rely on
   the browser origin for their own CSRF policy.
 - Tailscale peers are reached through a pair token or a verified fleet Serve
-  identity over the peer API.
+  identity over the peer API. Stored Tailnet routes require Direct and a
+  unique current node ID to DNS mapping. Bind that ID at pairing, before
+  using a saved credential. Never adopt a node by matching a saved name.
+  Missing or conflicting identity pauses the route, including background
+  checks and Wake. Re-pair a replacement or an older unbound route.
 - WebSocket and HTTP header handling should be covered by upstream-specific tests.
 
 ## Sidecars

@@ -251,7 +251,9 @@ peer routes with Tailscale node ids and Serve URLs. When `[tailnet] fleet` is
 on, it also probes every online tailnet peer on the Serve port through
 `/api/v1/peer/info` and merges the hubs that answer into the machine list. The
 fleet cache is what makes a new tailnet machine appear without an Orqella
-pairing. `peers::probe` checks each machine through the same endpoint; the
+pairing. `peers::probe` checks each available route through `/api/v1/peer/ping`;
+the latest Tailscale node map gates both foreground and background traffic.
+Only the original verified ID can follow a rename. The
 dashboard node selector uses this inventory. The System module can request
 metrics from a peer. `/n/<node>/p/<mount>` forwards app requests to the peer's
 `/api/v1/peer/proxy/<mount>` endpoint. Legacy direct-URL, SSH, and Link entries
