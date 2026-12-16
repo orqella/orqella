@@ -27,14 +27,16 @@ jobs:
       - name: Build, run and verify from public inputs
         working-directory: kit
         run: |
+          set -euo pipefail
           export PLAYWRIGHT_MODULE="$RUNNER_TEMP/browser/node_modules/playwright/index.mjs"
           export ORQELLA_TEST_DAEMON="$GITHUB_WORKSPACE/release/orqella"
           "$ORQELLA_TEST_DAEMON" shell init "$RUNNER_TEMP/starter" --id org.example.starter --name Starter
           node conformance/run.mjs "$ORQELLA_TEST_DAEMON" "$RUNNER_TEMP/starter" core
           ORQELLA="$ORQELLA_TEST_DAEMON" sh examples/atlas/build.sh . "$RUNNER_TEMP/atlas"
-          ORQELLA="$ORQELLA_TEST_DAEMON" sh examples/atlas/check.sh . "$RUNNER_TEMP"/atlas/dist/*.tar.gz > "$RUNNER_TEMP/atlas.jsonl"
+          ORQELLA="$ORQELLA_TEST_DAEMON" sh examples/atlas/check.sh . "$RUNNER_TEMP"/atlas/dist/*.tar.gz |
+            tee "$RUNNER_TEMP/atlas.jsonl" |
+            jq -c '{client,status,chromium,failed:[.scenarios[] | select(.status != "passed") | .id]}'
           node conformance/matrix.mjs "$ORQELLA_TEST_DAEMON" "$RUNNER_TEMP"/atlas/dist/*.tar.gz "$RUNNER_TEMP/atlas.jsonl" > "$RUNNER_TEMP/atlas-matrix.json"
-          set -o pipefail
           node --test --test-reporter=tap --test-concurrency=1 conformance/{atlas,reader,wire,runner}.test.mjs | tee "$RUNNER_TEMP/author.tap"
           grep -qx '# skipped 0' "$RUNNER_TEMP/author.tap"
           grep -qx '# todo 0' "$RUNNER_TEMP/author.tap"

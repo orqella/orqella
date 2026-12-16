@@ -105,13 +105,17 @@ jobs:
           export ORQELLA_OFFICIAL_PACKAGE="$PWD/web/dist/orqella-shell-$(node -p "require('./web/package.json').version").tar.gz"
           "$ORQELLA_TEST_DAEMON" shell verify "$ORQELLA_OFFICIAL_PACKAGE"
           cd "$RUNNER_TEMP/public-kit"
+          : > "$RUNNER_TEMP/official.jsonl"
           for client in browser desktop android ios; do
+            echo "Checking official package: $client"
             options=()
             if [[ "$client" != browser ]]; then options+=("--simulate=$client"); fi
             node conformance/run.mjs "$ORQELLA_TEST_DAEMON" "$ORQELLA_OFFICIAL_PACKAGE" \
               core,modules,overview,settings,remote,apps,workspace,build,administration,fleet \
-              "$GITHUB_WORKSPACE/web/tests/navigation.json" "${options[@]}"
-          done > "$RUNNER_TEMP/official.jsonl"
+              "$GITHUB_WORKSPACE/web/tests/navigation.json" "${options[@]}" |
+              tee -a "$RUNNER_TEMP/official.jsonl" |
+              jq -c '{client,status,chromium,failed:[.scenarios[] | select(.status != "passed") | .id]}'
+          done
           node conformance/matrix.mjs "$ORQELLA_TEST_DAEMON" "$ORQELLA_OFFICIAL_PACKAGE" \
             "$RUNNER_TEMP/official.jsonl" > "$RUNNER_TEMP/official-matrix.json"
           "$RUNNER_TEMP/kit-browser/node_modules/.bin/tsc" --strict --noEmit --allowJs --module nodenext --target es2022 *.d.ts contracts/*.d.ts conformance/reader.js conformance/consumer.ts
@@ -142,6 +146,7 @@ jobs:
           sudo apt-get install -y bubblewrap
           bash tests/storage-boundaries.sh "$PWD/target/release/orqella" "$RUNNER_TEMP"/atlas/dist/*.tar.gz
           bash tests/check-signed-pair.sh web/dist/orqella-shell-*.tar.gz "$RUNNER_TEMP"/atlas/dist/*.tar.gz
+          export PLAYWRIGHT_MODULE="$RUNNER_TEMP/kit-browser/node_modules/playwright/index.mjs"
           bash tests/check-cutover.sh "$PWD/target/release/orqella" \
             web/dist/orqella-shell-*.tar.gz "$RUNNER_TEMP"/atlas/dist/*.tar.gz
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4

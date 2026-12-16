@@ -20,4 +20,7 @@ result=0
 run "$@" || result=1
 wait "$first" || result=1
 cat "$tmp/first.tap"
+if [[ -n ${PLAYWRIGHT_MODULE:-} ]]; then
+  node tests/dashboard-skew.mjs "$tmp/target/release/orqella" "$@" || result=1
+fi
 exit "$result"
