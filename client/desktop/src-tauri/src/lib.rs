@@ -3,8 +3,8 @@ use gtk::prelude::*;
 
 use anyhow::{Context, Result};
 use orqella_desktop_gateway::{
-    AppOriginConfig, FullscreenSetter, Gateway, GatewayConfig, SessionHealth, SettingsOpener,
-    Upstream,
+    AppOriginConfig, FullscreenSetter, Gateway, GatewayConfig, OriginStore, SessionHealth,
+    SettingsOpener, Upstream,
 };
 use orqella_desktop_transport::{
     DEFAULT_SERVE_PORT, DiscoveredHub, PairingRejected, SystemTailnetPeer, TailnetHub,
@@ -500,7 +500,7 @@ struct AppState {
     /// permission and navigation callbacks.
     gateway_origin: std::sync::Mutex<Option<String>>,
     /// Exact app origins registered with the running gateway.
-    navigation_origins: std::sync::Mutex<BTreeSet<String>>,
+    navigation_origins: std::sync::Mutex<orqella_desktop_gateway::AppOrigins>,
     /// Whether the bundled local settings/onboarding page is showing in the
     /// main window. The local page has privileged commands; the remote
     /// dashboard does not.
@@ -1660,16 +1660,29 @@ struct Profile {
     /// Stable app-origin leases keyed by hub/profile, mount, and canonical host.
     #[serde(default)]
     app_origins: BTreeMap<String, AppOriginLease>,
+    /// Hub profile -> node|mount|canonical host -> permanent dynamic slot.
+    #[serde(default)]
+    peer_app_origins: BTreeMap<String, BTreeMap<String, AppOriginLease>>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct AppOriginLease {
-    /// Last octet of the 127.0.0.x address (ignored on macOS, where the host
-    /// carries the isolation and the port is persisted instead).
+    /// Static 127.0.1.x or dynamic 127.<namespace>.x.2. On macOS the slot
+    /// is part of the dynamic hostname; the port is persisted separately.
     ip: u8,
+    /// Only pre-existing static assignments may use 127.0.0.x. Some other
+    /// addresses in that pool formerly hosted unrecorded dynamic apps.
+    #[serde(default)]
+    private_pool: bool,
     /// Preferred local port on macOS.
     #[serde(default)]
     port: Option<u16>,
+}
+
+impl AppOriginLease {
+    fn static_address(&self) -> IpAddr {
+        IpAddr::from([127, 0, u8::from(self.private_pool), self.ip])
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -1783,6 +1796,7 @@ impl Default for Profile {
             auto_connect: false,
             hubs: Vec::new(),
             app_origins: BTreeMap::new(),
+            peer_app_origins: BTreeMap::new(),
         }
     }
 }
@@ -1851,6 +1865,40 @@ impl Profile {
             .context("No isolated Desktop app origin is available")?;
         self.namespaces.insert(key.into(), ns);
         Ok(ns)
+    }
+
+    fn reserve_peer_app(
+        &mut self,
+        hub: &str,
+        owner: String,
+        port: Option<u16>,
+    ) -> Result<AppOriginLease> {
+        self.require_loaded()?;
+        let pool = self.peer_app_origins.entry(hub.to_owned()).or_default();
+        let mut used = BTreeSet::new();
+        for lease in pool.values() {
+            if !(2..=254).contains(&lease.ip) || !used.insert(lease.ip) {
+                anyhow::bail!(
+                    "Conflicting Desktop app origins. Check profile.json before reopening apps."
+                );
+            }
+        }
+        if let Some(lease) = pool.get_mut(&owner) {
+            if port.is_some() {
+                lease.port = port;
+            }
+            return Ok(lease.clone());
+        }
+        let ip = (2..=254)
+            .find(|slot| !used.contains(slot))
+            .context("All 253 private app addresses on this hub are reserved")?;
+        let lease = AppOriginLease {
+            ip,
+            port,
+            private_pool: true,
+        };
+        pool.insert(owner, lease.clone());
+        Ok(lease)
     }
 
     fn gateway_ports(&self, key: &str) -> Vec<u16> {
@@ -2968,6 +3016,15 @@ async fn allocate_app_origins(
             tracing::warn!(host = %host, canonical = %canonical, "ignoring app host outside the hub namespace");
             continue;
         }
+        // A mount added while Desktop was running already has an on-demand
+        // origin. Keep it when it later appears in the startup inventory.
+        if profile
+            .peer_app_origins
+            .get(profile_key)
+            .is_some_and(|pool| pool.contains_key(&app_origin_key("local", &proxy.id, host)))
+        {
+            continue;
+        }
         let key = app_origin_key(profile_key, &proxy.id, host);
         let lease = if let Some(lease) = profile.app_origins.get(&key) {
             lease.clone()
@@ -2976,7 +3033,11 @@ async fn allocate_app_origins(
                 tracing::warn!(mount = %proxy.id, "app origin pool is exhausted");
                 continue;
             };
-            let lease = AppOriginLease { ip, port: None };
+            let lease = AppOriginLease {
+                ip,
+                port: None,
+                private_pool: true,
+            };
             used.insert(ip);
             profile.app_origins.insert(key.clone(), lease.clone());
             changed = true;
@@ -2985,7 +3046,7 @@ async fn allocate_app_origins(
         result.push((
             key,
             AppOriginConfig {
-                ip: IpAddr::from([127, 0, 0, lease.ip]),
+                ip: lease.static_address(),
                 mount: proxy.id.clone(),
                 node: "local".into(),
                 canonical_host: host.clone(),
@@ -3008,7 +3069,6 @@ async fn remember_app_origin_ports(
     origins: &[(String, AppOriginConfig)],
 ) {
     let mut profile = state.profile.lock().await;
-    let mut navigation_origins = BTreeSet::new();
     let mut changed = false;
     for (key, origin_config) in origins {
         let Some(origin) = gateway.app_origin(origin_config.ip).await else {
@@ -3017,7 +3077,6 @@ async fn remember_app_origin_ports(
         let Ok(url) = url::Url::parse(&origin) else {
             continue;
         };
-        navigation_origins.insert(url.origin().ascii_serialization());
         let Some(port) = url.port() else {
             continue;
         };
@@ -3031,10 +3090,36 @@ async fn remember_app_origin_ports(
     *state
         .navigation_origins
         .lock()
-        .expect("navigation origin lock") = navigation_origins;
+        .expect("navigation origin lock") = gateway.app_origins();
     if changed && let Err(error) = save_profile(app, &profile) {
         tracing::warn!(%error, "could not save app origin ports");
     }
+}
+
+fn peer_origin_store(app: &tauri::AppHandle, state: &Arc<AppState>, hub: &str) -> OriginStore {
+    let app = app.clone();
+    let state = Arc::downgrade(state);
+    let hub = hub.to_owned();
+    Arc::new(move |owner, port| {
+        let app = app.clone();
+        let state = state.clone();
+        let hub = hub.clone();
+        Box::pin(async move {
+            let state = state.upgrade().context("Desktop closed")?;
+            let mut profile = state.profile.lock().await;
+            let mut next = profile.clone();
+            let lease = next.reserve_peer_app(&hub, owner.clone(), port)?;
+            let previous = profile
+                .peer_app_origins
+                .get(&hub)
+                .and_then(|pool| pool.get(&owner));
+            if previous.is_none_or(|old| old.port != lease.port) {
+                save_profile(&app, &next).context("could not save private app address")?;
+                *profile = next;
+            }
+            Ok((lease.ip, lease.port))
+        })
+    })
 }
 
 async fn start_gateway(
@@ -3079,6 +3164,8 @@ async fn start_gateway(
         .collect::<Vec<_>>();
 
     let mut last_error = None;
+    let store = peer_origin_store(app, state, profile_key);
+    let probe = remote.map(|(cookie, auth)| (cookie, auth == HubAuth::Paired));
     for port in ports {
         let config = GatewayConfig {
             bind: IpAddr::from([127, 0, 0, 1]),
@@ -3088,12 +3175,7 @@ async fn start_gateway(
             app_origins: app_origins.clone(),
             origin_namespace: namespace,
         };
-        let started = match &remote {
-            Some((probe, auth)) => {
-                Gateway::start_verified(config, probe.clone(), *auth == HubAuth::Paired).await
-            }
-            None => Gateway::start(config).await,
-        };
+        let started = Gateway::start_desktop(config, probe.clone(), store.clone()).await;
         match started {
             Ok(gateway) => {
                 // Commit the lease before any WebView can visit the origin.
@@ -3254,11 +3336,10 @@ async fn stop_gateway(state: &Arc<AppState>) {
         .lock()
         .expect("settings return lock") = None;
     *state.gateway_origin.lock().expect("gateway origin lock") = None;
-    state
+    *state
         .navigation_origins
         .lock()
-        .expect("navigation origin lock")
-        .clear();
+        .expect("navigation origin lock") = Default::default();
     let gateway = state.gateway.lock().await.take();
     if let Some(gateway) = gateway {
         gateway.stop().await;
@@ -3759,7 +3840,11 @@ mod tests {
         profile.last_target_name = Some("Hub".into());
         profile.app_origins.insert(
             "link-1|opencode|opencode.orqella.localhost".into(),
-            AppOriginLease { ip: 2, port: None },
+            AppOriginLease {
+                ip: 2,
+                port: None,
+                private_pool: false,
+            },
         );
         assert!(retain_tailnet_hubs(&mut profile));
         assert!(profile.hubs.is_empty());
@@ -3789,11 +3874,19 @@ mod tests {
             .insert("orphaned-link-hub".into(), 21477);
         profile.app_origins.insert(
             "tailnet-hub-1|opencode|opencode.orqella.localhost".into(),
-            AppOriginLease { ip: 2, port: None },
+            AppOriginLease {
+                ip: 2,
+                port: None,
+                private_pool: false,
+            },
         );
         profile.app_origins.insert(
             "orphaned-link-hub|opencode|opencode.orqella.localhost".into(),
-            AppOriginLease { ip: 3, port: None },
+            AppOriginLease {
+                ip: 3,
+                port: None,
+                private_pool: false,
+            },
         );
         assert!(retain_tailnet_hubs(&mut profile));
         assert_eq!(profile.hubs.len(), 1);
@@ -3810,6 +3903,68 @@ mod tests {
     }
 
     #[test]
+    fn peer_origins_are_permanent_per_hub_and_never_recycled_on_exhaustion() {
+        let mut profile = Profile::default();
+        let first = "studio|editor|editor.studio.orqella.localhost";
+        let second = "laptop|editor|editor.laptop.orqella.localhost";
+        let a = profile
+            .reserve_peer_app("home", first.into(), Some(19800))
+            .unwrap();
+        let b = profile
+            .reserve_peer_app("home", second.into(), None)
+            .unwrap();
+        assert_ne!(a.ip, b.ip);
+        let mut restored: Profile =
+            serde_json::from_slice(&serde_json::to_vec(&profile).unwrap()).unwrap();
+        restored.isolate_origins();
+        assert_eq!(
+            restored
+                .reserve_peer_app("home", second.into(), None)
+                .unwrap()
+                .ip,
+            b.ip
+        );
+        let reopened = restored
+            .reserve_peer_app("home", first.into(), None)
+            .unwrap();
+        assert_eq!((reopened.ip, reopened.port), (a.ip, Some(19800)));
+        for n in 0..251 {
+            restored
+                .reserve_peer_app("home", format!("peer{n}|app|app.orqella.localhost"), None)
+                .unwrap();
+        }
+        assert!(
+            restored
+                .reserve_peer_app("home", "extra".into(), None)
+                .is_err()
+        );
+        assert_eq!(
+            restored
+                .reserve_peer_app("home", first.into(), None)
+                .unwrap()
+                .ip,
+            a.ip
+        );
+        assert!(
+            restored
+                .reserve_peer_app("work", "extra".into(), None)
+                .is_ok()
+        );
+        restored
+            .peer_app_origins
+            .get_mut("home")
+            .unwrap()
+            .get_mut(first)
+            .unwrap()
+            .ip = b.ip;
+        assert!(
+            restored
+                .reserve_peer_app("home", second.into(), None)
+                .is_err()
+        );
+    }
+
+    #[test]
     fn shared_desktop_origins_are_retired_for_both_hubs_across_restart() {
         let mut profile: Profile = serde_json::from_str(r#"{
             "shell_ports":{"local":19477,"left":20477,"right":20477,"other":20478},
@@ -3822,6 +3977,10 @@ mod tests {
         assert_eq!(profile.namespace("other").unwrap(), 8);
         assert_eq!(profile.app_origins.len(), 1);
         assert_eq!(profile.app_origins["other|app|host"].ip, 4);
+        assert_eq!(
+            profile.app_origins["other|app|host"].static_address(),
+            IpAddr::from([127, 0, 0, 4])
+        );
         assert!(profile.retired_app_ips.contains(&3));
         let mut namespaces = BTreeSet::from([0, 7, 8]);
         let mut ports = BTreeSet::from([19477, 20477, 20478]);
@@ -4482,6 +4641,7 @@ mod tests {
             "http://opencode.orqella.localhost:8810/",
             "http://orqella.local:19477/",
             "http://opencode.hub-3f.orqella.local:54421/",
+            "http://peer-3-4.orqella-app.local:54421/",
         ] {
             assert!(covered(url), "{url} must be covered by the zoom capability");
         }
@@ -4495,8 +4655,8 @@ mod tests {
         }
     }
 
-    #[test]
-    fn navigation_allows_only_the_gateway_and_app_origins() {
+    #[tokio::test]
+    async fn navigation_allows_only_the_gateway_and_app_origins() {
         let state = AppState::new();
         *state.gateway_origin.lock().unwrap() = Some("http://127.0.0.1:19477".to_string());
         let allowed =
@@ -4504,18 +4664,17 @@ mod tests {
         assert!(allowed("http://127.0.0.1:19477/"));
         assert!(!allowed("http://127.0.0.1:9999/"));
         assert!(!allowed("http://127.0.0.2:8810/"));
-        state
-            .navigation_origins
-            .lock()
-            .unwrap()
-            .insert("http://127.0.0.2:8810".to_string());
-        state
-            .navigation_origins
-            .lock()
-            .unwrap()
-            .insert("http://home.orqella.localhost:8810".to_string());
-        assert!(allowed("http://127.0.0.2:8810/"));
-        assert!(allowed("http://home.orqella.localhost:8810/"));
+        let gateway = Gateway::start(GatewayConfig::local(0)).await.unwrap();
+        *state.navigation_origins.lock().unwrap() = gateway.app_origins();
+        let origin = gateway
+            .lease_app_origin("laptop", "home", "home.laptop.orqella.localhost")
+            .await
+            .unwrap();
+        assert!(allowed(&format!("{origin}files")));
+        assert!(!allowed(&origin.replace("http:", "https:")));
+        *state.navigation_origins.lock().unwrap() = Default::default();
+        assert!(!allowed(&origin));
+        gateway.stop().await;
         assert!(!allowed("https://example.com/"));
     }
 

@@ -160,6 +160,15 @@ The client remembers the last mode, hub, and shell port. A local daemon always
 wins on launch when one is running for the same user. If the preferred shell
 port is occupied it falls back to the next free loopback port.
 
+Desktop retries an unavailable paired hub while it is selected, up to a minute
+between attempts. Reopening after verification can replace unsaved edits.
+Disconnect, switch hubs or quit to stop retrying. A revoked pairing or a new
+installation requires pairing again.
+
+Apps whose old private address could not be verified start at a fresh address.
+You may need to sign in again. Desktop remembers up to 253 on-demand app
+addresses per hub and refuses to give another app an address already in use.
+
 ## Using the client
 
 - The dashboard, modules, Terminal, OpenCode, and Home Assistant load through

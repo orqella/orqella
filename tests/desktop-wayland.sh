@@ -25,7 +25,16 @@ mkdir -m700 "$XDG_RUNTIME_DIR" hub hub/config sample
 cat >hub/config/config.toml <<'CFG'
 config_version = 3
 machine_id = "desktop-test"
-proxy = []
+[[proxy]]
+id = "saved"
+title = "Saved"
+host = "saved.orqella.localhost"
+base_url = "http://127.0.0.1:32101"
+[[proxy]]
+id = "fresh"
+title = "Fresh"
+host = "fresh.orqella.localhost"
+base_url = "http://127.0.0.1:32102"
 [tailnet]
 enabled = false
 auto_serve = false
@@ -101,6 +110,7 @@ cat >"$profile" <<'JSON'
 {
   "shell_port":19477,
   "shell_ports":{"local":19477,"first":19477,"second":19478},
+  "app_origins":{"local|saved|saved.orqella.localhost":{"ip":7}},
   "hubs":[
     {"id":"first","name":"First","tailnet_url":"https://first.test:9443","tailnet_node_id":"one","machine_id":"first-hub"},
     {"id":"second","name":"Second","tailnet_url":"https://second.test:9443","tailnet_node_id":"two","machine_id":"second-hub"}
@@ -177,6 +187,47 @@ keys -k Tab -s 100 -k Tab -s 100 -k Return
 expect "Open Sample"
 test "$revision" = "$(/orqella shell list | jq -er .revision)"
 echo "Linux Desktop offline recovery, keyboard editing, zoom, reload and failed startup passed"
+
+# Resolve the same mount on two peers in opposite orders across an actual
+# Desktop restart. No external app, network or saved user profile is used.
+/orqella shell init leases --id org.example.leases --name Leases >/dev/null
+jq '.product.clients += ["desktop"]' leases/shell.json >updated.json
+mv updated.json leases/shell.json
+cat >leases/web/start.js <<'JS'
+(async () => {
+  const order = localStorage.getItem("peers") ? ["two", "one"] : ["one", "two"];
+  for (const [mount, address] of [["saved", "127.0.0.7"], ["fresh", "127.0.1.2"]]) {
+    const origin = await window.OrqellaClient.resolveApp({
+      node: "local", mount, host: `${mount}.orqella.localhost`
+    });
+    if (new URL(origin).hostname !== address) throw Error("Wrong local app host");
+  }
+  const origins = {};
+  for (const node of order) {
+    const origin = await window.OrqellaClient.resolveApp({
+      node, mount: "demo", host: `demo.${node}.orqella.localhost`
+    });
+    origins[node] = new URL(origin).hostname;
+  }
+  if (origins.one !== "127.0.2.2" || origins.two !== "127.0.3.2") throw Error("Wrong app host");
+  localStorage.setItem("peers", "saved");
+  document.body.innerHTML = `<h1>Verified peer order ${order.join(" ")}</h1>`;
+  window.dispatchEvent(new Event("orqella:shell-ready"));
+})();
+JS
+/orqella shell pack leases >/dev/null
+activate leases/dist/orqella-shell-0.1.0.tar.gz org.example.leases
+keys -k F5
+expect "Verified peer order one two"
+jq -e '.peer_app_origins.local | .["one|demo|demo.one.orqella.localhost"].ip == 2 and
+  .["two|demo|demo.two.orqella.localhost"].ip == 3' "$profile" >/dev/null
+test "$(stat -c %a "$profile")" = 600
+kill "$client"
+wait "$client" || true
+/orqella-desktop >restarted.log 2>&1 &
+client=$!
+expect "Verified peer order two one"
+echo "Desktop retained private peer app addresses after restart"
 CHECK
 then
   tail -12 "$tmp/session.log" >&2

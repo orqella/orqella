@@ -154,6 +154,24 @@ pub type NotificationSender = Arc<dyn Fn(String, String) + Send + Sync>;
 /// Callback used by the desktop shell to enter or leave native fullscreen.
 pub type FullscreenSetter = Arc<dyn Fn(bool) + Send + Sync>;
 
+/// Reserve an address before binding; on macOS also remember the bound port.
+type Reservation = std::pin::Pin<Box<dyn Future<Output = Result<(u8, Option<u16>)>> + Send>>;
+pub type OriginStore = Arc<dyn Fn(String, Option<u16>) -> Reservation + Send + Sync>;
+
+/// Read-only view for synchronous WebView navigation callbacks. Includes
+/// leases issued after the first document was loaded.
+#[derive(Default)]
+pub struct AppOrigins(Arc<RwLock<HashMap<String, String>>>);
+
+impl AppOrigins {
+    pub fn contains(&self, origin: &str) -> bool {
+        self.0.read().is_ok_and(|map| {
+            map.values()
+                .any(|value| value.trim_end_matches('/') == origin)
+        })
+    }
+}
+
 /// Payload accepted by the native notification endpoint.
 #[derive(Debug, Clone, Deserialize)]
 pub struct NotificationRequest {
@@ -179,7 +197,7 @@ pub struct GatewayConfig {
     /// Full app surfaces to expose on isolated loopback origins.
     pub app_origins: Vec<AppOriginConfig>,
     /// Second loopback octet for dynamic apps. Zero belongs to the local hub.
-    /// Keep all dynamic hosts distinct from saved 127.0.0.x app leases.
+    /// Keep dynamic hosts distinct from both static app address pools.
     pub origin_namespace: u8,
 }
 
@@ -357,6 +375,8 @@ impl Drop for AppListener {
 }
 
 struct AppOriginManager {
+    store: Option<OriginStore>,
+    allocating: tokio::sync::Mutex<()>,
     live: tokio::sync::watch::Receiver<()>,
     remote: Option<SessionWatch>,
     client: reqwest::Client,
@@ -374,12 +394,35 @@ struct AppOriginManager {
     listeners: tokio::sync::Mutex<HashMap<IpAddr, AppListener>>,
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", test))]
 fn macos_browser_host(canonical_host: &str) -> String {
     canonical_host
         .strip_suffix(".orqella.localhost")
         .map(|prefix| format!("{prefix}.orqella.local"))
         .unwrap_or_else(|| canonical_host.to_string())
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn app_browser_host(ip: IpAddr, canonical: &str, label: Option<&str>, namespace: u8) -> String {
+    // New assignments must not alias a canonical name used before ownership
+    // was recorded. The private slot identifies the app even if names overlap.
+    if let IpAddr::V4(ip) = ip {
+        match ip.octets() {
+            [127, 0, 1, slot] => return format!("app-{slot}.orqella-app.local"),
+            [127, hub, slot @ 2..=254, 2] => return format!("peer-{hub}-{slot}.orqella-app.local"),
+            _ => {}
+        }
+    }
+    let host = macos_browser_host(canonical);
+    let label = label
+        .map(str::to_owned)
+        .or_else(|| (namespace != 0).then(|| format!("hub-{namespace:02x}")));
+    if let Some(label) = label
+        && let Some(prefix) = host.strip_suffix(".orqella.local")
+    {
+        return format!("{prefix}.{label}.orqella.local");
+    }
+    host
 }
 
 /// `frame-src` sources that cover every app origin this gateway can allocate.
@@ -392,12 +435,13 @@ fn app_origin_frame_sources(port: u16, origin_namespace: u8) -> Vec<String> {
     #[cfg(target_os = "macos")]
     {
         let _ = (port, origin_namespace);
-        vec!["http://*.orqella.local:*".to_string()]
+        // Legacy static leases are added individually by rewrite_shell_csp.
+        vec!["http://*.orqella-app.local:*".to_string()]
     }
     #[cfg(not(target_os = "macos"))]
     {
         (2u8..=254)
-            .map(|last| format!("http://127.{origin_namespace}.{last}.1:{port}"))
+            .map(|last| format!("http://127.{origin_namespace}.{last}.2:{port}"))
             .collect()
     }
 }
@@ -452,13 +496,8 @@ async fn wait_for_mdns(host: String, port: u16) -> bool {
     .unwrap_or(false)
 }
 
-fn stable_hash(value: &str) -> u64 {
-    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
-    for byte in value.bytes() {
-        hash ^= u64::from(byte);
-        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
-    }
-    hash
+fn origin_owner(node: &str, mount: &str, host: &str) -> String {
+    format!("{node}|{mount}|{}", host.to_ascii_lowercase())
 }
 
 impl AppOriginManager {
@@ -481,7 +520,7 @@ impl AppOriginManager {
         if !valid_label(mount) || !(node == "local" || valid_label(node)) {
             return false;
         }
-        if !self.canonical_allowed(canonical_host) {
+        if !self.canonical_allowed(canonical_host) || !canonical_host.split('.').all(valid_label) {
             return false;
         }
 
@@ -545,26 +584,14 @@ impl AppOriginManager {
         browser_label: Option<&str>,
         preferred_port: Option<u16>,
     ) -> Result<String> {
-        // macOS only has 127.0.0.1 on lo0. Use a per-app `.orqella.local`
+        // macOS only has 127.0.0.1 on lo0. Use a per-app `.local`
         // hostname registered over mDNS plus a unique loopback port; this
         // avoids /etc/hosts, preserves host-scoped cookies, and needs no sudo.
         #[cfg(target_os = "macos")]
         let (bind, port, browser_host) = (
             IpAddr::V4(Ipv4Addr::LOCALHOST),
             preferred_port.unwrap_or(0),
-            {
-                let mut host = macos_browser_host(canonical_host);
-                let label = browser_label.map(str::to_string).or_else(|| {
-                    (self.origin_namespace != 0)
-                        .then(|| format!("hub-{:02x}", self.origin_namespace))
-                });
-                if let Some(label) = label {
-                    if let Some(prefix) = host.strip_suffix(".orqella.local") {
-                        host = format!("{prefix}.{label}.orqella.local");
-                    }
-                }
-                host
-            },
+            { app_browser_host(ip, canonical_host, browser_label, self.origin_namespace) },
         );
         #[cfg(not(target_os = "macos"))]
         let (bind, port, browser_host) = (
@@ -622,7 +649,8 @@ impl AppOriginManager {
         if !self.mount_host_allowed(node, mount, canonical_host) {
             bail!("app origin request is outside the hub namespace");
         }
-        let key = format!("{node}:{mount}");
+        let _guard = self.allocating.lock().await;
+        let key = origin_owner(node, mount, canonical_host);
         if let Some(origin) = self
             .app_origins
             .read()
@@ -633,25 +661,39 @@ impl AppOriginManager {
             return Ok(origin);
         }
 
-        let ip = {
+        // Never reuse the old unsaved hash pool (127.<hub>.<slot>.1).
+        let address = |slot| IpAddr::V4(Ipv4Addr::new(127, self.origin_namespace, slot, 2));
+        let (slot, preferred) = if let Some(store) = &self.store {
+            store(key.clone(), None).await?
+        } else {
+            // Standalone test gateways have no persistent browser profile.
             let listeners = self.listeners.lock().await;
-            let start = (stable_hash(&format!("{node}|{mount}")) % 253) as u16;
-            (0..253u16)
-                .find_map(|offset| {
-                    let last = 2 + ((start + offset) % 253) as u8;
-                    let address = Ipv4Addr::new(127, self.origin_namespace, last, 1);
-                    let ip = IpAddr::V4(address);
-                    (!listeners.contains_key(&ip)).then_some(ip)
-                })
-                .context("app origin pool is exhausted")?
+            let slot = (2..=254)
+                .find(|s| !listeners.contains_key(&address(*s)))
+                .context("app origin pool is exhausted")?;
+            (slot, None)
         };
+        let ip = address(slot);
+        if !(2..=254).contains(&slot) || self.origin_for_ip(ip).await.is_some() {
+            bail!("conflicting app origin reservation");
+        }
         let origin = self
-            .start_origin_listener(ip, canonical_host, None, None)
+            .start_origin_listener(ip, canonical_host, None, preferred)
             .await?;
-        let mut map = self.app_origins.write().expect("app origin map");
-        map.insert(key, origin.clone());
-        map.insert(mount.to_string(), origin.clone());
-        map.insert(canonical_host.to_string(), origin.clone());
+        #[cfg(target_os = "macos")]
+        if let Some(store) = &self.store {
+            let port = url::Url::parse(&origin)?.port();
+            if preferred != port
+                && let Err(error) = store(key.clone(), port).await
+            {
+                self.listeners.lock().await.remove(&ip);
+                return Err(error);
+            }
+        }
+        self.app_origins
+            .write()
+            .expect("app origin map")
+            .insert(key, origin.clone());
         Ok(origin)
     }
 
@@ -670,12 +712,13 @@ impl AppOriginManager {
         if !self.canonical_allowed(canonical_host) {
             bail!("app canonical host is outside the hub namespace");
         }
+        let _guard = self.allocating.lock().await;
+        let key = origin_owner(node, mount, canonical_host);
         if let Some(origin) = self.origin_for_ip(ip).await {
-            let mut map = self.app_origins.write().expect("app origin map");
-            map.insert(format!("{node}:{mount}"), origin.clone());
-            map.insert(mount.to_string(), origin.clone());
-            map.insert(canonical_host.to_string(), origin.clone());
-            return Ok(origin);
+            if self.app_origins.read().expect("app origin map").get(&key) == Some(&origin) {
+                return Ok(origin);
+            }
+            bail!("app origin already belongs to another application");
         }
         let origin = match self
             .start_origin_listener(ip, canonical_host, browser_label, preferred_port)
@@ -693,10 +736,10 @@ impl AppOriginManager {
             }
             Err(error) => return Err(error),
         };
-        let mut map = self.app_origins.write().expect("app origin map");
-        map.insert(format!("{node}:{mount}"), origin.clone());
-        map.insert(mount.to_string(), origin.clone());
-        map.insert(canonical_host.to_string(), origin.clone());
+        self.app_origins
+            .write()
+            .expect("app origin map")
+            .insert(key, origin.clone());
         Ok(origin)
     }
 
@@ -745,24 +788,32 @@ impl AppOriginManager {
 impl Gateway {
     /// Start the shell gateway.
     pub async fn start(config: GatewayConfig) -> Result<Self> {
-        Self::start_inner(config, None).await
+        Self::start_inner(config, None, None).await
     }
 
     /// Keep the authenticated probe private until the WebView exchanges
     /// its own proof. Neither cookie is injected into browser requests.
-    pub async fn start_verified(
+    pub async fn start_desktop(
         config: GatewayConfig,
-        probe: String,
-        paired: bool,
+        probe: Option<(String, bool)>,
+        store: OriginStore,
     ) -> Result<Self> {
-        Self::start_inner(config, Some((probe, paired))).await
+        Self::start_inner(config, probe, Some(store)).await
     }
 
     pub fn session_watch(&self) -> Option<SessionWatch> {
         self.manager.remote.clone()
     }
 
-    async fn start_inner(config: GatewayConfig, probe: Option<(String, bool)>) -> Result<Self> {
+    pub fn app_origins(&self) -> AppOrigins {
+        AppOrigins(self.manager.app_origins.clone())
+    }
+
+    async fn start_inner(
+        config: GatewayConfig,
+        probe: Option<(String, bool)>,
+        store: Option<OriginStore>,
+    ) -> Result<Self> {
         if !config.bind.is_loopback() {
             bail!("the gateway must bind to a loopback address");
         }
@@ -783,6 +834,8 @@ impl Gateway {
         let fullscreen_setter = Arc::new(RwLock::new(None));
         let (live, receiver) = tokio::sync::watch::channel(());
         let manager = Arc::new(AppOriginManager {
+            store,
+            allocating: tokio::sync::Mutex::new(()),
             live: receiver,
             remote: probe.map(|(cookie, paired)| SessionWatch {
                 client: client.clone(),
@@ -1058,7 +1111,8 @@ fn listener_host_allowed(host: &str, bind: IpAddr, shell: bool, canonical_host: 
         // Each listener answers only for the address it is bound to. This
         // stops the shell listener from serving other loopback app origins or
         // arbitrary `*.orqella.localhost` names.
-        return address == bind;
+        // macOS app listeners share the shell's IP, but never its cookie host.
+        return address == bind && (shell || bind != IpAddr::V4(Ipv4Addr::LOCALHOST));
     }
     if host.eq_ignore_ascii_case("localhost") {
         // The shell may also be reached as `localhost`; app listeners only
@@ -2074,7 +2128,6 @@ mod tests {
         (addr, task)
     }
 
-    #[cfg(target_os = "macos")]
     #[test]
     fn maps_localhost_app_hosts_to_mdns_names() {
         assert_eq!(
@@ -2085,6 +2138,25 @@ mod tests {
             macos_browser_host("opencode.laptop.orqella.localhost"),
             "opencode.laptop.orqella.local"
         );
+        let app = "edit.orqella.localhost";
+        assert_eq!(
+            app_browser_host([127, 0, 0, 2].into(), app, Some("hub-123"), 8),
+            "edit.hub-123.orqella.local"
+        );
+        assert_eq!(
+            app_browser_host([127, 0, 1, 2].into(), app, None, 0),
+            "app-2.orqella-app.local"
+        );
+        assert_eq!(
+            app_browser_host([127, 8, 2, 2].into(), app, None, 8),
+            "peer-8-2.orqella-app.local"
+        );
+        assert!(!listener_host_allowed(
+            "127.0.0.1:19477",
+            [127, 0, 0, 1].into(),
+            false,
+            "peer-8-2.orqella-app.local"
+        ));
     }
 
     #[test]
@@ -2161,15 +2233,15 @@ mod tests {
         let sources = app_origin_frame_sources(19477, 0);
         #[cfg(not(target_os = "macos"))]
         {
-            assert!(sources.contains(&"http://127.0.2.1:19477".to_string()));
-            assert!(sources.contains(&"http://127.0.254.1:19477".to_string()));
+            assert!(sources.contains(&"http://127.0.2.2:19477".to_string()));
+            assert!(sources.contains(&"http://127.0.254.2:19477".to_string()));
             assert!(!sources.iter().any(|s| s.starts_with("http://127.0.0.")));
             assert_eq!(sources.len(), 253);
             let length = sources.iter().map(|source| source.len() + 1).sum::<usize>();
             assert!(length < 8192, "frame-src is too large: {length} bytes");
         }
         #[cfg(target_os = "macos")]
-        assert_eq!(sources, vec!["http://*.orqella.local:*".to_string()]);
+        assert_eq!(sources, vec!["http://*.orqella-app.local:*".to_string()]);
     }
 
     #[test]
@@ -2302,14 +2374,14 @@ mod tests {
         let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
         let port = listener.local_addr().unwrap().port();
         let task = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-        let gateway = Gateway::start_verified(
+        let gateway = Gateway::start_inner(
             GatewayConfig {
                 port: 0,
                 upstream: Upstream::http("orqella.localhost", "127.0.0.1", port),
                 ..GatewayConfig::local(0)
             },
-            "orqella_session=probe".into(),
-            true,
+            Some(("orqella_session=probe".into(), true)),
+            None,
         )
         .await
         .unwrap();
@@ -2667,6 +2739,81 @@ mod tests {
         );
     }
     #[tokio::test]
+    async fn desktop_uses_saved_app_owners_across_reversed_open_order_and_refuses_failed_saves() {
+        let store: OriginStore = Arc::new(|owner, _| {
+            Box::pin(async move {
+                let slot = match owner.as_str() {
+                    "desk|edit|edit.desk.orqella.localhost" => 57,
+                    "desk|edit|edit.other.orqella.localhost" => 143,
+                    "laptop|edit|edit.desk.orqella.localhost" => 29,
+                    "conflict|edit|edit.desk.orqella.localhost" => 57,
+                    _ => bail!("profile write failed"),
+                };
+                Ok((slot, None))
+            })
+        });
+        let mut hosts = Vec::new();
+        for reverse in [false, true] {
+            let gateway = Gateway::start_desktop(
+                GatewayConfig {
+                    origin_namespace: 9,
+                    ..GatewayConfig::local(0)
+                },
+                None,
+                store.clone(),
+            )
+            .await
+            .unwrap();
+            let mut apps = [
+                ("desk", "edit.desk.orqella.localhost"),
+                ("desk", "edit.other.orqella.localhost"),
+                ("laptop", "edit.desk.orqella.localhost"),
+            ];
+            if reverse {
+                apps.reverse()
+            }
+            let mut opened = Vec::new();
+            for (node, host) in apps {
+                let origin = gateway.lease_app_origin(node, "edit", host).await.unwrap();
+                assert_eq!(
+                    origin,
+                    gateway.lease_app_origin(node, "edit", host).await.unwrap()
+                );
+                opened.push(
+                    url::Url::parse(&origin)
+                        .unwrap()
+                        .host_str()
+                        .unwrap()
+                        .to_owned(),
+                );
+            }
+            assert!(
+                gateway
+                    .lease_app_origin("conflict", "edit", "edit.desk.orqella.localhost")
+                    .await
+                    .is_err()
+            );
+            assert!(
+                gateway
+                    .lease_app_origin("missing", "edit", "edit.desk.orqella.localhost")
+                    .await
+                    .is_err()
+            );
+            assert_eq!(gateway.manager.listeners.lock().await.len(), 3);
+            if reverse {
+                opened.reverse();
+                assert_eq!(opened, hosts);
+            } else {
+                assert_ne!(opened[0], opened[2]);
+                #[cfg(not(target_os = "macos"))]
+                assert_eq!(opened, ["127.9.57.2", "127.9.143.2", "127.9.29.2"]);
+                hosts = opened;
+            }
+            gateway.stop().await;
+        }
+    }
+
+    #[tokio::test]
     async fn leases_new_app_origin_without_restart() {
         let (upstream_addr, upstream_task) = start_fake_hub().await;
         let gateway = Gateway::start(GatewayConfig {
@@ -2713,7 +2860,7 @@ mod tests {
         let origin = body["origin"].as_str().unwrap();
         if cfg!(target_os = "macos") {
             assert!(
-                origin.starts_with("http://newapp.orqella.local:"),
+                origin.starts_with("http://peer-0-2.orqella-app.local:"),
                 "{origin}"
             );
         } else {

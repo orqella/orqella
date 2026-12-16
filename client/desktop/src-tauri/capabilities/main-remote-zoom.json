@@ -11,7 +11,8 @@
       "http://orqella.localhost:*",
       "http://*.orqella.localhost:*",
       "http://orqella.local:*",
-      "http://*.orqella.local:*"
+      "http://*.orqella.local:*",
+      "http://*.orqella-app.local:*"
     ]
   },
   "permissions": ["allow-zoom-page"]

@@ -11,8 +11,9 @@ app is served on a dedicated loopback origin:
 
 ```text
 shell:  http://127.0.0.1:<stable-port>/
-app A:  http://127.0.0.2:<stable-port>/
-app B:  http://127.0.0.3:<stable-port>/
+app A:  http://127.0.1.2:<stable-port>/
+app B:  http://127.0.1.3:<stable-port>/
+peer:   http://127.<hub>.<slot>.2:<stable-port>/
 ```
 
 The gateway rewrites the upstream `Host`, `Origin`, `Referer`, `Location`, and
@@ -46,7 +47,15 @@ data store. Do not move apps onto the shell origin.
 
 ## Implementation notes
 
-- macOS uses per-app `*.orqella.local` names and unique loopback ports because
+- **Retire and remember (2026-12-16).** Earlier clients picked dynamic
+  addresses by hash without recording the owner. Opening colliding apps in
+  reverse order could expose cookies from another app. Keep unique saved
+  static leases, including legacy `127.0.0.x`, but never allocate new addresses
+  from that range or `127.<hub>.<slot>.1`. Leave old storage untouched.
+  Persist each new dynamic slot against the exact hub profile, node, mount
+  and canonical host before returning it. Refuse new leases after 253 per hub.
+- macOS uses new `*.orqella-app.local` names (existing saved apps keep
+  `*.orqella.local`) and unique loopback ports because
   only `127.0.0.1` exists on `lo0`. Those origins share a registrable domain,
   so app responses are marked `Origin-Agent-Cluster: ?1` to keep them
   origin-keyed.

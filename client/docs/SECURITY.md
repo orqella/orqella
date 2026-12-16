@@ -25,12 +25,17 @@
   are stopped. Retire conflicting assignments for all affected hubs without
   reading or copying old browser data. Keep unambiguous assignments. If
   Desktop cannot read or persist those reservations, connection stops.
+- Persist a [private app address](adr/0001-origin-and-app-surfaces.md) per
+  hub, node, mount and canonical host before returning it to a dashboard.
+  Stop issuing new dynamic addresses after 253 per hub. A conflicting
+  reservation or failed save blocks the launch. Only bound addresses are
+  eligible for native navigation; withdrawing the gateway clears the list.
 - Confines app framing to the shell origin with `frame-ancestors`, and marks
   app responses `Origin-Agent-Cluster: ?1` so sibling app subdomains cannot
   relax to one another with `document.domain`.
 - The app iframe delegates microphone, camera, display capture, fullscreen, and
-  clipboard permissions; the Tauri permission handler accepts all loopback and
-  app-origin hosts.
+  clipboard permissions. The native permission handler checks the current
+  WebView URL against the active dashboard origin.
 - Serves the dashboard adapter, including the native token, only at a per-run
   unguessable path and only for the shell document. Module/app documents do not
   receive it. Notification messages from embedded apps require a live frame
