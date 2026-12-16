@@ -146,7 +146,40 @@ jobs:
         if: github.event_name == 'workflow_dispatch'
         run: |
           set -euo pipefail
-          sudo apt-get install -y bubblewrap
+          sudo apt-get install -y bubblewrap apparmor
+          # Noble can deny loopback setup inside an unprivileged namespace.
+          # Grant userns only to a root-owned copy for this step. Never run
+          # the fixtures as root or fall back to the runner's network.
+          probe() {
+            bwrap --unshare-all --clearenv --ro-bind /usr /usr \
+              --symlink usr/lib /lib --symlink usr/lib64 /lib64 /usr/bin/true
+          }
+          if ! probe; then
+            test "$(cat /proc/sys/kernel/apparmor_restrict_unprivileged_userns)" = 1
+            sandbox=$(sudo mktemp -d /usr/local/lib/orqella-ci.XXXXXXXX)
+            loaded=false
+            policy() {
+              sudo apparmor_parser -K "$1" <<EOF
+          abi <abi/4.0>,
+          profile ${sandbox##*/} $sandbox/bwrap flags=(unconfined) {
+            userns,
+          }
+          EOF
+            }
+            cleanup() {
+              sudo rm -f "$sandbox/bwrap"
+              if "$loaded"; then policy -R; fi
+              sudo rmdir "$sandbox"
+            }
+            trap cleanup EXIT
+            sudo install -m 0755 /usr/bin/bwrap "$sandbox/bwrap"
+            sudo chmod 0711 "$sandbox"
+            policy -a
+            loaded=true
+            export PATH="$sandbox:$PATH"
+            test "$(command -v bwrap)" = "$sandbox/bwrap"
+            probe
+          fi
           bash tests/storage-boundaries.sh "$PWD/target/release/orqella" "$RUNNER_TEMP"/atlas/dist/*.tar.gz
           bash tests/check-signed-pair.sh web/dist/orqella-shell-*.tar.gz "$RUNNER_TEMP"/atlas/dist/*.tar.gz
           export PLAYWRIGHT_MODULE="$RUNNER_TEMP/kit-browser/node_modules/playwright/index.mjs"
