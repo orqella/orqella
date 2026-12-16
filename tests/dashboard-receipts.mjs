@@ -12,7 +12,7 @@ import { pathToFileURL } from "node:url";
 const kit = pathToFileURL(join(process.env.ORQELLA_SHELL_KIT, "kit.js"));
 const { createSession, HubError } = await import(kit);
 const { buildAgent, machine } = await import(new URL("conformance/fleet.mjs", kit));
-const { buildWorkshop, completeOnboarding, connectPairing, moduleAdmin, pairedDevices, revokePairing, saveBuildAgent,
+const { buildWorkshop, completeOnboarding, connectPairing, directStatus, moduleAdmin, pairedDevices, revokePairing, saveBuildAgent,
   saveModuleSettings, setAudit, startPairing, themeAdmin } = await import(new URL("admin.js", kit));
 
 async function client(t, fixture) {
@@ -61,6 +61,33 @@ async function client(t, fixture) {
     },
   };
 }
+
+test("Direct: lost enable and disable receipts do not imply that the dashboard is serving", async t => {
+  // The fixture's private Tailscale stub runs without any Serve forwarding.
+  const source = await machine(t, { serve: true });
+  const { hub, writes, read, lose } = await client(t, source);
+  const initial = await directStatus(hub);
+  assert.equal(initial.running, true);
+  assert.equal(initial.enabled, true);
+  assert.equal(initial.serving, false);
+  const before = writes.length;
+  await assert.rejects(directStatus(hub, "toggle"), { code: "field" });
+  await assert.rejects(directStatus(hub, "disable", AbortSignal.abort()), { code: "cancelled" });
+  assert.equal(writes.length, before);
+  for (const action of ["disable", "enable"]) {
+    await lose(`tailnet/${action}`, () => directStatus(hub, action));
+    const observed = await read("tailnet");
+    assert.equal(observed.enabled, action === "enable");
+    assert.equal((await directStatus(hub)).serving, false);
+  }
+  await source.restart();
+  await assert.rejects(directStatus(hub, "disable"), { status: 401 });
+  const fresh = await client(t, source);
+  const restored = await directStatus(fresh.hub);
+  assert.equal(restored.enabled, true);
+  assert.equal(restored.serve_configured, false);
+  assert.equal(restored.serving, false);
+});
 
 test("lost peer install, grant and removal receipts reconcile on the destination without replay", async t => {
   const peer = await machine(t, { fresh: true, permissions: ["app.open"] });

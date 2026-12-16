@@ -22,6 +22,44 @@ test(`${engine}: both packaged dashboards, module focus and embedded recovery`, 
   const browser = await browserType.launch({ executablePath: engine === "chromium" ? process.env.CHROMIUM_PATH : undefined });
   t.after(() => browser.close());
   t.diagnostic(`${engine} ${browser.version()}`);
+  await t.test("recovery: keyboard access after a delayed error and installation at double text size", async t => {
+    const fresh = await machine(t);
+    const page = await browser.newPage({ viewport: { width: 320, height: 640 }, reducedMotion: "reduce" });
+    t.after(() => page.close());
+    page.setDefaultTimeout(8000);
+    await fresh.unlock(page, "/__orqella/recovery");
+    await page.getByRole("status").filter({ hasText: "Hub:" }).waitFor();
+    await page.addStyleTag({ content: ":root { font-size: 200% }" });
+    const fits = () => page.evaluate(() => document.documentElement.scrollWidth <= innerWidth);
+    await page.getByText("Install a local shell", { exact: true }).press("Enter");
+    const picker = page.getByLabel("Shell archive (.tar.gz)");
+    const review = Promise.withResolvers();
+    await page.route("**/api/v1/shell/package", route => review.resolve(route), { times: 1 });
+    await picker.setInputFiles(products[1][1]);
+    const request = await review.promise;
+    assert.equal(await page.getByRole("button", { name: "Approve and install" }).count(), 0);
+    const error = "Archive unavailable: " + "a".repeat(512);
+    await request.fulfill({ status: 503, body: error });
+    const alert = page.getByRole("alert").filter({ hasText: error });
+    await alert.waitFor();
+    assert.ok(await alert.evaluate(el => el === document.activeElement));
+    assert.ok(await fits(), "Long error must reflow");
+    await page.keyboard.press("Shift+Tab");
+    assert.ok(await page.getByRole("link", { name: "Return to dashboard" }).evaluate(el => el === document.activeElement));
+    await picker.setInputFiles([]);
+    await picker.setInputFiles(products[1][1]);
+    const trust = page.getByRole("checkbox", { name: /reviewed this unsigned report/ });
+    // The hosted fixture also exercises an archive with no Connect report.
+    const install = page.getByRole("button", { name: "Approve and install" });
+    await install.waitFor();
+    if (await trust.count()) await trust.press("Space");
+    page.once("dialog", dialog => dialog.accept());
+    await install.press("Enter");
+    const card = page.getByRole("article", { name: /Atlas/ });
+    await card.locator("h2:focus").waitFor();
+    assert.ok(await fits(), "Installed dashboard must reflow");
+    assert.equal(JSON.parse(fresh.shell("list")).default, "embedded");
+  });
   await t.test("incompatible bridge stops before routing or product startup; restoring it preserves the selection", async t => {
     const page = await browser.newPage();
     t.after(() => page.close());
