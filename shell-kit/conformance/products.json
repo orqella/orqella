@@ -11,7 +11,7 @@
   },
   "vm-lab": {
     "repository": "orqella/orqella-vm-lab",
-    "commit": "91cd8019f787527f3e14545757fb72e25eeafbd9",
-    "sha256": "87d1f1b417a2782f0637d73100f7300ad151810e422c18429abb55ac90499e0b"
+    "commit": "b052b1c3f6ab4094055f0eb10f942cc2295f180d",
+    "sha256": "0225135c2c7ebb8aaf2ee0eb2f2bd2e23318b3d04e46c53be863601c6f8cb79f"
   }
 }

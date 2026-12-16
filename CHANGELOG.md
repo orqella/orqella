@@ -3,6 +3,25 @@
 All notable changes to the open-source Orqella core, dashboard, browser client,
 and desktop client are recorded here.
 
+## 0.21.0 — unreleased
+
+- Choose an approved dashboard for this visit, this client or the whole
+  hub. Use **Shells and recovery** or Ctrl/⌘+Shift+Period to return to the
+  embedded UI, inspect updates or repair a damaged copy.
+- Introduce schema 2 packages and the independently versioned Shell Kit
+  0.1.0. Back up before upgrading and follow the
+  [cutover guide](docs/shell/migrations/cutover.md). Legacy packages need
+  explicit import and approval. Update native clients and Connect together.
+- Keep module grants separate from dashboard approval. Preserve dashboard
+  layouts across products and check revisions before applying shared edits.
+  Manual updates now require the exact review returned by the update check.
+
+## Desktop 0.5.0 — unreleased
+
+- Use adapter 1 for dashboard startup, module and app frames, native
+  controls, and downloads. Open recovery from the native menu even when
+  the selected dashboard fails to start.
+
 ## 0.20.0 — 2026-12-14
 
 - Add best-effort dashboard sync. Each dashboard in **Settings → Dashboards**
