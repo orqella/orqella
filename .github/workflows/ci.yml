@@ -73,6 +73,7 @@ jobs:
           sudo apt-get install -y minisign
           cargo build --locked --release
           sh shell-kit/archive.sh
+          node --test contracts/shell/adapters.test.mjs
           bash tests/shell-kit-release.sh
           npm install --prefix "$RUNNER_TEMP/kit-browser" --ignore-scripts --save-exact playwright@1.64.1 typescript@5.9.3
           npm audit --prefix "$RUNNER_TEMP/kit-browser" --audit-level=high
@@ -104,6 +105,9 @@ jobs:
             ORQELLA_CONNECT_REPORT="$PWD/web/tests/connect-report.json" python3 web/scripts/package.py
           export ORQELLA_OFFICIAL_PACKAGE="$PWD/web/dist/orqella-shell-$(node -p "require('./web/package.json').version").tar.gz"
           "$ORQELLA_TEST_DAEMON" shell verify "$ORQELLA_OFFICIAL_PACKAGE"
+          mkdir "$RUNNER_TEMP/static"
+          tar -xzf "$ORQELLA_OFFICIAL_PACKAGE" -C "$RUNNER_TEMP/static" --no-same-owner
+          node "$RUNNER_TEMP/public-kit/conformance/boundaries.mjs" official "$RUNNER_TEMP/static/web"
           cd "$RUNNER_TEMP/public-kit"
           : > "$RUNNER_TEMP/official.jsonl"
           for client in browser desktop android ios; do

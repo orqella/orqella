@@ -27,6 +27,13 @@ Locally built, unpublished archives have a checksum only until signed.
 
 ## First dashboard
 
+For a static ES module build, run `node conformance/boundaries.mjs product
+PATH_TO_WEB` from the extracted kit. This optional lint checks literal imports
+against the build folder and flags dependencies on the official UI or private
+client bridges. It reads source without executing it. Computed imports need
+separate review. The lint complements the browser scenarios and does not
+establish trust in a dashboard.
+
 Start with `orqella shell init demo --id org.example.demo --name Demo`
 or copy `starter/` to `demo/web/` and put `kit.js` there. Use a disposable
 `ORQELLA_HOME` and set `ORQELLA_WEB_DIR` to the absolute `demo/web` path
@@ -200,6 +207,9 @@ review of the unsigned claim and shared-origin trust, then also set
 release uses `reviewed_connect` in the `approve` change. Check
 `connect_attested === true` on the exact release before offering it on
 shared-origin Connect.
+Each active JSON request and successful JSON response has a synthetic
+`examples` entry and at least one `x-invalid-examples` case. These illustrate
+wire shapes; sample identifiers, digests and codes cannot authorize actions.
 `conformance/check-http.mjs` checks examples and live exchanges in memory
 against the extracted schemas with Python `jsonschema==4.25.1`. Set
 `ORQELLA_TEST_DAEMON` and run `node --test conformance/check-http.mjs`.

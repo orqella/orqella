@@ -1,0 +1,76 @@
+// First-party source checks only. Never run a dashboard candidate in this
+// process. Boot the shipped adapter with the minimum native environment.
+import assert from "node:assert/strict";
+import { readFile } from "node:fs/promises";
+import { join, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
+import vm from "node:vm";
+import { checkSource } from "../../shell-kit/conformance/boundaries.mjs";
+import { protocols } from "./protocols.mjs";
+
+const { adapter } = protocols;
+const base = ["client", "version"];
+const mobile = ["appUnavailable", "switchHub", "openConnectionSettings", "disconnect",
+  "keepScreenOn", "backgroundKeepAlive", "setKeepScreenOn", "setBackgroundKeepAlive",
+  "setPullToRefresh", "download", "openExternal"];
+const cases = {
+  desktop: ["resolveApp", "registerFrame", "fullscreen", "notify", "settings", "openExternal"],
+  connect: ["sharedOrigin", "transportId", "basePath", "resolveApp", "documentUrl"],
+  mobile: [...mobile, "resolveApp", "openApp", "verifiedHandoff"],
+  simulated: ["requireIsolation", "moduleOriginSuffix"],
+};
+assert.deepEqual(new Set(Object.values(cases).flat()), new Set([...adapter.operations, ...adapter.flags]),
+  "New or removed adapter members require an explicit client case");
+
+export function verifyBridge(source, client, enabled = true) {
+  const kind = ["android", "ios"].includes(client) ? "mobile" : client;
+  checkSource(client, source, "bridge", adapter);
+  const window = new EventTarget();
+  window.top = window;
+  const location = new URL("http://127.0.0.1:41000/");
+  const parent = { __orqellaConnectFrame: () => ({ sharedOrigin: enabled, transportId: "fixture", basePath: "/fixture/" }) };
+  const config = { client, origin: location.origin, apps: enabled, keepScreenOn: false, backgroundKeepAlive: false };
+  vm.runInNewContext(kind === "mobile" ? `${source}(${JSON.stringify(config)});` : source,
+    { window, location, parent, URL, navigator: { serviceWorker: new EventTarget() } }, { timeout: 1000 });
+  const bridge = window.OrqellaClient;
+  assert.equal(bridge?.version, adapter.version);
+  assert.equal(bridge.client, client);
+  assert.ok(Object.isFrozen(bridge));
+  const property = Object.getOwnPropertyDescriptor(window, "OrqellaClient");
+  assert.ok(property.value === bridge && !property.writable && !property.configurable, `${client}: replaceable adapter`);
+  const expected = kind === "mobile" && !enabled ? mobile : cases[kind];
+  assert.deepEqual(Reflect.ownKeys(bridge).sort(), [...base, ...expected].sort(), `${client}: adapter drift`);
+  for (const key of expected) assert.equal(typeof bridge[key] === "function", adapter.operations.includes(key), key);
+  assert.deepEqual(Object.getOwnPropertyNames(window).sort(),
+    ["top", "OrqellaClient", ...kind === "mobile" ? ["__orqellaMobileReply"] : []].sort(), `${client}: hidden window property`);
+}
+
+export async function checkClient(kind, root) {
+  const source = path => readFile(join(root, path), "utf8");
+  const paths = {
+    desktop: ["client/crates/orqella-desktop-gateway/src/adapter.js", "client/crates/orqella-desktop-gateway/src/lib.rs",
+      "client/desktop/src-tauri/src/lib.rs"],
+    connect: ["connect/gateway-app-resolver.js", "connect-sw.js", "connect/gateway-core.js"],
+    mobile: ["adapter/mobile.js", "android/app/src/main/java/dev/orqella/mobile/MainActivity.kt",
+      "ios/OrqellaMobile/ContentView.swift"],
+  };
+  const [script, ...wrappers] = paths[kind];
+  const bridge = await source(script);
+  if (kind === "desktop") {
+    verifyBridge(bridge, kind);
+    for (const file of ["control", "open-app", "shortcut", "reconnect"]) {
+      const name = `src/assets/${file}.js`;
+      checkSource(name, await source(name), "controller", adapter);
+    }
+  } else {
+    for (const client of kind === "mobile" ? ["android", "ios"] : ["connect"]) {
+      for (const enabled of [true, false]) verifyBridge(bridge, client, enabled);
+    }
+  }
+  for (const path of wrappers) checkSource(path, await source(path), "bridge", adapter);
+  console.log(`Checked ${kind} adapter exports, wrappers and dashboard independence.`);
+}
+
+if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+  await checkClient(process.argv[2], resolve(process.argv[3]));
+}

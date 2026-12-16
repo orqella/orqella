@@ -37,7 +37,21 @@ export const examples = {
   "shell.applyFleet": [{ targets: [review] }, { targets: [review, review] },
     { targets: [review, { ...review, review: "b".repeat(64) }] }],
   "daemon.applyNode": [{ review: digest }, { confirm: true }],
+  "dashboards.sync": [{ revision: 1 }, { revision: -1 }],
+  "nodes.launchTarget": [{ action: "wake", node: "studio", expected: "studio" }, { action: "wake", node: "studio" }],
+  "modules.install": [{ index_id: "sample", index_version: "1.0.0" }, { url: null }],
+  "modules.update": [{ allow_unsigned: false }, { allow_unsigned: "false" }],
+  "modules.checkpoint": [{ message: "Before change" }, { message: null }],
+  "builds.start": [{ prompt: "Build a clock" }, { prompt: "" }],
+  "config.audit": [{ enabled: true }, { enabled: 1 }],
+  "themes.generate": [{ theme_revision: revision, prompt: "Dark blue" }, { theme_revision: revision, prompt: " " }],
+  "pairing.connect": [{ code: "synthetic", target_url: "https://studio.example", transport: "tailnet" }, { code: "synthetic" }],
 };
+examples["shell.apply"] = examples["daemon.applyNode"];
+examples["daemon.applyFleet"] = examples["shell.applyFleet"];
+examples["nodes.startBuild"] = examples["builds.start"];
+for (const action of ["install", "update", "checkpoint"]) examples[`nodes.${action}`] = examples[`modules.${action}`];
+for (const action of ["rpc", "lifecycle"]) examples[`modules.${action}`] = examples[`nodes.${action}`];
 
 const progress = { phase: "review", issue: "", agent: "example", name: "Probe", review: true,
   changes: { added: 1, modified: 0, deleted: 0, truncated: false } };
@@ -78,6 +92,12 @@ export const documents = {
     { ...recipe, machines: [{ modules: [{ id: "sample", version: "1.0.0+private" }] }] }],
   Destination: [open, {}, { ...open, path: "//example.org" }, { ...open, external: true, url: "https://example.org" }],
 };
+const manifest = { schema: 2, version: "1.0.0", tree_sha256: digest, entry: "index.html", api_min: "1.1", api_max: "1.1",
+  product: { id: "org.example.atlas", name: "Atlas", profiles: ["core"], clients: ["browser"], adapter: 1, sdk: 1, broker: 1 },
+  assets: [{ path: "index.html", size: 128, sha256: digest }] };
+const check = { ok: true, available: true, review: digest, current: "1.0.0", latest: "1.1.0" };
+const direct = { installed: true, enabled: true, running: true, serve_configured: true,
+  serve_url: "https://studio.example:9443", peers: [], error: null };
 export const responses = {
   "session.status": [session, { ...session, privileged: null }],
   "hub.info": [info, { ...info, platform: {} }],
@@ -104,4 +124,88 @@ export const responses = {
   "shell.applyFleet": [{ local: null, peers: [{ ok: true, action: "skipped", reason: "unsupported_peer", node: "studio", id: "studio" }] },
     { local: null, peers: [{ ok: true }] }],
   "products.list": [registry, { ...registry, products: [{ ...installation, pinned: null }] }],
+  "products.change": [{ ok: true, signed_out: true, reconnect_required: true }, { ok: true, signed_out: true }],
+  "products.package": [{ installed: false, digest, manifest }, { installed: false, digest }],
+  "products.publisher": [{ installed: false, digest, review: { revision, channel: examples["products.publisher"][0],
+    manifest, signer: digest, below_previous_high: null } }, { installed: false, digest }],
+  "products.update": [installation.update, { installed: true }],
+  "shell.status": [{ revision, default: "embedded", configured_version: "1.0.0", launch: "embedded",
+    active: info.shell, update: installation.update }, { active: info.shell }],
+  "shell.check": [check, { ...check, review: "wrong" }],
+  "shell.apply": [{ ok: true, id: "studio", node: "studio", action: "installed" }, { ok: true, node: "studio" }],
+  "shell.fleet": [[{ ok: false, id: "studio", name: "Studio", error: "Offline" }], [{ ok: false }]],
+  "daemon.check": [{ local: check, peers: [] }, { local: check }],
+  "daemon.status": [{ status: "idle" }, { status: null }],
+  "history.list": [{ audit_enabled: true, partial: false, truncated: false, events: [] }, { events: [] }],
+  "system.get": [{ hostname: "studio", os: "linux", arch: "x86_64", uptime_secs: 10,
+    cpu_percent: 2, memory_used: 8, memory_total: 16, processes: 3 }, { hostname: "studio" }],
+  "nodes.launchTarget": [{ node: "studio", live: false }, { node: "studio" }],
+  "nodes.wake": [{ ok: true, node: "studio", name: "Studio", online: false, sent: 1, tcp_targets: 1, tcp_connected: 0 },
+    { ok: true, node: "studio" }],
+  "directories.list": [{ path: "/", parent: null, home: "/example", entries: [] }, { path: "/" }],
+  "catalog.list": [{ schema: 1, api_version: "1", platform: "linux", modules: [] }, { modules: [] }],
+  "services.list": [[{ id: "demo", title: "Example", base_url: "http://localhost:80", host: launch.host, websocket: true }], [{}]],
+  "peers.list": [[machine], [{ id: "studio" }]],
+  "peers.sync": [{ ok: true, peer: "studio", module: "sample" }, { ok: true }],
+  "modules.rpc": [{ ok: true, result: { id: "sample", name: "Probe", version: "1.0.0" } }, { ok: false, result: {} }],
+  "modules.remove": [{ ok: true, kept_data: true }, { ok: true }],
+  "modules.enable": [{ ok: true, sidecar_error: null }, { ok: true, sidecar_error: false }],
+  "modules.disable": [{ ok: true }, { ok: false }],
+  "modules.log": [{ module: "sample", text: "Started" }, { text: "Started" }],
+  "modules.restart": [{ ok: true, sidecar: { state: "running" } }, { ok: true, sidecar: null }],
+  "nodes.moduleAccess": [{ revision }, { revision: 1 }],
+  "builds.start": [{ ok: true, job: { ...job, status: "running" } }, { ok: true, job: revision }],
+  "builds.clear": [{ ok: true, removed: 2 }, { ok: true, removed: -1 }],
+  "builds.get": [job, { ...job, status: null }],
+  "builds.remove": [{ ok: true, removed: revision }, { ok: true, removed: 1 }],
+  "nodes.workshopInfo": [{ protocol: 1, clear_finished: true, agent: "example", configured: true, available: true, viewer: false },
+    { protocol: 1 }],
+  "apps.status": [{ ok: true, id: "demo", title: "Demo", url: "https://demo.example", latency_ms: 3 }, { ok: true }],
+  "apps.handoff": [{ delivered: false }, { delivered: 0 }],
+  "config.audit": [{ ok: true, enabled: false }, { ok: true }],
+  "config.theme": [{ ok: true, theme: "signal", theme_stamp: "1", theme_revision: revision }, { ok: true, theme: "signal" }],
+  "themes.generate": [{ ok: true, job: { ...job, kind: "theme" }, theme_id: "blue", theme_name: "Blue" }, { ok: true, job }],
+  "config.agentEdit": [{ ok: true, agent, agent_available: false }, { ok: true, agent }],
+  "setup.opencode": [{ ok: true, opencode: {}, actions: [], warnings: [] }, { ok: true, actions: [] }],
+  "pairing.list": [{ devices: [{ revision, machine_id: "studio", name: "Studio", current: true, kind: "desktop",
+    transport: "tailnet", revoked: false }] }, { devices: [{}] }],
+  "pairing.start": [{ code: "synthetic", expires_in_secs: 60, machine_id: "studio", name: "Studio" }, { code: "synthetic" }],
+  "pairing.connect": [{ target: { machine_id: "studio", name: "Studio", url: "https://studio.example", transport: "tailnet" } }, { target: {} }],
+  "pairing.revoke": [{ ok: true, machine_id: "studio", revision }, { ok: true, machine_id: "studio" }],
+  "pairing.revokeAll": [{ ok: true, revoked: 2 }, { ok: true, revoked: -1 }],
+  "tailnet.status": [direct, { ...direct, running: null }],
+  "tailnet.disable": [{ ...direct, enabled: false, serve_configured: false }, { enabled: false }],
+  "tailnet.peers": [[{ name: "Studio" }], ["Studio"]],
+  "tailnet.identity": [{ source_ip: "100.64.0.1", serve_name: "Studio", serve_login: "example", identity: null }, { identity: null }],
+  "keys.list": [[{ label: "Example", public_key: digest }], [{ label: "Example" }]],
+  "audit.list": [{ enabled: true, events: [] }, { events: [] }],
 };
+
+// Explicit reuse: a new operation must opt into a reviewed example pair.
+function sameReply(source, names) {
+  for (const name of names.split(" ")) responses[name] = responses[source];
+}
+sameReply("shell.check", "shell.checkNode daemon.checkNode");
+sameReply("shell.apply", "daemon.applyNode");
+sameReply("shell.applyFleet", "daemon.applyFleet");
+sameReply("shell.fleet", "daemon.fleet");
+sameReply("dashboards.list", "dashboards.save dashboards.layout");
+sameReply("dashboards.sync", "dashboards.syncRetry");
+sameReply("pins.list", "pins.save");
+sameReply("recents.list", "recents.record recents.clear");
+sameReply("nodes.list", "nodes.probe nodes.refresh");
+sameReply("system.get", "nodes.system");
+sameReply("directories.list", "nodes.directories");
+sameReply("catalog.list", "nodes.catalog");
+sameReply("nodes.modules", "modules.list");
+sameReply("nodes.lifecycle", "modules.lifecycle");
+sameReply("nodes.permissions.reviewed", "nodes.config.checked modules.import modules.install modules.update modules.checkpoint nodes.install nodes.update nodes.checkpoint");
+for (const action of ["rpc", "remove", "enable", "disable", "log", "restart"]) sameReply(`modules.${action}`, `nodes.${action}`);
+sameReply("modules.disable", "onboarding.complete");
+sameReply("nodes.builds", "builds.list");
+sameReply("builds.start", "nodes.startBuild builds.recover nodes.recoverBuild");
+sameReply("builds.clear", "nodes.clearBuilds");
+sameReply("builds.remove", "nodes.removeBuild");
+sameReply("builds.open", "nodes.openBuild");
+sameReply("builds.get", "themes.job");
+sameReply("tailnet.status", "tailnet.enable");

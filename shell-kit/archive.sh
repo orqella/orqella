@@ -22,6 +22,7 @@ done
 mkdir "$tmp/examples"
 cp -R ../examples/atlas "$tmp/examples/"
 node ../contracts/shell/compile.mjs "$tmp/contracts"
+node "$tmp/conformance/boundaries.mjs" kit
 node ../contracts/shell/offline-links.mjs "$tmp"
 tar --sort=name --mtime=@0 --owner=0 --group=0 --numeric-owner --mode=u=rwX,go=rX -C "$tmp" -cf "$out/kit.tar" .
 gzip -n -c "$out/kit.tar" > "$out/$archive"

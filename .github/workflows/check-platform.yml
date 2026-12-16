@@ -34,8 +34,9 @@ jobs:
           mkdir "$RUNNER_TEMP/candidate"
           tar -xzf target/shell-kit/*.tar.gz -C "$RUNNER_TEMP/candidate"
           bash contracts/shell/released.sh "$RUNNER_TEMP/candidate"
+          node --test contracts/shell/adapters.test.mjs
           cd "$RUNNER_TEMP/candidate"
-          node --test --test-reporter=tap conformance/{session,compare,traffic,dispatch,actions,client}.test.mjs | tee "$RUNNER_TEMP/fast.tap"
+          node --test --test-reporter=tap conformance/{boundaries,session,compare,traffic,dispatch,actions,client}.test.mjs | tee "$RUNNER_TEMP/fast.tap"
           grep -qx '# skipped 0' "$RUNNER_TEMP/fast.tap"
           grep -qx '# todo 0' "$RUNNER_TEMP/fast.tap"
       - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
@@ -48,12 +49,29 @@ jobs:
           if [[ "$DESKTOP" == true ]]; then cd client; fi
           cargo audit
           cargo deny --config "$GITHUB_WORKSPACE/deny.toml" check --hide-inclusion-graph
+      - name: Validate shipped HTTP examples and live exchanges against the release daemon
+        run: |
+          set -euo pipefail
+          cargo build --release --locked
+          export ORQELLA_TEST_DAEMON="$PWD/target/release/orqella"
+          export ORQELLA_HOME="$RUNNER_TEMP/check-home"
+          SOURCE_REVISION=$(git rev-parse HEAD:web) SOURCE_DATE_EPOCH=$(git -C web show -s --format=%ct HEAD) \
+            ORQELLA_CONNECT_REPORT="$PWD/web/tests/connect-report.json" python3 web/scripts/package.py
+          archive="$PWD/web/dist/orqella-shell-$(jq -er .version web/package.json).tar.gz"
+          "$ORQELLA_TEST_DAEMON" shell verify "$archive" >/dev/null
+          mkdir "$RUNNER_TEMP/static"
+          tar -xzf "$archive" -C "$RUNNER_TEMP/static" --no-same-owner
+          node "$RUNNER_TEMP/candidate/conformance/boundaries.mjs" official "$RUNNER_TEMP/static/web"
+          npm install --prefix "$RUNNER_TEMP/types" --ignore-scripts --save-exact typescript@5.9.3
+          cd "$RUNNER_TEMP/candidate"
+          "$RUNNER_TEMP/types/node_modules/.bin/tsc" --strict --noEmit --allowJs --module nodenext --target es2022 *.d.ts contracts/*.d.ts conformance/reader.js conformance/consumer.ts
+          python3 -m pip install --target "$RUNNER_TEMP/kit-schema" jsonschema==4.25.1
+          PYTHONPATH="$RUNNER_TEMP/kit-schema" node --test "$RUNNER_TEMP/candidate/conformance/check-http.mjs"
       - name: Test packaged Atlas and embedded recovery through the Desktop gateway
         if: inputs.desktop
         run: |
           set -euo pipefail
           bash tests/desktop-release.sh
-          cargo build --release --locked
           cargo build --locked --manifest-path client/Cargo.toml -p orqella-desktop-gateway --example conformance
           npm install --prefix "$RUNNER_TEMP/browser" --ignore-scripts --save-exact playwright@1.64.1
           npm audit --prefix "$RUNNER_TEMP/browser" --audit-level=high

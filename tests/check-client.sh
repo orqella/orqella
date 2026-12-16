@@ -18,6 +18,7 @@ test "$(git rev-parse HEAD)" = "$(jq -er .core "$pins")"
 git diff --quiet HEAD
 test "$(git -C web rev-parse HEAD)" = "$(git rev-parse HEAD:web)"
 git -C web diff --quiet HEAD
+node contracts/shell/adapters.mjs "$client" "$source_dir"
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 export ORQELLA_HOME="$tmp/home"

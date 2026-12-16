@@ -9,8 +9,10 @@ import { approval, query, schemas, wire } from "./http.mjs";
 import { documents, examples, responses as replyExamples } from "./examples.mjs";
 import { protocols, verifyProtocols } from "./protocols.mjs";
 import { describeBehavior } from "./behavior.mjs";
+import { checkClient } from "./adapters.mjs";
 
 const root = fileURLToPath(new URL("../../", import.meta.url));
+await checkClient("desktop", root);
 const out = process.argv[2] || join(root, "target/shell-contract");
 const text = await readFile(new URL("routes.txt", import.meta.url), "utf8");
 const routes = new Map();
@@ -246,8 +248,10 @@ for (const operation of dashboard) {
     ...(body ? { requestBody: { required: true, content: { [operation.request]: { schema: body } } } } : {}),
     responses,
   };
-  if (examples[id]) {
-    const [value, ...invalid] = examples[id];
+  const requestCases = examples[aliases[id] ?? id];
+  if (requestCases) {
+    const [value, ...invalid] = requestCases;
+    assert.ok(invalid.length, `Missing invalid request: ${id}`);
     const media = methods[method.toLowerCase()].requestBody.content[types.json];
     media.examples = { request: { value } };
     media["x-invalid-examples"] = invalid;
@@ -259,9 +263,21 @@ for (const operation of dashboard) {
   }
 }
 const byId = new Map(Object.values(api.paths).flatMap(path => Object.values(path)).map(op => [op.operationId, op]));
-for (const [name, [value, ...invalid]] of Object.entries(replyExamples)) {
-  const media = byId.get(name)?.responses[200]?.content[types.json];
-  assert.ok(media && invalid.length, `Invalid response fixture: ${name}`);
+const binaryInputs = new Set(["modules.import", "products.package"]);
+const binaryOutputs = new Set(["modules.export", "nodes.export", "downloads.bare", "downloads.file", "nodes.download"]);
+for (const name of Object.keys(replyExamples)) assert.ok(byId.has(name), `Stale response fixture: ${name}`);
+for (const [name, operation] of byId) {
+  if (retired[name]) continue;
+  if (operation.requestBody && !binaryInputs.has(name)) {
+    assert.ok(operation.requestBody.content[types.json]?.examples, `Missing request cases: ${name}`);
+  }
+  if (binaryOutputs.has(name)) {
+    assert.ok(Object.values(operation.responses[200].content).some(m => m.schema.format === "binary"), name);
+    continue;
+  }
+  const [value, ...invalid] = replyExamples[aliases[name] ?? name] ?? [];
+  const media = operation.responses[200]?.content[types.json];
+  assert.ok(media && invalid.length, `Missing response cases: ${name}`);
   media.examples = { success: { value } };
   media["x-invalid-examples"] = invalid;
 }
