@@ -9,7 +9,7 @@ import { pathToFileURL } from "node:url";
 const kit = pathToFileURL(join(process.env.ORQELLA_SHELL_KIT, "kit.js"));
 const { createSession, HubError } = await import(kit);
 const { buildAgent, machine } = await import(new URL("conformance/fleet.mjs", kit));
-const { buildWorkshop, connectPairing, pairedDevices, revokePairing, saveBuildAgent,
+const { buildWorkshop, completeOnboarding, connectPairing, moduleAdmin, pairedDevices, revokePairing, saveBuildAgent,
   saveModuleSettings, setAudit, startPairing, themeAdmin } = await import(new URL("admin.js", kit));
 
 async function client(t, fixture) {
@@ -42,6 +42,7 @@ async function client(t, fixture) {
   assert.equal((await hub.connect()).phase, "authorized");
   return {
     hub,
+    writes,
     async read(path) {
       const response = await wire("/api/v1/" + path);
       assert.equal(response.status, 200, path);
@@ -57,6 +58,56 @@ async function client(t, fixture) {
     },
   };
 }
+
+test("lost peer install, grant and removal receipts reconcile on the destination without replay", async t => {
+  const peer = await machine(t, { fresh: true, permissions: ["app.open"] });
+  const source = await machine(t, { peer });
+  const studio = await client(t, peer);
+  const { hub, writes, lose } = await client(t, source);
+  const remote = moduleAdmin(hub, "peer");
+  const root = "nodes/peer/modules";
+  const target = hub.target("peer");
+  const inventory = () => studio.read("modules");
+  assert.deepEqual(await remote.inventory(), []);
+  await studio.lose("onboarding/complete", () => completeOnboarding(studio.hub));
+  assert.equal((await studio.read("info")).onboarding.completed, true);
+
+  const plan = await remote.preview({ action: "install", path: join(peer.home, "sample") });
+  const before = writes.length;
+  await assert.rejects(plan.apply({ signal: AbortSignal.abort() }), { name: "AbortError" });
+  assert.equal(writes.length, before);
+  assert.deepEqual(await inventory(), []);
+  await lose(`${root}/lifecycle`, () => plan.apply(), "unconfirmed");
+  await assert.rejects(plan.apply(), { code: "stale" });
+  assert.equal(writes.length, before + 1);
+  const [installed] = await inventory();
+  assert.equal(installed.id, "sample");
+  assert.deepEqual(installed.pending_permissions, ["app.open"]);
+  const grant = permissions => target.savePermissions("sample", {
+    permissions, permission_revision: installed.permission_revision,
+  });
+  await lose(`${root}/sample/permissions/reviewed`, () => grant(["app.open"]));
+  await assert.rejects(grant([]), { status: 409 });
+  assert.deepEqual((await inventory())[0].granted_permissions, ["app.open"]);
+  await lose(`${root}/sample/disable`, () => remote.setEnabled("sample", false), "unconfirmed");
+  assert.equal((await inventory())[0].enabled, false);
+  const local = await hub.target("local").detail("sample");
+  assert.equal(local.enabled, true);
+  assert.deepEqual(local.granted_permissions, []);
+
+  await peer.restart();
+  const [restored] = await remote.inventory();
+  assert.equal(restored.enabled, false);
+  assert.deepEqual(restored.granted_permissions, ["app.open"]);
+  await lose(`${root}/lifecycle`, () => remote.remove(restored), "unconfirmed");
+  const reopened = await client(t, peer);
+  assert.deepEqual(await reopened.read("modules"), []);
+  assert.equal((await reopened.read("info")).onboarding.completed, true);
+  assert.equal((await hub.target("local").detail("sample")).instance_id, local.instance_id);
+  await assert.rejects(studio.hub.request("/api/v1/modules"), { status: 401 });
+  assert.equal(studio.hub.state.phase, "locked");
+  assert.equal(hub.state.phase, "authorized");
+});
 
 test("lost receipts: reconcile settings, paired devices and a reviewed job without replay", async t => {
   const peer = await machine(t, { machineId: "studio" });
