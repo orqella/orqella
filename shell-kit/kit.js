@@ -598,7 +598,7 @@ export function createSession({ host = globalThis, adapter = discoverAdapter(hos
       if (path === "/api/v1/info") {
         checkedNavigation = result?.platform?.features?.includes("modules.navigation.checked") === true;
         verifiedWake = contains(result?.platform?.features, "targets.wake.verified");
-        localWatch = result?.platform?.local?.features?.includes("modules.permissions.watch") === true;
+        localWatch = contains(result?.platform?.local?.features, "modules.permissions.watch");
       }
       return result;
     } catch (error) {
@@ -791,6 +791,15 @@ export function createSession({ host = globalThis, adapter = discoverAdapter(hos
         inspectAt = Date.now() + 8000;
         if (peer.online === false) suspend();
       }
+      async function peerWatchFeatures(signal) {
+        const caps = await machine.capabilities(signal);
+        const support = caps?.support;
+        if (caps?.node !== id || caps.state !== "known" ||
+            typeof support?.api !== "string" || !/^1\.\d+$/.test(support.api) ||
+            support.sdk !== 1 || support.broker !== 1 ||
+            !contains(support.features, "modules.permissions.watch")) return null;
+        return support.features;
+      }
       async function checkAccess() {
         const { signal } = control;
         if (signal.aborted) return;
@@ -807,8 +816,7 @@ export function createSession({ host = globalThis, adapter = discoverAdapter(hos
               return;
             }
             if (localWatch === undefined) await request("/api/v1/info", { signal });
-            const available = localWatch && (id === "local" || (await machine.capabilities(signal))
-              ?.support?.features?.includes("modules.permissions.watch"));
+            const available = localWatch && (id === "local" || await peerWatchFeatures(signal));
             if (signal.aborted) return;
             if (!available && !verifying) {
               if (id !== "local") delay = 8000;
@@ -837,9 +845,9 @@ export function createSession({ host = globalThis, adapter = discoverAdapter(hos
             module.resume_id && inventory.some(m => m.id === module.id &&
               m.instance_id !== module.instance_id && m.resume_id === module.resume_id));
           if (resuming) {
-            const features = (await machine.capabilities(signal))?.support?.features;
+            const features = await peerWatchFeatures(signal);
             if (signal.aborted) return;
-            if (!features?.includes("modules.surfaces.resume")) {
+            if (!contains(features, "modules.surfaces.resume")) {
               for (const entry of inventory) delete entry.resume_id;
             }
           }

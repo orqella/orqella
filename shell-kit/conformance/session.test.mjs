@@ -373,28 +373,32 @@ test("outages share one check, abort old work and require the original dashboard
   hub.close();
 });
 
-test("reconnecting to a peer that lost resume support requires Reopen even with matching metadata", { timeout: 4000 }, async () => {
+test("a restarted peer needs fresh matching capability evidence to resume an unchanged document", { timeout: 4000 }, async () => {
   const { host } = fixture();
   const previous = { remote_node: "peer", id: "sample", enabled: true, instance_id: "a", access_revision: "1",
     resume_id: "a".repeat(64) };
   const current = { ...previous, instance_id: "b", access_revision: "2" };
-  const features = ["modules.permissions.watch"];
-  let checks = 0;
-  const hub = createSession({ host, transport: async path => {
-    if (path.endsWith("/session")) return Response.json({ privileged: true });
-    if (path.endsWith("/info")) return Response.json({ platform: { local: { features } } });
-    if (path.endsWith("/capabilities")) return Response.json({ support: {
-      features: ++checks === 1 ? [...features, "modules.surfaces.resume"] : features,
+  const watch = "modules.permissions.watch", resume = "modules.surfaces.resume";
+  const support = { api: "1.1", sdk: 1, broker: 1, features: [watch, resume] };
+  const valid = { node: "peer", state: "known", support };
+  for (const evidence of [valid, { ...valid, node: "other" }, { ...valid, state: "unknown" },
+    ...[{ api: "2.0" }, { api: "1" }, { api: ["1.1"] }, { sdk: 2 }, { broker: 2 }, { features: [watch] }, { features: [resume] },
+      { features: `${watch},${resume}` }].map(change => ({ ...valid, support: { ...support, ...change } }))]) {
+    let checks = 0;
+    const hub = createSession({ host, transport: async path => {
+      if (path.endsWith("/session")) return Response.json({ privileged: true });
+      if (path.endsWith("/info")) return Response.json({ platform: { local: support } });
+      if (path.endsWith("/capabilities")) return Response.json(++checks === 1 ? valid : evidence);
+      if (path.endsWith("/modules")) return Response.json([current]);
+      return Response.json({ revision: "2" });
     } });
-    if (path.endsWith("/modules")) return Response.json([current]);
-    return Response.json({ revision: "2" });
-  } });
-  await hub.connect();
-  const update = await new Promise(resolve => hub.target("peer").watchPermissions(previous, resolve));
-  hub.close();
-  assert.equal(checks, 2);
-  assert.equal(update.instance_id, "b");
-  assert.equal(update.resume_id, undefined);
+    await hub.connect();
+    const update = await new Promise(resolve => hub.target("peer").watchPermissions(previous, resolve));
+    hub.close();
+    assert.equal(checks, 2);
+    assert.equal(update.instance_id, "b");
+    assert.equal(update.resume_id, evidence === valid ? previous.resume_id : undefined, JSON.stringify(evidence));
+  }
 });
 
 test("permission watches share one poll per machine without rolling back newer subscribers", { timeout: 4000 }, async () => {
@@ -411,7 +415,8 @@ test("permission watches share one poll per machine without rolling back newer s
   const hub = createSession({ host, transport: async (path, { signal }) => {
     if (path.endsWith("/session")) return Response.json({ privileged: true });
     if (path.endsWith("/info")) return Response.json({ platform: { local: { features } } });
-    if (path.endsWith("/capabilities")) return Response.json({ support: { features } });
+    if (path.endsWith("/capabilities")) return Response.json({ node: "peer", state: "known",
+      support: { api: "1.1", sdk: 1, broker: 1, features } });
     if (path.endsWith("/local/modules")) {
       reading.resolve();
       return inventory.promise;

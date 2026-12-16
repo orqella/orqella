@@ -185,13 +185,27 @@ With `modules.permissions.watch` on the hub and target, watch active views
 using `GET /api/v1/nodes/{node}/module-access?after={access_revision}` with
 `X-Orqella: 1`. The inventory cursor and returned `revision` are opaque UUIDs.
 The request waits up to two seconds. On a different cursor read inventory
-again. Preserve the mounted document and update grants, socket credential
-and context only for the same enabled `instance_id` and version. Never
-expose cursors, grant IDs or instance IDs to modules. A transport failure
-is not evidence of removal. Close disabled or missing views; for a new
-instance disconnect the old ports and broker, retain its visible content,
-and offer a checked Reopen at the entry point after warning about unsaved
-work. The kit shares one watch per active machine and session.
+again. For the same enabled module, machine, `instance_id` and version,
+update grants, socket credential and context in place. Never expose cursors,
+grant IDs, `resume_id` or instance IDs to modules. A transport failure is
+not evidence of removal. Pause host access and keep edits visible until
+verification succeeds. Close disabled or missing views.
+
+A peer restart rotates `instance_id`. To resume without reloading, require
+the same hub session and verified peer, a fresh inventory and fresh
+`nodes/{node}/capabilities` for that exact node with `state: "known"`,
+HTTP API major 1, SDK and broker 1, `modules.permissions.watch` and
+`modules.surfaces.resume`. Both instances must be present and enabled,
+with identical module ID, version, `browser_origin_id`, requested permissions,
+`frame_origins` and matching `resume_id` (64 lowercase hex digits). The
+peer binds this opaque value to machine, installation, provenance and code.
+Use the new instance and grants for **new** calls only. Never replay work
+or reopen sockets on behalf of a module.
+
+For any other instance change, disconnect the old ports and broker, retain
+visible content for copying, and offer a checked Reopen at the entry point
+after warning about unsaved work. The kit shares one watch per active
+machine and session.
 
 `modules.agent.owned-jobs` indicates installation-scoped status and
 conversation lookup. The hub uses a dedicated peer route for these reads;
