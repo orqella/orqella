@@ -4331,6 +4331,141 @@ esac
     );
     assert_eq!(info(&session).await.status(), StatusCode::UNAUTHORIZED);
     assert_eq!(info(&open_session().await).await.status(), StatusCode::OK);
+    // Revoke a dashboard, not the pairing. Reconnect must stay bound to the
+    // paired generation, even when Serve browser sign-in is disabled.
+    let reconnected = {
+        use orqella::shells::{package, store};
+        hub.state
+            .update_config(|c| c.tailnet.browser_control = false)
+            .unwrap();
+        let source = root.join("dashboard");
+        let dist = source.join("dist");
+        package::init(&source, "org.example.paired", "Paired").unwrap();
+        package::build(&source, Some(&dist)).unwrap();
+        let archive = dist.join("orqella-shell-0.1.0.tar.gz");
+        let install = |approval| {
+            package::install_local(&hub.paths, &archive, None, approval, true, None).unwrap()
+        };
+        let review = install(None);
+        assert!(install(Some(&review.digest)).installed);
+        let registry = store::Registry::read(&hub.paths).unwrap();
+        let exposed = open_session().await;
+        let independent = open_session().await;
+        let page = format!("/__orqella/ui/{}", registry.default);
+        assert_eq!(
+            hub.request(Method::GET, &page, exposed.clone(), None)
+                .await
+                .status(),
+            StatusCode::OK
+        );
+        store::change(
+            &hub.paths,
+            registry.revision,
+            store::Change::Revoke {
+                key: registry.default,
+            },
+        )
+        .unwrap();
+        assert_eq!(info(&exposed).await.status(), StatusCode::UNAUTHORIZED);
+        assert_eq!(info(&independent).await.status(), StatusCode::OK);
+        let prompt = body_text(hub.request(Method::GET, "/", exposed.clone(), None).await).await;
+        let challenge = prompt
+            .split_once("data-challenge=\"")
+            .unwrap()
+            .1
+            .split('"')
+            .next()
+            .unwrap();
+        let mut confirmed = exposed.clone();
+        confirmed.insert(
+            "x-orqella-reconnect",
+            HeaderValue::from_str(challenge).unwrap(),
+        );
+        let exchange = |headers, code: Value| {
+            hub.request(
+                Method::POST,
+                "/__orqella/native-session",
+                headers,
+                Some(Body::from(json!({"code":code}).to_string())),
+            )
+        };
+        let proof = async || body_json(unlock().await).await["code"].clone();
+        assert_eq!(
+            exchange(exposed.clone(), proof().await).await.status(),
+            StatusCode::UNAUTHORIZED
+        );
+        // Even a permitted browser identity cannot redeem a paired challenge.
+        hub.state
+            .update_config(|c| c.tailnet.browser_control = true)
+            .unwrap();
+        assert_eq!(
+            hub.request(
+                Method::POST,
+                "/__orqella/tailnet-session",
+                confirmed.clone(),
+                None
+            )
+            .await
+            .status(),
+            StatusCode::UNAUTHORIZED
+        );
+        hub.state
+            .update_config(|c| c.tailnet.browser_control = false)
+            .unwrap();
+        assert_eq!(
+            hub.request(
+                Method::POST,
+                "/__orqella/tailnet-session",
+                confirmed.clone(),
+                None
+            )
+            .await
+            .status(),
+            StatusCode::FORBIDDEN
+        );
+        hub.state
+            .pairing
+            .register_peer("another", "Other", "desktop", "direct", "other-pair", None)
+            .unwrap();
+        let other = hub.state.pairing.start_native("other-pair").unwrap();
+        assert_eq!(
+            exchange(confirmed.clone(), json!(other.code))
+                .await
+                .status(),
+            StatusCode::UNAUTHORIZED
+        );
+        let pending = proof().await;
+        identity("different");
+        assert_eq!(
+            exchange(confirmed.clone(), pending).await.status(),
+            StatusCode::FORBIDDEN
+        );
+        identity("original");
+        let response = exchange(confirmed.clone(), proof().await).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let mut fresh = headers.clone();
+        let cookie = response.headers()[header::SET_COOKIE]
+            .to_str()
+            .unwrap()
+            .split(';')
+            .next()
+            .unwrap();
+        fresh.insert(header::COOKIE, HeaderValue::from_str(cookie).unwrap());
+        assert_eq!(info(&fresh).await.status(), StatusCode::OK);
+        let devices = body_json(
+            hub.request(Method::GET, "/api/v1/pairing", fresh.clone(), None)
+                .await,
+        )
+        .await;
+        assert_eq!(devices["devices"][0]["machine_id"], "studio");
+        assert_eq!(devices["devices"][0]["current"], true);
+        assert_eq!(info(&exposed).await.status(), StatusCode::UNAUTHORIZED);
+        assert_eq!(
+            exchange(confirmed, proof().await).await.status(),
+            StatusCode::UNAUTHORIZED
+        );
+        fresh
+    };
     let mut outside = hub.admin_headers();
     outside.remove("x-orqella-admin-token");
     outside.insert(
@@ -4374,6 +4509,7 @@ esac
     assert!(hub.state.pairing.verify_peer_token("fresh-pair").is_none());
     assert_eq!(hub.state.config().peers[0].tailnet_node_id, "original");
     assert_eq!(connect().await.status(), StatusCode::OK);
+    assert_eq!(info(&reconnected).await.status(), StatusCode::UNAUTHORIZED);
     assert_eq!(
         serde_json::from_slice::<Value>(&fs::read(&bindings).unwrap()).unwrap()[0]["node_id"],
         "replacement"

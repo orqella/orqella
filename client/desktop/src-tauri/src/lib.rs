@@ -1715,6 +1715,31 @@ struct SavedHub {
 }
 
 impl SavedHub {
+    fn remote_session(&self, probe_cookie: String) -> orqella_desktop_gateway::RemoteSession {
+        use orqella_desktop_gateway::{NativeProof, RemoteSession};
+        let paired_proof: Option<NativeProof> = if self.auth == HubAuth::Paired {
+            let saved = self.clone();
+            Some(Arc::new(move || {
+                let saved = saved.clone();
+                Box::pin(async move {
+                    saved.verify_current_address().await?;
+                    let code = saved
+                        .native_code(&saved.token())
+                        .await?
+                        .context("missing paired proof")?;
+                    saved.verify_current_address().await?;
+                    Ok(code)
+                })
+            }))
+        } else {
+            None
+        };
+        RemoteSession {
+            probe_cookie,
+            paired_proof,
+        }
+    }
+
     fn keychain_id(&self) -> &str {
         // New pairings have a per-binding key. A replacement claiming the
         // same machine ID must not replace the original device's credential.
@@ -2810,7 +2835,7 @@ async fn connect_saved_hub(
         &saved.id,
         &host,
         port,
-        Some((probe_cookie, saved.auth)),
+        Some(saved.remote_session(probe_cookie)),
         &hub_info,
     )
     .await?;
@@ -3128,7 +3153,7 @@ async fn start_gateway(
     profile_key: &str,
     upstream_host: &str,
     upstream_port: u16,
-    remote: Option<(String, HubAuth)>,
+    remote: Option<orqella_desktop_gateway::RemoteSession>,
     hub: &HubInfo,
 ) -> Result<()> {
     let (ports, namespace) = {
@@ -3165,7 +3190,6 @@ async fn start_gateway(
 
     let mut last_error = None;
     let store = peer_origin_store(app, state, profile_key);
-    let probe = remote.map(|(cookie, auth)| (cookie, auth == HubAuth::Paired));
     for port in ports {
         let config = GatewayConfig {
             bind: IpAddr::from([127, 0, 0, 1]),
@@ -3175,7 +3199,7 @@ async fn start_gateway(
             app_origins: app_origins.clone(),
             origin_namespace: namespace,
         };
-        let started = Gateway::start_desktop(config, probe.clone(), store.clone()).await;
+        let started = Gateway::start_desktop(config, remote.clone(), store.clone()).await;
         match started {
             Ok(gateway) => {
                 // Commit the lease before any WebView can visit the origin.

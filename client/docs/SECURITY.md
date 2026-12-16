@@ -125,6 +125,11 @@
   minute, checking both identities before reopening. Disconnect and hub changes
   invalidate outstanding attempts. A rejected token, changed installation or
   publisher sign-out must not trigger automatic sign-in.
+- The hub's **Reconnect** button keeps the paired identity. On the matching
+  signed-out cookie, the gateway replaces the browser exchange with a fresh
+  native proof and the same one-use confirmation. The hub checks the original
+  pairing generation and node again. Browser access can remain disabled;
+  a different pairing or stale confirmation cannot restore access.
 - Paired devices require an HTTPS tailnet URL. Plain HTTP is accepted only for
   loopback addresses used by tests and the local daemon.
 

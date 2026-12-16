@@ -420,6 +420,14 @@ old tabs, then verify the current Serve identity and policy. A reload,
 back navigation or session check alone must not sign the browser back in.
 Ordinary expiry and unrelated sessions keep their existing behavior.
 
+**Keep paired identity.** For a signed-out paired Desktop, the same daemon
+page requires Reconnect. Desktop checks the original Tailscale node and
+supplies a fresh one-use native code to the hub with the challenge. Bind
+confirmation to the withdrawn session's pairing generation. Recheck the
+source and issue a paired session even when browser control is off. Neither
+a browser exchange nor a new pairing can redeem that challenge. Revoking
+the original pairing ends the replacement session too.
+
 Keep the current and two previous releases per installation, plus pinned
 and known-good releases. A failed launch offers embedded recovery rather
 than permanently switching everyone. Changing the hub default or

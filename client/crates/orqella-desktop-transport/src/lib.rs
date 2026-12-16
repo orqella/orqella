@@ -755,6 +755,35 @@ mod coverage_tests {
     }
 
     #[tokio::test]
+    async fn only_rejected_pairings_end_retries_and_response_bodies_stay_private() {
+        use axum::{Router, http::StatusCode, routing::post};
+        for status in [StatusCode::UNAUTHORIZED, StatusCode::CONFLICT] {
+            let app = Router::new().route(
+                "/api/v1/pairing/native/start",
+                post(move || async move { (status, "private fixture response") }),
+            );
+            let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+                .await
+                .unwrap();
+            let hub = TailnetHub {
+                base_url: format!("http://{}", listener.local_addr().unwrap()),
+                token: "private fixture token".into(),
+                name: "Desk".into(),
+                machine_id: "desk".into(),
+                tailnet_node_id: "original".into(),
+            };
+            let task = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+            let error = native_unlock_code(&hub).await.unwrap_err();
+            assert_eq!(
+                error.is::<PairingRejected>(),
+                status == StatusCode::UNAUTHORIZED
+            );
+            assert!(!format!("{error:#}").contains("private fixture"));
+            task.abort();
+        }
+    }
+
+    #[tokio::test]
     async fn pairs_and_mints_a_native_code_over_http() {
         use axum::extract::State;
         use axum::http::HeaderMap;

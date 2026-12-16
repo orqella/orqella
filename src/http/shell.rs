@@ -276,6 +276,21 @@ pub(super) async fn native_session(
         )
             .into_response();
     }
+    // Desktop translates the daemon page's explicit confirmation into a
+    // native exchange. Never convert a withdrawn pairing to browser access.
+    if serve_host(&state, &headers) || headers.contains_key("x-orqella-reconnect") {
+        state.refresh_shell_sessions();
+        let challenge = headers
+            .get("x-orqella-reconnect")
+            .and_then(|v| v.to_str().ok());
+        if !state.confirm_reconnect(
+            cookie_value(&headers, "orqella_session"),
+            challenge,
+            Some(lease.id),
+        ) {
+            return reconnect_required();
+        }
+    }
     let machine_id = lease.machine_id.clone();
     state.audit("session.native_unlock", json!({ "machine_id": machine_id }));
     session_response(

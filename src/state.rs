@@ -56,6 +56,9 @@ struct SocketGrant {
 struct Reconnect {
     expires: Instant,
     challenge: uuid::Uuid,
+    // A generation identifier is not a credential. The client must still
+    // present a new single-use proof for this exact pairing.
+    pairing: Option<uuid::Uuid>,
 }
 
 pub struct AppState {
@@ -935,6 +938,7 @@ impl AppState {
                     Reconnect {
                         expires: session.expires,
                         challenge: uuid::Uuid::new_v4(),
+                        pairing: session.pair.as_ref().map(|pair| pair.id),
                     },
                 );
             }
@@ -968,6 +972,15 @@ impl AppState {
     /// Recheck after the potentially slow Serve identity lookup, including
     /// when the original request started before a concurrent revocation.
     pub(crate) fn confirm_serve(&self, token: Option<&str>, challenge: Option<&str>) -> bool {
+        self.confirm_reconnect(token, challenge, None)
+    }
+
+    pub(crate) fn confirm_reconnect(
+        &self,
+        token: Option<&str>,
+        challenge: Option<&str>,
+        pairing: Option<uuid::Uuid>,
+    ) -> bool {
         let mut reconnects = self.reconnects.lock().expect("reconnect lock");
         let marker = token
             .and_then(|token| {
@@ -978,7 +991,7 @@ impl AppState {
         let Some(marker) = marker else {
             return challenge.is_none();
         };
-        if challenge != Some(marker.challenge.to_string().as_str()) {
+        if marker.pairing != pairing || challenge != Some(marker.challenge.to_string().as_str()) {
             return false;
         }
         marker.challenge = uuid::Uuid::new_v4();

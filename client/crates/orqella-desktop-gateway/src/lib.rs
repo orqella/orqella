@@ -158,6 +158,17 @@ pub type FullscreenSetter = Arc<dyn Fn(bool) + Send + Sync>;
 type Reservation = std::pin::Pin<Box<dyn Future<Output = Result<(u8, Option<u16>)>> + Send>>;
 pub type OriginStore = Arc<dyn Fn(String, Option<u16>) -> Reservation + Send + Sync>;
 
+/// Fetch a new single-use code from the original verified pairing. The
+/// gateway only invokes this for the daemon's explicit Reconnect exchange.
+type Proof = std::pin::Pin<Box<dyn Future<Output = Result<String>> + Send>>;
+pub type NativeProof = Arc<dyn Fn() -> Proof + Send + Sync>;
+
+#[derive(Clone)]
+pub struct RemoteSession {
+    pub probe_cookie: String,
+    pub paired_proof: Option<NativeProof>,
+}
+
 /// Read-only view for synchronous WebView navigation callbacks. Includes
 /// leases issued after the first document was loaded.
 #[derive(Default)]
@@ -282,7 +293,7 @@ pub struct SessionWatch {
     client: reqwest::Client,
     url: String,
     current: Arc<RwLock<(String, bool)>>,
-    paired: bool,
+    paired_proof: Option<NativeProof>,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -591,7 +602,7 @@ impl AppOriginManager {
         let (bind, port, browser_host) = (
             IpAddr::V4(Ipv4Addr::LOCALHOST),
             preferred_port.unwrap_or(0),
-            { app_browser_host(ip, canonical_host, browser_label, self.origin_namespace) },
+            app_browser_host(ip, canonical_host, browser_label, self.origin_namespace),
         );
         #[cfg(not(target_os = "macos"))]
         let (bind, port, browser_host) = (
@@ -795,7 +806,7 @@ impl Gateway {
     /// its own proof. Neither cookie is injected into browser requests.
     pub async fn start_desktop(
         config: GatewayConfig,
-        probe: Option<(String, bool)>,
+        probe: Option<RemoteSession>,
         store: OriginStore,
     ) -> Result<Self> {
         Self::start_inner(config, probe, Some(store)).await
@@ -811,7 +822,7 @@ impl Gateway {
 
     async fn start_inner(
         config: GatewayConfig,
-        probe: Option<(String, bool)>,
+        probe: Option<RemoteSession>,
         store: Option<OriginStore>,
     ) -> Result<Self> {
         if !config.bind.is_loopback() {
@@ -837,11 +848,11 @@ impl Gateway {
             store,
             allocating: tokio::sync::Mutex::new(()),
             live: receiver,
-            remote: probe.map(|(cookie, paired)| SessionWatch {
+            remote: probe.map(|remote| SessionWatch {
                 client: client.clone(),
                 url: format!("{}/__orqella/session", config.upstream.http_base()),
-                current: Arc::new(RwLock::new((cookie, false))),
-                paired,
+                current: Arc::new(RwLock::new((remote.probe_cookie, false))),
+                paired_proof: remote.paired_proof,
             }),
             client: client.clone(),
             upstream: config.upstream.clone(),
@@ -1350,26 +1361,38 @@ async fn proxy_http(state: Arc<ProxyState>, request: Request) -> Response {
             path,
             "/__orqella/native-session" | "/__orqella/tailnet-session"
         );
+    let mut native_reconnect = None;
     if state.shell
         && let Some(watch) = &state.manager.remote
     {
         // A paired session must not silently fall back to browser identity.
-        if exchange
-            && watch.paired
-            && path == "/__orqella/tailnet-session"
-            && !parts.headers.contains_key("x-orqella-reconnect")
-        {
+        let paired_exchange =
+            exchange && watch.paired_proof.is_some() && path == "/__orqella/tailnet-session";
+        if paired_exchange && !parts.headers.contains_key("x-orqella-reconnect") {
             return StatusCode::UNAUTHORIZED.into_response();
         }
         if is_shell_document || exchange {
             let allowed = match watch.check().await {
-                SessionHealth::Active => true,
+                SessionHealth::Active => !paired_exchange,
                 SessionHealth::ReconnectRequired => {
-                    let current = watch.current.read().expect("remote session");
-                    parts
-                        .headers
-                        .get(COOKIE)
-                        .is_some_and(|v| v == current.0.as_str())
+                    let matches = parts.headers.get(COOKIE).is_some_and(|v| {
+                        v == watch.current.read().expect("remote session").0.as_str()
+                    });
+                    if matches
+                        && paired_exchange
+                        && let Some(proof) = &watch.paired_proof
+                    {
+                        if !native_origin_allowed(&state, &parts.headers)
+                            || !parts.headers.get("x-orqella").is_some_and(|v| v == "1")
+                        {
+                            return StatusCode::FORBIDDEN.into_response();
+                        }
+                        let Ok(code) = proof().await else {
+                            return StatusCode::FORBIDDEN.into_response();
+                        };
+                        native_reconnect = Some(code);
+                    }
+                    matches
                         && (!exchange
                             || (path == "/__orqella/tailnet-session"
                                 && parts.headers.contains_key("x-orqella-reconnect")))
@@ -1386,16 +1409,25 @@ async fn proxy_http(state: Arc<ProxyState>, request: Request) -> Response {
             }
         }
     }
-    let path = parts
-        .uri
-        .path_and_query()
-        .map(|value| value.as_str())
-        .unwrap_or("/");
+    let path = if native_reconnect.is_some() {
+        "/__orqella/native-session"
+    } else {
+        parts
+            .uri
+            .path_and_query()
+            .map(|value| value.as_str())
+            .unwrap_or("/")
+    };
     let url = format!("{}{}", state.upstream.http_base(), path);
     let method = parts.method.clone();
 
     let mut headers = parts.headers;
     clean_request_headers(&mut headers);
+    if native_reconnect.is_some() {
+        headers.remove(axum::http::header::CONTENT_LENGTH);
+        headers.remove(CONTENT_TYPE);
+        headers.remove(axum::http::header::CONTENT_ENCODING);
+    }
     let host = HeaderValue::from_str(&state.upstream_host)
         .unwrap_or_else(|_| HeaderValue::from_static("invalid.localhost"));
     headers.insert(HOST, host);
@@ -1408,7 +1440,9 @@ async fn proxy_http(state: Arc<ProxyState>, request: Request) -> Response {
     }
 
     let mut upstream = state.client.request(method.clone(), url).headers(headers);
-    if !matches!(method, Method::GET | Method::HEAD) {
+    if let Some(code) = native_reconnect {
+        upstream = upstream.json(&serde_json::json!({ "code": code }));
+    } else if !matches!(method, Method::GET | Method::HEAD) {
         let stream = body.into_data_stream();
         upstream = upstream.body(reqwest::Body::wrap_stream(stream));
     }
@@ -2352,19 +2386,17 @@ mod tests {
             )
             .route(
                 "/__orqella/native-session",
-                post(|headers: HeaderMap| async move {
-                    assert!(!headers.contains_key(COOKIE));
-                    (
-                        [(SET_COOKIE, "orqella_session=webview; HttpOnly; Secure")],
-                        "ok",
-                    )
-                }),
-            )
-            .route(
-                "/__orqella/tailnet-session",
-                post(|headers: HeaderMap| async move {
+                post(|headers: HeaderMap, body: String| async move {
+                    if !headers.contains_key(COOKIE) {
+                        return (
+                            [(SET_COOKIE, "orqella_session=webview; HttpOnly; Secure")],
+                            "ok",
+                        );
+                    }
                     assert_eq!(headers[COOKIE], "orqella_session=webview");
                     assert_eq!(headers["x-orqella-reconnect"], "confirmed");
+                    assert_eq!(headers[CONTENT_TYPE], "application/json");
+                    assert_eq!(body, r#"{"code":"new-private-code"}"#);
                     (
                         [(SET_COOKIE, "orqella_session=fresh; HttpOnly; Secure")],
                         "ok",
@@ -2380,7 +2412,12 @@ mod tests {
                 upstream: Upstream::http("orqella.localhost", "127.0.0.1", port),
                 ..GatewayConfig::local(0)
             },
-            Some(("orqella_session=probe".into(), true)),
+            Some(RemoteSession {
+                probe_cookie: "orqella_session=probe".into(),
+                paired_proof: Some(Arc::new(|| {
+                    Box::pin(async { Ok("new-private-code".into()) })
+                })),
+            }),
             None,
         )
         .await
@@ -2423,6 +2460,7 @@ mod tests {
             client
                 .post(format!("{base}__orqella/tailnet-session"))
                 .header(COOKIE, cookie)
+                .header("x-orqella", "1")
         };
         assert_eq!(
             exchange().send().await.unwrap().status(),
@@ -2431,6 +2469,7 @@ mod tests {
         assert_eq!(
             exchange()
                 .header("x-orqella-reconnect", "confirmed")
+                .body("discarded")
                 .send()
                 .await
                 .unwrap()
