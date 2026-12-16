@@ -50,6 +50,24 @@ and [Windows installer pairing](../../docs/WINDOWS_SIGNING.md#review-the-desktop
     broken selected UI, then open the embedded copy with no update service.
     Check focus, zoom, reduced motion, fullscreen exit and scoped downloads.
 
+### Offline Linux window check
+
+From the core checkout, run the **release** daemon and the Desktop executable
+extracted from the reviewed package. The debug daemon expects `web/` on disk.
+On a merged-`/usr` Linux host with Bubblewrap, D-Bus, Sway, wtype, grim, jq,
+curl, Tesseract (English) and the Desktop runtime:
+
+```bash
+bash tests/desktop-wayland.sh /path/to/orqella /path/to/orqella-desktop /path/to/orqella-shell-0.1.0.tar.gz
+```
+
+This starts a private, software-rendered Wayland session with only loopback
+networking. It reads the actual window pixels, tabs into an Atlas module,
+checks Cancel and continued editing, zoom and reduced motion, opens embedded
+recovery, reloads Atlas and escapes a failing dashboard. The fixture approves
+only test packages in a disposable home. Repeat the matrix above on installed
+clients for hardware rendering, system integration and remote connections.
+
 ## Blocking release items
 
 - Clean-device smoke tests on macOS and Windows.
