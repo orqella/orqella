@@ -55,10 +55,15 @@
       prompt = null;
       dialog.close();
       dialog.remove();
-      if (!signal.aborted && frame.isConnected) {
+      // Firefox finishes modal focus restoration after the click handler.
+      // Return to the module only if nothing else has since taken focus.
+      const previous = document.activeElement;
+      requestAnimationFrame(() => {
+        if (prompt || signal.aborted || !frame.isConnected || !document.hasFocus() ||
+            (document.activeElement !== previous && document.activeElement !== frame)) return;
         frame.focus({ preventScroll: true });
         cancelled?.();
-      }
+      });
     }
     cancel.onclick = dismiss;
     dialog.oncancel = event => { event.preventDefault(); dismiss(); };

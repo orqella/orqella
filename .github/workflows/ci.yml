@@ -119,13 +119,26 @@ jobs:
           node --test --test-reporter=tap --test-concurrency=4 conformance/*.test.mjs | tee "$RUNNER_TEMP/kit.tap"
           grep -qx '# skipped 0' "$RUNNER_TEMP/kit.tap"
           grep -qx '# todo 0' "$RUNNER_TEMP/kit.tap"
+      - name: Check dashboard recovery and module keyboard focus across engines
+        if: github.event_name == 'workflow_dispatch'
+        run: |
+          set -euo pipefail
+          kit="$RUNNER_TEMP/public-kit"
+          browser="$RUNNER_TEMP/kit-browser/node_modules"
+          "$browser/.bin/playwright" install --with-deps firefox webkit
+          export PLAYWRIGHT_MODULE="$browser/playwright/index.mjs"
+          export ORQELLA_TEST_DAEMON="$PWD/target/release/orqella"
+          ORQELLA="$ORQELLA_TEST_DAEMON" sh "$kit/examples/atlas/build.sh" "$kit" "$RUNNER_TEMP/atlas"
+          export ORQELLA_OFFICIAL_PACKAGE="$PWD/web/dist/orqella-shell-$(jq -er .version web/package.json).tar.gz"
+          export ORQELLA_ATLAS_PACKAGE="$RUNNER_TEMP/atlas/dist/orqella-shell-$(jq -er .version "$kit/examples/atlas/shell.json").tar.gz"
+          for engine in chromium firefox webkit; do
+            ORQELLA_TEST_BROWSER="$engine" node --test tests/dashboard-browser.mjs
+          done
       - name: Offline upgrade and rollback from the schema 1 baseline
         if: github.event_name == 'workflow_dispatch'
         run: |
           set -euo pipefail
           sudo apt-get install -y bubblewrap
-          kit="$RUNNER_TEMP/public-kit"
-          ORQELLA="$PWD/target/release/orqella" sh "$kit/examples/atlas/build.sh" "$kit" "$RUNNER_TEMP/atlas"
           bash tests/check-cutover.sh "$PWD/target/release/orqella" \
             web/dist/orqella-shell-*.tar.gz "$RUNNER_TEMP"/atlas/dist/*.tar.gz
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
