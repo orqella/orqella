@@ -30,13 +30,33 @@ jobs:
           set -euo pipefail
           export PLAYWRIGHT_MODULE="$RUNNER_TEMP/browser/node_modules/playwright/index.mjs"
           export ORQELLA_TEST_DAEMON="$GITHUB_WORKSPACE/release/orqella"
-          "$ORQELLA_TEST_DAEMON" shell init "$RUNNER_TEMP/starter" --id org.example.starter --name Starter
-          node conformance/run.mjs "$ORQELLA_TEST_DAEMON" "$RUNNER_TEMP/starter" core
-          ORQELLA="$ORQELLA_TEST_DAEMON" sh examples/atlas/build.sh . "$RUNNER_TEMP/atlas"
-          ORQELLA="$ORQELLA_TEST_DAEMON" sh examples/atlas/check.sh . "$RUNNER_TEMP"/atlas/dist/*.tar.gz |
+          # Check the guide against a known script rather than executing Markdown.
+          export PATH="$GITHUB_WORKSPACE/release:$PATH"
+          cd "$GITHUB_WORKSPACE"
+          cat > "$RUNNER_TEMP/walkthrough.sh" <<'GUIDE'
+          export ORQELLA_HOME="$PWD/demo-home"
+          orqella shell init demo --id org.example.demo --name Demo
+          cp kit/kit.js demo/web/kit.js
+          orqella shell inspect demo
+          orqella shell pack demo
+          bundle=demo/dist/orqella-shell-0.1.0.tar.gz
+          orqella shell verify "$bundle"
+          daemon=$(command -v orqella)
+          node kit/conformance/run.mjs "$daemon" "$bundle" core
+          ORQELLA="$daemon" sh kit/examples/atlas/build.sh kit atlas
+          node kit/conformance/run.mjs "$daemon" atlas/dist/orqella-shell-0.1.0.tar.gz \
+            core,modules,overview,settings,remote,apps,workspace,build,administration kit/examples/atlas/navigation.json
+          GUIDE
+          awk '/^## / { section = ($0 == "## Start with one page" || $0 == "## Test the same bytes") }
+               /^```/ { code = ($0 == "```sh"); next }
+               section && code { print }' kit/shell/AUTHOR.md | diff -u "$RUNNER_TEMP/walkthrough.sh" -
+          bash -eu "$RUNNER_TEMP/walkthrough.sh"
+          mkdir demo-home
+          cd kit
+          ORQELLA="$ORQELLA_TEST_DAEMON" sh examples/atlas/check.sh . "$GITHUB_WORKSPACE"/atlas/dist/*.tar.gz |
             tee "$RUNNER_TEMP/atlas.jsonl" |
             jq -c '{client,status,chromium,failed:[.scenarios[] | select(.status != "passed") | .id]}'
-          node conformance/matrix.mjs "$ORQELLA_TEST_DAEMON" "$RUNNER_TEMP"/atlas/dist/*.tar.gz "$RUNNER_TEMP/atlas.jsonl" > "$RUNNER_TEMP/atlas-matrix.json"
+          node conformance/matrix.mjs "$ORQELLA_TEST_DAEMON" "$GITHUB_WORKSPACE"/atlas/dist/*.tar.gz "$RUNNER_TEMP/atlas.jsonl" > "$RUNNER_TEMP/atlas-matrix.json"
           node --test --test-reporter=tap --test-concurrency=1 conformance/{atlas,reader,wire,runner}.test.mjs | tee "$RUNNER_TEMP/author.tap"
           grep -qx '# skipped 0' "$RUNNER_TEMP/author.tap"
           grep -qx '# todo 0' "$RUNNER_TEMP/author.tap"
