@@ -26,9 +26,18 @@ test("open tabs: changes offer a checked reload and protect ongoing work", packa
   const panel = page.getByLabel("Dashboard change");
   const button = label => panel.getByRole("button", { name: label, exact: true });
   const check = async () => {
-    const response = page.waitForResponse(r => r.url().endsWith("/api/v1/shell/products"));
-    await page.evaluate(() => window.dispatchEvent(new Event("focus")));
-    await (await response).finished();
+    // A header event alone doesn't mean the tab consumed the selection.
+    // Observe the completed resource in the tab, bounded by the page timeout.
+    const [response] = await Promise.all([
+      page.waitForResponse(r => r.url().endsWith("/api/v1/shell/products")),
+      page.evaluate(() => {
+        performance.clearResourceTimings();
+        window.dispatchEvent(new Event("focus"));
+      }),
+    ]);
+    assert.equal(response.status(), 200);
+    await page.waitForFunction(() => performance.getEntriesByName(location.origin + "/api/v1/shell/products")
+      .some(entry => entry.responseEnd > 0 && entry.decodedBodySize > 0));
     await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
   };
   await page.goto(hub.origin);

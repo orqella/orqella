@@ -108,7 +108,8 @@ async function freePort() {
 // Only synthetic credentials, inside a fresh portable home. Never log argv
 // containing proof, a configuration file, or browser requests.
 export async function machine(t, { peer, web, version = "1.0.0", permissions = [], providers = [], secondCard = false, serve = false,
-  machineId = randomUUID().replaceAll("-", ""), apps = false, routes = [], fresh = false, buildAgent, indexUrl } = {}) {
+  machineId = randomUUID().replaceAll("-", ""), apps = false, routes = [], fresh = false, buildAgent,
+  indexUrl = "http://127.0.0.1:1/index.json" } = {}) {
   const owner = fork(new URL("./fixture-owner.mjs", import.meta.url), [daemon], {
     env: { TMPDIR: tmpdir(), TEMP: tmpdir(), SystemRoot: process.env.SystemRoot },
     execArgv: [], detached: true, stdio: ["ignore", "ignore", "ignore", "ipc"],
@@ -181,7 +182,8 @@ auto_check = false
 auto_apply = false
 [onboarding]
 completed = ${!fresh}
-${indexUrl ? `[modules]\nindex_url = ${JSON.stringify(indexUrl)}` : ""}
+[modules]
+index_url = ${JSON.stringify(indexUrl)}
 ${peer ? peer.route : ""}
 ${routes.join("\n")}`);
   await writeFile(join(config, "theme.css"), ":root { --private-override: present; }");
