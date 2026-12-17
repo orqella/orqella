@@ -6,16 +6,22 @@ on:
     branches: [main]
   pull_request:
   workflow_dispatch:
+    inputs:
+      desktop_only:
+        description: Build and test only unsigned Windows and macOS Desktop clients
+        type: boolean
+        default: false
 
 permissions:
   contents: read
 
 concurrency:
-  group: ci-${{ github.ref }}
+  group: ci-${{ inputs.desktop_only && 'desktop-only' || 'standard' }}-${{ github.ref }}
   cancel-in-progress: true
 
 jobs:
   core:
+    if: ${{ !inputs.desktop_only }}
     name: Core (Linux)
     runs-on: ubuntu-24.04
     steps:
@@ -241,6 +247,7 @@ jobs:
     uses: ./.github/workflows/kit-author.yml
 
   desktop:
+    if: ${{ !inputs.desktop_only }}
     name: Desktop client (Linux)
     runs-on: ubuntu-24.04
     defaults:
@@ -275,6 +282,7 @@ jobs:
         run: cargo build -p orqella-desktop
 
   core-cross-platform:
+    if: ${{ !inputs.desktop_only }}
     name: Core check (${{ matrix.os }})
     strategy:
       fail-fast: false
@@ -293,3 +301,35 @@ jobs:
         run: cargo check --workspace --all-targets
       - name: Shell publication, recovery and restore
         run: 'cargo test --locked --lib -- shells::tests:: backup::tests::'
+
+  desktop-cross-platform:
+    if: github.event_name == 'workflow_dispatch' && inputs.desktop_only
+    name: Unsigned Desktop (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-2022, macos-15]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    defaults:
+      run:
+        working-directory: client
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
+      - uses: Swatinem/rust-cache@e9d7b9f1e587218970671bac74e5511ed9506e6a # v2
+        with:
+          workspaces: client -> target
+      - name: Build native Desktop executable
+        run: cargo build --locked -p orqella-desktop --bin orqella-desktop
+      - name: Test client, gateway and transport
+        run: cargo test --locked --workspace
+      - name: Exercise sustained SSE and WebSocket traffic
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo test --locked -p orqella-desktop-gateway --lib -- \
+            --ignored --exact tests::soak_keeps_sse_and_websocket_alive | tee soak.log
+          grep -q '^test result: ok. 1 passed;' soak.log

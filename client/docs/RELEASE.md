@@ -1,5 +1,18 @@
 # Desktop release checklist
 
+## Unsigned native checks
+
+In [CI](../../.github/workflows/ci.yml), select the candidate branch and
+enable `desktop_only` to run just the Windows 2022 and macOS 15 jobs. Each
+has a 30-minute limit. They build the native Desktop executable, test the
+client, gateway and transport, and run the 30-second SSE and WebSocket soak.
+Leaving the option off in a manual run checks Desktop on Linux and the
+daemon on all three systems.
+
+These checks use no signing credentials and produce no release assets.
+Record the commit and each job result separately from the installed-window
+and live Tailscale checks in the smoke matrix below.
+
 ## Build
 
 ```bash
