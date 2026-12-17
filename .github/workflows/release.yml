@@ -347,7 +347,7 @@ jobs:
       - name: Install NSIS
         shell: pwsh
         run: choco install nsis --version=3.10 --yes --no-progress
-      - name: Verify the staged Windows daemon against its build receipt
+      - name: Download the staged Windows daemon
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
@@ -357,16 +357,19 @@ jobs:
           bash scripts/release-draft.sh check
           archive="orqella-${RELEASE_TAG#v}-windows-x86_64.zip"
           gh release download "$RELEASE_TAG" --dir dist/windows --pattern "$archive"
-          cd dist/windows
-          sha256sum "$archive" | cmp - <(tr -d '\r' < "$archive.sha256")
-      - name: Unpack the daemon
+      - name: Verify the Windows build receipt and unpack the daemon
         id: daemon
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
-          $archive = Get-ChildItem dist/windows/*.zip | Select-Object -First 1
-          if (-not $archive) { throw "no Windows daemon archive was found" }
-          Expand-Archive -Path $archive.FullName -DestinationPath dist/windows/unpacked
+          $name = "orqella-$($env:RELEASE_TAG.Substring(1))-windows-x86_64.zip"
+          $archive = "dist/windows/$name"
+          $hash = (Get-FileHash -LiteralPath $archive -Algorithm SHA256).Hash.ToLowerInvariant()
+          $receipt = @(Get-Content -LiteralPath "$archive.sha256")
+          if ($receipt.Count -ne 1 -or $receipt[0] -cne "$hash  $name") {
+            throw "Windows daemon archive differs from its build receipt"
+          }
+          Expand-Archive -LiteralPath $archive -DestinationPath dist/windows/unpacked
           $exe = Get-ChildItem dist/windows/unpacked -Recurse -Filter orqella.exe | Select-Object -First 1
           if (-not $exe) { throw "orqella.exe was not found in the archive" }
           "daemon_exe=$($exe.FullName)" >> $env:GITHUB_OUTPUT
