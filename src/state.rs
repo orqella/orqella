@@ -144,9 +144,11 @@ impl AppState {
         ));
         // A crash after revocation can leave the old route in config.toml.
         let before = config.peers.len();
-        config
-            .peers
-            .retain(|peer| pairing.route_lease(peer).is_ok());
+        if pairing.available().is_ok() {
+            config
+                .peers
+                .retain(|peer| pairing.route_lease(peer).is_ok());
+        }
         config_changed |= before != config.peers.len();
         if !config
             .trusted_module_keys
@@ -465,48 +467,35 @@ impl AppState {
     }
 
     pub fn peer_url(&self, peer: &PeerConfig) -> Option<String> {
-        let url = peer.url.as_ref()?;
+        self.destination_lease(peer).ok()?;
+        peer.url.clone()
+    }
+
+    /// resolve_peer replaces the route id with a machine id. Recover the exact
+    /// route, rejecting a snapshot taken before revocation or replacement.
+    /// A blocked LAN pairing can still have a saved URL if cleanup failed.
+    pub(crate) fn destination_lease(&self, peer: &PeerConfig) -> Result<Option<PairLease>> {
         if peer.transport == PeerTransport::Tailnet {
+            let url = peer
+                .url
+                .as_ref()
+                .ok_or_else(|| anyhow::anyhow!("Tailnet route is paused"))?;
             if !self.tailnet_verified(&peer.tailnet_node_id, url)
                 || !self.binding_allows(peer.effective_machine_id(), &peer.tailnet_node_id)
             {
-                return None;
+                anyhow::bail!("Tailnet route is paused");
             }
-            if peer.token.is_empty() {
-                if !self.config().tailnet.fleet
+            if peer.token.is_empty()
+                && (!self.config().tailnet.fleet
                     || !self.fleet_peers().iter().any(|current| {
                         current.id() == peer.effective_machine_id()
                             && current.node_id == peer.tailnet_node_id
                             && &current.url == url
                             && current.error.as_deref() != Some(crate::peers::DENIED)
-                    })
-                {
-                    return None;
-                }
-            } else {
-                let config = self.config();
-                let route = config.peers.iter().find(|current| {
-                    current.effective_machine_id() == peer.effective_machine_id()
-                        && current.token == peer.token
-                        && current.url == peer.url
-                        && current.tailnet_node_id == peer.tailnet_node_id
-                        && current.transport == peer.transport
-                })?;
-                if let Some(lease) = self.pairing.route_lease(route).ok()?
-                    && lease.tailnet_node_id.as_deref() != Some(&peer.tailnet_node_id)
-                {
-                    return None;
-                }
+                    }))
+            {
+                anyhow::bail!("Tailnet route is paused");
             }
-        }
-        Some(url.clone())
-    }
-
-    /// resolve_peer replaces the route id with a machine id. Recover the exact
-    /// route, rejecting a snapshot taken before revocation or replacement.
-    pub(crate) fn destination_lease(&self, peer: &PeerConfig) -> Result<Option<PairLease>> {
-        if peer.transport == PeerTransport::Tailnet && self.peer_url(peer).is_none() {
-            anyhow::bail!("Tailnet route is paused");
         }
         if peer.token.is_empty() {
             return Ok(None);
@@ -519,9 +508,19 @@ impl AppState {
                 route.effective_machine_id() == peer.effective_machine_id()
                     && route.url == peer.url
                     && route.token == peer.token
+                    && route.transport == peer.transport
+                    && route.tailnet_node_id == peer.tailnet_node_id
             })
             .ok_or_else(|| anyhow::anyhow!("route changed"))?;
-        self.pairing.route_lease(route)
+        let lease = self.pairing.route_lease(route)?;
+        if let Some(pair) = &lease
+            && pair.tailnet_node_id.as_deref()
+                != (peer.transport == PeerTransport::Tailnet)
+                    .then_some(peer.tailnet_node_id.as_str())
+        {
+            anyhow::bail!("pairing transport changed");
+        }
+        Ok(lease)
     }
 
     /// All routes for one machine, sorted by preference. A discovered tailnet
@@ -652,6 +651,10 @@ impl AppState {
                     }
                 }
                 let error = if available.is_empty()
+                    && routes.iter().any(|p| self.pairing.route_lease(p).is_err())
+                {
+                    Some("Paired access blocked. Review paired devices on this hub.".into())
+                } else if available.is_empty()
                     && routes.iter().any(|p| p.transport == PeerTransport::Tailnet)
                 {
                     Some(
@@ -1306,6 +1309,8 @@ mod coverage_tests {
         assert!(!destination.valid());
         assert!(!socket.valid());
         assert!(state.destination_lease(&peer).is_err());
+        assert!(state.peer_url(&peer).is_none());
+        assert!(state.resolve_peer("device").unwrap().url.is_none());
         assert!(state.socket_grant("sample", &paired).is_none());
         assert!(state.socket_grant("sample", &local).is_some());
         // Simulate a crash before the config route was removed.

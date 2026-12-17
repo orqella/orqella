@@ -656,6 +656,15 @@ outgoing paired routes to that generation. A second pairing of the same
 machine creates a fresh generation. Other clients and independently
 authorized Tailscale routes continue to work.
 
+Record revoked and superseded credential fingerprints privately on the
+destination, independently of the portable pairing file. A failed write
+does not reopen access. Keep incomplete removal visible for a newly
+reviewed retry and warn if neither write succeeded: restarting could
+restore access. Check both saved credentials and routes before restoring.
+For a shared peer secret retired by `rotate-peer`, keep the destination's
+current valid secret or issue a fresh one. Preserve other credentials from
+the archive. A fresh installation starts without this history.
+
 ## Acceptance
 
 Two independently built shells must operate on the same unmodified modules

@@ -33,8 +33,15 @@
 - Native codes, sessions, module socket and media capabilities minted through
   a pairing are bound to that exact pairing. Replacing or revoking it on the
   serving hub immediately invalidates them and closes live paired streams and
-  sockets. The hub removes the saved pairing route. Pairing again with the
-  same machine ID cannot restore an old session. A separately authorized
+  sockets. The hub removes the saved pairing route. Local
+  `pairing-revocations.json` stores only credential fingerprints and is
+  excluded from backups and Sync. Restore filters revoked and superseded
+  pairing credentials and their routes against the destination history.
+  A fresh machine has no such history. If saving a revocation fails, review
+  paired devices again and finish removal. If neither the history nor the
+  paired device file could be saved, access is blocked only until restart.
+  Damaged pairing history pauses paired access and stops restore.
+  Pairing again with the same machine ID cannot restore an old session. A separately authorized
   Serve login, local session or independently configured route is unaffected.
   Revoking on one hub does not edit the other hub's files.
 - `/healthz` and `/__orqella/session` are public. Session status reports only
@@ -309,7 +316,11 @@ there once on first start.
   tokens are never sent to module pages or embedded applications.
 - `orqella rotate-peer` regenerates this machine's peer secret; paired machines
   must be paired again or updated with the new token. Fleet machines do not use
-  the peer secret.
+  the peer secret. Rotation records the previous secret's fingerprint before
+  publishing the new config. A restore on this hub rejects a retired secret
+  and keeps the current valid secret or generates a new one. A failed
+  rotation that did not publish the new config leaves the shared secret
+  active; fix storage and repeat the command.
 - The hub's Serve endpoint is published on a dedicated HTTPS port (default
   9443). Tailscale supplies certificates, identity, ACLs, NAT traversal, and
   DERP; Orqella does not run a second control plane or relay.

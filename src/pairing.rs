@@ -5,7 +5,10 @@
 //! back. The source stores the token in its route config. Desktop pairs get a
 //! one-way token used only for the native privileged-session exchange.
 
-use anyhow::Result;
+pub(crate) mod history;
+use history::History;
+
+use anyhow::{Context, Result, bail};
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use serde::{Deserialize, Serialize};
@@ -33,6 +36,8 @@ pub(crate) struct PairingData {
 struct PairedDevice {
     #[serde(skip)]
     generation: Generation,
+    #[serde(skip)]
+    pending: Option<RevocationPending>,
     machine_id: String,
     name: String,
     kind: String,
@@ -89,6 +94,13 @@ impl PairLease {
 }
 
 impl PairedDevice {
+    fn block(&mut self) {
+        self.generation = Generation::default();
+        self.revoked_at = Some(crate::util::now_iso());
+        self.token = None;
+        self.pending = Some(RevocationPending::Cleanup);
+    }
+
     fn lease(&self) -> PairLease {
         PairLease {
             machine_id: self.machine_id.clone(),
@@ -163,6 +175,13 @@ pub(crate) fn current_access() -> Option<AccessLease> {
     REQUEST_ACCESS.try_with(Clone::clone).ok().flatten()
 }
 
+#[derive(Debug, Clone, Copy, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RevocationPending {
+    Cleanup,
+    Unsaved,
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct PairedDeviceView {
     pub revision: uuid::Uuid,
@@ -175,6 +194,8 @@ pub struct PairedDeviceView {
     pub created_at: String,
     pub last_seen_at: Option<String>,
     pub revoked: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub revocation_pending: Option<RevocationPending>,
 }
 
 #[derive(Debug, Clone)]
@@ -215,6 +236,7 @@ struct PendingNative {
 
 pub struct PairingStore {
     path: PathBuf,
+    unavailable: bool,
     mutation: std::sync::Mutex<()>,
     data: RwLock<PairingData>,
     pending: RwLock<HashMap<String, PendingPair>>,
@@ -224,29 +246,40 @@ pub struct PairingStore {
 
 impl PairingStore {
     pub fn load(path: PathBuf) -> Self {
-        let data = if path.is_file() {
-            let _ = crate::util::restrict_file(&path);
-            match std::fs::read_to_string(&path)
-                .ok()
-                .and_then(|raw| serde_json::from_str::<PairingData>(&raw).ok())
-            {
-                Some(data) => data,
-                None => {
-                    tracing::warn!(path = %path.display(), "could not read paired devices; starting empty");
-                    PairingData::default()
-                }
+        let load = || -> Result<PairingData> {
+            let mut data = PairingData::read(&path)?;
+            if path.try_exists()? {
+                crate::util::restrict_file(&path)?;
             }
-        } else {
-            PairingData::default()
+            let history = History::load(&path, &data)?;
+            data.block(&history);
+            Ok(data)
+        };
+        let (data, unavailable) = match load() {
+            Ok(data) => (data, false),
+            Err(error) => {
+                tracing::warn!(%error, "cannot verify pairing history; paired access paused");
+                (PairingData::default(), true)
+            }
         };
         Self {
             path,
+            unavailable,
             mutation: std::sync::Mutex::new(()),
             data: RwLock::new(data),
             pending: RwLock::new(HashMap::new()),
             native: RwLock::new(HashMap::new()),
             claim_attempts: RwLock::new(VecDeque::new()),
         }
+    }
+
+    pub(crate) fn available(&self) -> Result<()> {
+        if self.unavailable {
+            bail!(
+                "Paired access is paused. Repair paired devices and revocation history, then restart the hub."
+            );
+        }
+        Ok(())
     }
 
     /// Bound public claim attempts per process. Pair codes are 80-bit random,
@@ -369,11 +402,14 @@ impl PairingStore {
         // Do not hold the data lock across route publication: a health probe
         // may already own the route lock while checking a pairing lease.
         let _mutation = self.mutation.lock().expect("pairing mutation");
+        self.available()?;
         let mut data = self.data.read().expect("pairing data lock").clone();
-        if data
-            .devices
-            .iter()
-            .any(|device| device.token_hash == token_hash)
+        let mut history = History::load(&self.path, &data)?;
+        if history.blocked.contains(&token_hash)
+            || data
+                .devices
+                .iter()
+                .any(|device| device.token_hash == token_hash)
         {
             anyhow::bail!("pairing requires a fresh token");
         }
@@ -383,7 +419,9 @@ impl PairingStore {
             .iter_mut()
             .find(|device| device.machine_id == machine_id)
         {
+            history.replacing = Some(existing.token_hash.clone());
             existing.generation = Generation::default();
+            existing.pending = None;
             existing.name = name.to_string();
             existing.kind = kind.to_string();
             existing.transport = transport.to_string();
@@ -399,6 +437,7 @@ impl PairingStore {
             }
             data.devices.push(PairedDevice {
                 generation: Generation::default(),
+                pending: None,
                 machine_id: machine_id.to_string(),
                 name: name.to_string(),
                 kind: kind.to_string(),
@@ -411,6 +450,9 @@ impl PairingStore {
                 last_seen_at: Some(now),
                 revoked_at: None,
             });
+        }
+        if history.replacing.is_some() || !history.blocked.is_empty() {
+            history.save(&self.path)?;
         }
         self.save(&data)?;
         if let Err(error) = publish(token) {
@@ -428,29 +470,85 @@ impl PairingStore {
     /// rotated.
     pub fn revoke_all(&self) -> Result<usize> {
         self.pending.write().expect("pairing pending lock").clear();
-        self.revoke_matching(None)
+        self.revoke_matching(None, None)
+    }
+
+    pub fn revoke_all_for_rotation(&self, current_secret: &str) -> Result<usize> {
+        self.pending.write().expect("pairing pending lock").clear();
+        self.revoke_matching(None, Some(current_secret))
     }
 
     pub fn revoke(&self, machine_id: &str) -> Result<usize> {
-        self.revoke_matching(Some(machine_id))
+        self.revoke_matching(Some(machine_id), None)
     }
 
-    fn revoke_matching(&self, machine_id: Option<&str>) -> Result<usize> {
+    fn revoke_matching(&self, machine_id: Option<&str>, rotate: Option<&str>) -> Result<usize> {
         let _mutation = self.mutation.lock().expect("pairing mutation");
+        self.available()?;
         let mut data = self.data.write().expect("pairing data lock");
-        let now = crate::util::now_iso();
         let mut revoked = 0;
         for device in &mut data.devices {
-            if device.revoked_at.is_none() && machine_id.is_none_or(|id| device.machine_id == id) {
-                device.generation = Generation::default();
-                device.revoked_at = Some(now.clone());
-                device.token = None;
+            if (device.revoked_at.is_none() || device.pending.is_some())
+                && machine_id.is_none_or(|id| device.machine_id == id)
+            {
+                device.block();
                 revoked += 1;
             }
         }
-        // Fail closed in memory on persistence error; a retry must save again.
-        self.save(&data)?;
+        // Attempt both writes even if the first fails. Neither failure can
+        // restore a live generation. A retry requires a fresh review.
+        let history = History::load(&self.path, &data).and_then(|mut h| {
+            if let Some(current) = rotate {
+                h.stage_rotation(current);
+            }
+            h.save(&self.path)
+        });
+        let devices = self.save(&data);
+        if history.is_err() || devices.is_err() {
+            let unsaved = history.is_err() && devices.is_err();
+            tracing::warn!(?history, ?devices, "pairing revocation incomplete");
+            if unsaved {
+                for device in &mut data.devices {
+                    if device.pending.is_some()
+                        && machine_id.is_none_or(|id| device.machine_id == id)
+                    {
+                        device.pending = Some(RevocationPending::Unsaved);
+                    }
+                }
+                bail!(
+                    "Access blocked in memory only. Restarting may restore access. Fix storage and retry revocation before restarting."
+                );
+            }
+            bail!("Access blocked. Fix storage and retry revocation to finish cleanup.");
+        }
+        for device in &mut data.devices {
+            if machine_id.is_none_or(|id| device.machine_id == id) {
+                device.pending = None;
+            }
+        }
         Ok(revoked)
+    }
+
+    // A pending cleanup can be retried but must never mint a lease.
+    pub(crate) fn can_revoke(&self, machine_id: &str, revision: uuid::Uuid) -> bool {
+        self.data
+            .read()
+            .expect("pairing data lock")
+            .devices
+            .iter()
+            .any(|d| {
+                d.machine_id == machine_id
+                    && d.generation.id == revision
+                    && (d.revoked_at.is_none() || d.pending.is_some())
+            })
+    }
+
+    pub(crate) fn route_cleanup_failed(&self, machine_id: &str) {
+        for device in &mut self.data.write().expect("pairing data lock").devices {
+            if device.revoked_at.is_some() && device.machine_id == machine_id {
+                device.pending = Some(RevocationPending::Cleanup);
+            }
+        }
     }
 
     /// Verify a per-pair token used by a peer API request.
@@ -512,7 +610,8 @@ impl PairingStore {
                 source_url: device.source_url.clone(),
                 created_at: device.created_at.clone(),
                 last_seen_at: device.last_seen_at.clone(),
-                revoked: device.revoked_at.is_some(),
+                revoked: device.revoked_at.is_some() && device.pending.is_none(),
+                revocation_pending: device.pending,
             })
             .collect()
     }
@@ -563,8 +662,7 @@ impl PairingStore {
     fn save(&self, data: &PairingData) -> Result<()> {
         let raw = serde_json::to_vec_pretty(data)?;
         crate::util::write_atomic(&self.path, &raw)?;
-        crate::util::restrict_file(&self.path)?;
-        Ok(())
+        crate::util::sync_dir(self.path.parent().context("missing pairing directory")?)
     }
 }
 
@@ -708,6 +806,84 @@ mod tests {
         );
         assert!(store.claim_native(&native.code).is_none());
         assert!(store.start_native("wrong-token").is_none());
+    }
+
+    #[test]
+    fn failed_writes_stop_existing_access_and_need_a_new_review() {
+        let (root, store) = store();
+        let peer = source("desk", "desktop");
+        store
+            .register_bound(&peer, "first", "", |_| Ok(()))
+            .unwrap();
+        let lease = store.peer_lease("first").unwrap();
+        let native = store.start_native("first").unwrap();
+        let history = root.path().join("pairing-revocations.json");
+        let held = root.path().join("held");
+        std::fs::rename(&store.path, &held).unwrap();
+        std::fs::create_dir(&store.path).unwrap();
+        std::fs::create_dir(&history).unwrap();
+        let err = store.revoke("desk").unwrap_err();
+        assert!(err.to_string().contains("Restarting may restore access"));
+        assert!(!lease.valid());
+        assert!(store.claim_native(&native.code).is_none());
+        assert!(store.start_native("first").is_none());
+        let view = &store.list()[0];
+        assert!(matches!(
+            view.revocation_pending,
+            Some(RevocationPending::Unsaved)
+        ));
+        assert!(!view.revoked);
+        assert!(!store.can_revoke("desk", lease.id));
+        assert!(store.can_revoke("desk", view.revision));
+        assert!(store.generation(view.revision).is_none());
+        std::fs::remove_dir(&store.path).unwrap();
+        std::fs::rename(held, &store.path).unwrap();
+        // The primary file succeeds even if writing the history still fails.
+        assert!(store.revoke_all().is_err());
+        assert!(matches!(
+            store.list()[0].revocation_pending,
+            Some(RevocationPending::Cleanup)
+        ));
+        std::fs::remove_dir(history).unwrap();
+        let restarted = PairingStore::load(store.path.clone());
+        assert!(restarted.start_native("first").is_none());
+        restarted
+            .register_bound(&peer, "second", "", |_| Ok(()))
+            .unwrap();
+        assert!(!restarted.can_revoke("desk", view.revision));
+        assert!(restarted.start_native("second").is_some());
+        assert!(
+            restarted
+                .register_bound(&peer, "first", "", |_| Ok(()))
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn failed_route_publication_does_not_retire_the_working_pair_on_restart() {
+        let (_root, store) = store();
+        let peer = source("desk", "hub");
+        store
+            .register_bound(&peer, "first", "", |_| Ok(()))
+            .unwrap();
+        assert!(
+            store
+                .register_bound(&peer, "second", "", |_| bail!("no route"))
+                .is_err()
+        );
+        let restarted = PairingStore::load(store.path.clone());
+        assert!(restarted.start_native("first").is_some());
+        assert!(restarted.start_native("second").is_none());
+        restarted
+            .register_bound(&peer, "third", "", |_| Ok(()))
+            .unwrap();
+        let final_store = PairingStore::load(store.path.clone());
+        assert!(final_store.start_native("third").is_some());
+        assert!(
+            final_store
+                .register_bound(&peer, "first", "", |_| Ok(()))
+                .is_err()
+        );
     }
 
     #[test]

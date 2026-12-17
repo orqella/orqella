@@ -109,7 +109,14 @@ pub fn create_backup_reviewed(
     }
     let output = create_archive(destination, |zip| {
         let options = deflated();
-        add_file(zip, options, "config.toml", &paths.config_file)?;
+        let config = fs::read(&paths.config_file)?;
+        write_bytes(zip, options, "config.toml", &config)?;
+        if let Some(bytes) = crate::pairing::history::backup_snapshot(
+            &paths.data_dir.join("paired-devices.json"),
+            &config,
+        )? {
+            write_bytes(zip, options, "paired-devices.json", &bytes)?;
+        }
         add_file(
             zip,
             options,
@@ -150,12 +157,6 @@ pub fn create_backup_reviewed(
             "retained-modules",
             &paths.data_dir.join("retained-modules"),
             &[],
-        )?;
-        add_file(
-            zip,
-            options,
-            "paired-devices.json",
-            &paths.data_dir.join("paired-devices.json"),
         )?;
         add_file(
             zip,
@@ -584,6 +585,8 @@ pub struct RestoreReport {
     pub module_data_files: usize,
     pub custom_themes: usize,
     pub shell_notes: Vec<String>,
+    pub blocked_pairings: usize,
+    pub protected_peer_secret: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -787,13 +790,19 @@ pub fn restore_backup_reviewed(
     // authorize a new update signer, or turn on automatic installation.
     let config_path = transaction.staged_file(Path::new("config.toml"))?;
     let mut config: toml::Value = toml::from_str(&fs::read_to_string(&config_path)?)?;
-    let mut changed = false;
-    if let Some(server) = config.get_mut("server").and_then(toml::Value::as_table_mut) {
-        changed |= server.remove("web_dir").is_some();
-    }
     let destination = fs::read_to_string(&paths.config_file)
         .ok()
         .and_then(|text| toml::from_str::<toml::Value>(&text).ok());
+    let pairings = crate::pairing::history::reconcile_restore(
+        &paths.data_dir.join("paired-devices.json"),
+        &transaction.staged_file(Path::new("paired-devices.json"))?,
+        &mut config,
+        destination.as_ref(),
+    )?;
+    let mut changed = pairings.protected_secret || pairings.removed_routes;
+    if let Some(server) = config.get_mut("server").and_then(toml::Value::as_table_mut) {
+        changed |= server.remove("web_dir").is_some();
+    }
     for (section, fields) in [
         ("update", &["repository", "public_key"][..]),
         ("shell", &["repository", "public_key", "auto_apply"][..]),
@@ -840,6 +849,8 @@ pub fn restore_backup_reviewed(
     }
     transaction.commit(paths)?;
     Ok(RestoreReport {
+        blocked_pairings: pairings.blocked_pairings,
+        protected_peer_secret: pairings.protected_secret,
         shell_notes,
         files: summary.files,
         bytes: summary.bytes,
@@ -1469,7 +1480,7 @@ fn validate_store(entry: &PlannedEntry, bytes: &[u8]) -> Result<()> {
             crate::http::dashboards::validate_store(bytes)?;
         }
         EntryKind::Pairing => {
-            serde_json::from_slice::<crate::pairing::PairingData>(bytes)?;
+            serde_json::from_slice::<crate::pairing::PairingData>(bytes)?.validate()?;
         }
         EntryKind::Retained if entry.relative.ends_with("snapshot.json") => {
             let record: crate::modules::store::Snapshot = serde_json::from_slice(bytes)?;
@@ -1823,6 +1834,121 @@ command=["demo"]
         fs::write(directory.join("module.toml"), unsupported).unwrap();
         store.rescan().unwrap();
         assert_eq!(store.list()[0].granted_permissions, ["storage"]);
+    }
+
+    #[test]
+    fn shared_secret_restore_distinguishes_failed_rotation_retirement_and_other_machines() {
+        let root = tempfile::tempdir().unwrap();
+        let local = paths(root.path());
+        local.ensure().unwrap();
+        let mut config = Config::load_or_create(&local).unwrap();
+        let original = config.peer_token().to_owned();
+        let archive = root.path().join("before.zip");
+        create_backup(&local, &archive).unwrap();
+        let store = crate::pairing::PairingStore::load(local.data_dir.join("paired-devices.json"));
+        // Interrupted before the new config was published: no retirement.
+        store.revoke_all_for_rotation(&original).unwrap();
+        assert!(
+            !restore_backup(&local, &archive)
+                .unwrap()
+                .protected_peer_secret
+        );
+        assert!(Config::load_or_create(&local).unwrap().peer_token() == original);
+        store.revoke_all_for_rotation(&original).unwrap();
+        config.peer_token = Some("replacement".into());
+        config.save(&local).unwrap();
+        assert!(
+            restore_backup(&local, &archive)
+                .unwrap()
+                .protected_peer_secret
+        );
+        assert!(Config::load_or_create(&local).unwrap().peer_token() == "replacement");
+        fs::write(&local.config_file, "broken [").unwrap();
+        assert!(
+            restore_backup(&local, &archive)
+                .unwrap()
+                .protected_peer_secret
+        );
+        let generated = Config::load_or_create(&local).unwrap();
+        assert!(!generated.peer_token().is_empty() && generated.peer_token() != original);
+        let fresh_root = tempfile::tempdir().unwrap();
+        let fresh = paths(fresh_root.path());
+        fresh.ensure().unwrap();
+        Config::load_or_create(&fresh).unwrap();
+        assert!(
+            !restore_backup(&fresh, &archive)
+                .unwrap()
+                .protected_peer_secret
+        );
+        assert!(Config::load_or_create(&fresh).unwrap().peer_token() == original);
+    }
+
+    #[test]
+    fn restore_cannot_reactivate_revoked_or_replaced_pairings() {
+        use crate::pairing::PairingStore;
+        let root = tempfile::tempdir().unwrap();
+        let local = paths(root.path());
+        local.ensure().unwrap();
+        let file = local.data_dir.join("paired-devices.json");
+        let store = PairingStore::load(file.clone());
+        let mut config = String::from("config_version = 3\n");
+        for id in ["revoked", "replaced", "independent"] {
+            store
+                .register_peer(id, id, "hub", "direct", id, None)
+                .unwrap();
+            config.push_str(&format!(
+                "[[peers]]\nid='pair-{id}'\nname='{id}'\nmachine_id='{id}'\ntransport='direct'\ntoken='{id}'\nurl='http://127.0.0.1:9477'\n"
+            ));
+        }
+        fs::write(&local.config_file, config).unwrap();
+        let archive = root.path().join("before.zip");
+        create_backup(&local, &archive).unwrap();
+        store.revoke("revoked").unwrap();
+        store
+            .register_peer("replaced", "New", "hub", "direct", "new", None)
+            .unwrap();
+        drop(store);
+        for _ in 0..2 {
+            let report = restore_backup(&local, &archive).unwrap();
+            assert_eq!(report.blocked_pairings, 2);
+            let restored = PairingStore::load(file.clone());
+            let config = Config::load_or_create(&local).unwrap();
+            assert_eq!(config.peers.len(), 1);
+            assert_eq!(config.peers[0].machine_id, "independent");
+            assert!(restored.start_native("independent").is_some());
+            for token in ["revoked", "replaced"] {
+                assert!(restored.start_native(token).is_none());
+                assert!(
+                    restored
+                        .register_peer("other", "Other", "hub", "direct", token, None)
+                        .is_err()
+                );
+            }
+        }
+        let after = root.path().join("after.zip");
+        create_backup(&local, &after).unwrap();
+        assert!(
+            open_archive(&after)
+                .unwrap()
+                .by_name("pairing-revocations.json")
+                .is_err()
+        );
+        let fresh_root = tempfile::tempdir().unwrap();
+        let fresh = paths(fresh_root.path());
+        fresh.ensure().unwrap();
+        assert_eq!(
+            restore_backup(&fresh, &archive).unwrap().blocked_pairings,
+            0
+        );
+        let other = PairingStore::load(fresh.data_dir.join("paired-devices.json"));
+        assert!(other.start_native("replaced").is_some());
+        let prior = fs::read(&file).unwrap();
+        fs::write(local.data_dir.join("pairing-revocations.json"), "{").unwrap();
+        assert!(restore_backup(&local, &archive).is_err());
+        assert!(fs::read(&file).unwrap() == prior);
+        let paused = PairingStore::load(file);
+        assert!(paused.available().is_err());
+        assert!(paused.start_native("independent").is_none());
     }
 
     #[test]

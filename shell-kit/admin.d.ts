@@ -101,6 +101,7 @@ type Transport = "direct" | "tailnet";
 export interface PairedDevice {
   machine_id: string; revision?: string; current?: boolean; name: string; kind: string; transport: Transport;
   created_at: string; last_seen_at: string | null; source_url: string | null; revoked: boolean;
+  revocation_pending?: "cleanup" | "unsaved";
 }
 export function startPairing(hub: Hub, signal?: AbortSignal):
   Promise<{ code: string; expires_in_secs: number; machine_id: string; name: string }>;

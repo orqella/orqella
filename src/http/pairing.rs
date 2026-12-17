@@ -138,6 +138,9 @@ pub(super) struct NativeStartRequest {
 }
 
 pub(super) async fn pairing_start(State(state): State<Arc<AppState>>) -> Response {
+    if let Err(error) = state.pairing.available() {
+        return (StatusCode::SERVICE_UNAVAILABLE, error.to_string()).into_response();
+    }
     let config = state.config();
     let code = state
         .pairing
@@ -264,6 +267,9 @@ pub(super) async fn pairing_connect(
     State(state): State<Arc<AppState>>,
     Json(body): Json<PairingConnectRequest>,
 ) -> Response {
+    if let Err(error) = state.pairing.available() {
+        return (StatusCode::SERVICE_UNAVAILABLE, error.to_string()).into_response();
+    }
     let code = body.code.trim();
     let target_url = body.target_url.trim().trim_end_matches('/');
     let transport = body.transport.trim().to_ascii_lowercase();
@@ -442,7 +448,14 @@ pub(super) async fn pairing_revoke_all(
     Query(query): Query<RevokeAllQuery>,
 ) -> Response {
     let _guard = state.pairing_lock.lock().expect("pairing operation");
-    match state.pairing.revoke_all() {
+    let result = if query.rotate {
+        state
+            .pairing
+            .revoke_all_for_rotation(state.config().peer_token())
+    } else {
+        state.pairing.revoke_all()
+    };
+    match result {
         Ok(revoked) => {
             if let Err(error) = state.update_config(|config| {
                 config.peers.retain(|peer| !peer.is_pair_route());
@@ -450,16 +463,33 @@ pub(super) async fn pairing_revoke_all(
                     config.peer_token = Some(uuid::Uuid::new_v4().simple().to_string());
                 }
             }) {
-                return (StatusCode::INTERNAL_SERVER_ERROR, error.to_string()).into_response();
+                tracing::warn!(%error, "could not save configuration after revoking all devices");
+                for peer in state.config().peers.iter().filter(|p| p.is_pair_route()) {
+                    state.pairing.route_cleanup_failed(&peer.machine_id);
+                }
+                let message = if query.rotate {
+                    "Paired access blocked. The shared secret was not rotated. Fix storage and retry rotate-peer."
+                } else {
+                    "Paired access blocked. Fix storage and retry removing saved routes."
+                };
+                return (StatusCode::INTERNAL_SERVER_ERROR, message).into_response();
             }
             state.audit("pairing.revoke_all", json!({ "revoked": revoked }));
             Json(json!({ "ok": true, "revoked": revoked })).into_response()
         }
+        Err(error) if query.rotate => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("Shared secret not rotated. {error}"),
+        )
+            .into_response(),
         Err(error) => (StatusCode::INTERNAL_SERVER_ERROR, error.to_string()).into_response(),
     }
 }
 
 pub(super) async fn pairing_list(State(state): State<Arc<AppState>>) -> Response {
+    if let Err(error) = state.pairing.available() {
+        return (StatusCode::SERVICE_UNAVAILABLE, error.to_string()).into_response();
+    }
     Json(json!({ "devices": state.pairing.list() })).into_response()
 }
 
@@ -479,11 +509,7 @@ pub(super) async fn pairing_revoke(
             .into_response();
     };
     let _guard = state.pairing_lock.lock().expect("pairing operation");
-    if !state
-        .pairing
-        .generation(revision)
-        .is_some_and(|lease| lease.machine_id == machine_id)
-    {
+    if !state.pairing.can_revoke(machine_id, revision) {
         return (
             StatusCode::CONFLICT,
             "Pairing changed. Refresh and review the device again.",
@@ -493,12 +519,26 @@ pub(super) async fn pairing_revoke(
     if let Err(error) = state.pairing.revoke(machine_id) {
         return (StatusCode::INTERNAL_SERVER_ERROR, error.to_string()).into_response();
     }
-    if let Err(error) = state.update_config(|config| {
-        config
-            .peers
-            .retain(|peer| !(peer.machine_id == machine_id && peer.is_pair_route()));
-    }) {
-        return (StatusCode::INTERNAL_SERVER_ERROR, error.to_string()).into_response();
+    if let Err(error) = state.update_config_if(
+        |config| {
+            config
+                .peers
+                .iter()
+                .any(|peer| peer.machine_id == machine_id && peer.is_pair_route())
+        },
+        |config| {
+            config
+                .peers
+                .retain(|peer| !(peer.machine_id == machine_id && peer.is_pair_route()));
+        },
+    ) {
+        tracing::warn!(%error, "could not remove revoked pairing route");
+        state.pairing.route_cleanup_failed(machine_id);
+        return (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "Access blocked. Fix storage and retry revocation to remove the saved route.",
+        )
+            .into_response();
     }
     state.audit("pairing.revoke", json!({ "machine_id": machine_id }));
     Json(json!({ "ok": true, "machine_id": machine_id, "revision": body.revision })).into_response()

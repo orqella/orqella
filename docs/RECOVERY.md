@@ -29,6 +29,24 @@ present, leave that file and all `.restore-*` directories intact. Orqella
 uses them to roll back the whole operation. If recovery reports a filesystem
 error, correct it and retry before using the installation.
 
+### Peer access
+
+If revocation isn't confirmed, refresh **Paired devices** on the serving
+hub. Use another client if your session ended. Fix the storage problem,
+check the machine ID and choose **Retry revocation**. If the warning says
+restarting may restore access, finish this **before restarting**. If
+`rotate-peer` reports the shared secret was not rotated, run it again after
+repairing storage. A backup stops if it would copy a blocked pairing or route.
+
+Restore checks the destination's private `data/pairing-revocations.json`.
+It skips locally revoked or replaced pairings and their routes. If a backup
+contains a shared secret retired here by `rotate-peer`, restore keeps the
+current valid secret or generates a new one. Review the restore report and
+pair again with a fresh code if needed. Other saved credentials restore
+normally. A fresh installation has no local revocation history. Keep this
+file in place; if damaged, recover it from a trusted copy of this hub's
+data before restarting. It isn't included in portable backups.
+
 ### Dashboard releases
 
 Open **Shells and recovery** or press **Ctrl+Shift+.** (**⌘+Shift+.** on

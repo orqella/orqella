@@ -1762,12 +1762,12 @@ async fn peer_rotate(paths: Paths, mut config: Config) -> Result<()> {
         .send()
         .await;
     let revoked = match response {
-        Ok(response) => Some(
-            response
-                .error_for_status()?
-                .json::<serde_json::Value>()
-                .await?,
-        ),
+        Ok(response) if !response.status().is_success() => {
+            let status = response.status();
+            let detail = response.text().await.unwrap_or_default();
+            bail!("peer rotation not confirmed ({status}): {}", detail.trim());
+        }
+        Ok(response) => Some(response.json::<serde_json::Value>().await?),
         Err(error) if error.is_connect() => None,
         Err(error) => return Err(error.into()),
     };
@@ -1779,10 +1779,12 @@ async fn peer_rotate(paths: Paths, mut config: Config) -> Result<()> {
     } else {
         let store =
             orqella::pairing::PairingStore::load(paths.data_dir.join("paired-devices.json"));
-        let count = store.revoke_all()?;
+        let count = store
+            .revoke_all_for_rotation(config.peer_token())
+            .context("shared secret not rotated")?;
         config.peer_token = Some(uuid::Uuid::new_v4().simple().to_string());
         config.peers.retain(|peer| !peer.is_pair_route());
-        config.save(&paths)?;
+        config.save(&paths).context("paired access blocked but shared secret not rotated; fix storage and retry rotate-peer")?;
         println!(
             "peer secret rotated; revoked {count} paired device token(s) in the saved store; restart running daemons"
         );
@@ -2409,6 +2411,17 @@ async fn backup_restore(
     );
     if !report.modules.is_empty() {
         println!("modules     {}", report.modules.join(", "));
+    }
+    if report.protected_peer_secret {
+        println!(
+            "peer secret A retired shared secret was not restored. Manual peers must use this hub's current secret."
+        );
+    }
+    if report.blocked_pairings != 0 {
+        println!(
+            "pairings    {} revoked or replaced on this hub stayed blocked. Pair again to grant access.",
+            report.blocked_pairings
+        );
     }
     if !report.shell_notes.is_empty() {
         for note in report.shell_notes {

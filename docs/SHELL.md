@@ -377,6 +377,14 @@ command time, then requests removal once using that revision. Revocation ends
 sessions, codes and live connections authorized through that pairing,
 including the current session if applicable. It removes this hub's paired
 route only. Independently discovered fleet access follows Tailscale policy.
+On an unconfirmed result, refresh the list. A device with `revoked: false`
+and `revocation_pending` is already blocked, but removal needs attention.
+`cleanup` means the block is durable; `unsaved` means restarting may restore
+access. Show that warning persistently. Fix storage, review the new revision
+and submit the same revoke operation only after confirmation. Never replay
+the previous revision. A replacement pairing has its own revision and
+credential. If the affected session closed, use a different client on this hub.
+
 `POST /api/v1/pairing/revoke-all` revokes every pairing and outstanding
 invitation; `orqella rotate-peer` also rotates the shared peer secret.
 

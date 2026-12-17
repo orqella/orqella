@@ -362,8 +362,11 @@ Distinguish `access_denied` from offline. Pass an abort signal to
 with a separate `serving` flag. For manual pairing use `startPairing(targetHub)`
 and `connectPairing(sourceHub, {code, target_url})`. Treat the code as private.
 Review `pairedDevices(hub)` and confirm the machine ID before calling
-`revokePairing(hub, info, device)`. A different pairing with the same machine
-ID requires a fresh review. See `SHELL.md` for the disconnect boundary.
+`revokePairing(hub, info, device)`. If the result is uncertain, refresh the
+list. Keep a `revocation_pending` row visible for a confirmed retry with its
+new revision. `cleanup` means access is blocked; `unsaved` means restarting
+may restore access. A different pairing with the same machine ID requires a
+fresh review. See `SHELL.md` for the disconnect boundary.
 
 `dispatchModuleRequest` translates peer links with `target.launchTarget`.
 For `modules.wake`, display the supplied `node`, call `start(signal)` once

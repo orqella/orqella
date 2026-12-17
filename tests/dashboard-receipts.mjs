@@ -1,8 +1,9 @@
 // Exercise the extracted public client against disposable daemons. Lose only
 // the receipt, after the real server has finished writing the response.
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
 import { once } from "node:events";
-import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rename, rm, writeFile } from "node:fs/promises";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -12,7 +13,7 @@ import { pathToFileURL } from "node:url";
 
 const kit = pathToFileURL(join(process.env.ORQELLA_SHELL_KIT, "kit.js"));
 const { createSession, HubError } = await import(kit);
-const { buildAgent, machine } = await import(new URL("conformance/fleet.mjs", kit));
+const { buildAgent, daemon, machine } = await import(new URL("conformance/fleet.mjs", kit));
 const { buildWorkshop, completeOnboarding, connectPairing, directStatus, installOpenCode, moduleAdmin, pairedDevices, revokePairing, saveBuildAgent,
   saveModuleSettings, setAudit, startPairing, themeAdmin, updateAdmin } = await import(new URL("admin.js", kit));
 
@@ -46,6 +47,7 @@ async function client(t, fixture) {
   assert.equal((await hub.connect()).phase, "authorized");
   return {
     hub,
+    wire,
     writes,
     async read(path) {
       const response = await wire("/api/v1/" + path);
@@ -62,6 +64,38 @@ async function client(t, fixture) {
     },
   };
 }
+
+test("every documented dashboard operation rejects expired sessions and stale tabs", async t => {
+  const { paths } = JSON.parse(await readFile(new URL("contracts/openapi.json", kit)));
+  const fixture = await machine(t, { serve: true, buildAgent });
+  const first = await client(t, fixture);
+  const revision = (await (await first.wire("/__orqella/session")).json()).session_revision;
+  assert.match(revision, /^[0-9a-f]{64}$/);
+  await fixture.restart();
+  const replacement = await client(t, fixture);
+  const checked = new Set();
+  for (const [path, verbs] of Object.entries(paths)) {
+    for (const [method, op] of Object.entries(verbs)) {
+      if (op.operationId === "session.status") continue;
+      assert.deepEqual(op.security, [{ dashboard: [] }], op.operationId);
+      const route = path.replace(/\{\w+\}/g, "sample");
+      const expired = await first.wire(route, { method, redirect: "error" });
+      assert.equal(expired.status, 401, op.operationId);
+      await expired.body?.cancel();
+      // Simulate a tab left open when another tab signs into the new daemon.
+      const stale = await replacement.wire(route, {
+        method, redirect: "error", headers: { "X-Orqella-Session-Revision": revision },
+      });
+      assert.equal(stale.status, 401, op.operationId);
+      assert.equal(stale.headers.get("X-Orqella-Error"), "session_changed", op.operationId);
+      await stale.body?.cancel();
+      checked.add(op.operationId);
+    }
+  }
+  assert.ok(checked.has("hub.info") && checked.has("pairing.revoke") && checked.has("nodes.workshop"));
+  assert.equal((await replacement.hub.check()).phase, "authorized");
+  t.diagnostic(`${checked.size} dashboard operations checked with both session mismatches`);
+});
 
 test("lost setup receipt preserves a concurrent Build choice and does not restart the service twice",
   { skip: process.platform === "win32", timeout: 15000 }, async t => {
@@ -418,6 +452,132 @@ test("newer theme selection survives late publication and restart interrupts onl
   assert.deepEqual(catalog.themes.filter(item => item.custom).map(item => item.id), [first.themeId]);
   assert.deepEqual(await buildWorkshop(reopened.hub, "local").list(), []);
   assert.equal(await started(), first.id + "\n" + next.id + "\n");
+});
+
+test("failed revocation remains actionable until durable, without reopening the route", async t => {
+  const source = await machine(t, { machineId: "office" });
+  const peer = await machine(t, { machineId: "studio" });
+  const { hub, read } = await client(t, source);
+  const studio = await client(t, peer);
+  const { code } = await startPairing(studio.hub);
+  await connectPairing(hub, { code, target_url: peer.origin, source_url: source.origin });
+  const info = await read("info");
+  const [device] = await pairedDevices(hub);
+  const remote = studio.hub.target("office");
+  assert.equal((await remote.modules())[0].id, "sample");
+  // Simulate an atomic replacement failure on the disposable hub only.
+  const path = join(source.home, "data/paired-devices.json");
+  await rename(path, path + ".held");
+  try {
+    await mkdir(path);
+    await assert.rejects(revokePairing(hub, info, device), { status: 500 });
+  } finally {
+    await rm(path, { recursive: true });
+    await rename(path + ".held", path);
+  }
+  await assert.rejects(remote.modules(), { code: "target_unauthorized" });
+  await assert.rejects(hub.target("studio").modules(), { status: 502 });
+  const [pending] = await pairedDevices(hub);
+  assert.equal(pending.revoked, false, "do not report a permanent revocation before it is saved");
+  assert.equal(pending.revocation_pending, "cleanup");
+  await assert.rejects(revokePairing(hub, info, device), { status: 409 });
+  await source.restart();
+  const recovered = await client(t, source);
+  await assert.rejects(remote.modules(), { code: "target_unauthorized" });
+  const [retry] = await pairedDevices(recovered.hub);
+  assert.equal(retry.revocation_pending, "cleanup");
+  await revokePairing(recovered.hub, await recovered.read("info"), retry);
+  await source.restart();
+  const fresh = await client(t, source);
+  assert.equal((await pairedDevices(fresh.hub))[0].revoked, true);
+  await assert.rejects(fresh.hub.target("studio").probe(), { status: 404 });
+  await assert.rejects(remote.modules(), { code: "target_unauthorized" });
+});
+
+function fixtureCli({ home }, ...args) {
+  return execFileSync(daemon, args, { cwd: home, encoding: "utf8", timeout: 15000,
+    env: { PATH: process.env.PATH, HOME: join(home, "user"), ORQELLA_HOME: home },
+    stdio: ["ignore", "pipe", "pipe"] });
+}
+
+test("rotating a shared secret online and offline keeps both retired secrets out of restored access", async t => {
+  const source = await machine(t, { machineId: "office" });
+  const archive = join(source.home, "before.zip");
+  const later = join(source.home, "later.zip");
+  const manual = async () => {
+    const config = await readFile(join(source.home, "config/config.toml"), "utf8");
+    const secret = config.match(/^peer_token\s*=\s*"([^"]+)"/m)[1];
+    return async () => {
+      const response = await fetch(source.origin + "/api/v1/peer/ping", {
+        headers: { "X-Orqella-Peer-Token": secret, "X-Orqella-Source-Machine": "manual" },
+      });
+      await response.body.cancel();
+      return response.status;
+    };
+  };
+  const original = await manual();
+  assert.equal(await original(), 200);
+  fixtureCli(source, "backup", "create", archive);
+  assert.match(fixtureCli(source, "rotate-peer"), /peer secret rotated; revoked 0 paired device token\(s\)$/m);
+  assert.equal(await original(), 401);
+  const second = await manual();
+  assert.equal(await second(), 200);
+  await source.stop();
+  fixtureCli(source, "backup", "create", later);
+  assert.match(fixtureCli(source, "rotate-peer"), /in the saved store/);
+  const current = await manual();
+  for (const path of [later, archive, later]) {
+    assert.match(fixtureCli(source, "backup", "restore", path, "--yes"), /retired shared secret was not restored/);
+    await source.restart();
+    assert.equal(await original(), 401);
+    assert.equal(await second(), 401);
+    assert.equal(await current(), 200);
+    await source.stop();
+  }
+});
+
+test("failed route cleanup remains blocked until reviewed; offline rotation survives backup restore", async t => {
+  const source = await machine(t, { machineId: "office" });
+  const peer = await machine(t, { machineId: "studio" });
+  const { hub, read } = await client(t, source);
+  const studio = await client(t, peer);
+  const pair = async () => {
+    const { code } = await startPairing(studio.hub);
+    await connectPairing(hub, { code, target_url: peer.origin, source_url: source.origin });
+    return (await pairedDevices(hub))[0];
+  };
+  const device = await pair();
+  const remote = studio.hub.target("office");
+  const info = await read("info");
+  const config = join(source.home, "config/config.toml");
+  await rename(config, config + ".held");
+  try {
+    await mkdir(config);
+    await assert.rejects(revokePairing(hub, info, device), { status: 500 });
+  } finally {
+    await rm(config, { recursive: true });
+    await rename(config + ".held", config);
+  }
+  const [pending] = await pairedDevices(hub);
+  assert.equal(pending.revocation_pending, "cleanup");
+  assert.throws(() => fixtureCli(source, "backup", "create", join(source.home, "pending.zip")),
+    /Finish revoking paired devices/);
+  await assert.rejects(remote.modules(), { code: "target_unauthorized" });
+  await assert.rejects(hub.target("studio").modules(), { status: 502 });
+  await revokePairing(hub, info, pending);
+  await assert.rejects(hub.target("studio").probe(), { status: 404 });
+  await pair();
+  await assert.rejects(revokePairing(hub, info, pending), { status: 409 });
+  assert.equal((await remote.modules())[0].id, "sample");
+  await source.stop();
+  const archive = join(source.home, "before.zip");
+  fixtureCli(source, "backup", "create", archive);
+  assert.match(fixtureCli(source, "rotate-peer"), /revoked 1 paired device/);
+  assert.match(fixtureCli(source, "backup", "restore", archive, "--yes"), /1 revoked or replaced/);
+  await source.restart();
+  await assert.rejects(remote.modules(), { code: "target_unauthorized" });
+  const restored = await client(t, source);
+  await assert.rejects(restored.hub.target("studio").probe(), { status: 404 });
 });
 
 test("a stale or cancelled disconnect cannot remove a replacement pairing", async t => {
