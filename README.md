@@ -154,6 +154,8 @@ To [build your own dashboard](docs/shell/AUTHOR.md), start with the
 versioned Shell Kit or implement the [wire contract](docs/shell/WIRE.md).
 Dashboards can ship independently of the daemon. Review a signed update
 with `orqella shell check`, then use `orqella shell update --review ID`.
+See [dashboard compatibility and support](docs/DASHBOARD_SUPPORT.md)
+for tested versions, client coverage and security updates.
 
 ### Updates
 

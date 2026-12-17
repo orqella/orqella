@@ -149,8 +149,8 @@ separate provenance and require confirmation for each digest.
 
 Start the supported shell boundary at bundle schema 2 and client adapter 1.
 There is no pre-cutover support window, parallel release feed, permanent
-schema 1 loader or stock-specific native shim. Set a maintenance window
-for future contract revisions separately. This does not retire module
+schema 1 loader or stock-specific native shim. The [maintenance policy](../DASHBOARD_SUPPORT.md)
+adopted 2026-12-17 supports the latest stable line only. This does not retire module
 protocol 1, HTTP 1.1 or the ability to use peers with fewer capabilities.
 
 The Windows installer must contain the exact [reviewed Desktop setup](../WINDOWS_SIGNING.md#review-the-desktop-pair)

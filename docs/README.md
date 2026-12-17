@@ -10,6 +10,7 @@ For everyday use, see the [dashboard guides](https://orqella.io/docs/).
 - [Public scope](PUBLIC_SCOPE.md) — what is in this repository and what is not.
 - [Architecture](ARCHITECTURE.md) — daemon boundaries and transports.
 - [Build a dashboard shell](shell/AUTHOR.md) — verify the kit, try a starter and rehearse an upgrade offline.
+- [Dashboard support and results](DASHBOARD_SUPPORT.md) — maintenance policy, tested releases and client limitations.
 - [Shell bundles](SHELL.md) — dashboard shell packaging, versioning, and updates.
 - [Dashboard wire contract](shell/WIRE.md) — independent hosts, sessions, isolation and release formats.
 - [Recovery](RECOVERY.md) — update confirmation, restore recovery and support bundles.

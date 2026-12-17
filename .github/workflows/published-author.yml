@@ -1,0 +1,60 @@
+name: Published dashboard author walkthrough
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  minimum:
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Install signature verifier
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y minisign
+      # Pin the public minimum separately from development and release builds.
+      # No checkout or private inputs: a dashboard author can repeat this step.
+      - name: Authenticate the minimum supported daemon and kit
+        run: |
+          set -euo pipefail
+          key=RWRP5+b47V4umgilAlQCjW3X+lteYnVqTvwlZK+XVOSlKbpeCamU8AdG
+          kit=0.1.0
+          daemon=0.21.0
+          commit=5f8b6c2a935a5896473fcb9588df673d914edbb8
+          kit_hash=ea823cf98f5a1776438df106859a20bad711ad45682d1c56c9c7a3b0bd45f455
+          daemon_hash=7bd5aecb42e2943b317efe34e085b94e5f4acca6f1ba543bfdfa86165f04bbc5
+          archive="orqella-shell-kit-$kit.tar.gz"
+          binary="orqella-$daemon-linux-x86_64.tar.gz"
+          fetch() {
+            curl -qfsSL --proto '=https' --retry 2 --max-time 120 \
+              "https://github.com/orqella/orqella/releases/download/$1/$2" -o "$2"
+          }
+          for file in "$archive" "$archive.sha256" "$archive.sha256.minisig"; do
+            fetch "shell-kit-v$kit" "$file"
+          done
+          for file in "$binary" ORQELLA_UPDATE.json ORQELLA_UPDATE.json.minisig; do
+            fetch "v$daemon" "$file"
+          done
+          test "$(minisign -VHQ -P "$key" -m "$archive.sha256")" = "Orqella Shell Kit $kit"
+          printf '%s  %s\n' "$kit_hash" "$archive" | cmp - "$archive.sha256"
+          sha256sum "$archive" | cmp - "$archive.sha256"
+          test "$(minisign -VHQ -P "$key" -m ORQELLA_UPDATE.json)" = "version:$daemon commit:$commit channel:stable"
+          jq -e --arg version "$daemon" --arg commit "$commit" --arg name "$binary" --arg hash "$daemon_hash" '
+            .schema == 2 and .channel == "stable" and .version == $version and .commit == $commit and
+            [.archives[] | select(.name == $name) | .sha256] == [$hash]' ORQELLA_UPDATE.json
+          printf '%s  %s\n' "$daemon_hash" "$binary" | sha256sum -c -
+          mkdir release shell-kit
+          tar -xOzf "$binary" ./orqella > release/orqella
+          chmod +x release/orqella
+          test "$(release/orqella --version)" = "orqella $daemon"
+          mv "$archive" "$archive.sha256" shell-kit/
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: shell-author-inputs
+          retention-days: 1
+          if-no-files-found: error
+          path: |
+            release/orqella
+            shell-kit/*.tar.gz*
+  walkthrough:
+    needs: minimum
+    uses: ./.github/workflows/kit-author.yml
