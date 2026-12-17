@@ -63,6 +63,10 @@ and [Windows installer pairing](../../docs/WINDOWS_SIGNING.md#review-the-desktop
 11. Run the same official and Atlas archives. Use native recovery with a
     broken selected UI, then open the embedded copy with no update service.
     Check focus, zoom, reduced motion, fullscreen exit and scoped downloads.
+12. Stop the local daemon with a draft focused. Check the draft and the
+    Settings shortcut after 40 seconds. Restart the service and choose
+    **Reconnect local service**. Check that the dashboard returns in the
+    same window. Repeat with a different machine ID and require rejection.
 
 ### Offline Linux window check
 
@@ -78,7 +82,9 @@ bash tests/desktop-wayland.sh /path/to/orqella /path/to/orqella-desktop /path/to
 
 This starts a private, software-rendered Wayland session with only loopback
 networking. It reads the actual window pixels, tabs into an Atlas module,
-checks Cancel and continued editing, zoom and reduced motion, opens embedded
+checks Cancel and continued editing, zoom and reduced motion. With an edit
+focused, it stops the daemon, checks the offline Settings shortcut, rejects a
+different machine ID and reconnects to the original hub. It opens embedded
 recovery, reloads Atlas and escapes a failing dashboard. A disposable Node
 server exercises two app views on different mounts with the same upstream.
 The compositor must report the same single Desktop window throughout a launch.

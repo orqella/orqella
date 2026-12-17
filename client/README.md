@@ -160,6 +160,18 @@ The client remembers the last mode, hub, and shell port. A local daemon always
 wins on launch when one is running for the same user. If the preferred shell
 port is occupied it falls back to the next free loopback port.
 
+If the local service stops, Desktop leaves the paused dashboard visible.
+Copy any unsaved work before leaving. A very fast restart can instead
+report that your sign-in expired before Desktop detects the outage. In
+that case the dashboard locks and unsaved drafts can be lost.
+
+Choose **Open Desktop Settings** or press `Ctrl+,` (`Cmd+,` on macOS),
+then **Reconnect local service**. Desktop verifies the service and opens
+a fresh session in the same window. Signing in with a browser does not
+sign Desktop in. If reconnect fails, check that the service is running.
+If its machine ID changed, verify the installation before choosing
+**Disconnect** and **Use Local Service**.
+
 Desktop retries an unavailable paired hub while it is selected, up to a minute
 between attempts. Reopening after verification can replace unsaved edits.
 Disconnect, switch hubs or quit to stop retrying. A revoked pairing or a new

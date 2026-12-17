@@ -8,7 +8,7 @@ if [[ $# != 3 ]]; then
 fi
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
-if ! timeout 90 bwrap --die-with-parent --unshare-all --clearenv \
+if ! timeout 120 bwrap --die-with-parent --unshare-all --clearenv \
   --ro-bind /usr /usr --symlink usr/lib /lib --symlink usr/lib64 /lib64 --symlink usr/bin /bin \
   --ro-bind /etc/hosts /etc/hosts --ro-bind /etc/passwd /etc/passwd --ro-bind /etc/group /etc/group \
   --ro-bind /etc/fonts /etc/fonts --ro-bind /etc/machine-id /etc/machine-id --ro-bind /etc/nsswitch.conf /etc/nsswitch.conf \
@@ -106,6 +106,7 @@ HTML
 printf 'output * mode 1440x960\nxwayland disable\ndefault_border none\n' >sway.conf
 WLR_BACKENDS=headless WLR_RENDERER=pixman WLR_LIBINPUT_NO_DEVICES=1 sway -c /tmp/sway.conf >sway.log 2>&1 &
 /orqella serve >hub.log 2>&1 &
+daemon=$!
 export WAYLAND_DISPLAY=wayland-1
 for _ in {1..100}; do
   if [[ -S "$XDG_RUNTIME_DIR/$WAYLAND_DISPLAY" ]] && curl -fsS http://127.0.0.1:9477/healthz >/dev/null; then break; fi
@@ -124,7 +125,7 @@ done
 test -e app.ready
 # Keep a keyboard and pointer attached before GTK starts. Headless Sway
 # accepts cursor commands even with no pointer, but GTK then gets no events.
-wtype -s 95000 -k F12 &
+wtype -s 125000 -k F12 &
 cc -x c - -o pointer -lwayland-client <<'C'
 #include <wayland-client.h>
 #include <string.h>
@@ -173,8 +174,8 @@ JSON
 /orqella-desktop >client.log 2>&1 &
 client=$!
 expect() {
-  local text
-  for _ in {1..15}; do
+  local text attempt
+  for ((attempt = 0; attempt < ${2:-15}; attempt++)); do
     kill -0 "$client"
     grim screen.png
     text=$(tesseract screen.png stdout --psm 11 2>/dev/null | tr '\n' ' ')
@@ -236,6 +237,40 @@ keys -M ctrl -k equal -m ctrl
 expect "desktop overview reduce enlarged"
 keys -M ctrl -k 0 -m ctrl
 expect "desktop overview reduce normal"
+# Keep the paused draft until the user leaves. The native shortcut must
+# work from the focused module even after the daemon has stopped.
+kill "$daemon"
+wait "$daemon" || true
+expect "Desktop Settings" 60
+test "$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:19479/healthz)" = 503
+expect "keep editing"
+same_window
+keys -M ctrl -k comma -m ctrl
+expect "fresh dashboard session"
+keys -k Tab -s 150 -k Return
+expect "Cannot reach the local service"
+restart_service() {
+  /orqella serve >restart.log 2>&1 &
+  daemon=$!
+  for _ in {1..80}; do
+    if curl -fsS http://127.0.0.1:9477/healthz >/dev/null 2>&1; then return; fi
+    sleep .1
+  done
+  return 1
+}
+sed -i 's/desktop-test/other-test/' hub/config/config.toml
+restart_service
+keys -k Return
+expect "identity changed"
+kill "$daemon"
+wait "$daemon" || true
+sed -i 's/other-test/desktop-test/' hub/config/config.toml
+restart_service
+keys -k Return
+expect "desktop overview reduce normal"
+same_window
+echo "Local reconnect rejected a different installation and verified the original one"
+keys "${tabs[@]}"
 shortcut
 expect "unsaved work"
 keys -k Tab -s 100 -k Return

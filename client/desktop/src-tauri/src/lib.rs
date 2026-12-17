@@ -496,6 +496,8 @@ struct AppState {
     /// Serialize gateway replacement and origin allocation, not network probes.
     switch: Mutex<()>,
     gateway: Mutex<Option<Gateway>>,
+    /// Bound until Disconnect or a deliberate switch to another target.
+    local_machine: Mutex<Option<String>>,
     mode: Mutex<String>,
     profile: Mutex<Profile>,
     /// Exact origin of the running desktop gateway, used by the sync
@@ -1062,7 +1064,7 @@ pub fn run() {
                                     *state.mode.lock().await = "reconnecting".into();
                                     show_settings_for(&handle, &state);
                                     drop(switch);
-                                    retry_selected(&handle, &state, session, Some(&target), true).await;
+                                    retry_selected(&handle, &state, session, &target, true).await;
                                     return;
                                 }
                             }
@@ -1142,6 +1144,29 @@ fn create_main_window(app: &tauri::AppHandle) -> Result<()> {
             handle_new_window(&navigation_app, navigation_state.as_ref(), "main", &url)
         })
         .build()?;
+    // Tiling sessions have no in-window menu. Handle this in GTK so it also
+    // works with focus inside a sandboxed frame or a failed document.
+    #[cfg(target_os = "linux")]
+    if !in_window_menu_enabled() {
+        let handle = app.clone();
+        window.with_webview(move |platform| {
+            platform.inner().connect_key_press_event(move |_, event| {
+                use gtk::gdk::{ModifierType, keys::constants::comma};
+                use gtk::glib::Propagation;
+                if event.keyval() == comma
+                    && event.state().contains(ModifierType::CONTROL_MASK)
+                    && !handle
+                        .state::<Arc<AppState>>()
+                        .settings_requested
+                        .load(Ordering::SeqCst)
+                {
+                    show_settings(&handle);
+                    return Propagation::Stop;
+                }
+                Propagation::Proceed
+            });
+        })?;
+    }
     if let Ok(url) = window.url()
         && url.scheme() != "about"
     {
@@ -1541,7 +1566,7 @@ fn show_recovery(app: &tauri::AppHandle) {
             let _ = window.show();
             let _ = window.set_focus();
         }
-        if navigate_gateway(&app, &state, "__orqella/recovery", session)
+        if navigate_gateway(&app, &state, "__orqella/recovery", session, None)
             .await
             .is_err()
             && ensure_session_current(&state, session).is_ok()
@@ -1576,11 +1601,16 @@ fn show_settings_for(app: &tauri::AppHandle, state: &Arc<AppState>) {
         let _ = window.set_focus();
         return;
     }
-    if let Ok(current) = window.url()
+    if let Ok(mut current) = window.url()
         && current.scheme() != "tauri"
         && current.scheme() != "about"
         && desktop_navigation_allowed(state, &current)
     {
+        if current.fragment().is_some_and(|fragment| {
+            fragment.starts_with("orqella_bootstrap=") || fragment.starts_with("orqella_native=")
+        }) {
+            current.set_fragment(None);
+        }
         *state
             .settings_return_url
             .lock()
@@ -1626,7 +1656,7 @@ async fn close_settings_inner(app: &tauri::AppHandle, state: &Arc<AppState>) -> 
     }
     if state.gateway.lock().await.is_some() {
         state.settings_requested.store(false, Ordering::SeqCst);
-        navigate_gateway(app, state, "", session).await?;
+        navigate_gateway(app, state, "", session, None).await?;
         return Ok(());
     }
     // No dashboard is available. Keep the local page visible; the close
@@ -2162,15 +2192,9 @@ async fn desktop_status(state: tauri::State<'_, Arc<AppState>>) -> Result<Status
         .lock()
         .await
         .as_ref()
+        .filter(|gateway| !gateway.retired())
         .map(|gateway| gateway.base_url.clone());
     Ok(StatusPayload { mode, shell_url })
-}
-
-fn loopback_http_client() -> reqwest::Client {
-    reqwest::Client::builder()
-        .no_proxy()
-        .build()
-        .expect("build loopback HTTP client")
 }
 
 #[tauri::command]
@@ -2178,7 +2202,17 @@ async fn connect_local(
     app: tauri::AppHandle,
     state: tauri::State<'_, Arc<AppState>>,
 ) -> Result<StatusPayload, String> {
-    let session = leave_selection(&app, &state, false).await?;
+    let reconnect = *state.mode.lock().await == "local";
+    let session = if reconnect {
+        // End the old session but keep the identity check on every retry.
+        let session = state.select(false);
+        let _switch = state.switch.lock().await;
+        ensure_session_current(&state, session).map_err(|error| error.to_string())?;
+        stop_gateway(&state).await;
+        session
+    } else {
+        leave_selection(&app, &state, false).await?
+    };
     connect_local_inner(&app, state.inner().clone(), session)
         .await
         .map_err(|error| error.to_string())
@@ -2529,6 +2563,7 @@ async fn leave_selection(
     let _switch = state.switch.lock().await;
     ensure_session_current(state, session).map_err(|e| e.to_string())?;
     stop_gateway(state).await;
+    *state.local_machine.lock().await = None;
     *state.mode.lock().await = "disconnected".into();
     let mut profile = state.profile.lock().await;
     profile.require_loaded().map_err(|e| e.to_string())?;
@@ -2739,10 +2774,11 @@ fn ensure_session_current(state: &AppState, session: u64) -> Result<()> {
 /// Probe the local daemon and prove it belongs to this user by exchanging
 /// this user's bootstrap token. A daemon run by another account on the same
 /// machine is not auto-connected.
-async fn probe_local_hub() -> Result<HubInfo> {
+async fn probe_local_hub() -> Result<(HubInfo, String)> {
     let token = local_bootstrap_token()
         .context("no Orqella daemon is running for this user (bootstrap token not found)")?;
-    probe_hub_with_bootstrap(&local_hub(), &token).await
+    let hub = probe_hub_with_bootstrap(&local_hub(), &token).await?;
+    Ok((hub, token))
 }
 
 async fn probe_hub_with_bootstrap(base: &str, token: &str) -> Result<HubInfo> {
@@ -2756,7 +2792,8 @@ async fn probe_hub_with_bootstrap(base: &str, token: &str) -> Result<HubInfo> {
         .get(format!("{base}/api/v1/info"))
         .header("x-orqella-bootstrap", token.trim())
         .send()
-        .await?;
+        .await
+        .context("Cannot reach the local service. Start Orqella on this computer and try again.")?;
     if response.status() == reqwest::StatusCode::UNAUTHORIZED {
         anyhow::bail!("the local Orqella daemon is running for a different user");
     }
@@ -2802,15 +2839,23 @@ async fn connect_local_inner(
 ) -> Result<StatusPayload> {
     ensure_session_current(&state, session)?;
     tracing::info!("connect_local_inner: starting local session");
-    let hub = probe_local_hub().await?;
+    let (hub, proof) = probe_local_hub().await?;
     let _switch = state.switch.lock().await;
     ensure_session_current(&state, session)?;
+    if let Some(expected) = state.local_machine.lock().await.as_ref()
+        && (expected.is_empty() || expected != &hub.config.machine_id)
+    {
+        anyhow::bail!(
+            "The local service identity changed. Check the installation before disconnecting and selecting it again."
+        );
+    }
     start_gateway(app, &state, "local", "127.0.0.1", 9477, None, &hub).await?;
     if ensure_session_current(&state, session).is_err() {
         stop_gateway(&state).await;
         anyhow::bail!("connection attempt was cancelled");
     }
     *state.mode.lock().await = "local".into();
+    *state.local_machine.lock().await = Some(hub.config.machine_id.clone());
     {
         let mut profile = state.profile.lock().await;
         profile.mode = "local".into();
@@ -2819,12 +2864,11 @@ async fn connect_local_inner(
             tracing::warn!(%error, "could not save local profile");
         }
     }
-    if let Err(error) = navigate_gateway(app, &state, "", session).await {
+    if let Err(error) = navigate_gateway(app, &state, "", session, Some(&proof)).await {
         stop_gateway(&state).await;
         *state.mode.lock().await = "disconnected".into();
         return Err(error);
     }
-    begin_health_monitor(app.clone(), state.clone(), "local".into(), None, session);
     Ok(StatusPayload {
         mode: "local".into(),
         shell_url: state
@@ -2917,7 +2961,7 @@ async fn connect_saved_hub(
             }
         }
     }
-    if let Err(error) = navigate_gateway(app, state, "", session).await {
+    if let Err(error) = navigate_gateway(app, state, "", session, None).await {
         stop_gateway(state).await;
         *state.mode.lock().await = "disconnected".into();
         return Err(error);
@@ -2930,13 +2974,7 @@ async fn connect_saved_hub(
             tracing::warn!(%error, "could not save tailnet profile");
         }
     }
-    begin_health_monitor(
-        app.clone(),
-        state.clone(),
-        "tailnet".into(),
-        Some(saved.id.clone()),
-        session,
-    );
+    begin_health_monitor(app.clone(), state.clone(), saved.id.clone(), session);
     Ok(StatusPayload {
         mode: "tailnet".into(),
         shell_url: state
@@ -3374,6 +3412,7 @@ async fn navigate_gateway(
     state: &Arc<AppState>,
     path: &str,
     session: u64,
+    local_proof: Option<&str>,
 ) -> Result<()> {
     if !state.should_navigate(session)? {
         return Ok(());
@@ -3383,15 +3422,15 @@ async fn navigate_gateway(
         .lock()
         .await
         .as_ref()
+        .filter(|gateway| !gateway.retired())
         .map(|gateway| gateway.base_url.clone())
         .context("gateway is not running")?;
     url.push_str(path);
     let mode = state.mode.lock().await.clone();
-    if mode == "local"
-        && let Some(token) = local_bootstrap_token()
-    {
+    // Recovery and closing Settings are not permission to sign back in.
+    if let Some(token) = local_proof {
         url.push_str("#orqella_bootstrap=");
-        url.push_str(&token);
+        url.push_str(token);
     }
     if mode == "tailnet" {
         let saved = {
@@ -3478,7 +3517,7 @@ async fn retry_selected(
     app: &tauri::AppHandle,
     state: &Arc<AppState>,
     session: u64,
-    target: Option<&str>,
+    target: &str,
     paired: bool,
 ) {
     let mut attempt = 0u32;
@@ -3486,10 +3525,7 @@ async fn retry_selected(
         if ensure_session_current(state, session).is_err() {
             return;
         }
-        let result = match target {
-            Some(id) => connect_target(app, state, id, session).await,
-            None => connect_local_inner(app, state.clone(), session).await,
-        };
+        let result = connect_target(app, state, target, session).await;
         let Err(error) = result else { return };
         if ensure_session_current(state, session).is_err() {
             return;
@@ -3505,20 +3541,12 @@ async fn retry_selected(
     if ensure_session_current(state, session).is_ok() {
         stop_gateway(state).await;
         *state.mode.lock().await = "disconnected".into();
-        if target.is_some() {
-            stop_auto_connect(app, state).await;
-            show_settings_for(app, state);
-        }
+        stop_auto_connect(app, state).await;
+        show_settings_for(app, state);
     }
 }
 
-fn begin_health_monitor(
-    app: tauri::AppHandle,
-    state: Arc<AppState>,
-    mode: String,
-    target: Option<String>,
-    session: u64,
-) {
+fn begin_health_monitor(app: tauri::AppHandle, state: Arc<AppState>, target: String, session: u64) {
     tokio::spawn(async move {
         let mut failures = 0u8;
         let mut interfaces = interface_signature();
@@ -3551,29 +3579,29 @@ fn begin_health_monitor(
             if state.session.load(Ordering::SeqCst) != session {
                 return;
             }
-            if *state.mode.lock().await != mode {
+            if *state.mode.lock().await != "tailnet" {
                 return;
             }
-            let Some((base_url, watch)) = state
+            let Some(watch) = state
                 .gateway
                 .lock()
                 .await
                 .as_ref()
-                .map(|gateway| (gateway.base_url.clone(), gateway.session_watch()))
+                .and_then(Gateway::session_watch)
             else {
                 return;
             };
             // A healthy HTTP endpoint at a recycled name is not proof that
             // it is still the active hub. Stop the old gateway before retry.
             let mut paired = false;
-            let verified = if let Some(id) = &target {
+            let verified = {
                 let saved = state
                     .profile
                     .lock()
                     .await
                     .hubs
                     .iter()
-                    .find(|h| &h.id == id)
+                    .find(|h| h.id == target)
                     .cloned();
                 match saved {
                     Some(saved) => {
@@ -3582,27 +3610,14 @@ fn begin_health_monitor(
                     }
                     None => false,
                 }
-            } else {
-                mode == "local"
             };
             if ensure_session_current(&state, session).is_err() {
                 return;
             }
             let health = if !verified {
                 SessionHealth::Lost
-            } else if let Some(watch) = &watch {
-                watch.check().await
-            } else if mode == "local"
-                && loopback_http_client()
-                    .get(format!("{base_url}healthz"))
-                    .timeout(Duration::from_secs(4))
-                    .send()
-                    .await
-                    .is_ok_and(|response| response.status().is_success())
-            {
-                SessionHealth::Active
             } else {
-                SessionHealth::Unreachable
+                watch.check().await
             };
             if matches!(
                 health,
@@ -3620,14 +3635,10 @@ fn begin_health_monitor(
                 if ensure_session_current(&state, session).is_err() {
                     return;
                 }
-                if target.is_some() {
-                    stop_gateway(&state).await;
-                }
+                stop_gateway(&state).await;
                 // Never turn a publisher sign-out into a silent login when
                 // the connection goes away with the challenge still open.
-                if let Some(watch) = watch
-                    && watch.requires_confirmation().await
-                {
+                if watch.requires_confirmation().await {
                     *state.mode.lock().await = "signed_out".into();
                     stop_auto_connect(&app, &state).await;
                     show_settings_for(&app, &state);
@@ -3635,7 +3646,7 @@ fn begin_health_monitor(
                 }
                 *state.mode.lock().await = "reconnecting".into();
             }
-            retry_selected(&app, &state, session, target.as_deref(), paired).await;
+            retry_selected(&app, &state, session, &target, paired).await;
             return;
         }
     });

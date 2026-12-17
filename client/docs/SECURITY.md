@@ -105,6 +105,17 @@
   machine is rejected.
 - The bootstrap token is read from the current user's Orqella data directory
   and sent only to the loopback daemon.
+- A refused local connection retires forwarding for that gateway, including
+  app traffic and streams. The listener retains its address and can serve
+  an offline document and the authenticated Settings action. HTTP errors
+  and timeouts alone do not retire it. Reloading or opening recovery does
+  not supply another bootstrap token. **Reconnect local service** checks
+  the same-user proof and the selected machine ID before replacing the
+  gateway and opening a fresh session. Disconnect ends this selection.
+- A fast restart may return an expired session before any connection is
+  refused. The gateway passes that result through so the dashboard locks
+  and clears sensitive state. Desktop never treats confirmed sign-out as
+  a temporary connection failure.
 
 ## Tailscale Direct
 

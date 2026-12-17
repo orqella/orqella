@@ -308,7 +308,6 @@ pub struct Gateway {
     shutdown: Option<oneshot::Sender<()>>,
     task: Option<JoinHandle<()>>,
     manager: Arc<AppOriginManager>,
-    live: Option<tokio::sync::watch::Sender<()>>,
 }
 
 /// Check the session issued by the installation Desktop authenticated, even
@@ -442,6 +441,7 @@ struct AppOriginManager {
     store: Option<OriginStore>,
     allocating: tokio::sync::Mutex<()>,
     live: tokio::sync::watch::Receiver<()>,
+    lifetime: std::sync::Mutex<Option<tokio::sync::watch::Sender<()>>>,
     remote: Option<SessionWatch>,
     client: reqwest::Client,
     upstream: Upstream,
@@ -565,6 +565,16 @@ fn origin_owner(node: &str, mount: &str, host: &str) -> String {
 }
 
 impl AppOriginManager {
+    fn local_desktop(&self) -> bool {
+        self.store.is_some() && self.remote.is_none() && !self.upstream.tls
+    }
+
+    // Retire all upstream traffic together, including existing streams and
+    // app views. The shell listener still owns its port and serves Settings.
+    fn retire(&self) {
+        self.lifetime.lock().expect("gateway lifetime").take();
+    }
+
     fn canonical_allowed(&self, host: &str) -> bool {
         !host.is_empty()
             && (host.eq_ignore_ascii_case(&self.shell_host)
@@ -869,6 +879,10 @@ impl Gateway {
         self.manager.remote.clone()
     }
 
+    pub fn retired(&self) -> bool {
+        self.manager.live.has_changed().is_err()
+    }
+
     pub fn app_origins(&self) -> AppOrigins {
         AppOrigins(self.manager.app_origins.clone())
     }
@@ -906,6 +920,7 @@ impl Gateway {
             store,
             allocating: tokio::sync::Mutex::new(()),
             live: receiver,
+            lifetime: std::sync::Mutex::new(Some(live)),
             remote: probe.map(|remote| SessionWatch {
                 client: client.clone(),
                 url: format!("{}/__orqella/session", config.upstream.http_base()),
@@ -957,7 +972,6 @@ impl Gateway {
         *csp_app_sources.write().expect("csp app sources") =
             app_origin_frame_sources(local_addr.port(), config.origin_namespace);
         let gateway = Self {
-            live: Some(live),
             base_url: format!("http://{local_addr}/"),
             local_addr,
             shim_path,
@@ -1045,7 +1059,7 @@ impl Gateway {
 
     /// Stop all listeners. Safe to call more than once.
     pub async fn stop(mut self) {
-        self.live.take();
+        self.manager.retire();
         if let Some(shutdown) = self.shutdown.take() {
             let _ = shutdown.send(());
         }
@@ -1065,7 +1079,7 @@ impl Gateway {
 
 impl Drop for Gateway {
     fn drop(&mut self) {
-        self.live.take();
+        self.manager.retire();
         if let Some(shutdown) = self.shutdown.take() {
             let _ = shutdown.send(());
         }
@@ -1211,6 +1225,10 @@ fn request_host_allowed(state: &ProxyState, headers: &HeaderMap) -> bool {
 }
 
 fn native_token_ok(state: &ProxyState, headers: &HeaderMap) -> bool {
+    state.manager.live.has_changed().is_ok() && native_identity_ok(state, headers)
+}
+
+fn native_identity_ok(state: &ProxyState, headers: &HeaderMap) -> bool {
     headers
         .get("x-orqella-native")
         .and_then(|value| value.to_str().ok())
@@ -1325,7 +1343,7 @@ async fn native_fullscreen(
 }
 
 async fn native_settings(State(state): State<Arc<ProxyState>>, headers: HeaderMap) -> Response {
-    if !native_token_ok(&state, &headers) {
+    if !native_identity_ok(&state, &headers) {
         return StatusCode::FORBIDDEN.into_response();
     }
     let opener = state
@@ -1350,6 +1368,14 @@ async fn native_shim(
     }
     let script = include_str!("adapter.js")
         .replace("__NATIVE_TOKEN__", &state.native_token)
+        .replace(
+            "__LOCAL_SERVICE__",
+            if state.manager.local_desktop() {
+                "yes"
+            } else {
+                "no"
+            },
+        )
         .replace(
             "__APP_VIEW__",
             if state.manager.views.enabled() {
@@ -1380,6 +1406,32 @@ fn is_same_origin_app_path(path: &str) -> bool {
     let mut parts = rest.split('/');
     let _node = parts.next();
     parts.next() == Some("p")
+}
+
+fn shell_document(path: &str) -> bool {
+    matches!(path, "/" | "/index.html" | "/__orqella/recovery")
+        || path
+            .strip_prefix("/__orqella/ui/")
+            .is_some_and(|key| !key.is_empty() && !key.contains('/'))
+}
+
+fn unavailable(state: &ProxyState, document: bool) -> Response {
+    if state.manager.local_desktop() && document {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            [
+                (CACHE_CONTROL, "no-store"),
+                (CONTENT_TYPE, "text/html; charset=utf-8"),
+                (CONTENT_SECURITY_POLICY, "default-src 'none'; script-src 'self'; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'"),
+            ],
+            format!(
+                r#"<!doctype html><html lang="en"><title>Orqella Desktop</title><script src="{}" data-offline></script><body><h1>Local service disconnected</h1></body></html>"#,
+                state.shim_path
+            ),
+        )
+            .into_response();
+    }
+    StatusCode::SERVICE_UNAVAILABLE.into_response()
 }
 
 async fn proxy(State(state): State<Arc<ProxyState>>, mut request: Request) -> Response {
@@ -1416,10 +1468,12 @@ async fn proxy(State(state): State<Arc<ProxyState>>, mut request: Request) -> Re
         return proxy_websocket(state, ws, request).await;
     }
     let mut live = state.manager.live.clone();
+    let document =
+        state.shell && request.method() == Method::GET && shell_document(request.uri().path());
     tokio::select! {
         biased;
-        _ = live.changed() => StatusCode::SERVICE_UNAVAILABLE.into_response(),
-        response = proxy_http(state, request) => response,
+        _ = live.changed() => unavailable(&state, document),
+        response = proxy_http(state.clone(), request) => response,
     }
 }
 
@@ -1440,10 +1494,7 @@ async fn proxy_http(state: Arc<ProxyState>, request: Request) -> Response {
                 .request(local_origin.as_deref()?, &parts.uri, &parts.headers)
         })
         .flatten();
-    let is_shell_document = matches!(path, "/" | "/index.html" | "/__orqella/recovery")
-        || path
-            .strip_prefix("/__orqella/ui/")
-            .is_some_and(|key| !key.is_empty() && !key.contains('/'));
+    let is_shell_document = shell_document(path);
     let exchange = state.shell
         && parts.method == Method::POST
         && matches!(
@@ -1558,9 +1609,19 @@ async fn proxy_http(state: Arc<ProxyState>, request: Request) -> Response {
 
     let response = match upstream.send().await {
         Ok(response) => response,
-        Err(_) => {
+        Err(error) => {
             // The failed URL may contain a launch code or a login handoff.
             debug!("gateway upstream request failed");
+            // A refused local TCP connection means the listener is gone.
+            // Do not forward the old document's requests to its successor.
+            // HTTP failures and timeouts are not evidence of a restart.
+            if state.manager.local_desktop() && connection_refused(&error) {
+                state.manager.retire();
+                return unavailable(
+                    &state,
+                    state.shell && is_shell_document && method == Method::GET,
+                );
+            }
             return (
                 StatusCode::BAD_GATEWAY,
                 "orqella gateway could not reach the hub",
@@ -1684,6 +1745,18 @@ async fn proxy_http(state: Arc<ProxyState>, request: Request) -> Response {
     output
 }
 
+fn connection_refused(mut error: &(dyn std::error::Error + 'static)) -> bool {
+    loop {
+        if let Some(io) = error.downcast_ref::<std::io::Error>() {
+            return io.kind() == std::io::ErrorKind::ConnectionRefused;
+        }
+        let Some(source) = error.source() else {
+            return false;
+        };
+        error = source;
+    }
+}
+
 async fn proxy_websocket(
     state: Arc<ProxyState>,
     mut ws: WebSocketUpgrade,
@@ -1732,7 +1805,12 @@ async fn proxy_websocket(
             ),
         ) => match result {
             Ok(Ok(pair)) => pair,
-            Ok(Err(_)) => return StatusCode::BAD_GATEWAY.into_response(),
+            Ok(Err(error)) => {
+                if state.manager.local_desktop() && connection_refused(&error) {
+                    state.manager.retire();
+                }
+                return StatusCode::BAD_GATEWAY.into_response();
+            },
             Err(_) => return StatusCode::GATEWAY_TIMEOUT.into_response(),
         },
     };
@@ -3577,6 +3655,111 @@ mod tests {
 
         gateway.stop().await;
         upstream_task.abort();
+    }
+
+    async fn local_desktop_gateway(address: SocketAddr) -> Gateway {
+        Gateway::start_desktop(
+            GatewayConfig {
+                upstream: Upstream::http("orqella.localhost", "127.0.0.1", address.port()),
+                ..GatewayConfig::local(0)
+            },
+            None,
+            Arc::new(|_, _| Box::pin(async { Ok((1, None)) })),
+        )
+        .await
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn local_desktop_does_not_retire_on_http_failure() {
+        let upstream = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let gateway = local_desktop_gateway(upstream.local_addr().unwrap()).await;
+        let service = tokio::spawn(async move {
+            let app = Router::new().fallback(|| async { StatusCode::SERVICE_UNAVAILABLE });
+            axum::serve(upstream, app).await.unwrap();
+        });
+        let status = reqwest::Client::builder()
+            .no_proxy()
+            .build()
+            .unwrap()
+            .get(format!("{}__orqella/session", gateway.base_url))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(status.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert!(!gateway.retired(), "an HTTP error is not a restart");
+        gateway.stop().await;
+        service.abort();
+    }
+
+    #[tokio::test]
+    async fn local_desktop_keeps_settings_but_never_forwards_to_a_restarted_listener() {
+        // Never accept a connection on the first listener. This also avoids
+        // a TIME_WAIT conflict when rebinding on Windows.
+        let upstream = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = upstream.local_addr().unwrap();
+        let gateway = local_desktop_gateway(address).await;
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .timeout(Duration::from_secs(10))
+            .build()
+            .unwrap();
+        let base = &gateway.base_url;
+        drop(upstream);
+        let status = client
+            .get(format!("{base}__orqella/session"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(status.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert!(gateway.retired());
+
+        let replacement = TcpListener::bind(address).await.unwrap();
+        let offline = client.get(base).send().await.unwrap();
+        assert_eq!(offline.status(), StatusCode::SERVICE_UNAVAILABLE);
+        let page = offline.text().await.unwrap();
+        assert!(page.contains(gateway.shim_path()) && page.contains("data-offline"));
+        let write = client
+            .post(format!("{base}api/v1/shell/products"))
+            .body("must not arrive")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(write.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), replacement.accept())
+                .await
+                .is_err()
+        );
+        gateway.set_settings_opener(Arc::new(|| {}));
+        let request = |path| {
+            client
+                .post(format!("{base}__orqella/native/{path}"))
+                .header("x-orqella-native", gateway.manager.native_token.as_str())
+        };
+        assert_eq!(
+            request("settings")
+                .header(ORIGIN, "https://example.com")
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            request("settings").send().await.unwrap().status(),
+            StatusCode::ACCEPTED
+        );
+        assert_eq!(
+            request("notify")
+                .json(&serde_json::json!({"title":"stale"}))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::FORBIDDEN
+        );
+        gateway.stop().await;
     }
 
     #[tokio::test]

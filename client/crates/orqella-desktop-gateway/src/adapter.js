@@ -87,6 +87,56 @@
     },
   });
   Object.defineProperty(window, "OrqellaClient", { value: adapter });
+  // Only the local desktop session uses this check. A public health response
+  // cannot tell us whether the document still has its original sign-in.
+  if ("__LOCAL_SERVICE__" === "yes") {
+    const offline = document.currentScript.hasAttribute("data-offline");
+    if (offline) history.replaceState(null, "", location.pathname);
+    let notice;
+    function reconnect(message) {
+      if (notice?.isConnected) {
+        notice.firstChild.textContent = message;
+        return;
+      }
+      notice = document.createElement("aside");
+      notice.setAttribute("role", "status");
+      Object.assign(notice.style, {
+        position: "fixed", inset: "auto 1rem 1rem", zIndex: "2147483647",
+        background: "Canvas", color: "CanvasText", border: "1px solid",
+        padding: "1rem", font: "1rem/1.5 system-ui", overflowWrap: "anywhere",
+      });
+      const open = document.createElement("button");
+      open.textContent = "Open Desktop Settings";
+      open.style.font = "inherit";
+      open.onclick = async () => {
+        if (!await adapter.settings().catch(() => false)) {
+          notice.firstChild.textContent = "Use the Desktop menu to open Settings. ";
+        }
+      };
+      notice.append(message, open);
+      document.body.append(notice);
+    }
+    async function checkLocal() {
+      let session;
+      const control = new AbortController();
+      const timeout = setTimeout(() => control.abort(), 4000);
+      try {
+        const response = await fetch("/__orqella/session", {
+          cache: "no-store", redirect: "error", signal: control.signal,
+        });
+        if (response.ok) session = await response.json();
+      } catch { /* unavailable */ }
+      clearTimeout(timeout);
+      if (session?.privileged === true) notice?.remove();
+      else if (session?.privileged === false) reconnect("Local session ended. Choose Reconnect local service in Desktop Settings. ");
+      else reconnect("Local service unavailable. Copy unsaved work before leaving to reconnect. ");
+      setTimeout(checkLocal, 10000);
+    }
+    window.addEventListener("DOMContentLoaded", () => {
+      if (offline) reconnect("Choose Reconnect local service in Desktop Settings. ");
+      else setTimeout(checkLocal, 1500);
+    }, { once: true });
+  }
   window.addEventListener("keydown", event => {
     if (!(event.ctrlKey || event.metaKey) || event.key !== ",") return;
     event.preventDefault();

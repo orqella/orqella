@@ -85,6 +85,7 @@
       <div><h2>This computer</h2><p id="localDetail">Start here if you just installed Orqella on this computer. No Tailscale sign-in needed.</p></div>
       <button id="local" class="primary">Use Local Service</button>
     </div>
+    <p id="localError" class="error hidden" role="alert"></p>
   </section>
 
   <section id="tailnetSection">
@@ -138,7 +139,10 @@
     $("error").textContent = String(error?.message || error || "");
     $("error").classList.remove("hidden");
   }
-  function clearError() { $("error").classList.add("hidden"); }
+  function clearError() {
+    $("error").classList.add("hidden");
+    $("localError").classList.add("hidden");
+  }
   async function call(command, args) {
     if (!invoke) throw new Error("Tauri IPC is unavailable");
     return invoke(command, args);
@@ -402,6 +406,7 @@
 
   let statusTimer;
   let statusRequest = 0;
+  const localIntro = $("localDetail").textContent;
   async function refreshStatus(poll = false) {
     clearTimeout(statusTimer);
     const request = ++statusRequest;
@@ -413,8 +418,12 @@
       if (status.mode === "signed_out") {
         $("subtitle").textContent = "Signed out after a dashboard lost approval. Choose Connect beside your saved hub to sign in again.";
       }
-      $("localSection").hidden = status.mode === "local";
-      $("connection").textContent = status.mode === "local" ? "Local daemon" :
+      const local = status.mode === "local";
+      $("local").textContent = local ? "Reconnect local service" : "Use Local Service";
+      $("localDetail").textContent = local
+        ? "Verify the service on this computer and open a fresh dashboard session."
+        : localIntro;
+      $("connection").textContent = local ? (status.shell_url ? "Local daemon" : "Local service disconnected") :
         status.mode === "tailnet" ? "Tailscale Direct connection" :
         status.mode === "reconnecting" ? "Reconnecting… Choose Disconnect to stop trying." :
         status.mode === "disconnected" ? "Disconnected" : status.mode;
@@ -456,8 +465,10 @@
       await call("connect_local");
       // Successful connections navigate the main window to the dashboard.
     } catch (error) {
-      showError(error);
+      $("localError").textContent = String(error?.message || error);
+      $("localError").classList.remove("hidden");
       $("local").disabled = false;
+      $("local").focus();
       await refreshStatus();
     }
   };
