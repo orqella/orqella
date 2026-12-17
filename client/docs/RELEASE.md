@@ -67,6 +67,10 @@ and [Windows installer pairing](../../docs/WINDOWS_SIGNING.md#review-the-desktop
     Settings shortcut after 40 seconds. Restart the service and choose
     **Reconnect local service**. Check that the dashboard returns in the
     same window. Repeat with a different machine ID and require rejection.
+13. At 200% zoom with two long, identical hub names, check that both
+    Connect buttons fit and the screen reader distinguishes their addresses.
+    Check the offline message, the Settings action and the error read back
+    on a failed reconnect in both light and dark mode.
 
 ### Offline Linux window check
 

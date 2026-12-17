@@ -1,5 +1,6 @@
 // Engine smoke checks are separate from the Chromium-only scope of matrix.mjs.
 import assert from "node:assert/strict";
+import { readFile } from "node:fs/promises";
 import test from "node:test";
 import { machine } from "../shell-kit/conformance/fleet.mjs";
 import { discoveryPrivacy, openProbe, pairingRecovery } from "./dashboard-pairing.mjs";
@@ -7,6 +8,68 @@ import { discoveryPrivacy, openProbe, pairingRecovery } from "./dashboard-pairin
 const engine = process.env.ORQELLA_TEST_BROWSER;
 assert.ok(["chromium", "firefox", "webkit"].includes(engine), "Set ORQELLA_TEST_BROWSER");
 const browserType = (await import(process.env.PLAYWRIGHT_MODULE || "playwright"))[engine];
+
+test(`${engine}: Desktop offline action and same-name hubs at high zoom`, async t => {
+  const browser = await browserType.launch({ executablePath: engine === "chromium" ? process.env.CHROMIUM_PATH : undefined });
+  t.after(() => browser.close());
+  // CSS viewport of the minimum 880x600 Desktop window at 200% zoom.
+  const page = await browser.newPage({ viewport: { width: 440, height: 300 } });
+  page.setDefaultTimeout(5000);
+  const client = path => readFile(new URL(`../client/${path}`, import.meta.url), "utf8");
+  const adapter = await client("crates/orqella-desktop-gateway/src/adapter.js");
+  // Global dashboard styles must not hide the only visible native escape.
+  const origin = "http://desktop.test";
+  await page.route(origin + "/", route => route.fulfill({
+    contentType: "text/html", status: 503,
+    body: `<!doctype html><style>body > div:empty, aside, button { display:none !important }</style>
+      <script data-offline>${adapter.replace("__LOCAL_SERVICE__", "yes")}</script><body>Disconnected</body>`,
+  }));
+  await page.goto(origin + "/");
+  const open = page.getByRole("button", { name: "Open Desktop Settings" });
+  await open.waitFor();
+  assert.ok(await open.evaluate(el => el.getBoundingClientRect().height >= 44));
+
+  // Render the shipped Settings page with only the native commands stubbed.
+  await page.addInitScript(() => {
+    window.__TAURI__ = { core: { async invoke(command, args) {
+      if (command === "desktop_status") return { mode: "local", shell_url: null };
+      if (command === "connect_local") throw new Error("Unavailable: " + "W".repeat(512));
+      if (command === "saved_hubs") return ["first", "second"].map(id => ({
+        id, name: "W".repeat(128), tailnet_url: `https://${id}.test:9443`,
+        tailnet_node_id: id, has_tailnet_token: true,
+      }));
+      if (command === "connect_tailnet_machine") window.selected = args.targetId;
+    } } };
+  });
+  const settings = await client("desktop/ui/settings.html");
+  await page.route(origin + "/settings", route => route.fulfill({ contentType: "text/html", body: settings }));
+  await page.goto(origin + "/settings");
+  const retry = page.getByRole("button", { name: "Reconnect local service" });
+  await retry.press("Enter");
+  await page.getByRole("alert").filter({ hasText: "Unavailable:" }).waitFor();
+  assert.ok(await retry.evaluate(el => document.activeElement === el &&
+    document.getElementById(el.getAttribute("aria-describedby"))?.textContent.startsWith("Unavailable:")));
+  for (const colorScheme of ["light", "dark"]) {
+    await page.emulateMedia({ colorScheme });
+    const ratios = await page.evaluate(() => {
+      function light(rgb) {
+        const [r, g, b] = rgb.match(/\d+/g).map(n => Number(n) / 255)
+          .map(c => c <= 0.04045 ? c / 12.92 : ((c + 0.055) / 1.055) ** 2.4);
+        return 0.2126 * r + 0.7152 * g + 0.0722 * b + 0.05;
+      }
+      const panel = getComputedStyle(document.querySelector("#localSection"));
+      return ["#local", "#localDetail", "#localError"].map(selector => {
+        const style = getComputedStyle(document.querySelector(selector));
+        const ratio = light(style.color) / light(selector === "#local" ? style.backgroundColor : panel.backgroundColor);
+        return Math.max(ratio, 1 / ratio);
+      });
+    });
+    assert.ok(ratios.every(value => value >= 4.5), `${colorScheme}: ${ratios}`);
+  }
+  assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
+  await page.getByRole("button", { name: /Connect.*second\.test/ }).press("Enter");
+  assert.equal(await page.evaluate(() => window.selected), "second");
+});
 
 test(`${engine}: both packaged dashboards, module focus and embedded recovery`, { timeout: 120000 }, async t => {
   const hub = await machine(t);

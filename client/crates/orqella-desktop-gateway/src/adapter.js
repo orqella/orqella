@@ -92,29 +92,40 @@
   if ("__LOCAL_SERVICE__" === "yes") {
     const offline = document.currentScript.hasAttribute("data-offline");
     if (offline) history.replaceState(null, "", location.pathname);
-    let notice;
+    let notice, status;
     function reconnect(message) {
       if (notice?.isConnected) {
-        notice.firstChild.textContent = message;
+        if (status.textContent !== message) status.textContent = message;
         return;
       }
-      notice = document.createElement("aside");
-      notice.setAttribute("role", "status");
-      Object.assign(notice.style, {
-        position: "fixed", inset: "auto 1rem 1rem", zIndex: "2147483647",
+      // Dashboard CSS must not restyle the native action or its warning.
+      notice = document.createElement("div");
+      notice.style.setProperty("all", "initial", "important");
+      notice.style.setProperty("display", "contents", "important");
+      const root = notice.attachShadow({ mode: "open" });
+      const panel = document.createElement("aside");
+      Object.assign(panel.style, {
+        all: "initial", position: "fixed", inset: "auto 3vw 3vh", zIndex: "2147483647",
+        colorScheme: "light dark", boxSizing: "border-box", maxHeight: "90vh", overflow: "auto",
         background: "Canvas", color: "CanvasText", border: "1px solid",
-        padding: "1rem", font: "1rem/1.5 system-ui", overflowWrap: "anywhere",
+        padding: "1em", font: "medium/1.5 system-ui", overflowWrap: "anywhere",
       });
+      status = document.createElement("span");
+      status.id = "connection";
+      status.setAttribute("role", "status");
       const open = document.createElement("button");
       open.textContent = "Open Desktop Settings";
-      open.style.font = "inherit";
+      open.setAttribute("aria-describedby", status.id);
+      Object.assign(open.style, { font: "inherit", minHeight: "44px", maxWidth: "100%", cursor: "pointer" });
       open.onclick = async () => {
         if (!await adapter.settings().catch(() => false)) {
-          notice.firstChild.textContent = "Use the Desktop menu to open Settings. ";
+          status.textContent = "Use the Desktop menu to open Settings. ";
         }
       };
-      notice.append(message, open);
+      panel.append(status, open);
+      root.append(panel);
       document.body.append(notice);
+      status.textContent = message;
     }
     async function checkLocal() {
       let session;

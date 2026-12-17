@@ -23,13 +23,13 @@
         --bg: #eff1f5; --bg-soft: #e6e9ef; --bg-inset: #dce0e8;
         --panel: #e6e9ef; --panel-2: #dce0e8;
         --line: #ccd0da; --line-soft: #dce0e8;
-        --ink: #4c4f69; --muted: #6c6f85;
-        --mint: #1e66f5; --red: #d20f39;
+        --ink: #4c4f69; --muted: #5b5e74;
+        --mint: #195bdf; --red: #c30d34;
         --input-bg: #eff1f5; --accent-border: #8aa8e8; --accent-ink: #eff1f5;
       }
     }
     * { box-sizing: border-box; }
-    body { margin: 0; background: var(--bg); color: var(--ink); font-family: var(--font-sans); }
+    body { margin: 0; background: var(--bg); color: var(--ink); font-family: var(--font-sans); overflow-wrap: anywhere; }
     main { max-width: 680px; margin: 0 auto; padding: 30px 26px 50px; }
     body[data-mode="onboarding"] main {
       max-width: 560px; min-height: 100vh; display: flex; flex-direction: column;
@@ -45,17 +45,18 @@
     section { border: 1px solid var(--line); background: var(--panel); border-radius: var(--radius); padding: 20px; margin-top: 16px; }
     .row { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; }
     .spread { justify-content: space-between; }
-    button { border: 1px solid var(--line); background: var(--panel-2); color: var(--ink); border-radius: var(--radius-sm); padding: 9px 13px; font: inherit; cursor: pointer; }
+    button { border: 1px solid var(--line); background: var(--panel-2); color: var(--ink); border-radius: var(--radius-sm); padding: 9px 13px; font: inherit; cursor: pointer; min-height: 44px; max-width: 100%; }
     button.primary { background: var(--mint); border-color: var(--accent-border); color: var(--accent-ink); font-weight: 650; }
-    button.icon-button { border: 0; background: transparent; color: var(--muted); font-size: 22px; line-height: 1; padding: 2px 8px; }
+    button.icon-button { border: 0; background: transparent; color: var(--muted); font-size: 22px; line-height: 1; padding: 2px 8px; min-width: 44px; }
     button.icon-button:hover { color: var(--ink); filter: none; }
     button:hover { filter: brightness(1.04); }
     button:disabled { opacity: .5; cursor: default; }
-    input { width: 100%; border: 1px solid var(--line); background: var(--input-bg); color: var(--ink); border-radius: var(--radius-sm); padding: 10px; font: inherit; }
+    input { width: 100%; min-width: 0; border: 1px solid var(--line); background: var(--input-bg); color: var(--ink); border-radius: var(--radius-sm); padding: 10px; font: inherit; }
     input[type="checkbox"] { accent-color: var(--mint); }
     label { display: block; font-size: 12px; color: var(--muted); margin: 0 0 6px; }
     .status { font-size: 12px; color: var(--muted); }
-    .machine { display: flex; justify-content: space-between; gap: 12px; align-items: center; padding: 11px 0; border-top: 1px solid var(--line); }
+    .machine { display: flex; flex-wrap: wrap; gap: 12px; align-items: center; padding: 11px 0; border-top: 1px solid var(--line); }
+    .machine > div { flex: 1 1 15rem; min-width: 0; }
     .machine:first-of-type { border-top: 0; }
     .machine b { display: block; font-size: 14px; }
     .machine small { display: block; color: var(--muted); margin-top: 3px; }
@@ -104,8 +105,8 @@
     <details id="tailnetAdvanced">
       <summary>Advanced: pair with a Serve URL and code</summary>
       <div class="row" style="align-items:stretch;margin-top:10px">
-        <input id="tailnetUrl" placeholder="https://hub.tailnet.ts.net:9443" autocomplete="off" spellcheck="false" style="flex:1 1 220px">
-        <input id="tailnetCode" placeholder="Pairing code" autocomplete="off" spellcheck="false" style="flex:0 1 170px">
+        <input id="tailnetUrl" aria-label="Serve URL" placeholder="https://hub.tailnet.ts.net:9443" autocomplete="off" spellcheck="false" style="flex:1 1 220px">
+        <input id="tailnetCode" aria-label="Pairing code" placeholder="Pairing code" autocomplete="off" spellcheck="false" style="flex:0 1 170px">
         <button id="tailnetPair">Pair machine</button>
       </div>
       <p class="status">On the hub, open Settings → General → Machines &amp; daemon updates → Advanced: manual pairing → Create code on serving hub. Pairing gives this desktop full access.</p>
@@ -142,6 +143,7 @@
   function clearError() {
     $("error").classList.add("hidden");
     $("localError").classList.add("hidden");
+    $("local").removeAttribute("aria-describedby");
   }
   async function call(command, args) {
     if (!invoke) throw new Error("Tauri IPC is unavailable");
@@ -261,6 +263,7 @@
     info.append(title, subtitle);
     const button = document.createElement("button");
     button.textContent = actionLabel;
+    button.setAttribute("aria-label", `${actionLabel}: ${name}, ${detail}`);
     button.disabled = disabled;
     button.onclick = onAction;
     row.append(info, button);
@@ -467,6 +470,7 @@
     } catch (error) {
       $("localError").textContent = String(error?.message || error);
       $("localError").classList.remove("hidden");
+      $("local").setAttribute("aria-describedby", "localError");
       $("local").disabled = false;
       $("local").focus();
       await refreshStatus();
