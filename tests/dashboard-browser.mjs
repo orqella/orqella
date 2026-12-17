@@ -2,7 +2,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { machine } from "../shell-kit/conformance/fleet.mjs";
-import { pairingRecovery } from "./dashboard-pairing.mjs";
+import { discoveryPrivacy, openProbe, pairingRecovery } from "./dashboard-pairing.mjs";
 
 const engine = process.env.ORQELLA_TEST_BROWSER;
 assert.ok(["chromium", "firefox", "webkit"].includes(engine), "Set ORQELLA_TEST_BROWSER");
@@ -23,6 +23,8 @@ test(`${engine}: both packaged dashboards, module focus and embedded recovery`, 
   const browser = await browserType.launch({ executablePath: engine === "chromium" ? process.env.CHROMIUM_PATH : undefined });
   t.after(() => browser.close());
   t.diagnostic(`${engine} ${browser.version()}`);
+  await t.test("module discovery: private routes, outage, restart and denied access",
+    t => discoveryPrivacy(t, browser, products));
   await t.test("manual pairing: blocked access, storage warnings and confirmed retry",
     t => pairingRecovery(t, browser, process.env.ORQELLA_OFFICIAL_PACKAGE));
   await t.test("recovery: long product names stay operable across rotation and cancelled confirmation", async t => {
@@ -146,20 +148,7 @@ test(`${engine}: both packaged dashboards, module focus and embedded recovery`, 
             Object.defineProperty(window, key, { get() { throw new DOMException("Blocked", "SecurityError"); } });
           }
         });
-        await hub.unlock(page, `/__orqella/recovery?moduleOrigins=${Number(canonical)}`, canonical);
-        const card = page.locator("article", { hasText: id });
-        await card.getByRole("button", { name: "Use once", exact: true }).press("Enter");
-        await page.waitForFunction(id => window.OrqellaShell?.descriptor.product.id === id, id);
-        if (id === "io.orqella.shell") await page.locator('[data-module="sample"]').first().click();
-        else {
-          await page.getByRole("button", { name: "Modules", exact: true }).click();
-          await page.getByRole("button", { name: "page", exact: true }).click();
-        }
-        const frame = page.frameLocator(id === "io.orqella.shell" ? "#moduleFrame" : "article.expanded iframe");
-        const body = frame.getByText("local:page:sample:1.0.0");
-        await body.waitFor();
-        const isolated = await body.evaluate(() => !!window.__ORQELLA_MODULE_ORIGIN);
-        assert.equal(isolated, canonical);
+        const { frame, body } = await openProbe(hub, page, id, canonical);
         await body.evaluate(el => el.after(document.createElement("input")));
         const field = frame.locator("input");
         await field.focus();
