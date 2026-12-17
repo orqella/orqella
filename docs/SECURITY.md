@@ -59,6 +59,10 @@
   If verification is temporarily unavailable, the chooser pauses without
   replaying submissions. A changed or expired sign-in clears the choices,
   selected files and pending reviews. Reopen recovery to start a new review.
+  A stale package upload is rejected before review or installation. For an
+  authenticated dashboard with a known upload length of at most 64 MiB, the
+  daemon may spend up to one second discarding incoming bytes so the browser
+  can receive `401 session_changed`. It never saves or unpacks those bytes.
   A previous release marked known good still requires an explicit launch,
   current approval, compatibility and full file verification. Neither a
   readiness event nor a startup failure changes trust or the hub default.

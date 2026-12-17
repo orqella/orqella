@@ -27,7 +27,9 @@ test(`${engine}: both packaged dashboards, module focus and embedded recovery`, 
     t => discoveryPrivacy(t, browser, products));
   await t.test("manual pairing: blocked access, storage warnings and confirmed retry",
     t => pairingRecovery(t, browser, process.env.ORQELLA_OFFICIAL_PACKAGE));
-  await t.test("recovery: pause a review offline, retire it when another tab replaces sign-in", async t => {
+  // The larger official archive can still be uploading when the hub rejects
+  // the stale approval. Require the actual 401 for both package sizes.
+  for (const [id, archive] of products) await t.test(`recovery: retire ${id} review after sign-in changes`, async t => {
     const fresh = await machine(t);
     const profile = await browser.newContext();
     t.after(() => profile.close());
@@ -46,7 +48,10 @@ test(`${engine}: both packaged dashboards, module focus and embedded recovery`, 
     page.on("request", request => {
       if (request.url().endsWith("/shell/package")) uploads.push(request.headers());
     });
-    await picker.setInputFiles(products[1][1]);
+    page.on("requestfailed", request => {
+      if (request.url().endsWith("/shell/package")) t.diagnostic(`Upload failed: ${request.failure()?.errorText}`);
+    });
+    await picker.setInputFiles(archive);
     await approve.waitFor();
     const trust = page.getByRole("checkbox", { name: /reviewed this unsigned report/ });
     if (await trust.count()) await trust.check();

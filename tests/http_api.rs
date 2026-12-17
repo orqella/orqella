@@ -658,6 +658,77 @@ async fn only_pinned_static_shell_bytes_are_reusable_across_launches() {
     assert!(body_text(evicted).await.contains("Reload"));
 }
 
+async fn dashboard_cookie(harness: &Harness) -> HeaderValue {
+    let mut bootstrap = HeaderMap::new();
+    bootstrap.insert(header::HOST, HeaderValue::from_static(HOST));
+    bootstrap.insert(
+        "x-orqella-bootstrap",
+        HeaderValue::from_str(&harness.state.bootstrap_token).unwrap(),
+    );
+    let response = harness
+        .request(Method::POST, "/__orqella/bootstrap", bootstrap, None)
+        .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let cookie = response.headers()[header::SET_COOKIE].to_str().unwrap();
+    HeaderValue::from_str(cookie.split(';').next().unwrap()).unwrap()
+}
+
+#[tokio::test]
+async fn stale_dashboard_uploads_discard_only_bounded_authenticated_package_bytes() {
+    use futures_util::{StreamExt, stream};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::Duration;
+
+    let harness = Harness::new().await;
+    let path = "/api/v1/shell/package";
+    let mut session = HeaderMap::new();
+    session.insert(header::HOST, HeaderValue::from_static(HOST));
+    session.insert("x-orqella", HeaderValue::from_static("1"));
+    session.insert(header::COOKIE, dashboard_cookie(&harness).await);
+    session.insert(
+        "x-orqella-session-revision",
+        HeaderValue::from_static("old"),
+    );
+    session.insert(header::CONTENT_LENGTH, HeaderValue::from_static("2"));
+
+    let check = async |uri: &str, headers: HeaderMap, expected: usize| {
+        let reads = Arc::new(AtomicUsize::new(0));
+        let counter = Arc::clone(&reads);
+        let chunks = (0..3).map(move |_| {
+            counter.fetch_add(1, Ordering::Relaxed);
+            Ok::<_, std::io::Error>("x")
+        });
+        let body = Body::from_stream(stream::iter(chunks).chain(stream::pending()));
+        let response = tokio::time::timeout(
+            Duration::from_secs(3),
+            harness.request(Method::POST, uri, headers, Some(body)),
+        )
+        .await
+        .expect("stalled upload must not delay rejection indefinitely");
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+        assert_eq!(reads.load(Ordering::Relaxed), expected);
+        if expected > 0 {
+            assert_eq!(response.headers()["x-orqella-error"], "session_changed");
+        }
+    };
+    check(path, session.clone(), 2).await;
+    check("/api/v1/shell/products", session.clone(), 0).await;
+    for omit in [header::COOKIE, header::CONTENT_LENGTH] {
+        let mut headers = session.clone();
+        headers.remove(omit);
+        check(path, headers, 0).await;
+    }
+    for (name, value, reads) in [
+        ("expect", "100-continue", 0),
+        ("content-length", "67108865", 0),
+        ("content-length", "4", 3), // incomplete body
+    ] {
+        let mut headers = session.clone();
+        headers.insert(name, HeaderValue::from_static(value));
+        check(path, headers, reads).await;
+    }
+}
+
 #[tokio::test]
 async fn shell_requires_bootstrap_for_a_privileged_session_and_csrf_for_mutations() {
     let harness = Harness::new().await;
@@ -709,30 +780,9 @@ async fn shell_requires_bootstrap_for_a_privileged_session_and_csrf_for_mutation
         }
     }
 
-    let mut bootstrap = HeaderMap::new();
-    bootstrap.insert(header::HOST, HeaderValue::from_static(HOST));
-    bootstrap.insert(
-        "x-orqella-bootstrap",
-        HeaderValue::from_str(&harness.state.bootstrap_token).unwrap(),
-    );
-    let response = harness
-        .request(Method::POST, "/__orqella/bootstrap", bootstrap, None)
-        .await;
-    assert_eq!(response.status(), StatusCode::OK);
-    let cookie = response
-        .headers()
-        .get(header::SET_COOKIE)
-        .unwrap()
-        .to_str()
-        .unwrap()
-        .split(';')
-        .next()
-        .unwrap()
-        .to_string();
-
     let mut headers = HeaderMap::new();
     headers.insert(header::HOST, HeaderValue::from_static(HOST));
-    headers.insert(header::COOKIE, HeaderValue::from_str(&cookie).unwrap());
+    headers.insert(header::COOKIE, dashboard_cookie(&harness).await);
     let response = harness
         .request(Method::GET, "/__orqella/session", headers.clone(), None)
         .await;

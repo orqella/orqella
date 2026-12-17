@@ -57,6 +57,8 @@ mod updates;
 
 pub use crate::state::AppState;
 
+const MAX_REQUEST_BYTES: usize = 64 * 1024 * 1024;
+
 pub async fn serve(
     mut config: Config,
     paths: Paths,
@@ -724,7 +726,7 @@ pub fn router(state: Arc<AppState>) -> Router {
         );
     router = mcp::mount(Arc::clone(&state), router);
     router
-        .layer(DefaultBodyLimit::max(64 * 1024 * 1024))
+        .layer(DefaultBodyLimit::max(MAX_REQUEST_BYTES))
         .layer(middleware::from_fn_with_state(
             Arc::clone(&state),
             host_and_csrf,
@@ -795,6 +797,33 @@ fn requires_marker(method: &Method, path: &str) -> bool {
             || path.starts_with("/api/v1/proxy/"))
 }
 
+// A browser still sending an archive can see a broken pipe instead of the
+// rejection if we close with unread data. Never parse, buffer or approve it.
+// Only finish an already-started, known-size upload, with one total deadline.
+async fn discard_stale_package(request: Request<Body>) {
+    let Some(mut remaining) = request
+        .headers()
+        .get(header::CONTENT_LENGTH)
+        .and_then(|length| length.to_str().ok()?.parse::<usize>().ok())
+        .filter(|length| (1..=MAX_REQUEST_BYTES).contains(length))
+    else {
+        return;
+    };
+    if request.headers().contains_key("expect") {
+        return;
+    }
+    let mut chunks = request.into_body().into_data_stream();
+    let _ = tokio::time::timeout(Duration::from_secs(1), async {
+        while let Some(Ok(chunk)) = chunks.next().await {
+            remaining = remaining.saturating_sub(chunk.len());
+            if remaining == 0 {
+                break;
+            }
+        }
+    })
+    .await;
+}
+
 async fn host_and_csrf(
     State(state): State<Arc<AppState>>,
     request: Request<Body>,
@@ -855,6 +884,9 @@ async fn host_and_csrf(
             .as_ref()
             .is_some_and(|lease| expected == shell::session_revision(&state, lease).as_str())
     {
+        if access.is_some() && method == Method::POST && path == "/api/v1/shell/package" {
+            discard_stale_package(request).await;
+        }
         return api_error(
             StatusCode::UNAUTHORIZED,
             "session_changed",
