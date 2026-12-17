@@ -167,6 +167,12 @@ traversal, DERP, and DNS; Orqella supplies the app platform:
 Application data stays on the user's tailnet. The daemon never creates a second
 control plane or a relay service.
 
+When a user wakes a verified peer, the hub tries limited broadcast, unicast
+and subnet broadcast on the matching LAN. A failed send does not suppress
+the remaining destinations or the TCP wake trigger. `sent` counts successful
+UDP sends, not delivery. The dashboard waits for the hub to verify the
+returning machine's identity before switching.
+
 ## Module bridge
 
 The module page is served under `/m/<id>/`. The daemon injects a base URL and the SDK into HTML. The iframe is sandboxed without `allow-same-origin`; it posts requests to its parent. The shell validates the source frame, calls `/api/v1/modules/<id>/rpc`, and returns the result. The daemon checks the module's granted permissions.

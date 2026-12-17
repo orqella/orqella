@@ -218,19 +218,34 @@ pub async fn send_targets(targets: &[WakeTarget], repeat: u8) -> Result<usize> {
     socket
         .set_broadcast(true)
         .context("could not enable broadcast on the wake-on-LAN socket")?;
+    send_packets(&packets, repeat, |packet, destination| {
+        socket.send_to(packet, destination)
+    })
+    .await
+}
+
+async fn send_packets<'a, F: Future<Output = std::io::Result<usize>>>(
+    packets: &'a [(&WakeTarget, [u8; 102])],
+    repeat: usize,
+    mut send: impl FnMut(&'a [u8], SocketAddr) -> F,
+) -> Result<usize> {
+    // An isolated LAN may have no route to 255.255.255.255 even when both
+    // the peer and its subnet broadcast are reachable. Count each send
+    // independently; preserve an actionable error if none succeeded.
     let mut sent = 0;
+    let mut failure = None;
+    let mut record = |destination, result| match result {
+        Ok(_) => sent += 1,
+        Err(error) => failure = Some((destination, error)),
+    };
     // Send the limited broadcast first, as its own burst. Some Wi-Fi access
     // points deliver broadcast frames to a sleeping client only on specific
     // beacon/DTIM slots; this is the sequence that reliably wakes a Steam Deck
     // in deep sleep. Unicast and the subnet broadcast follow as fallbacks.
-    for (target, packet) in &packets {
+    for (target, packet) in packets {
         for _ in 0..LIMITED_BROADCAST_REPEAT {
             let destination = SocketAddr::new(IpAddr::V4(target.limited_broadcast), target.port);
-            socket
-                .send_to(packet, destination)
-                .await
-                .with_context(|| format!("could not send wake-on-LAN packet to {destination}"))?;
-            sent += 1;
+            record(destination, send(packet, destination).await);
             // Keep unit tests fast; only the real limited broadcast is paced.
             if target.limited_broadcast == Ipv4Addr::BROADCAST {
                 sleep(LIMITED_BROADCAST_DELAY).await;
@@ -238,20 +253,21 @@ pub async fn send_targets(targets: &[WakeTarget], repeat: u8) -> Result<usize> {
         }
     }
     for index in 0..repeat {
-        for (target, packet) in &packets {
+        for (target, packet) in packets {
             let mut destinations = vec![IpAddr::V4(target.ip), IpAddr::V4(target.broadcast)];
             destinations.dedup();
             for destination in destinations {
                 let destination = SocketAddr::new(destination, target.port);
-                socket.send_to(packet, destination).await.with_context(|| {
-                    format!("could not send wake-on-LAN packet to {destination}")
-                })?;
-                sent += 1;
+                record(destination, send(packet, destination).await);
             }
         }
         if index + 1 < repeat {
             sleep(REPEAT_DELAY).await;
         }
+    }
+    if let (0, Some((destination, error))) = (sent, failure) {
+        return Err(error)
+            .with_context(|| format!("could not send wake-on-LAN packet to {destination}"));
     }
     Ok(sent)
 }
@@ -600,6 +616,38 @@ mod tests {
                 .await
                 .expect("wake packet timed out")
                 .unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn wake_counts_only_successful_destinations_and_continues_after_errors() {
+        let target = WakeTarget {
+            mac: "02:00:00:00:00:01".into(),
+            ip: Ipv4Addr::LOCALHOST,
+            broadcast: Ipv4Addr::new(127, 0, 0, 2),
+            limited_broadcast: Ipv4Addr::new(127, 0, 0, 3),
+            port: DEFAULT_PORT,
+        };
+        let packets = [(&target, magic_packet(parse_mac(&target.mac).unwrap()))];
+        for (reachable, expected) in [
+            (vec![target.ip, target.broadcast], 2),
+            (vec![target.broadcast], 1),
+            (vec![target.limited_broadcast], LIMITED_BROADCAST_REPEAT),
+            (vec![], 0),
+        ] {
+            let result = send_packets(&packets, 1, |packet, destination| {
+                if reachable.iter().any(|ip| destination.ip() == *ip) {
+                    std::future::ready(Ok(packet.len()))
+                } else {
+                    std::future::ready(Err(std::io::ErrorKind::NetworkUnreachable.into()))
+                }
+            })
+            .await;
+            if expected == 0 {
+                assert!(result.is_err());
+            } else {
+                assert_eq!(result.unwrap(), expected);
+            }
         }
     }
 
