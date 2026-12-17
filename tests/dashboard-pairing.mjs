@@ -96,15 +96,51 @@ export async function pairingRecovery(t, browser, archive) {
   };
   const target = await open(studio);
   const page = await open(office);
-  await target.getByRole("button", { name: "Create code on serving hub" }).press("Enter");
+  const create = target.getByRole("button", { name: "Create code on serving hub" });
+  await create.press("Enter");
   const invite = target.getByText(/^Code .+ · expires in /);
   await invite.waitFor();
   await page.getByPlaceholder(/Target URL/).fill(studio.origin);
   const code = page.getByPlaceholder("Pairing code");
   await code.fill((await invite.innerText()).split(" ")[1]);
-  await page.getByRole("button", { name: "Add machine", exact: true }).press("Enter");
+  const add = page.getByRole("button", { name: "Add machine", exact: true });
+  const refresh = target.getByRole("button", { name: "Refresh devices" });
+  const other = target.getByRole("button", { name: "Revoke pairing", exact: true });
+  const claims = [];
+  page.on("request", request => {
+    if (request.method() === "POST" && request.url().endsWith("/pairing/connect")) claims.push(request.method());
+  });
+  // The invitation is consumed before the connecting hub writes its route.
+  // Only the target will show a pairing. Make that difference visible.
+  const config = join(office.home, "config/config.toml");
+  await rename(config, config + ".held");
+  try {
+    await mkdir(config);
+    const checked = page.waitForResponse("**/api/v1/pairing");
+    await add.press("Enter");
+    await page.getByRole("status").filter({ hasText: /Pairing not confirmed.*both hubs.*fresh code/ }).waitFor();
+    assert.equal((await checked).status(), 200);
+    await page.getByText("No active pairings on this hub.").waitFor();
+    assert.ok(!(await code.inputValue()), "An uncertain claim must clear its submitted code");
+  } finally {
+    await rm(config, { recursive: true });
+    await rename(config + ".held", config);
+  }
+  await refresh.press("Enter");
+  await other.waitFor();
+  assert.equal(claims.length, 1);
+  target.once("dialog", dialog => dialog.accept());
+  await other.press("Enter");
+  await target.getByText("No active pairings on this hub.").waitFor();
+  const issued = target.waitForResponse("**/api/v1/pairing/start");
+  await create.press("Enter");
+  const fresh = (await (await issued).json()).code;
+  await target.waitForFunction(value => document.getElementById("pairCodeBox").textContent.includes(value), fresh);
+  await code.fill((await invite.innerText()).split(" ")[1]);
+  await add.press("Enter");
   const revoke = page.getByRole("button", { name: "Revoke pairing", exact: true });
   await revoke.waitFor();
+  assert.equal(claims.length, 2);
   assert.ok(!(await code.inputValue()), "A redeemed invitation must be cleared");
   const devices = join(office.home, "data/paired-devices.json");
   const history = join(office.home, "data/pairing-revocations.json");
@@ -131,6 +167,6 @@ export async function pairingRecovery(t, browser, archive) {
   respond(true);
   await retry.press("Enter");
   await page.getByText("No active pairings on this hub.").waitFor();
-  await target.getByRole("button", { name: "Refresh devices" }).press("Enter");
-  await target.getByRole("button", { name: "Revoke pairing", exact: true }).waitFor();
+  await refresh.press("Enter");
+  await other.waitFor();
 }

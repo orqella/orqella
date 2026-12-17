@@ -769,6 +769,103 @@ test("failed route cleanup remains blocked until reviewed; offline rotation surv
   await assert.rejects(restored.hub.target("studio").probe(), { status: 404 });
 });
 
+test("a one-sided claim survives restart and can be reviewed before pairing afresh", async t => {
+  const source = await machine(t, { machineId: "office" });
+  const target = await machine(t, { machineId: "studio" });
+  const office = await client(t, source);
+  const studio = await client(t, target);
+  await setAudit(studio.hub, true);
+  const { code } = await startPairing(studio.hub);
+  const config = join(source.home, "config/config.toml");
+  await rename(config, config + ".held");
+  try {
+    await mkdir(config);
+    await assert.rejects(connectPairing(office.hub, { code, target_url: target.origin }), { status: 500 });
+  } finally {
+    await rm(config, { recursive: true });
+    await rename(config + ".held", config);
+  }
+  assert.deepEqual(office.writes, ["/api/v1/pairing/connect"]);
+  assert.deepEqual(await pairedDevices(office.hub), []);
+  const [partial] = await pairedDevices(studio.hub);
+  assert.equal(partial.machine_id, "office");
+  assert.equal(partial.revoked, false);
+
+  await source.restart();
+  await target.restart();
+  const local = await client(t, source);
+  const other = await client(t, target);
+  assert.deepEqual(await pairedDevices(local.hub), []);
+  await assert.rejects(local.hub.target("studio").probe(), { status: 404 });
+  const [review] = await pairedDevices(other.hub);
+  assert.equal(review.machine_id, partial.machine_id);
+  assert.equal(review.revoked, false);
+  assert.notEqual(review.revision, partial.revision);
+  assert.equal((await other.read("audit")).events.filter(e => e.action === "pairing.claim").length, 1);
+  const info = await other.read("info");
+  await assert.rejects(revokePairing(other.hub, info, partial), { status: 409 });
+  await revokePairing(other.hub, info, review);
+  assert.equal((await pairedDevices(other.hub))[0].revoked, true);
+  const fresh = await startPairing(other.hub);
+  await connectPairing(local.hub, { code: fresh.code, target_url: target.origin });
+  await assert.rejects(revokePairing(other.hub, info, review), { status: 409 });
+  assert.equal((await local.hub.target("studio").modules())[0].id, "sample");
+});
+
+test("lost replacement claim: matching device IDs alone do not confirm access", async t => {
+  const source = await machine(t, { machineId: "office" });
+  const target = await machine(t, { machineId: "studio" });
+  const office = await client(t, source);
+  const studio = await client(t, target);
+  await setAudit(studio.hub, true);
+  await studio.lose("pairing/start", () => startPairing(studio.hub));
+  const pair = async (target_url = target.origin) => {
+    const { code } = await startPairing(studio.hub);
+    return connectPairing(office.hub, { code, target_url });
+  };
+  await pair();
+  const [before] = await pairedDevices(office.hub);
+  const [original] = await pairedDevices(studio.hub);
+  const peer = office.hub.target("studio");
+  assert.equal((await peer.modules())[0].id, "sample");
+
+  // Drop the reply between the two daemons, after the real claim commits.
+  const receipts = [];
+  const link = createServer(async (req, res) => {
+    if (req.method !== "POST" || req.url !== "/api/v1/pairing/claim") return res.writeHead(404).end();
+    let body = "";
+    for await (const chunk of req) body += chunk;
+    const response = await fetch(target.origin + req.url, {
+      method: "POST", headers: { "Content-Type": "application/json", "X-Orqella": "1" }, body,
+    });
+    receipts.push(response.status);
+    await response.body.cancel();
+    res.destroy();
+  });
+  link.listen(0, "127.0.0.1");
+  await once(link, "listening");
+  t.after(() => { link.close(); link.closeAllConnections(); });
+  await assert.rejects(pair(`http://127.0.0.1:${link.address().port}`), { status: 502 });
+  assert.deepEqual(receipts, [200]);
+  const [unchanged] = await pairedDevices(office.hub);
+  const [replacement] = await pairedDevices(studio.hub);
+  assert.equal(unchanged.revision, before.revision);
+  assert.notEqual(replacement.revision, original.revision);
+  assert.equal(replacement.machine_id, "office");
+  assert.equal(replacement.revoked, false);
+  assert.equal((await peer.probe()).find(n => n.id === "studio").access_denied, true);
+  await assert.rejects(peer.modules(), { code: "target_unauthorized" });
+  const info = await studio.read("info");
+  await assert.rejects(revokePairing(studio.hub, info, original), { status: 409 });
+  await revokePairing(studio.hub, info, replacement);
+  await revokePairing(office.hub, await office.read("info"), unchanged);
+  await pair();
+  assert.equal((await peer.modules())[0].id, "sample");
+  const { events } = await studio.read("audit");
+  assert.equal(events.filter(e => e.action === "pairing.start").length, 4);
+  assert.equal(events.filter(e => e.action === "pairing.claim").length, 3);
+});
+
 test("a stale or cancelled disconnect cannot remove a replacement pairing", async t => {
   const peer = await machine(t, { machineId: "studio" });
   const source = await machine(t);
