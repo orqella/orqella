@@ -27,26 +27,29 @@
     <h1>Shells and recovery</h1>
     <p id="status" role="status">Checking access…</p>
     <a href="/__orqella/ui/embedded">Open official UI once</a>
-    <a href="/__orqella/recovery">Recovery</a>
+    <a id="recovery" href="/__orqella/recovery">Recovery</a>
     <a href="/">Return to dashboard</a>
-    <p role="alert" tabindex="-1"></p>
-    <section id="products" aria-label="Dashboard choices"></section>
-    <details id="install" hidden>
-      <summary>Install a local shell</summary>
-      <p>Only install a shell you trust. It can use your full dashboard session, including machines, files and settings.</p>
-      <label>Shell archive (.tar.gz) <input type="file" accept=".gz"></label>
-      <div id="review"></div>
-    </details>
-    <details id="publisher" hidden>
-      <summary>Install from a signed source</summary>
-      <form>
-        <p><label>Product ID<br><input required name="product" placeholder="org.example.dashboard"></label></p>
-        <p><label>GitHub owner/repository or HTTPS directory<br><input required name="repository" size="48" placeholder="https://example.org/releases/"></label></p>
-        <p><label>Minisign public key (base64)<br><input required name="key" size="64"></label></p>
-        <button>Check signature and review</button>
-      </form>
-      <div id="signed"></div>
-    </details>
+    <p id="paused" role="status" hidden>Recovery paused. Checking your connection to the hub…</p>
+    <div id="controls">
+      <p role="alert" tabindex="-1"></p>
+      <section id="products" aria-label="Dashboard choices"></section>
+      <details id="install" hidden>
+        <summary>Install a local shell</summary>
+        <p>Only install a shell you trust. It can use your full dashboard session, including machines, files and settings.</p>
+        <label>Shell archive (.tar.gz) <input type="file" accept=".gz"></label>
+        <div id="review"></div>
+      </details>
+      <details id="publisher" hidden>
+        <summary>Install from a signed source</summary>
+        <form autocomplete="off">
+          <p><label>Product ID<br><input required name="product" placeholder="org.example.dashboard"></label></p>
+          <p><label>GitHub owner/repository or HTTPS directory<br><input required name="repository" size="48" placeholder="https://example.org/releases/"></label></p>
+          <p><label>Minisign public key (base64)<br><input required name="key" size="64"></label></p>
+          <button>Check signature and review</button>
+        </form>
+        <div id="signed"></div>
+      </details>
+    </div>
   </main>
 </body>
 </html>

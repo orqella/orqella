@@ -44,8 +44,9 @@
   Pairing again with the same machine ID cannot restore an old session. A separately authorized
   Serve login, local session or independently configured route is unaffected.
   Revoking on one hub does not edit the other hub's files.
-- `/healthz` and `/__orqella/session` are public. Session status reports only
-  authorization, Serve eligibility and whether explicit reconnection is required. A locked
+- `/healthz` and `/__orqella/session` are public. Session status reports
+  authorization, a comparison revision for the current session, dashboard
+  availability, Serve eligibility and whether reconnection is required. A locked
   shell has no access to the hub API, including inventory, dashboard reads
   and writes, and onboarding. Peer endpoints and pairing claims/native code
   issuance use their own credentials. The CLI uses its private admin token.
@@ -53,7 +54,11 @@
   Client and feature declarations are compatibility information, not a
   sandbox. Verify the publisher key and release source, or review the exact
   local package, before approval. A module grant cannot approve a dashboard.
-  The chooser reads installation inventory only after checking the session.
+  The chooser binds inventory, reviews and changes to the original sign-in
+  with `X-Orqella-Session-Revision`. This comparison does not grant access.
+  If verification is temporarily unavailable, the chooser pauses without
+  replaying submissions. A changed or expired sign-in clears the choices,
+  selected files and pending reviews. Reopen recovery to start a new review.
   A previous release marked known good still requires an explicit launch,
   current approval, compatibility and full file verification. Neither a
   readiness event nor a startup failure changes trust or the hub default.

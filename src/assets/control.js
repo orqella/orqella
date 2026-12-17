@@ -3,35 +3,87 @@ const statusLine = document.querySelector("#status");
 const products = document.querySelector("#products");
 const review = document.querySelector("#review");
 const errorLine = document.querySelector("[role=alert]");
+const controls = document.querySelector("#controls");
+const paused = document.querySelector("#paused");
 const base = "/api/v1/shell/";
 const ui = "/__orqella/ui/";
+const lifetime = new AbortController();
+const repairPreviews = new WeakMap();
+let session;
 let registry;
 let preference;
 let displayedPreference;
 let adapter;
 
 function report(error) {
+  if (lifetime.signal.aborted) return;
   errorLine.textContent = error.message || "Could not reach this hub.";
   errorLine.focus();
 }
 
-async function request(path, options = {}) {
-  const response = await fetch(path, {
-    cache: "no-store", signal: AbortSignal.timeout(15000), ...options,
-    headers: { "X-Orqella": "1", ...options.headers },
+function lock(message = "Recovery locked. Your sign-in changed or expired. Reopen recovery and review any installation again.") {
+  if (lifetime.signal.aborted) return;
+  lifetime.abort();
+  session.close();
+  registry = displayedPreference = preference = undefined;
+  for (const picker of controls.querySelectorAll('input[type="file"]')) picker.value = "";
+  publisher.reset();
+  products.replaceChildren();
+  review.replaceChildren();
+  document.querySelector("#signed").replaceChildren();
+  controls.remove();
+  paused.hidden = true;
+  document.querySelector("#recovery").textContent = "Reopen recovery";
+  statusLine.tabIndex = -1;
+  statusLine.textContent = message;
+  statusLine.focus();
+}
+
+function watchSession() {
+  session.subscribe(({ phase }) => {
+    if (phase === "locked") return lock();
+    controls.hidden = phase === "reconnecting";
+    paused.hidden = !controls.hidden;
   });
-  if (!response.ok) {
-    const text = await response.text();
-    throw new Error(text || `Hub returned HTTP ${response.status}`);
+  const { signal } = lifetime;
+  const check = () => { if (!document.hidden) void session.check(); };
+  window.addEventListener("focus", check, { signal });
+  window.addEventListener("pageshow", event => { if (event.persisted) check(); }, { signal });
+  document.addEventListener("visibilitychange", check, { signal });
+  const timer = setInterval(check, 15000);
+  signal.addEventListener("abort", () => clearInterval(timer));
+}
+
+function transport(path, options) {
+  // Recovery ships with the daemon. Never downgrade to an unbound API call.
+  if (path.startsWith(base) && !options.headers["X-Orqella-Session-Revision"]) {
+    lock();
+    throw new Error("Missing session revision");
   }
-  return response.json();
+  // A repair must match the selected generation even during preview,
+  // before there is a digest to send via the kit's approval option.
+  const preview = repairPreviews.get(options.body);
+  if (preview) {
+    options.headers["X-Orqella-Revision"] = preview.revision;
+    options.headers["X-Orqella-Repair"] = preview.generation;
+  }
+  return fetch(path, options);
+}
+
+async function request(path, options) {
+  try {
+    return await session.request(path, { limit: 32 * 1024 * 1024, ...options });
+  } catch (error) {
+    if (error.status === 401) lock();
+    throw error;
+  }
 }
 
 async function unlock() {
-  const session = createSession();
+  session = createSession({ adapter, transport });
   const state = await session.connect();
-  session.close();
   if (state.phase === "authorized") return true;
+  session.close();
   // A cross-site navigation can omit the Strict cookie even though the
   // same-origin status request sees it. Re-enter the daemon gate.
   if (state.code === "reconnect_required") {
@@ -54,6 +106,7 @@ function add(parent, tag, label) {
 function action(parent, label, run) {
   const button = add(parent, "button", label);
   button.onclick = async () => {
+    if (!button.isConnected || session.state.phase !== "authorized") return;
     const focused = document.activeElement === button;
     errorLine.textContent = "";
     button.disabled = true;
@@ -74,19 +127,12 @@ function mutate(parent, label, change, subject) {
       : "";
     if (!confirm(`${label}?\n${subject}\nHub: ${registry.hub}\nThis affects the whole hub.${warning}`)) return;
     registry = await request(base + "products", {
-      method: "POST", headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ revision, change }),
+      method: "POST", body: { revision, change },
     });
     if (registry.signed_out) {
-      if (registry.reconnect_required) {
-        location.reload();
-        return;
-      }
-      products.replaceChildren();
-      document.querySelector("#install").remove();
-      document.querySelector("#publisher").remove();
-      statusLine.textContent = `${change.action === "revoke" ? "Approval revoked" : "Installation removed"}. You’ve been signed out. Close affected tabs before signing back in.`;
-      statusLine.focus();
+      const reconnect = registry.reconnect_required;
+      lock(`${change.action === "revoke" ? "Approval revoked" : "Installation removed"}. You’ve been signed out. Close affected tabs before signing back in.`);
+      if (reconnect) location.reload();
       return;
     }
     await render();
@@ -94,10 +140,15 @@ function mutate(parent, label, change, subject) {
   });
 }
 
-function open(key, knownGood) {
+function launch(key, knownGood) {
+  if (session.state.phase !== "authorized") return;
   const selection = key === "embedded" ? key : `${key}~${registry.revision}${knownGood ? "~" + knownGood : ""}`;
   const url = ui + encodeURIComponent(selection) + location.search + location.hash;
   location.replace(adapter.documentUrl?.(url) ?? url);
+}
+
+async function open(key, knownGood) {
+  if ((await session.check()).phase === "authorized") launch(key, knownGood);
 }
 
 async function changePreference(choice) {
@@ -118,7 +169,7 @@ async function changePreference(choice) {
   const value = choice && JSON.stringify(choice);
   try {
     if (adapter.dashboardChoice) {
-      await adapter.dashboardChoice(current.hub, { expected, value });
+      await adapter.dashboardChoice(current.hub, { expected, value }, lifetime.signal);
     } else {
       if (choice) localStorage.setItem(preference, value);
       else localStorage.removeItem(preference);
@@ -126,8 +177,8 @@ async function changePreference(choice) {
   } catch {
     throw new Error("This client could not save the preference. Reload to check for changes or use a shell once.");
   }
-  if (registry.revision !== revision) throw new Error("The hub changed. Reload to check the saved preference.");
-  if (choice) open(choice.key);
+  if (registry?.revision !== revision) throw new Error("The hub changed. Reload to check the saved preference.");
+  if (choice) launch(choice.key);
   else {
     await render();
     focusChoice(current.default);
@@ -174,8 +225,7 @@ function connectEvidence(release) {
 function updates(section, key, subject) {
   const revision = registry.revision;
   const submit = apply_manifest => request(`${base}products/${encodeURIComponent(key)}/update`, {
-    method: "POST", headers: { "Content-Type": "application/json" }, signal: AbortSignal.timeout(180000),
-    body: JSON.stringify({ revision, apply_manifest }),
+    method: "POST", timeoutMs: 180000, body: { revision, apply_manifest },
   });
   const output = add(section, "span", "");
   output.setAttribute("role", "status");
@@ -218,11 +268,11 @@ function repair(section, item, subject, release = item.releases[0]) {
   action(section, retained ? `Repair retained ${version}` : `Repair ${version}`, async () => {
     if (!confirm(`Reinstall this exact signed release on ${hub}?\n${subject}\n${version} · ${digest}\nThis replaces the installed files for the whole hub and keeps the current settings.`)) return;
     await request(`${base}products/${encodeURIComponent(item.key)}/update`, {
-      method: "POST", headers: { "Content-Type": "application/json" }, signal: AbortSignal.timeout(180000),
-      body: JSON.stringify({ revision, repair_generation: generation }),
+      method: "POST", timeoutMs: 180000, body: { revision, repair_generation: generation },
     });
     registry = await request(base + "products");
     await render();
+    if (lifetime.signal.aborted) return;
     statusLine.textContent = `${product.name} ${version} repaired on ${hub}. ${retained ? "The active version has not changed." : "Reopen the dashboard to load it."}`;
     focusChoice(item.key);
   });
@@ -230,8 +280,8 @@ function repair(section, item, subject, release = item.releases[0]) {
 
 async function render(failure, selection) {
   const snapshot = registry;
-  const { raw, preferred: choice, supports: supported, official } = selection ?? await shellChoice(snapshot, adapter);
-  if (registry !== snapshot) return;
+  const { raw, preferred: choice, supports: supported, official } = selection ?? await shellChoice(snapshot, adapter, window, lifetime.signal);
+  if (lifetime.signal.aborted || registry !== snapshot) return;
   products.replaceChildren();
   review.replaceChildren();
   displayedPreference = raw;
@@ -397,17 +447,17 @@ const publisher = document.querySelector("#publisher form");
 publisher.oninput = () => document.querySelector("#signed").replaceChildren();
 publisher.onsubmit = async event => {
   event.preventDefault();
+  if (session.state.phase !== "authorized") return;
   const signed = document.querySelector("#signed");
-  const binding = () => JSON.stringify(Object.fromEntries(new FormData(publisher)));
+  const binding = () => Object.fromEntries(new FormData(publisher));
   const body = binding();
-  const publish = approval => request(base + "publisher", {
-    method: "POST", body, signal: AbortSignal.timeout(180000),
-    headers: { "Content-Type": "application/json", ...approval },
+  const publish = review => request(base + "publisher", {
+    method: "POST", body, timeoutMs: 180000, review,
   });
   signed.textContent = "Checking signed releases…";
   try {
-    const { review, digest } = await publish({});
-    if (binding() !== body) return;
+    const { review, digest } = await publish();
+    if (lifetime.signal.aborted || JSON.stringify(binding()) !== JSON.stringify(body)) return;
     const { product, repository, key } = review.channel;
     const subject = `${product} ${review.manifest.version}${previousHigh(review)}\n${repository}\nKey SHA-256 ${review.signer}\n${key}`;
     signed.replaceChildren();
@@ -421,7 +471,7 @@ publisher.onsubmit = async event => {
     add(list, "code", JSON.stringify(review.manifest, null, 2));
     action(signed, "Approve publisher and install", async () => {
       if (!confirm(`Allow this publisher full dashboard access on ${registry.hub}, including future signed updates for this product and source?\n${subject}`)) return;
-      await publish({ "X-Orqella-Approve": digest });
+      await publish({ digest });
       registry = await request(base + "products");
       await render();
       focusInstallation(product, review.channel);
@@ -437,17 +487,22 @@ const localPicker = document.querySelector('#install input[type="file"]');
 localPicker.onchange = () => reviewArchive(localPicker, review);
 
 async function reviewArchive(picker, output, generation) {
+  if (lifetime.signal.aborted) return;
   const [file] = picker.files;
   output.replaceChildren();
   errorLine.textContent = "";
   if (!file) return;
   const revision = registry.revision;
-  const headers = { "X-Orqella-Revision": revision };
-  if (generation) headers["X-Orqella-Repair"] = generation;
-  const upload = extra => request(base + "package", { method: "POST", body: file, headers: { ...headers, ...extra } });
+  const upload = async review => {
+    if (file.size > 64 * 1024 * 1024) throw new Error("Choose an archive no larger than 64 MiB.");
+    const body = new Uint8Array(await file.arrayBuffer());
+    if (file !== picker.files[0] || revision !== registry?.revision) throw new Error("Review the current file again.");
+    if (generation && !review) repairPreviews.set(body, { revision, generation });
+    return request(base + "package", { method: "POST", body, review });
+  };
   try {
-    const { digest, manifest, connect_attested } = await upload({});
-    if (file !== picker.files[0] || revision !== registry.revision) return;
+    const { digest, manifest, connect_attested } = await upload();
+    if (file !== picker.files[0] || revision !== registry?.revision) return;
     const subject = `${manifest.product.name} ${manifest.version} · ${manifest.product.id}`;
     add(output, "h2", subject);
     add(output, "p", `Unsigned archive · SHA-256 ${digest}`);
@@ -473,10 +528,10 @@ async function reviewArchive(picker, output, generation) {
       const effect = generation ? "Only the reviewed copy will be replaced. The selected version stays the same."
         : "This replaces the current release of the same local product.";
       if (!confirm(`Give this unsigned shell full dashboard access on ${registry.hub}?\n${subject}\nSHA-256 ${digest}\n${effect}`)) return;
-      if (reviewed) headers["X-Orqella-Reviewed-Connect"] = manifest.connect_report.tree_sha256;
-      await upload({ "X-Orqella-Approve": digest });
+      await upload({ digest, revision, repair: generation, reviewedConnect: manifest.connect_report?.tree_sha256 });
       registry = await request(base + "products");
       await render();
+      if (lifetime.signal.aborted) return;
       if (generation) statusLine.textContent = `${subject} repaired. The selected version stays the same.`;
       focusInstallation(manifest.product.id);
     });
@@ -485,7 +540,7 @@ async function reviewArchive(picker, output, generation) {
       output.replaceChildren();
       picker.focus();
     });
-  } catch (error) { if (file === picker.files[0] && revision === registry.revision) report(error); }
+  } catch (error) { if (file === picker.files[0] && revision === registry?.revision) report(error); }
 }
 
 async function boot() {
@@ -501,9 +556,14 @@ async function boot() {
   registry = await request(base + "products");
   const selection = await shellChoice(registry, adapter);
   preference = selection.preference;
-  const launch = location.pathname.match(/\/__orqella\/ui\/([a-f0-9]{64})(?:~([a-f0-9-]+)(?:~([a-f0-9-]+))?)?$/);
-  if (launch && document.body.dataset.mode === "recovery") {
-    const [, key, revision, generation] = launch;
+  if (document.body.dataset.mode === "boot") {
+    if (selection.allowed) return launch(selection.key);
+    report(new Error(`The selected shell is unavailable on this client (${adapter.client}). Open the official UI once or choose another shell.`));
+  }
+  watchSession();
+  const failed = location.pathname.match(/\/__orqella\/ui\/([a-f0-9]{64})(?:~([a-f0-9-]+)(?:~([a-f0-9-]+))?)?$/);
+  if (failed && document.body.dataset.mode === "recovery") {
+    const [, key, revision, generation] = failed;
     const item = registry.products.find(p => p.key === key && !p.revoked);
     const release = item?.releases.find(r => r.generation === (generation || item.releases[0].generation));
     const path = "/__orqella/recovery" + location.search;
@@ -517,13 +577,10 @@ async function boot() {
     }
     report(new Error("This dashboard launch is no longer available. Review the current choices below."));
   }
-  if (document.body.dataset.mode === "boot") {
-    if (selection.allowed) return open(selection.key);
-    report(new Error(`The selected shell is unavailable on this client (${adapter.client}). Open the official UI once or choose another shell.`));
-  }
   await render(undefined, selection);
 }
 boot().catch(error => {
+  if (lifetime.signal.aborted) return;
   statusLine.textContent = "Dashboard launch interrupted.";
   if (error.code === "adapter") {
     history.replaceState(null, "", location.pathname + location.search);

@@ -27,6 +27,106 @@ test(`${engine}: both packaged dashboards, module focus and embedded recovery`, 
     t => discoveryPrivacy(t, browser, products));
   await t.test("manual pairing: blocked access, storage warnings and confirmed retry",
     t => pairingRecovery(t, browser, process.env.ORQELLA_OFFICIAL_PACKAGE));
+  await t.test("recovery: pause a review offline, retire it when another tab replaces sign-in", async t => {
+    const fresh = await machine(t);
+    const profile = await browser.newContext();
+    t.after(() => profile.close());
+    profile.setDefaultTimeout(8000);
+    const page = await profile.newPage();
+    const path = "/__orqella/recovery?module=sample";
+    const status = fresh.origin + "/__orqella/session";
+    const revision = async () => (await (await profile.request.get(status)).json()).session_revision;
+    await fresh.unlock(page, path);
+    await page.locator("#install summary").first().click();
+    const original = await revision();
+    const before = JSON.parse(fresh.shell("list")).revision;
+    const picker = page.locator("#install input");
+    const approve = page.getByRole("button", { name: "Approve and install" });
+    const uploads = [];
+    page.on("request", request => {
+      if (request.url().endsWith("/shell/package")) uploads.push(request.headers());
+    });
+    await picker.setInputFiles(products[1][1]);
+    await approve.waitFor();
+    const trust = page.getByRole("checkbox", { name: /reviewed this unsigned report/ });
+    if (await trust.count()) await trust.check();
+    await page.locator("#publisher summary").first().click();
+    await page.locator("[name=product]").fill("org.example.pending");
+    const focus = () => page.evaluate(() => window.dispatchEvent(new Event("focus")));
+    const offline = route => route.abort();
+    await page.route(status, offline);
+    await focus();
+    await page.getByText(/Recovery paused/).waitFor();
+    assert.ok(await approve.isHidden());
+    await page.unroute(status, offline);
+    await focus();
+    await approve.waitFor();
+    assert.equal(await page.locator("[name=product]").inputValue(), "org.example.pending");
+    assert.equal(uploads.length, 1);
+    assert.equal(uploads[0]["x-orqella-session-revision"], original);
+
+    // Simulate a cookie replacement after the last check. No focus event
+    // or navigation can be relied on to stop a stale confirmation.
+    const other = await profile.newPage();
+    await fresh.restart();
+    await fresh.unlock(other, path);
+    await other.locator("#install").waitFor();
+    assert.notEqual(await revision(), original);
+    const rejected = page.waitForResponse(response => response.url().endsWith("/shell/package"));
+    page.once("dialog", dialog => dialog.accept());
+    await approve.evaluate(button => button.click());
+    const response = await rejected;
+    assert.equal(response.status(), 401);
+    assert.equal(response.headers()["x-orqella-error"], "session_changed");
+    assert.equal(uploads.length, 2);
+    assert.equal(uploads[1]["x-orqella-session-revision"], original);
+    assert.ok(uploads[1]["x-orqella-approve"]);
+    await page.locator("#status:focus", { hasText: /sign-in changed/ }).waitFor();
+    assert.equal(await page.locator("article, input, button, #review, #signed").count(), 0);
+    assert.equal(JSON.parse(fresh.shell("list")).revision, before);
+    await page.getByRole("link", { name: "Reopen recovery" }).click();
+    await page.locator("#install").waitFor();
+    assert.equal(page.url(), fresh.origin + path);
+    assert.equal(await picker.inputValue(), "");
+    assert.equal(await page.locator("[name=product]").inputValue(), "");
+    assert.equal(await approve.count(), 0);
+    assert.equal(uploads.length, 2);
+    assert.ok(await other.locator("#publisher").isVisible());
+  });
+  await t.test("recovery: a sign-in change during confirmation cannot change the hub default", async t => {
+    const profile = await browser.newContext();
+    t.after(() => profile.close());
+    profile.setDefaultTimeout(8000);
+    const page = await profile.newPage();
+    const other = await profile.newPage();
+    const path = "/__orqella/recovery";
+    await hub.unlock(page, path);
+    const atlas = page.getByRole("article", { name: /Atlas/ });
+    const select = atlas.getByRole("button", { name: "Make hub default" });
+    await select.waitFor();
+    // Hold the confirmed write before it reaches the server. Even if
+    // the shared cookie changes while queued, the original revision must
+    // be checked by the daemon, independently of the registry revision.
+    const endpoint = hub.origin + "/api/v1/shell/products";
+    const held = Promise.withResolvers();
+    await page.route(endpoint, route => held.resolve(route), { times: 1 });
+    page.once("dialog", dialog => dialog.accept());
+    await select.press("Enter");
+    const route = await held.promise;
+    assert.equal(route.request().postDataJSON().change.action, "select");
+    await hub.restart();
+    await hub.unlock(other, path);
+    await other.locator("#install").waitFor();
+    const rejected = page.waitForResponse(endpoint);
+    await route.continue();
+    assert.equal((await rejected).status(), 401);
+    await page.getByRole("link", { name: "Reopen recovery" }).waitFor();
+    assert.equal(JSON.parse(hub.shell("list")).revision, revision);
+    await profile.clearCookies();
+    await other.evaluate(() => window.dispatchEvent(new Event("focus")));
+    await other.locator("#status", { hasText: /expired/ }).waitFor();
+    assert.equal(await other.locator("article, input, button").count(), 0);
+  });
   await t.test("recovery: long product names stay operable across rotation and cancelled confirmation", async t => {
     const fresh = await machine(t);
     const name = "W".repeat(128);
