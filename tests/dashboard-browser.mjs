@@ -65,16 +65,24 @@ test(`${engine}: both packaged dashboards, module focus and embedded recovery`, 
     assert.equal(uploads.length, 1);
     assert.equal(uploads[0]["x-orqella-session-revision"], original);
 
-    // Simulate a cookie replacement after the last check. No focus event
-    // or navigation can be relied on to stop a stale confirmation.
+    // Confirm in the foreground and hold the actual upload. Opening a second
+    // tab first can suppress the dialog or lock the review before any POST.
+    // The replacement cookie must not authorize this already queued write.
+    const endpoint = fresh.origin + "/api/v1/shell/package";
+    const release = Promise.withResolvers();
+    await page.route(endpoint, async route => {
+      await release.promise;
+      await route.continue();
+    }, { times: 1 });
+    page.once("dialog", dialog => dialog.accept());
+    await Promise.all([page.waitForRequest(endpoint), approve.press("Enter")]);
     const other = await profile.newPage();
     await fresh.restart();
     await fresh.unlock(other, path);
     await other.locator("#install").waitFor();
     assert.notEqual(await revision(), original);
-    const rejected = page.waitForResponse(response => response.url().endsWith("/shell/package"));
-    page.once("dialog", dialog => dialog.accept());
-    await approve.evaluate(button => button.click());
+    const rejected = page.waitForResponse(endpoint);
+    release.resolve();
     const response = await rejected;
     assert.equal(response.status(), 401);
     assert.equal(response.headers()["x-orqella-error"], "session_changed");
