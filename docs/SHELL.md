@@ -24,7 +24,10 @@ requires an explicit package profile and [matching release evidence](#connect-at
 it offers recovery instead of running live development files.
 
 **Use once** opens a single document. **Use on this client** remembers a
-choice for this browser or app profile, client type and hub. **Make hub
+choice for this browser or app profile, client type and hub. On Android and
+iOS the same Serve address and machine ID keep one choice across system
+and embedded Tailscale, even when the local proxy port changes. Clearing
+the choice affects both modes. **Make hub
 default** changes the choice for everyone following that hub. Disabling
 overrides pauses saved preferences; clearing one removes it from this
 profile. If storage is blocked, use a shell once or follow the hub default.
@@ -683,7 +686,7 @@ products does not transfer an unsent draft to the new installation.
 visibility, profile choice changes, reconnect and every 30 seconds while
 visible. Dispatch `orqella:shell-changed` after an in-tab installation to
 check immediately. The initial normal destination is the baseline, so
-**Use once** does not prompt to switch back. `shellChoice()` uses the same
+**Use once** does not prompt to switch back. `await shellChoice(registry, adapter)` uses the same
 profile, approval and client compatibility rules as the daemon chooser.
 No notice is an authorization to run code: a real launch still rechecks
 selection and file integrity, and may show recovery.

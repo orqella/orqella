@@ -123,13 +123,16 @@ export function createPreferences({ product, hub, installation = globalThis.Orqe
 }
 
 /** Read-only resolution. The daemon checks approval and content again at launch. */
-export function shellChoice(registry, adapter, host = globalThis) {
+export async function shellChoice(registry, adapter, host = globalThis, signal) {
   const preference = `orqella.shell.choice.v1:${adapter.client}:${registry.hub}`;
   let raw, preferred;
   const official = registry.products.find(p => p.key === registry.official_key && !p.revoked &&
     p.releases[0].approved && p.releases[0].compatible);
   try {
-    raw = host.localStorage.getItem(preference);
+    // A WebView's origin can change on every connection. Never fall back to
+    // an unrelated origin's storage when the app owns the preference.
+    raw = adapter.dashboardChoice ? await adapter.dashboardChoice(registry.hub, undefined, signal)
+      : host.localStorage.getItem(preference);
     const choice = JSON.parse(raw);
     preferred = choice?.key === "embedded" ? official?.key || "embedded" :
       registry.products.find(p => !p.revoked && p.key === choice?.key && p.approval === choice.approval)?.key;
@@ -153,9 +156,7 @@ export function watchShell(hub, info, render) {
   const { adapter } = hub;
   const events = new AbortController();
   let active, previous, offered, preference;
-  function destination(registry) {
-    if (registry.hub !== id) throw new HubError("stale", "Dashboard hub changed");
-    const choice = shellChoice(registry, adapter);
+  function destination(registry, choice) {
     preference = choice.preference;
     if (registry.development) {
       if (adapter.client === "connect" && adapter.sharedOrigin) return ["recovery", "Shells and recovery"];
@@ -183,7 +184,11 @@ export function watchShell(hub, info, render) {
     try {
       const registry = await hub.request("/api/v1/shell/products", { signal: request.signal });
       if (request.signal.aborted || document.hidden || hub.state.phase !== "authorized") return false;
-      const [key, label] = destination(registry);
+      if (registry.hub !== id) return false;
+      const choice = await shellChoice(registry, adapter, window, request.signal);
+      if (request.signal.aborted || document.hidden || hub.state.phase !== "authorized" ||
+        (adapter.dashboardChoice && choice.raw === undefined)) return false;
+      const [key, label] = destination(registry, choice);
       // A deliberate temporary launch can differ from the normal destination
       // from the start. Notify only about a subsequent change to that choice.
       const before = previous;

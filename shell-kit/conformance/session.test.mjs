@@ -1,6 +1,33 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { createPreferences, createSession, discoverAdapter, targetWithdrawal } from "../kit.js";
+import { createPreferences, createSession, discoverAdapter, shellChoice, targetWithdrawal } from "../kit.js";
+
+test("mobile choices follow the verified hub and current approval, never the proxy origin", async () => {
+  const product = { key: "atlas", approval: "first", releases: [{
+    approved: true, compatible: true, product: { clients: ["android"], profiles: [] },
+  }] };
+  const registry = { hub: "studio", default: "embedded", overrides: true, products: [product] };
+  let localReads = 0;
+  const host = { get localStorage() { localReads++; throw new Error("origin reused"); } };
+  const adapter = { client: "android", async dashboardChoice(hub) {
+    if (hub === "locked") throw new Error("App locked");
+    return hub === "studio" ? '{"key":"atlas","approval":"first"}' : null;
+  } };
+  const read = extra => shellChoice({ ...registry, ...extra }, adapter, host);
+  assert.equal((await read()).key, "atlas");
+  assert.equal((await read({ hub: "other" })).key, "embedded");
+  assert.equal((await read({ hub: "locked" })).raw, undefined);
+  assert.equal((await read({ overrides: false })).key, "embedded");
+  product.releases[0].compatible = false;
+  assert.equal((await read()).allowed, false);
+  product.releases[0].compatible = true;
+  product.revoked = true;
+  assert.equal((await read()).key, "embedded");
+  product.revoked = false;
+  product.approval = "replacement";
+  assert.equal((await read()).key, "embedded");
+  assert.equal(localReads, 0);
+});
 
 test("preferences isolate product, installation, hub, target and tab; quota and invalidation never lose local work", () => {
   const host = new EventTarget();

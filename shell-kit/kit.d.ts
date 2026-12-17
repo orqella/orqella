@@ -7,10 +7,10 @@ export interface ShellChoiceRegistry {
     releases: Array<{ approved: boolean; compatible: boolean; connect_attested?: boolean;
       product: { clients: string[]; profiles: string[] } }> }>;
 }
-export function shellChoice(registry: ShellChoiceRegistry, adapter: Adapter, host?: typeof globalThis): {
+export function shellChoice(registry: ShellChoiceRegistry, adapter: Adapter, host?: typeof globalThis, signal?: AbortSignal): Promise<{
   preference: string; raw: string | null | undefined; preferred?: string; official?: string;
   supports(product: { clients: string[]; profiles: string[] }, connectAttested?: boolean): boolean; key: string; allowed: boolean;
-};
+}>;
 export interface ShellNotice {
   readonly label: string;
   later(): void;
@@ -47,6 +47,8 @@ export interface Adapter {
   disconnect?(): void;
   switchHub?(): void;
   openConnectionSettings?(): void;
+  /** Read, or compare and replace the current hub's dashboard selection. */
+  dashboardChoice?(hub: string, change?: { expected: string | null; value: string | null }, signal?: AbortSignal): Promise<string | null>;
   setPullToRefresh?(state: { refreshable: boolean; atTop: boolean }): void;
   readonly keepScreenOn?: boolean;
   readonly backgroundKeepAlive?: boolean;

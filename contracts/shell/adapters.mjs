@@ -12,7 +12,7 @@ const { adapter } = protocols;
 const base = ["client", "version"];
 const mobile = ["appUnavailable", "switchHub", "openConnectionSettings", "disconnect",
   "keepScreenOn", "backgroundKeepAlive", "setKeepScreenOn", "setBackgroundKeepAlive",
-  "setPullToRefresh", "download", "openExternal"];
+  "setPullToRefresh", "download", "openExternal", "dashboardChoice"];
 const cases = {
   desktop: ["resolveApp", "registerFrame", "fullscreen", "notify", "settings", "openExternal"],
   connect: ["sharedOrigin", "transportId", "basePath", "resolveApp", "documentUrl"],

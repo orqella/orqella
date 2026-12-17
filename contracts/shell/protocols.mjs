@@ -88,7 +88,7 @@ const adapter = {
   version: 1, clients: ["browser", "desktop", "android", "ios", "connect"],
   operations: ["documentUrl", "resolveApp", "openApp", "registerFrame", "fullscreen", "notify", "settings",
     "openExternal", "download", "disconnect", "switchHub", "openConnectionSettings", "setPullToRefresh",
-    "setKeepScreenOn", "setBackgroundKeepAlive"],
+    "setKeepScreenOn", "setBackgroundKeepAlive", "dashboardChoice"],
   flags: ["requireIsolation", "moduleOriginSuffix", "sharedOrigin", "transportId", "basePath", "appUnavailable",
     "verifiedHandoff", "keepScreenOn", "backgroundKeepAlive"],
 };

@@ -89,14 +89,9 @@ function mutate(parent, label, change, subject) {
       statusLine.focus();
       return;
     }
-    render();
+    await render();
     focusChoice(change.key);
   });
-}
-
-function readPreference() {
-  try { return localStorage.getItem(preference); }
-  catch { return undefined; }
 }
 
 function open(key, knownGood) {
@@ -109,19 +104,26 @@ async function changePreference(choice) {
   const revision = registry.revision;
   const expected = displayedPreference;
   const current = await request(base + "products");
-  if (current.hub !== registry.hub || current.revision !== revision || registry.revision !== revision ||
-    readPreference() !== expected || (choice && !current.overrides)) {
+  if (expected === undefined || current.hub !== registry.hub || current.revision !== revision ||
+    registry.revision !== revision || (choice && !current.overrides)) {
     throw new Error("The hub or your preference changed in another tab. Reload before choosing again.");
   }
+  const value = choice && JSON.stringify(choice);
   try {
-    if (choice) localStorage.setItem(preference, JSON.stringify(choice));
-    else localStorage.removeItem(preference);
+    if (adapter.dashboardChoice) {
+      await adapter.dashboardChoice(current.hub, { expected, value });
+    } else {
+      if (localStorage.getItem(preference) !== expected) throw new Error("stale");
+      if (choice) localStorage.setItem(preference, value);
+      else localStorage.removeItem(preference);
+    }
   } catch {
-    throw new Error("This client could not save a preference. You can still use a shell once.");
+    throw new Error("This client could not save the preference. Reload to check for changes or use a shell once.");
   }
+  if (registry.revision !== revision) throw new Error("The hub changed. Reload to check the saved preference.");
   if (choice) open(choice.key);
   else {
-    render();
+    await render();
     focusChoice(current.default);
   }
 }
@@ -182,7 +184,7 @@ function updates(section, key, subject) {
         if (!confirm(`Update ${subject} to ${status.latest} on ${registry.hub}?${previousHigh(status)}\nSigned manifest: ${status.manifest_sha256}`)) return;
         await submit(status.manifest_sha256);
         registry = await request(base + "products");
-        render();
+        await render();
         focusChoice(key);
       });
     } catch (error) {
@@ -214,16 +216,18 @@ function repair(section, item, subject, release = item.releases[0]) {
       body: JSON.stringify({ revision, repair_generation: generation }),
     });
     registry = await request(base + "products");
-    render();
+    await render();
     statusLine.textContent = `${product.name} ${version} repaired on ${hub}. ${retained ? "The active version has not changed." : "Reopen the dashboard to load it."}`;
     focusChoice(item.key);
   });
 }
 
-function render(failure) {
+async function render(failure, selection) {
+  const snapshot = registry;
+  const { raw, preferred: choice, supports: supported, official } = selection ?? await shellChoice(snapshot, adapter);
+  if (registry !== snapshot) return;
   products.replaceChildren();
   review.replaceChildren();
-  const { raw, preferred: choice, supports: supported, official } = shellChoice(registry, adapter);
   displayedPreference = raw;
   statusLine.tabIndex = -1;
   statusLine.textContent = `Hub: ${registry.hub}${registry.development ? " · Development directory overrides normal launches." : ""}`;
@@ -413,7 +417,7 @@ publisher.onsubmit = async event => {
       if (!confirm(`Allow this publisher full dashboard access on ${registry.hub}, including future signed updates for this product and source?\n${subject}`)) return;
       await publish({ "X-Orqella-Approve": digest });
       registry = await request(base + "products");
-      render();
+      await render();
       focusInstallation(product, review.channel);
     });
     action(signed, "Cancel review", () => {
@@ -466,7 +470,7 @@ async function reviewArchive(picker, output, generation) {
       if (reviewed) headers["X-Orqella-Reviewed-Connect"] = manifest.connect_report.tree_sha256;
       await upload({ "X-Orqella-Approve": digest });
       registry = await request(base + "products");
-      render();
+      await render();
       if (generation) statusLine.textContent = `${subject} repaired. The selected version stays the same.`;
       focusInstallation(manifest.product.id);
     });
@@ -489,7 +493,7 @@ async function boot() {
     return;
   }
   registry = await request(base + "products");
-  const selection = shellChoice(registry, adapter);
+  const selection = await shellChoice(registry, adapter);
   preference = selection.preference;
   const launch = location.pathname.match(/\/__orqella\/ui\/([a-f0-9]{64})(?:~([a-f0-9-]+)(?:~([a-f0-9-]+))?)?$/);
   if (launch && document.body.dataset.mode === "recovery") {
@@ -502,7 +506,7 @@ async function boot() {
       (!generation || (generation === item?.known_good && generation !== item.releases[0].generation)) &&
       release?.approved && release.compatible && selection.supports(release.product, release.connect_attested)) {
       report(new Error(`Could not load ${release.product.name} ${release.version}. Your selections are unchanged.`));
-      render({ key, generation: release.generation });
+      await render({ key, generation: release.generation }, selection);
       return;
     }
     report(new Error("This dashboard launch is no longer available. Review the current choices below."));
@@ -511,7 +515,7 @@ async function boot() {
     if (selection.allowed) return open(selection.key);
     report(new Error(`The selected shell is unavailable on this client (${adapter.client}). Open the official UI once or choose another shell.`));
   }
-  render();
+  await render(undefined, selection);
 }
 boot().catch(error => {
   statusLine.textContent = "Dashboard launch interrupted.";
