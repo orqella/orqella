@@ -23,6 +23,22 @@ The kit example omits that report and the wire host exercises only core,
 modules and remote. Unrequested profiles are marked `untested`; an
 undeclared profile is not a product capability.
 
+## Public contract checks
+
+The [no-checkout run](https://github.com/orqella/orqella/actions/runs/50166835467)
+verified both signed downloads and passed seven author tests without skips.
+Its Atlas report matched [the local run](author.json) across 104 scenarios;
+only the Chromium version differed. These are automated results.
+
+The kit's OpenAPI inventory covers 126 privileged operations and passive
+session status. Ten deprecated operations identify replacements. The other
+117 have 112 JSON response examples with negative cases and five binary
+response schemas. The [wire checks](../../../tests/dashboard-receipts.mjs)
+rejected expired sessions and stale tabs for all 126 privileged operations.
+They also exercised lost replies, restart and partial failure for reviewed
+writes. See the [HTTP conventions](../../shell/WIRE.md#http-conventions)
+and [module integration inventory](../../shell/WIRE.md#first-party-module-integration-inventory).
+
 ## Installed clients and limitations
 
 | Environment | Result and scope |
@@ -33,12 +49,29 @@ undeclared profile is not a product capability.
 | iOS | 44 simulator tests passed with Xcode 27.2, including both installed dashboards. Physical devices untested. |
 | Other browsers | Chromium, Firefox and Playwright WebKit passed candidate checks. Safari untested. |
 | Accessibility | Keyboard, high zoom and Linux accessibility-tree checks passed. Spoken screen-reader output untested. |
-| Connect and fleet | Deployed Connect assets verified. Live sign-in on this deployment, hardware Wake and production fleet canaries untested. |
+| Live Connect | Manual connection passed in Chromium 159 on Linux with both signed dashboards. See [scope](#live-connect). |
+| Fleet | Mixed-version and partial failure checks used disposable peers. Physical Wake and production fleet canaries untested. |
 
 Candidate trials used the [reviewed platform revision](https://github.com/orqella/orqella/commit/ee7af652368e041836df534c05a865ec19c972e3)
 and the same dashboard archives. Simulator and device trials do not certify
 the final store builds. See [mobile requirements](https://orqella.io/docs/#/guides/mobile)
 and [support policy](../../DASHBOARD_SUPPORT.md).
+
+## Live Connect
+
+On 2026-12-17 the [deployed gateway](https://orqella.io/connect/) connected
+through Tailscale to a disposable 0.21.0 hub. A test-only dial restriction
+allowed just that hub's dedicated HTTPS port. Automatic discovery, other
+hubs and multiple live tabs were outside this check.
+
+At 648 CSS pixels the official dashboard uses its compact menu. The first
+run targeted the hidden desktop button. After checking both layouts on
+loopback, the live run opened a sample module and completed `module.info`
+in Atlas and official. **Use on this client** saved the signed official
+dashboard. **Open official UI once** loaded the embedded copy. Reload
+returned to the signed copy. Atlas stayed the hub default and the registry
+revision did not change. The temporary forwarding was removed and the
+original Serve configuration verified.
 
 ## Reproduce the checks
 
