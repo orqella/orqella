@@ -1,0 +1,96 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="dark light">
+  <title>Connect — Orqella</title>
+  <meta name="description" content="Connect to your Orqella hub through Tailscale from this browser.">
+  <link rel="canonical" href="https://orqella.io/connect/">
+  <link rel="icon" href="../assets/favicon.ico" sizes="any">
+  <link rel="icon" type="image/png" href="../assets/logo.png">
+  <link rel="stylesheet" href="../assets/themes/foundry.css" id="themeStylesheet">
+  <link rel="stylesheet" href="../assets/styles.css">
+  <link rel="stylesheet" href="../assets/home.css">
+  <link rel="stylesheet" href="./connect.css?v=20261213-1">
+</head>
+<body class="connect-body">
+  <div class="home-app" id="app">
+  <header class="home-header">
+      <div class="home-header-inner">
+        <a class="home-brand" href="/" aria-label="Orqella home">
+          <img src="/assets/logo.png" alt="" width="32" height="32">
+          <span>Orqella</span>
+        </a>
+
+        <nav class="home-nav" aria-label="Main navigation">
+          <a href="/#examples">What you can do</a>
+          <a href="/#how">How it works</a>
+          <a href="/#security">Security</a>
+          <a href="/getting-started/">Getting started</a>
+          <a href="/docs/">Docs</a>
+        </nav>
+
+        <div class="home-actions">
+          <label class="theme-select home-theme" title="Preview a dashboard theme">
+            <span>theme</span>
+            <select id="themeSelect" aria-label="Preview a dashboard theme">
+              <option value="night-owl">Night Owl</option>
+              <option value="signal">Signal</option>
+              <option value="daybreak">Daybreak</option>
+              <option value="foundry" selected>Foundry</option>
+              <option value="cyber">Cyber</option>
+              <option value="opaline">Opaline</option>
+              <option value="frutiger-aero">Frutiger Aero</option>
+              <option value="night-city">Night City</option>
+            </select>
+          </label>
+          <a class="button primary home-cta" href="/connect/">Connect</a>
+          <a class="button home-cta home-cta-secondary" href="/#download">Get Orqella</a>
+          <button class="home-menu-button" id="mobileMenuButton" type="button" title="Open menu" aria-label="Open navigation menu" aria-expanded="false">☰</button>
+        </div>
+      </div>
+    </header>
+  <main class="connect-main" id="connectMain">
+    <section class="connect-launch">
+      <div id="connectStatus" class="connect-status" role="status" aria-live="polite">
+        <span class="connect-spinner" aria-hidden="true"></span>
+        <p id="connectStatusText">Connecting to Tailscale…</p>
+      </div>
+
+      <form id="connectForm" hidden>
+        <button id="start" type="submit" class="button primary connect-button">Continue with Tailscale</button>
+      </form>
+
+      <p id="error" class="error" role="alert" aria-live="assertive" hidden></p>
+
+      <section id="machinesSection" hidden>
+        <h2>Orqella machines</h2>
+        <p id="machinesHint" class="hint" role="status">Looking for Orqella hubs on your tailnet…</p>
+        <div id="machines"></div>
+      </section>
+
+      <details id="advanced" hidden>
+        <summary>Enter Serve URL</summary>
+        <div class="advanced">
+          <p class="hint">Paste the HTTPS URL from Direct over Tailscale, including the port if your hub uses a different one.</p>
+          <label for="hubUrl">Orqella hub Serve URL</label>
+          <input id="hubUrl" type="url" placeholder="https://hub.tailnet.ts.net:9443" spellcheck="false" autocomplete="url">
+          <button id="manualConnect" type="button" class="button ghost">Connect to the hub URL</button>
+        </div>
+      </details>
+    </section>
+
+    <section id="shellSection" hidden>
+      <iframe id="shell" title="Orqella" src="about:blank"></iframe>
+    </section>
+  </main>
+
+  <script>
+    window.__ORQELLA_PUBLIC_GATEWAY__ = true;
+    window.__ORQELLA_GATEWAY_BASE = "/connect";
+  </script>
+  <script src="../assets/app.js?v=20261215-1"></script>
+  <script type="module" src="./gateway-controller.js?v=20261216-1"></script>
+</body>
+</html>

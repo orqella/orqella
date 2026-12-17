@@ -11,7 +11,10 @@ gateway WASM build, and desktop client.
   [`orqella-shell`](https://github.com/orqella/orqella-shell) repository as a
   git submodule. The shell is also published there as signed, versioned bundles.
 - The Tailscale WASM build used by the browser gateway in `gateway-wasm/`.
-  The gateway UI and its deployment live in the website repository.
+  The gateway UI and its deployment live in the website repository. A
+  [versioned test snapshot](../tests/fixtures/connect-v1/README.md) of
+  the browser files exercised by the conformance runner is included for
+  independent dashboard authors.
 - The native desktop client in `client/`.
 - The module SDK, host API, theme contract, installers, examples, and public
   documentation.
