@@ -3005,6 +3005,7 @@ dependencies = [
  "serde_json",
  "tempfile",
  "tokio",
+ "tokio-rustls",
  "tokio-tungstenite 0.28.0",
  "tracing",
  "url",

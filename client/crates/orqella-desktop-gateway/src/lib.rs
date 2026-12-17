@@ -37,6 +37,8 @@ use tracing::{debug, warn};
 use uuid::Uuid;
 
 mod app_view;
+#[cfg(all(test, target_os = "linux"))]
+mod tls_tests;
 use app_view::native_app_view;
 pub use app_view::{AppView, AppViewOpener};
 
@@ -52,6 +54,8 @@ pub struct Upstream {
     pub canonical_port: u16,
     /// Whether the upstream is reached over TLS.
     pub tls: bool,
+    #[cfg(all(test, target_os = "linux"))]
+    test_trust: Option<tls_tests::Trust>,
 }
 
 impl Upstream {
@@ -62,6 +66,8 @@ impl Upstream {
             canonical_host: canonical_host.into(),
             canonical_port: port,
             tls: false,
+            #[cfg(all(test, target_os = "linux"))]
+            test_trust: None,
         }
     }
 
@@ -75,6 +81,8 @@ impl Upstream {
             canonical_host: host,
             canonical_port: port,
             tls: true,
+            #[cfg(all(test, target_os = "linux"))]
+            test_trust: None,
         }
     }
 
@@ -110,6 +118,15 @@ impl Upstream {
 
     fn ws_base(&self) -> String {
         format!("{}://{}", self.ws_scheme(), self.tcp_authority())
+    }
+
+    // Only unit tests can add a private root, scoped to one fixture hub.
+    fn ws_connector(&self) -> Option<tokio_tungstenite::Connector> {
+        #[cfg(all(test, target_os = "linux"))]
+        if let Some(trust) = &self.test_trust {
+            return Some(tokio_tungstenite::Connector::Rustls(trust.ws.clone()));
+        }
+        None
     }
 }
 
@@ -869,9 +886,13 @@ impl Gateway {
         }
         let client = reqwest::Client::builder()
             .redirect(reqwest::redirect::Policy::none())
-            .no_proxy()
-            .build()
-            .context("build gateway HTTP client")?;
+            .no_proxy();
+        #[cfg(all(test, target_os = "linux"))]
+        let client = match &config.upstream.test_trust {
+            Some(trust) => client.add_root_certificate(trust.http.clone()),
+            None => client,
+        };
+        let client = client.build().context("build gateway HTTP client")?;
         let app_origins = Arc::new(RwLock::new(HashMap::new()));
         let csp_app_sources = Arc::new(RwLock::new(Vec::new()));
         let native_token = Arc::new(Uuid::new_v4().to_string());
@@ -1706,7 +1727,9 @@ async fn proxy_websocket(
         _ = live.changed() => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
         result = tokio::time::timeout(
             Duration::from_secs(15),
-            tokio_tungstenite::connect_async(upstream_request),
+            tokio_tungstenite::connect_async_tls_with_config(
+                upstream_request, None, false, state.upstream.ws_connector(),
+            ),
         ) => match result {
             Ok(Ok(pair)) => pair,
             Ok(Err(_)) => return StatusCode::BAD_GATEWAY.into_response(),
