@@ -13,6 +13,7 @@ import { pathToFileURL } from "node:url";
 
 const kit = pathToFileURL(join(process.env.ORQELLA_SHELL_KIT, "kit.js"));
 const { createSession, HubError } = await import(kit);
+const { call } = await import(new URL("contracts/client.js", kit));
 const { buildAgent, catalogFixture, daemon, machine } = await import(new URL("conformance/fleet.mjs", kit));
 const { buildWorkshop, completeOnboarding, connectPairing, directStatus, installOpenCode, moduleAdmin, pairedDevices, revokePairing, saveBuildAgent,
   saveModuleSettings, setAudit, startPairing, themeAdmin, updateAdmin } = await import(new URL("admin.js", kit));
@@ -54,12 +55,12 @@ async function client(t, fixture) {
       assert.equal(response.status, 200, path);
       return response.json();
     },
-    async lose(path, operation, code = "timeout") {
+    async lose(path, operation, code = "timeout", phase = "authorized") {
       const before = writes.length;
       drop = "/api/v1/" + path;
       await assert.rejects(operation(), { code });
       assert.equal(drop, undefined, `no successful commit at ${path}`);
-      assert.equal((await hub.check()).phase, "authorized");
+      assert.equal((await hub.check()).phase, phase);
       assert.deepEqual(writes.slice(before), ["/api/v1/" + path], "no replay after session verification");
     },
   };
@@ -95,6 +96,67 @@ test("every documented dashboard operation rejects expired sessions and stale ta
   assert.ok(checked.has("hub.info") && checked.has("pairing.revoke") && checked.has("nodes.workshop"));
   assert.equal((await replacement.hub.check()).phase, "authorized");
   t.diagnostic(`${checked.size} dashboard operations checked with both session mismatches`);
+});
+
+test("lost dashboard receipts: reconcile install and selection, then retire only the revoked session", async t => {
+  const fixture = await machine(t);
+  const owner = await client(t, fixture);
+  const observer = await client(t, fixture);
+  await setAudit(owner.hub, true);
+  const initial = await call(owner.hub, "products.list");
+  assert.deepEqual(initial.products, []);
+  fixture.shell("init", "demo", "--id", "org.example.receipt", "--name", "Receipt");
+  fixture.shell("pack", "demo");
+  const body = await readFile(join(fixture.home, "demo/dist/orqella-shell-0.1.0.tar.gz"));
+  const preview = await call(owner.hub, "products.package", { body });
+  assert.equal(preview.installed, false);
+  const review = { digest: preview.digest, revision: initial.revision };
+  const install = signal => call(owner.hub, "products.package", { body, review, signal });
+  const before = owner.writes.length;
+  await assert.rejects(install(AbortSignal.abort()), { code: "cancelled" });
+  assert.equal(owner.writes.length, before);
+  assert.equal((await observer.read("shell/products")).revision, initial.revision);
+
+  await owner.lose("shell/package", install);
+  const installed = await observer.read("shell/products");
+  assert.equal(installed.default, "embedded");
+  assert.equal(installed.products.length, 1);
+  const [{ key, releases }] = installed.products;
+  assert.equal(releases.length, 1);
+  assert.equal(releases[0].digest, preview.manifest.tree_sha256);
+  assert.equal(releases[0].approved, true);
+  await assert.rejects(install(), { code: "stale_revision" });
+  const change = (revision, action) => call(owner.hub, "products.change", {
+    body: { revision, change: { action, key } },
+  });
+  await owner.lose("shell/products", () => change(installed.revision, "select"));
+  const selected = await observer.read("shell/products");
+  assert.equal(selected.default, key);
+  await assert.rejects(change(installed.revision, "revoke"), { code: "stale_revision" });
+
+  // Only the owner loaded this release. After self-revocation the independent
+  // observer must still be able to confirm what committed.
+  const document = await owner.wire(`/__orqella/ui/${key}~${selected.revision}`);
+  assert.equal(document.status, 200);
+  assert.ok((await document.text()).includes(releases[0].generation));
+  await owner.lose("shell/products", () => change(selected.revision, "revoke"), "timeout", "locked");
+  const denied = await owner.wire("/api/v1/shell/products");
+  assert.equal(denied.status, 401);
+  await denied.body?.cancel();
+  const revoked = await call(observer.hub, "products.list");
+  assert.equal(revoked.default, "embedded");
+  assert.equal(revoked.products[0].revoked, true);
+  assert.equal(revoked.products[0].releases[0].approved, false);
+  await fixture.restart();
+  const fresh = await client(t, fixture);
+  const durable = await fresh.read("shell/products");
+  assert.equal(durable.revision, revoked.revision);
+  assert.equal(durable.default, "embedded");
+  assert.deepEqual(durable.products, revoked.products);
+  const { events } = await fresh.read("audit");
+  assert.deepEqual(events.filter(e => e.action === "shell.install.local").map(e => e.detail.digest), [preview.digest]);
+  assert.deepEqual(events.filter(e => e.action === "shell.change").map(e => e.detail.revision).sort(),
+    [selected.revision, revoked.revision].sort());
 });
 
 test("lost setup receipt preserves a concurrent Build choice and does not restart the service twice",
