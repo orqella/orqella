@@ -104,8 +104,15 @@ async function changePreference(choice) {
   const revision = registry.revision;
   const expected = displayedPreference;
   const current = await request(base + "products");
+  // Browser storage is synchronous; native clients compare in the same
+  // operation that commits the new value across WebViews.
+  let stored;
+  if (!adapter.dashboardChoice) {
+    try { stored = localStorage.getItem(preference); } catch { /* unavailable */ }
+  }
   if (expected === undefined || current.hub !== registry.hub || current.revision !== revision ||
-    registry.revision !== revision || (choice && !current.overrides)) {
+    registry.revision !== revision || (!adapter.dashboardChoice && stored !== expected) ||
+    (choice && !current.overrides)) {
     throw new Error("The hub or your preference changed in another tab. Reload before choosing again.");
   }
   const value = choice && JSON.stringify(choice);
@@ -113,7 +120,6 @@ async function changePreference(choice) {
     if (adapter.dashboardChoice) {
       await adapter.dashboardChoice(current.hub, { expected, value });
     } else {
-      if (localStorage.getItem(preference) !== expected) throw new Error("stale");
       if (choice) localStorage.setItem(preference, value);
       else localStorage.removeItem(preference);
     }
