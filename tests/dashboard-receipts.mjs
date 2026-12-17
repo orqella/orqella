@@ -2,8 +2,9 @@
 // the receipt, after the real server has finished writing the response.
 import assert from "node:assert/strict";
 import { once } from "node:events";
-import { readFile, writeFile } from "node:fs/promises";
+import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { createServer } from "node:http";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
@@ -12,7 +13,7 @@ import { pathToFileURL } from "node:url";
 const kit = pathToFileURL(join(process.env.ORQELLA_SHELL_KIT, "kit.js"));
 const { createSession, HubError } = await import(kit);
 const { buildAgent, machine } = await import(new URL("conformance/fleet.mjs", kit));
-const { buildWorkshop, completeOnboarding, connectPairing, directStatus, moduleAdmin, pairedDevices, revokePairing, saveBuildAgent,
+const { buildWorkshop, completeOnboarding, connectPairing, directStatus, installOpenCode, moduleAdmin, pairedDevices, revokePairing, saveBuildAgent,
   saveModuleSettings, setAudit, startPairing, themeAdmin, updateAdmin } = await import(new URL("admin.js", kit));
 
 async function client(t, fixture) {
@@ -61,6 +62,76 @@ async function client(t, fixture) {
     },
   };
 }
+
+test("lost setup receipt preserves a concurrent Build choice and does not restart the service twice",
+  { skip: process.platform === "win32", timeout: 15000 }, async t => {
+    // Use an already-present stub, so the real integration route never needs
+    // to download a tool or touch the operator's service. Pause service start
+    // while another dashboard saves a different Build agent.
+    const bin = await mkdtemp(join(tmpdir(), "orqella-setup-"));
+    t.after(() => rm(bin, { recursive: true, force: true }));
+    const starts = [];
+    const gate = createServer((req, res) => {
+      starts.push(req.url);
+      if (starts.length > 1) res.end();
+    });
+    gate.listen(0, "127.0.0.1");
+    await once(gate, "listening");
+    t.after(() => { gate.closeAllConnections(); gate.close(); });
+    await writeFile(join(bin, "opencode"), `#!${process.execPath}
+      const args = process.argv.slice(2).join("/");
+      fetch("http://127.0.0.1:${gate.address().port}/" + args).then(r => r.text());
+    `, { mode: 0o700 });
+    const path = process.env.PATH;
+    let fixture;
+    try {
+      process.env.PATH = bin;
+      fixture = await machine(t, { fresh: true });
+    } finally {
+      process.env.PATH = path;
+    }
+    const { hub, writes, lose } = await client(t, fixture);
+    const editor = await client(t, fixture);
+    const initial = (await editor.read("info")).config;
+    assert.deepEqual(initial.proxy, []);
+    await setAudit(hub, true);
+    const before = writes.length;
+    await assert.rejects(installOpenCode(hub, AbortSignal.abort()), { code: "cancelled" });
+    assert.equal(writes.length, before);
+    const starting = once(gate, "request", { signal: AbortSignal.timeout(5000) });
+    const lost = lose("setup/opencode", () => installOpenCode(hub));
+    const [, response] = await Promise.race([starting, lost.then(() => assert.fail("setup bypassed fixture"))]);
+    let saved;
+    try {
+      saved = await saveBuildAgent(editor.hub, initial.agent, {
+        preset: "custom", command: process.execPath, args: ["--version"],
+      });
+    } finally {
+      response.end();
+      await lost;
+    }
+    await assert.rejects(saveBuildAgent(editor.hub, initial.agent, { timeout_secs: 60 }), { status: 409 });
+    async function verify(read) {
+      const { config, onboarding } = await read("info");
+      const { revision, ...choice } = config.agent;
+      assert.deepEqual({ ...choice, revision: saved.agent.revision }, saved.agent);
+      assert.equal(onboarding.completed, false);
+      assert.deepEqual(config.proxy.map(mount => mount.host), ["opencode.orqella.localhost"]);
+      assert.deepEqual(await read("modules"), []);
+      const events = (await read("audit")).events.filter(event => event.action === "setup.opencode");
+      assert.equal(events.length, 1);
+      assert.equal(events[0].detail.installed, true);
+      assert.deepEqual(starts, ["/service/start"]);
+      return revision;
+    }
+    assert.equal(await verify(editor.read), saved.agent.revision);
+    await fixture.restart();
+    await assert.rejects(installOpenCode(hub), { status: 401 });
+    // Build editor revisions are per boot, even when the choice survives.
+    const fresh = await client(t, fixture);
+    assert.notEqual(await verify(fresh.read), saved.agent.revision);
+    await assert.rejects(saveBuildAgent(fresh.hub, saved.agent, { timeout_secs: 60 }), { status: 409 });
+  });
 
 test("Direct: lost enable and disable receipts do not imply that the dashboard is serving", async t => {
   // The fixture's private Tailscale stub runs without any Serve forwarding.
