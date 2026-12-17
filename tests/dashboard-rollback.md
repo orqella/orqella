@@ -16,6 +16,12 @@ and [recovery](../docs/RECOVERY.md) for ownership and sign-off.
 | Damaged registry | Stop the service and run `orqella shell reset` against the same home. Verify embedded, overrides off and quarantine retained. The kit recovery test verifies that acknowledgement of lost history cannot itself approve a publisher. |
 | Bad daemon upgrade | `update::coverage_tests::failed_launch_and_failed_health_restore_binary_before_restarting` exercises failed launch and wrong health. Check the restored binary and exact `/healthz` version. For a data rollback, use the previous verified binary with a separate home and the pre-upgrade backup; never aim it at the upgraded store. |
 | Failed restore | `cutover.sh` rejects a truncated archive and compares the destination after restart before restoring the intact backup separately. `backup::tests::restart_after_shell_swap_recovers_destination_policy_and_data` interrupts publication. Preserve the restore journal and staging directories until recovery completes. |
+| Pairing removal interrupted | `dashboard-browser.mjs` checks the restart warning, cancellation and reviewed retry after storage repair. `dashboard-receipts.mjs` verifies access after restart, rotation and restore. Fix storage and finish any unsaved revocation before restarting. Verify retired credentials still fail while independent access works. |
+
+A separate rollback home has no destination revocation history. Before
+reconnecting it to a network, review restored pairings and manual routes.
+If the backup predates a revocation or secret rotation, use `rotate-peer`
+in that home and re-pair the intended machines with fresh credentials.
 
 Run `bash tests/cutover.sh PREVIOUS_DAEMON CANDIDATE_DAEMON OFFICIAL_ARCHIVE ATLAS_ARCHIVE`
 on Linux. Compare definitions, both layouts, pin, recent destination, granted

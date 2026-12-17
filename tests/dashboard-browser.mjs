@@ -2,6 +2,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { machine } from "../shell-kit/conformance/fleet.mjs";
+import { pairingRecovery } from "./dashboard-pairing.mjs";
 
 const engine = process.env.ORQELLA_TEST_BROWSER;
 assert.ok(["chromium", "firefox", "webkit"].includes(engine), "Set ORQELLA_TEST_BROWSER");
@@ -22,6 +23,8 @@ test(`${engine}: both packaged dashboards, module focus and embedded recovery`, 
   const browser = await browserType.launch({ executablePath: engine === "chromium" ? process.env.CHROMIUM_PATH : undefined });
   t.after(() => browser.close());
   t.diagnostic(`${engine} ${browser.version()}`);
+  await t.test("manual pairing: blocked access, storage warnings and confirmed retry",
+    t => pairingRecovery(t, browser, process.env.ORQELLA_OFFICIAL_PACKAGE));
   await t.test("recovery: long product names stay operable across rotation and cancelled confirmation", async t => {
     const fresh = await machine(t);
     const name = "W".repeat(128);
