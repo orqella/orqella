@@ -210,6 +210,75 @@ test("lost peer install, grant and removal receipts reconcile on the destination
   assert.equal(hub.state.phase, "authorized");
 });
 
+test("lost peer checkpoint and sidecar restart receipts reconcile against history and logs", async t => {
+  const peer = await machine(t, { fresh: true });
+  const source = await machine(t, { peer });
+  const studio = await client(t, peer);
+  await setAudit(studio.hub, true);
+  const { hub, writes, lose } = await client(t, source);
+  const remote = moduleAdmin(hub, "peer");
+  const root = "nodes/peer/modules/sample";
+  const [local] = await hub.target("local").modules();
+  const path = join(peer.home, "sample");
+  await writeFile(join(path, "module.toml"), `schema=1
+id="sample"
+name="Service"
+version="1.0.0"
+api_version="1"
+entry="index.html"
+permissions=["backend"]
+[backend]
+kind="sidecar"
+command=${JSON.stringify([process.execPath, "server.cjs"])}
+sandbox=false
+ready_timeout_ms=3000
+`);
+  await writeFile(join(path, "server.cjs"), 'console.error("fixture startup failed"); process.exit(1);');
+  await (await remote.preview({ action: "install", path })).apply();
+  const [installed] = await remote.inventory();
+  await assert.rejects(remote.restart("sample"), { status: 403 });
+  await lose(`${root}/permissions/reviewed`, () => hub.target("peer").savePermissions("sample", {
+    permissions: ["backend"], permission_revision: installed.permission_revision, sandbox_acknowledged: true,
+  }));
+  // A saved permission and a failed process start can both be true.
+  assert.deepEqual((await studio.read("modules"))[0].granted_permissions, ["backend"]);
+  assert.match(await remote.log("sample"), /fixture startup failed/);
+  await remote.setEnabled("sample", false);
+  await assert.rejects(remote.restart("sample"), { status: 409 });
+  await writeFile(join(peer.home, "data/modules/sample/server.cjs"), `
+    require("node:http").createServer((req, res) => res.end("ok"))
+      .listen(Number(process.env.ORQELLA_MODULE_PORT), "127.0.0.1", () => console.log("ready", process.pid));
+  `);
+  const before = writes.length;
+  await assert.rejects(remote.checkpoint("sample", "Cancelled", AbortSignal.abort()), { name: "AbortError" });
+  assert.equal(writes.length, before);
+  await lose(`${root}/checkpoint`, () => remote.checkpoint("sample", "Repair service"), "unconfirmed");
+  const [repaired] = await studio.read("modules");
+  assert.equal(repaired.git.dirty, false);
+  assert.notEqual(repaired.git.commit, installed.git.commit);
+  await remote.setEnabled("sample", true);
+  const log = await remote.log("sample");
+  assert.match(log, /ready \d+/);
+  await lose(`${root}/sidecar/restart`, () => remote.restart("sample"), "unconfirmed");
+  const next = await remote.log("sample");
+  assert.match(next, /ready \d+/);
+  assert.notEqual(next, log);
+  await remote.setEnabled("sample", false);
+  await peer.restart();
+  const reopened = await client(t, peer);
+  const [restored] = await reopened.read("modules");
+  assert.equal(restored.git.commit, repaired.git.commit);
+  assert.equal(restored.enabled, false);
+  const events = (await reopened.read("audit")).events.filter(event => event.detail?.module === "sample");
+  for (const action of ["module.checkpoint", "module.sidecar.restart"]) {
+    assert.equal(events.filter(event => event.action === action).length, 1);
+  }
+  const [unchanged] = await hub.target("local").modules();
+  assert.equal(unchanged.git.commit, local.git.commit);
+  assert.equal(unchanged.enabled, true);
+  assert.deepEqual(unchanged.granted_permissions, []);
+});
+
 test("lost receipts: reconcile settings, paired devices and a reviewed job without replay", async t => {
   const peer = await machine(t, { machineId: "studio" });
   const fixture = await machine(t, { buildAgent });
