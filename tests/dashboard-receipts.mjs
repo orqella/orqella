@@ -13,7 +13,7 @@ import { pathToFileURL } from "node:url";
 
 const kit = pathToFileURL(join(process.env.ORQELLA_SHELL_KIT, "kit.js"));
 const { createSession, HubError } = await import(kit);
-const { buildAgent, daemon, machine } = await import(new URL("conformance/fleet.mjs", kit));
+const { buildAgent, catalogFixture, daemon, machine } = await import(new URL("conformance/fleet.mjs", kit));
 const { buildWorkshop, completeOnboarding, connectPairing, directStatus, installOpenCode, moduleAdmin, pairedDevices, revokePairing, saveBuildAgent,
   saveModuleSettings, setAudit, startPairing, themeAdmin, updateAdmin } = await import(new URL("admin.js", kit));
 
@@ -242,6 +242,133 @@ test("lost peer install, grant and removal receipts reconcile on the destination
   await assert.rejects(studio.hub.request("/api/v1/modules"), { status: 401 });
   assert.equal(studio.hub.state.phase, "locked");
   assert.equal(hub.state.phase, "authorized");
+});
+
+test("catalog: a stale local review and a lost peer update receipt keep independent versions", async t => {
+  const { peer, indexUrl, publish } = await catalogFixture(t);
+  const source = await machine(t, { peer, indexUrl });
+  const { hub, lose, writes } = await client(t, source);
+  const studio = await client(t, peer);
+  await setAudit(studio.hub, true);
+  const local = moduleAdmin(hub, "local");
+  const remote = moduleAdmin(hub, "peer");
+  const widget = async admin => (await admin.inventory()).find(row => row.id === "widget");
+  await publish("1.0.0");
+  for (const admin of [local, remote]) {
+    const install = await admin.preview({ action: "install", index_id: "widget", index_version: "1.0.0" });
+    await install.apply();
+    assert.equal((await widget(admin)).version, "1.0.0");
+  }
+  await publish("2.0.0");
+  const request = { action: "update", id: "widget", index_version: "2.0.0" };
+  const here = await local.preview(request);
+  const there = await remote.preview(request);
+  assert.ok(here.bulkEligible && there.bulkEligible);
+  const edit = join(source.home, "data/modules/widget/index.html");
+  await writeFile(edit, "local edit");
+  const before = writes.length;
+  await assert.rejects(there.apply({ signal: AbortSignal.abort() }), { name: "AbortError" });
+  assert.equal(writes.length, before);
+  await assert.rejects(here.apply(), { code: "stale_digest" });
+  await lose("nodes/peer/modules/lifecycle", () => there.apply(), "unconfirmed");
+  await assert.rejects(there.apply(), { code: "stale" });
+  assert.deepEqual(writes.slice(before), ["/api/v1/nodes/local/modules/lifecycle", "/api/v1/nodes/peer/modules/lifecycle"]);
+  await publish("3.0.0");
+  await peer.restart();
+  const reopened = await client(t, peer);
+  const updates = (await reopened.read("audit")).events.filter(e => e.action === "module.update");
+  assert.equal(updates.length, 1);
+  assert.equal(updates[0].detail.digest, there.plan.digest);
+  assert.equal(updates[0].detail.version, "2.0.0");
+  assert.equal((await widget(remote)).version, "2.0.0");
+  assert.equal((await remote.catalog()).modules[0].latest_version, "3.0.0");
+  assert.deepEqual((await remote.history()).code.map(row => row.version), ["1.0.0"]);
+  assert.equal((await widget(local)).version, "1.0.0");
+  assert.equal((await local.preview(request)).bulkEligible, false);
+  assert.equal(await readFile(edit, "utf8"), "local edit");
+});
+
+test("lost ZIP import, peer rollback and retained data receipts reconcile without moving the wrong copy", async t => {
+  const peer = await machine(t, { permissions: ["storage", "app.open"] });
+  const source = await machine(t, { peer });
+  const studio = await client(t, peer);
+  const office = await client(t, source);
+  const local = moduleAdmin(studio.hub, "local");
+  const remote = moduleAdmin(office.hub, "peer");
+  const lifecycle = "nodes/peer/modules/lifecycle";
+  const runtime = join(peer.home, "data/modules/sample/data");
+  const storage = join(peer.home, "data/module-data/sample.json");
+  async function seed(value) {
+    await mkdir(runtime, { recursive: true });
+    await mkdir(join(peer.home, "data/module-data"), { recursive: true });
+    await writeFile(join(runtime, "state"), value);
+    await writeFile(storage, JSON.stringify({ value }));
+  }
+  async function check(value) {
+    assert.equal(await readFile(join(runtime, "state"), "utf8"), value);
+    assert.deepEqual(JSON.parse(await readFile(storage)), { value });
+  }
+  await setAudit(studio.hub, true);
+  const [untouched] = await office.read("modules");
+  const [original] = await remote.inventory();
+  await seed("original");
+  const zip = await studio.wire(local.exportPath("sample"));
+  assert.equal(zip.status, 200);
+  const bytes = new Uint8Array(await zip.arrayBuffer());
+  await remote.remove(original);
+  const { code, retained } = await remote.history();
+  assert.equal(code.length, 1);
+  assert.equal(retained.length, 1);
+  const saved = retained[0];
+  const before = studio.writes.length;
+  await assert.rejects(local.importZip(bytes, AbortSignal.abort()), { name: "AbortError" });
+  await assert.rejects(local.importZip(new Uint8Array()), { code: "field" });
+  await assert.rejects(remote.importZip(bytes), { code: "unsupported" });
+  assert.equal(studio.writes.length, before);
+  await studio.lose("modules/import", () => local.importZip(bytes), "unconfirmed");
+  const [imported] = await remote.inventory();
+  assert.match(imported.source, /^package:/);
+  assert.deepEqual(imported.granted_permissions, []);
+  await assert.rejects(readFile(storage), { code: "ENOENT" });
+  await assert.rejects(readFile(join(runtime, "state")), { code: "ENOENT" });
+
+  await seed("imported");
+  const rollback = await remote.preview({ action: "restore", id: "sample", snapshot: code[0].snapshot });
+  assert.equal(rollback.plan.source_changed, true);
+  await office.lose(lifecycle, () => rollback.apply(), "unconfirmed");
+  await assert.rejects(rollback.apply(), { code: "stale" });
+  const [restored] = await studio.read("modules");
+  assert.equal(restored.source, original.source);
+  assert.deepEqual(restored.granted_permissions, []);
+  const displaced = (await remote.history()).retained.find(row => row.source === imported.source);
+  assert.ok(displaced);
+  await seed("new");
+  await assert.rejects(remote.restoreData(saved, original), { status: 400 });
+  await assert.rejects(remote.restoreData(saved, restored, AbortSignal.abort()), { name: "AbortError" });
+  await check("new");
+  await office.lose(lifecycle, () => remote.restoreData(saved, restored), "unconfirmed");
+  await check("original");
+  const copies = (await local.history()).retained;
+  assert.equal(copies.length, 2);
+  assert.ok(!copies.some(row => row.snapshot === saved.snapshot));
+  const kept = copies.find(row => row.snapshot !== displaced.snapshot);
+  assert.equal(kept.source, restored.source);
+  await assert.rejects(remote.deleteData(displaced, AbortSignal.abort()), { name: "AbortError" });
+  await assert.rejects(remote.deleteData({ ...displaced, source: kept.source }), { status: 400 });
+  await office.lose(lifecycle, () => remote.deleteData(displaced), "unconfirmed");
+  await peer.restart();
+  assert.deepEqual((await remote.history()).retained, [kept]);
+  await check("original");
+  const reopened = await client(t, peer);
+  const events = (await reopened.read("audit")).events.filter(event => event.detail?.module === "sample");
+  for (const action of ["module.import", "module.restore", "module.restore_data", "module.delete_data"]) {
+    assert.equal(events.filter(event => event.action === action).length, 1, action);
+  }
+  const [current] = await remote.inventory();
+  await remote.restoreData(kept, current);
+  await check("new");
+  assert.equal((await office.read("modules"))[0].instance_id, untouched.instance_id);
+  assert.deepEqual((await moduleAdmin(office.hub, "local").history()).retained, []);
 });
 
 test("lost peer checkpoint and sidecar restart receipts reconcile against history and logs", async t => {
