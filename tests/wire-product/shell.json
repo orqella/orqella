@@ -1,0 +1,14 @@
+{
+  "version": "0.1.0",
+  "api_min": "1.1",
+  "api_max": "1.1",
+  "product": {
+    "id": "org.example.wire-check",
+    "name": "Wire check",
+    "clients": ["browser", "desktop", "android", "ios"],
+    "profiles": ["core", "modules", "remote"],
+    "adapter": 1,
+    "broker": 1,
+    "sdk": 1
+  }
+}
