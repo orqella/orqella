@@ -96,6 +96,14 @@ export async function pairingRecovery(t, browser, archive) {
   };
   const target = await open(studio);
   const page = await open(office);
+  const hubId = view => view.locator("#pairingPanel bdi").innerText();
+  const officeId = await hubId(page);
+  const studioId = await hubId(target);
+  assert.equal(officeId, "office");
+  assert.equal(studioId, "studio");
+  const pairing = (view, id) => view.locator("#pairedDevices article")
+    .filter({ has: view.locator("small", { hasText: new RegExp(`· ${id}$`) }) })
+    .getByRole("button", { name: "Revoke pairing", exact: true });
   const create = target.getByRole("button", { name: "Create code on serving hub" });
   await create.press("Enter");
   const invite = target.getByText(/^Code .+ · expires in /);
@@ -105,7 +113,7 @@ export async function pairingRecovery(t, browser, archive) {
   await code.fill((await invite.innerText()).split(" ")[1]);
   const add = page.getByRole("button", { name: "Add machine", exact: true });
   const refresh = target.getByRole("button", { name: "Refresh devices" });
-  const other = target.getByRole("button", { name: "Revoke pairing", exact: true });
+  const other = pairing(target, officeId);
   const claims = [];
   page.on("request", request => {
     if (request.method() === "POST" && request.url().endsWith("/pairing/connect")) claims.push(request.method());
@@ -138,7 +146,7 @@ export async function pairingRecovery(t, browser, archive) {
   await target.waitForFunction(value => document.getElementById("pairCodeBox").textContent.includes(value), fresh);
   await code.fill((await invite.innerText()).split(" ")[1]);
   await add.press("Enter");
-  const revoke = page.getByRole("button", { name: "Revoke pairing", exact: true });
+  const revoke = pairing(page, studioId);
   await revoke.waitFor();
   assert.equal(claims.length, 2);
   assert.ok(!(await code.inputValue()), "A redeemed invitation must be cleared");
