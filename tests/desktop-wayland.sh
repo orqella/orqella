@@ -183,7 +183,7 @@ expect() {
   done
   echo "Missing: $1" >&2
   if [[ "$1" == "Socket login verified" ]]; then
-    grep -Eio 'Opening app|Open this application|unlocked Orqella|Waiting for socket|Checking child messages|Signing in|Launch failed [a-z_]+|Application open|Application closed|Login missing' <<<"$text" >&2 || true
+    grep -Eio 'Opening app|Open this application|unlocked Orqella|Waiting for socket|Socket ended [0-9]+ (after|before) greeting|Checking child messages|Signing in|Launch failed [a-z_]+|Application open|Application closed|Login missing|Reloaded app' <<<"$text" >&2 || true
   fi
   return 1
 }
@@ -206,6 +206,9 @@ click_toolbar() {
   swaymsg -q seat seat0 cursor press button1
   sleep .1
   swaymsg -q seat seat0 cursor release button1
+  # The pointer survives restarts. Leaving it over Back lets GTK's
+  # “Back (Alt+Left)” tooltip cover the next app's status heading.
+  swaymsg -q seat seat0 cursor set 720 480
 }
 # wtype assigns successive keycodes starting at 1. Reserve the first 51
 # using releases so WebKit gets the physical Period (KEY_DOT = 52).

@@ -30,7 +30,7 @@ async function application(t, name) {
     socket.on("close", () => connections.delete(socket));
     socket.resume();
     requests.push([req.url, req.headers.cookie, req.headers.origin, req.headers["sec-websocket-protocol"]]);
-    if (!["/events", "/duplicate"].includes(req.url) || req.headers.cookie !== `login=${name}`) {
+    if (!["/events", "/finished", "/duplicate"].includes(req.url) || req.headers.cookie !== `login=${name}`) {
       socket.end("HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n");
       return;
     }
@@ -39,7 +39,14 @@ async function application(t, name) {
     const selected = "Sec-WebSocket-Protocol: second\r\n";
     socket.write("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n" +
       `Sec-WebSocket-Accept: ${key}\r\n${selected.repeat(req.url === "/duplicate" ? 2 : 1)}\r\n`);
-    socket.write(Buffer.from([0x81, 2, 111, 107]));
+    // Send greeting and server Close together, or let the app close first.
+    const close = Buffer.from([0x88, 2, 3, 232]);
+    socket.once("data", frame => {
+      assert.equal(frame[0], 0x88);
+      socket.end(req.url === "/events" ? close : undefined);
+    });
+    const greeting = Buffer.from([0x81, 2, 111, 107]);
+    socket.write(req.url === "/finished" ? Buffer.concat([greeting, close]) : greeting);
   });
   server.listen(0, "127.0.0.1");
   await once(server, "listening");
@@ -112,18 +119,24 @@ for (const desktop of [false, true]) test(
             const events = [];
             const socket = new WebSocket(`ws://${location.host}/${path}`, protocols);
             socket.onopen = () => events.push(socket.protocol);
-            socket.onmessage = event => { events.push(event.data); socket.close(); resolve(events); };
-            socket.onclose = () => resolve(events);
+            socket.onmessage = event => {
+              events.push(event.data);
+              if (path === "events") socket.close(1000);
+            };
+            socket.onclose = event => resolve([...events, event.code, event.wasClean]);
           });
-          return [document.cookie, await connect("refused", []), await connect("duplicate"), await connect("events")];
+          return [document.cookie, await connect("refused", []), await connect("duplicate"),
+            await connect("events"), await connect("finished")];
         });
-        assert.deepEqual(result, ["", [], [], ["second", "ok"]]);
+        assert.deepEqual(result, ["", [1006, false], [1006, false],
+          ["second", "ok", 1000, true], ["second", "ok", 1000, true]]);
         const origin = hub.origin.replace("127.0.0.1", host);
         assert.deepEqual(app.requests.splice(0), [
           ["/pair", undefined], ["/panel", `login=${node}`],
           ["/refused", `login=${node}`, origin, undefined],
           ["/duplicate", `login=${node}`, origin, "first, second"],
           ["/events", `login=${node}`, origin, "first, second"],
+          ["/finished", `login=${node}`, origin, "first, second"],
         ]);
         await page.close();
       }

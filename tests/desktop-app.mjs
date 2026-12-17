@@ -68,16 +68,21 @@ const server = createServer((req, res) => {
           window.webkit?.messageHandlers?.notify ||
           localStorage.getItem("owner") !== ${savedVisits++ ? '"saved"' : "null"}) return;
       localStorage.setItem("owner", "saved");
-      const ws = new WebSocket("ws://" + location.host + "/events", ["first", "second"]);
+      const reload = performance.getEntriesByType("navigation")[0]?.type === "reload";
+      const ws = new WebSocket("ws://" + location.host + (reload ? "/finish" : "/events"), ["first", "second"]);
+      let greeted = false;
       ws.onmessage = event => {
-        if (ws.protocol === "second" && event.data === "ok") {
+        greeted = ws.protocol === "second" && event.data === "ok";
+        if (reload) ws.close(1000);
+      };
+      ws.onclose = event => {
+        if (greeted && event.code === 1000 && event.wasClean) {
           const child = document.createElement("iframe");
           child.hidden = true;
           status.textContent = "Checking child messages";
           onmessage = event => {
             if (event.source === child.contentWindow && event.data === "child attempted notice") {
-              status.textContent = performance.getEntriesByType("navigation")[0]?.type === "reload"
-                ? "Reloaded app" : "Socket login verified";
+              status.textContent = reload ? "Reloaded app" : "Socket login verified";
             }
           };
           document.body.append(child);
@@ -86,8 +91,7 @@ const server = createServer((req, res) => {
           parent.postMessage({type:"orqella:notify",title:"Orqella native notice",body:"Test"}, "*");
           history.pushState(null, "", "#detail");
           onpopstate = () => { status.textContent = "Previous page"; };
-        }
-        ws.close();
+        } else status.textContent = "Socket ended " + event.code + (greeted ? " after greeting" : " before greeting");
       };
     };
   </script>`);
@@ -97,7 +101,8 @@ server.on("upgrade", (req, socket) => {
   const login = req.headers.cookie === "login=desktop";
   const origin = req.headers.origin === "http://saved.orqella.localhost:9477";
   console.log("App upgrade", { login, origin, refused: req.url === "/refused" });
-  if (!login || !origin || req.url !== "/events" || req.headers["sec-websocket-protocol"] !== "first, second") {
+  if (!login || !origin || !["/events", "/finish"].includes(req.url) ||
+      req.headers["sec-websocket-protocol"] !== "first, second") {
     socket.end("HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n");
     return;
   }
@@ -105,6 +110,13 @@ server.on("upgrade", (req, socket) => {
     "258EAFA5-E914-47DA-95CA-C5AB0DC85B11").digest("base64");
   socket.write("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n" +
     `Sec-WebSocket-Accept: ${key}\r\nSec-WebSocket-Protocol: second\r\n\r\n`);
-  socket.end(Buffer.from([0x81, 2, 111, 107, 0x88, 0]));
+  const greeting = Buffer.from([0x81, 2, 111, 107]);
+  const close = Buffer.from([0x88, 2, 3, 232]);
+  socket.once("data", frame => {
+    if (frame[0] !== 0x88) void writeFile("unexpected", "");
+    socket.end(req.url === "/finish" ? close : undefined);
+  });
+  socket.on("end", () => socket.end());
+  socket.write(req.url === "/finish" ? greeting : Buffer.concat([greeting, close]));
 });
 server.listen(32101, "127.0.0.1", () => writeFile("app.ready", ""));

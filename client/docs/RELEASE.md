@@ -71,7 +71,8 @@ server exercises two app views on different mounts with the same upstream.
 The compositor must report the same single Desktop window throughout a launch.
 The test covers module launches in Atlas and the embedded dashboard, opening
 without a login link, rejected and successful handoffs, HTTP and WebSocket
-login, rejection before Open, protocol selection, Back past a multi-step
+login, rejection before Open, protocol selection, clean WebSocket closure
+initiated by either the app or the server, Back past a multi-step
 sign-in, close and recovery. A virtual pointer clicks the native Back and
 Close app buttons. Ctrl+, opens Settings while an app is visible, and Escape
 returns to the dashboard. The test checks a download byte-for-byte and monitors

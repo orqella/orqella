@@ -11,6 +11,7 @@ use orqella::http::{AppState, router};
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
+use tokio::io::AsyncReadExt;
 use tokio::net::TcpListener;
 use tokio::sync::Notify;
 use tokio_tungstenite::tungstenite::Message as WsMessage;
@@ -23,6 +24,10 @@ async fn mock_ws(ws: WebSocketUpgrade, headers: HeaderMap) -> Response {
     ws.on_upgrade(|mut socket| async move {
         while let Some(Ok(message)) = socket.recv().await {
             match message {
+                Message::Text(text) if text == "finish" => {
+                    socket.send(Message::Close(None)).await.unwrap();
+                    break;
+                }
                 Message::Text(text) => {
                     if socket.send(Message::Text(text)).await.is_err() {
                         break;
@@ -33,6 +38,35 @@ async fn mock_ws(ws: WebSocketUpgrade, headers: HeaderMap) -> Response {
             }
         }
     })
+}
+
+// Read the server's Close but deliberately withhold the automatic response.
+// A raw read observes when the bridge really releases the transport.
+async fn stalled_close(
+    address: SocketAddr,
+    access: &str,
+) -> tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream> {
+    let mut request = format!("ws://{address}/p/mock/ws")
+        .into_client_request()
+        .unwrap();
+    request
+        .headers_mut()
+        .insert(header::COOKIE, access.parse().unwrap());
+    request.headers_mut().insert(
+        header::HOST,
+        HeaderValue::from_static("mock.orqella.localhost"),
+    );
+    let (mut socket, _) = tokio_tungstenite::connect_async(request).await.unwrap();
+    socket.send(WsMessage::text("finish")).await.unwrap();
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(3), socket.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap(),
+        WsMessage::Close(None)
+    );
+    socket.into_inner()
 }
 
 async fn authenticated_ws(
@@ -704,6 +738,7 @@ async fn check_disconnect(revoke_shell: bool) {
             .post(format!("http://{addr}/api/v1/pairing/revoke"))
             .json(&serde_json::json!({"machine_id":"first","revision":first.revision}))
     };
+    let mut closing = stalled_close(addr, &app_cookies[0]).await;
     revoke
         .header("x-orqella-admin-token", &hub.admin_token)
         .header("x-orqella", "1")
@@ -712,6 +747,13 @@ async fn check_disconnect(revoke_shell: bool) {
         .unwrap()
         .error_for_status()
         .unwrap();
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(1), closing.read(&mut [0]))
+            .await
+            .expect("revocation must interrupt the close grace period")
+            .unwrap(),
+        0
+    );
     tokio::time::timeout(Duration::from_secs(2), async {
         pending.await.unwrap();
         assert!(live.next().await.is_none());
@@ -798,6 +840,7 @@ async fn proxies_websocket_frames_both_directions() {
         "http://mock.orqella.localhost",
     )
     .await;
+    let mut closing = stalled_close(orqella_address, &access).await;
     let mut request = format!("ws://{orqella_address}/p/mock/ws")
         .into_client_request()
         .unwrap();
@@ -821,6 +864,27 @@ async fn proxies_websocket_frames_both_directions() {
         WsMessage::Text(text) => assert_eq!(text.as_str(), "hello from browser"),
         other => panic!("unexpected websocket reply: {other:?}"),
     }
+    socket.send(WsMessage::Close(None)).await.unwrap();
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(1), socket.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap(),
+        WsMessage::Close(None)
+    );
+    assert!(
+        tokio::time::timeout(Duration::from_millis(100), closing.read(&mut [0]))
+            .await
+            .is_err()
+    );
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(3), closing.read(&mut [0]))
+            .await
+            .expect("a silent WebView must not retain the bridge")
+            .unwrap(),
+        0
+    );
 
     mock_task.abort();
     orqella_task.abort();
@@ -841,8 +905,6 @@ fn test_paths_from(root: &std::path::Path) -> Paths {
 
 #[tokio::test]
 async fn remote_module_websocket_starts_tls_for_https_peer() {
-    use tokio::io::AsyncReadExt;
-
     let peer = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
     let temp = tempfile::tempdir().unwrap();
     let paths = test_paths_from(temp.path());

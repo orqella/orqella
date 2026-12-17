@@ -421,16 +421,14 @@ pub(crate) fn app_socket_headers(headers: &HeaderMap, upstream: &mut HeaderMap) 
 }
 
 pub(crate) async fn bridge(
-    client: WebSocket,
-    upstream: tokio_tungstenite::WebSocketStream<
+    mut client: WebSocket,
+    mut upstream: tokio_tungstenite::WebSocketStream<
         tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
     >,
 ) {
-    let (mut client_tx, mut client_rx) = client.split();
-    let (mut upstream_tx, mut upstream_rx) = upstream.split();
     loop {
         tokio::select! {
-            client_message = client_rx.next() => {
+            client_message = client.next() => {
                 let Some(Ok(message)) = client_message else { break; };
                 let outbound = match message {
                     Message::Text(text) => UpstreamMessage::Text(text.to_string().into()),
@@ -442,9 +440,13 @@ pub(crate) async fn bridge(
                         reason: frame.reason.to_string().into(),
                     })),
                 };
-                if upstream_tx.send(outbound).await.is_err() { break; }
+                if outbound.is_close() {
+                    finish_close(client.flush(), upstream, outbound, UpstreamMessage::is_close).await;
+                    break;
+                }
+                if upstream.send(outbound).await.is_err() { break; }
             }
-            upstream_message = upstream_rx.next() => {
+            upstream_message = upstream.next() => {
                 let Some(Ok(message)) = upstream_message else { break; };
                 let outbound = match message {
                     UpstreamMessage::Text(text) => Message::Text(text.to_string().into()),
@@ -457,10 +459,38 @@ pub(crate) async fn bridge(
                     })),
                     UpstreamMessage::Frame(_) => continue,
                 };
-                if client_tx.send(outbound).await.is_err() { break; }
+                if matches!(outbound, Message::Close(_)) {
+                    finish_close(upstream.flush(), client, outbound, |m| matches!(m, Message::Close(_))).await;
+                    break;
+                }
+                if client.send(outbound).await.is_err() { break; }
             }
         }
     }
+}
+
+// Reading Close queued the initiator's reply. Flush it independently of
+// the other hop and let that peer acknowledge before dropping TCP. Never
+// forward late data. The enclosing lease checks still cancel both operations.
+async fn finish_close<M, E>(
+    acknowledge: impl Future,
+    mut peer: impl futures_util::Sink<M> + futures_util::Stream<Item = Result<M, E>> + Unpin,
+    close: M,
+    is_close: impl Fn(&M) -> bool,
+) {
+    let handshake = async {
+        if peer.send(close).await.is_ok() {
+            while let Some(Ok(message)) = peer.next().await {
+                if is_close(&message) {
+                    break;
+                }
+            }
+        }
+    };
+    let _ = tokio::time::timeout(Duration::from_secs(2), async {
+        tokio::join!(acknowledge, handshake)
+    })
+    .await;
 }
 
 /// Axum's wildcard capture drops a trailing slash. Put it back so upstreams

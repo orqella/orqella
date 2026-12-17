@@ -276,6 +276,12 @@ Before forwarding a remote app socket or its login cookies, the hub checks
 or unavailable capability blocks only the socket. HTTP pages still load on
 older peers; update the destination daemon to enable live connections.
 
+On a WebSocket Close, each daemon and the Desktop gateway stop relaying
+application data. They acknowledge the initiator and send the close code and
+reason to the other side concurrently. Each bridge allows up to two seconds
+for the closing handshake. Revocation and gateway shutdown interrupt that
+wait immediately.
+
 The tailnet manager refreshes status, fleet discovery, and peer routes
 periodically, and the resume watchdog refreshes it after a system suspend.
 Serve uses a dedicated HTTPS port (default 9443). The daemon never needs a

@@ -124,8 +124,19 @@ async fn serve(hub: TcpListener, acceptor: TlsAcceptor) {
         let mut ws = accept_hdr_async(tls, check).await.unwrap();
         assert_eq!(ws.next().await.unwrap().unwrap(), Message::text("hello"));
         ws.send(Message::binary(vec![0, 255, 17])).await.unwrap();
-        assert!(matches!(ws.next().await, Some(Ok(Message::Close(_)))));
+        if app {
+            ws.send(finish()).await.unwrap();
+        }
+        assert_eq!(ws.next().await.unwrap().unwrap(), finish());
+        ws.flush().await.unwrap();
     }
+}
+
+fn finish() -> Message {
+    Message::Close(Some(tokio_tungstenite::tungstenite::protocol::CloseFrame {
+        code: 1000.into(),
+        reason: "done".into(),
+    }))
 }
 
 #[tokio::test]
@@ -189,7 +200,13 @@ async fn https_sessions_and_wss_upgrades_stay_on_their_own_origins() {
                 socket.next().await.unwrap().unwrap(),
                 Message::binary(vec![0, 255, 17])
             );
-            socket.close(None).await.unwrap();
+            // The WebView closes the module; the hub closes the app. Both
+            // initiators must see the acknowledgement, including its reason.
+            if path == MODULE {
+                socket.send(finish()).await.unwrap();
+            }
+            assert_eq!(socket.next().await.unwrap().unwrap(), finish());
+            socket.flush().await.unwrap();
         }
         server.await.unwrap();
         gateway.stop().await;

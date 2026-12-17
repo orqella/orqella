@@ -1758,43 +1758,60 @@ async fn proxy_websocket(
 }
 
 async fn bridge_websocket(
-    client: WebSocket,
-    upstream: tokio_tungstenite::WebSocketStream<
+    mut client: WebSocket,
+    mut upstream: tokio_tungstenite::WebSocketStream<
         tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
     >,
 ) -> Result<()> {
-    let (mut client_tx, mut client_rx) = client.split();
-    let (mut upstream_tx, mut upstream_rx) = upstream.split();
-
     loop {
         tokio::select! {
-            message = client_rx.next() => {
+            message = client.next() => {
                 let Some(message) = message else { break; };
                 let message = message.context("read client WebSocket message")?;
-                let close = matches!(message, ClientMessage::Close(_));
-                upstream_tx
-                    .send(to_upstream_message(message))
-                    .await
-                    .context("write upstream WebSocket message")?;
-                if close {
+                let outbound = to_upstream_message(message);
+                if outbound.is_close() {
+                    finish_close(client.flush(), upstream, outbound, UpstreamMessage::is_close).await;
                     break;
                 }
+                upstream.send(outbound).await.context("write upstream WebSocket message")?;
             }
-            message = upstream_rx.next() => {
+            message = upstream.next() => {
                 let Some(message) = message else { break; };
                 let message = message.context("read upstream WebSocket message")?;
-                let close = matches!(message, UpstreamMessage::Close(_));
-                client_tx
-                    .send(to_client_message(message))
-                    .await
-                    .context("write client WebSocket message")?;
-                if close {
+                let outbound = to_client_message(message);
+                if matches!(outbound, ClientMessage::Close(_)) {
+                    finish_close(upstream.flush(), client, outbound, |m| matches!(m, ClientMessage::Close(_))).await;
                     break;
                 }
+                client.send(outbound).await.context("write client WebSocket message")?;
             }
         }
     }
     Ok(())
+}
+
+// The initiating socket has queued a reply. Flush it even if the other
+// end stalls, and keep the other socket alive for its Close response only.
+// Gateway withdrawal cancels this wait immediately.
+async fn finish_close<M, E>(
+    acknowledge: impl Future,
+    mut peer: impl futures_util::Sink<M> + futures_util::Stream<Item = Result<M, E>> + Unpin,
+    close: M,
+    is_close: impl Fn(&M) -> bool,
+) {
+    let handshake = async {
+        if peer.send(close).await.is_ok() {
+            while let Some(Ok(message)) = peer.next().await {
+                if is_close(&message) {
+                    break;
+                }
+            }
+        }
+    };
+    let _ = tokio::time::timeout(Duration::from_secs(2), async {
+        tokio::join!(acknowledge, handshake)
+    })
+    .await;
 }
 
 fn to_upstream_message(message: ClientMessage) -> UpstreamMessage {
@@ -2827,6 +2844,49 @@ mod tests {
         );
         assert_eq!(upstream.ws_base(), "wss://desk.tailnet-name.ts.net:9443");
         assert_eq!(upstream.origin(), "https://desk.tailnet-name.ts.net:9443");
+    }
+
+    #[tokio::test]
+    async fn silent_hub_cannot_delay_close_acknowledgement_or_disconnect() {
+        use tokio::io::AsyncReadExt;
+        let hub = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let gateway = Gateway::start(GatewayConfig {
+            upstream: Upstream::http(
+                "orqella.localhost",
+                "127.0.0.1",
+                hub.local_addr().unwrap().port(),
+            ),
+            ..GatewayConfig::local(0)
+        })
+        .await
+        .unwrap();
+        let url = format!("ws://{}/m/terminal/ws/terminal", gateway.local_addr);
+        let attempt = tokio::spawn(tokio_tungstenite::connect_async(url));
+        tokio::time::timeout(Duration::from_secs(2), async {
+            let (stream, _) = hub.accept().await.unwrap();
+            let mut upstream = tokio_tungstenite::accept_async(stream).await.unwrap();
+            let (mut view, _) = attempt.await.unwrap().unwrap();
+            view.send(UpstreamMessage::Close(None)).await.unwrap();
+            assert_eq!(
+                upstream.next().await.unwrap().unwrap(),
+                UpstreamMessage::Close(None)
+            );
+            // Avoid flushing the hub's queued acknowledgement.
+            let mut raw = upstream.into_inner();
+            assert_eq!(
+                view.next().await.unwrap().unwrap(),
+                UpstreamMessage::Close(None)
+            );
+            assert!(
+                tokio::time::timeout(Duration::from_millis(100), raw.read(&mut [0]))
+                    .await
+                    .is_err()
+            );
+            gateway.stop().await;
+            assert_eq!(raw.read(&mut [0]).await.unwrap(), 0);
+        })
+        .await
+        .expect("disconnect must preempt the two-second close deadline");
     }
 
     #[tokio::test]
