@@ -1,5 +1,5 @@
-//! Two first-party WebViews in one GTK window. Only the dashboard is a
-//! Tauri WebView. The app has its own website data and no Tauri IPC.
+//! Each leased app has its own GTK window. Only the dashboard is a Tauri
+//! WebView. Apps have private website data and no Tauri IPC.
 use super::*;
 use orqella_desktop_gateway::{AppView, AppViewOpener, NotificationRequest, NotificationSender};
 use sha2::{Digest, Sha256};
@@ -32,7 +32,12 @@ pub(super) fn opener(
         let (done, closed) = oneshot::channel();
         let (next, navigate) = oneshot::channel();
         let (stop, destroy) = oneshot::channel();
+        let (focus, raise) = tokio::sync::mpsc::channel(1);
+        let (node, rest) = owner.split_once('|').context("missing app owner")?;
+        let (mount, _) = rest.split_once('|').context("missing app mount")?;
         let launch = Launch {
+            title: format!("{mount} · {node} — Orqella"),
+            raise,
             first,
             handoff,
             directory,
@@ -53,6 +58,7 @@ pub(super) fn opener(
         Ok(AppView {
             loaded,
             closed,
+            focus,
             navigate: Box::new(move |url| {
                 next.send(url).map_err(|_| anyhow::anyhow!("app closed"))
             }),
@@ -64,6 +70,8 @@ pub(super) fn opener(
 }
 
 struct Launch {
+    title: String,
+    raise: tokio::sync::mpsc::Receiver<()>,
     first: url::Url,
     handoff: bool,
     directory: PathBuf,
@@ -82,17 +90,21 @@ impl Launch {
         ) {
             return Ok(());
         }
-        let parent = dashboard
-            .parent()
-            .and_then(|p| p.downcast::<gtk::Box>().ok())
-            .context("missing dashboard container")?;
+        let main = dashboard
+            .toplevel()
+            .and_then(|w| w.downcast::<gtk::Window>().ok())
+            .context("missing dashboard window")?;
+        let application = main.application().context("missing GTK application")?;
+        let name = format!(
+            "orqella-app-{}",
+            self.directory.file_name().unwrap().to_string_lossy()
+        );
         let panel = gtk::Box::new(gtk::Orientation::Vertical, 0);
-        panel.set_widget_name("orqella-app-view");
         let bar = gtk::Box::new(gtk::Orientation::Horizontal, 6);
         let back = gtk::Button::with_label("Back");
         let close = gtk::Button::with_label("Close app");
         back.set_tooltip_text(Some("Back (Alt+Left)"));
-        close.set_tooltip_text(Some("Return to dashboard (Ctrl+W)"));
+        close.set_tooltip_text(Some("Close this window (Ctrl+W)"));
         bar.pack_start(&back, false, false, 0);
         bar.pack_end(&close, false, false, 0);
         panel.pack_start(&bar, false, false, 4);
@@ -201,49 +213,68 @@ impl Launch {
         view.connect_close(move |_| leave());
         let leave = finish.clone();
         view.connect_web_process_terminated(move |_, _| leave());
+        let leave = finish.clone();
         let changed = dashboard.connect_load_changed(move |_, event| {
             if event == LoadEvent::Started {
-                finish();
+                leave();
             }
         });
-        parent.pack_start(&panel, true, true, 0);
-        dashboard.set_no_show_all(true);
-        dashboard.hide();
-        panel.show_all();
+        // Do not make these transient or modal: tiling compositors should
+        // manage the dashboard and each app as independent top-levels.
+        let window = application
+            .windows()
+            .into_iter()
+            .find(|w| w.widget_name() == name)
+            .unwrap_or_else(|| {
+                let window = gtk::Window::new(gtk::WindowType::Toplevel);
+                window.set_widget_name(&name);
+                window.set_application(Some(&application));
+                window.set_default_size(1120, 760);
+                window
+            });
+        if let Some(old) = window.child() {
+            window.remove(&old);
+        }
+        window.set_title(&self.title);
+        window.add(&panel);
+        let destroyed = window.connect_destroy(move |_| finish());
+        window.show_all();
+        window.present();
         view.grab_focus();
         view.load_uri(self.first.as_str());
 
         // GTK objects live and die on the UI thread. The gateway owns the
         // lifetime, including cancellations while a handoff is loading.
         gtk::glib::MainContext::default().spawn_local(async move {
-            let mut destroy = self.destroy;
-            tokio::select! {
-                biased;
-                _ = &mut destroy => {},
-                next = self.navigate => {
-                    if let Ok(url) = next {
-                        if let Some(history) = view.back_forward_list() {
-                            boundary.set(Some(history.back_list().len() + 1));
+            let mut navigating = self.handoff;
+            loop {
+                tokio::select! {
+                    biased;
+                    _ = &mut self.destroy => break,
+                    next = &mut self.navigate, if navigating => {
+                        navigating = false;
+                        if let Ok(url) = next {
+                            if let Some(history) = view.back_forward_list() {
+                                boundary.set(Some(history.back_list().len() + 1));
+                            }
+                            view.load_uri(url.as_str());
                         }
-                        view.load_uri(url.as_str());
                     }
-                    let _ = destroy.await;
+                    Some(()) = self.raise.recv() => {
+                        window.present();
+                        view.grab_focus();
+                    }
                 }
             }
             dashboard.disconnect(changed);
-            parent.remove(&panel);
+            window.disconnect(destroyed);
+            // A new handoff may already own this window.
+            if panel.parent().is_some() {
+                window.remove(&panel);
+                window.close();
+            }
             drop(web);
             drop(context);
-            // The next launch may already have replaced this one.
-            if !parent
-                .children()
-                .iter()
-                .any(|w| w.widget_name() == "orqella-app-view")
-            {
-                dashboard.set_no_show_all(false);
-                dashboard.show();
-                dashboard.grab_focus();
-            }
         });
         Ok(())
     }

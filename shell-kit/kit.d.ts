@@ -36,6 +36,8 @@ export interface Adapter {
   readonly appUnavailable?: "webview_update" | "transport";
   resolveApp?(app: { mount: string; node: string; host: string }, signal: AbortSignal): string | Promise<string>;
   readonly verifiedHandoff?: boolean;
+  /** Accepted apps live in independent windows owned by this dashboard document. */
+  readonly appWindows?: boolean;
   openApp?(app: { title: string; url: string; handoff: string }, signal: AbortSignal, onClose: () => void,
     confirmHandoff?: () => Promise<boolean>): boolean | Promise<boolean>;
   registerFrame?(view: { frame: HTMLIFrameElement; origin: string; kind: "app" | "module" }): () => void;

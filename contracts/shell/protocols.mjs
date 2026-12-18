@@ -90,7 +90,7 @@ const adapter = {
     "openExternal", "download", "disconnect", "switchHub", "openConnectionSettings", "setPullToRefresh",
     "setKeepScreenOn", "setBackgroundKeepAlive", "dashboardChoice"],
   flags: ["requireIsolation", "moduleOriginSuffix", "sharedOrigin", "transportId", "basePath", "appUnavailable",
-    "verifiedHandoff", "keepScreenOn", "backgroundKeepAlive"],
+    "verifiedHandoff", "appWindows", "keepScreenOn", "backgroundKeepAlive"],
 };
 const sequences = {
   sdk: ["frame-ready", "init+port", "context", "queued requests and ready callbacks", "context-ready if documentId", "request/response or context updates", "disconnected"],

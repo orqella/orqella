@@ -6,8 +6,8 @@
 
 ## Decision
 
-The desktop client keeps full applications inside the dashboard shell, but each
-app is served on a dedicated loopback origin:
+The desktop client serves each full application on a dedicated loopback
+origin, independently of whether it uses a frame or a native window:
 
 ```text
 shell:  http://127.0.0.1:<stable-port>/
@@ -42,17 +42,19 @@ hosts edit for every app is not acceptable for a desktop client.
 ## Fallback
 
 If a platform or app cannot run correctly in an iframe on a loopback alias,
-switch the existing window to a first-party app WebView using the same
-gateway and a per-app data store. Keep the dashboard mounted, restore it on
-close, and never move apps onto the shell origin.
+use a first-party app WebView with the same gateway and a per-app data
+store. Keep the dashboard mounted and never move apps onto the shell origin.
 
 ## Implementation notes
 
-- **Linux same-window views (2026-12-16).** WebKitGTK redeemed the iframe
+- **Linux app windows (2026-12-17).** Supersede the same-window choice
+  of December 16. Users need the dashboard and different apps side by side.
+  Keep a non-modal GTK top-level per leased app, with native Back and Close
+  controls. A dashboard route change cancels pending work but does not own
+  accepted windows. Their shared stream ends with the dashboard document.
+- **Linux first-party views (2026-12-16).** WebKitGTK redeemed the iframe
   grant, then sent no cookie on the redirect. The same isolated address
-  worked as a top-level document. Use a sibling WebView in the same GTK
-  window, with native Back and Close app controls. This supersedes the
-  separate-window prototype. Scope the private data directory to the hub profile,
+  worked as a top-level document. Scope the private data directory to the hub profile,
   installation, node, mount and canonical host. Never import the old shared
   WebView store. Only for that view's active grant, map partitioned
   `Secure; SameSite=None` logins to host-only first-party `SameSite=Lax`

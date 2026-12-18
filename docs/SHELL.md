@@ -460,10 +460,12 @@ view. If returning would remount a module page, show **Reopen module** and
 repeat a launch, handoff or accepted job. Keep history markers opaque and
 ignore callbacks for a closed or replaced launch.
 
-Check `openApp` rather than the client name. Linux Desktop switches to a
-first-party app view in the same window; other Desktop clients can use
-registered frames. Retain the launch signal and abort it on navigation,
-disconnect or replacement. Restore the originating view on native close.
+Check `openApp` rather than the client name. With `appWindows: true`, Linux
+Desktop keeps one independent first-party window per leased app. Leave the
+launcher mounted. Aborting on navigation cancels a pending launch or detaches
+an accepted window's callbacks. Closing it must not change dashboard routes.
+Without the flag, restore the originating view on native close. Other Desktop
+clients can use registered frames.
 
 ## Bundle layout
 

@@ -11,46 +11,96 @@
     body: JSON.stringify(body),
   });
   const windowCommand = (body, signal) => post("/__orqella/native/app-view", body, signal);
+  const windows = new Map();
+  let watching;
+  function closeWindows() {
+    for (const entry of windows.values()) entry.cancel();
+  }
+  async function watchWindows() {
+    const document = crypto.randomUUID();
+    const response = await windowCommand({ action: "watch", document });
+    if (!response.ok) throw new Error("Application windows unavailable.");
+    const reader = response.body.getReader();
+    const decoder = new TextDecoder();
+    let buffer = "";
+    async function line() {
+      while (!buffer.includes("\n")) {
+        const { done, value } = await reader.read();
+        if (done) throw new Error("Application session ended.");
+        buffer += decoder.decode(value, { stream: true });
+      }
+      const end = buffer.indexOf("\n");
+      const result = buffer.slice(0, end);
+      buffer = buffer.slice(end + 1);
+      return result;
+    }
+    if (await line() !== "ready") throw new Error("Application session unavailable.");
+    (async () => {
+      for (;;) windows.get(await line())?.finish();
+    })().catch(() => {
+      watching = undefined;
+      for (const entry of windows.values()) entry.finish();
+    });
+    return document;
+  }
   async function openApp({ url, handoff }, signal, onClose, confirmHandoff) {
     signal.throwIfAborted();
     const origin = new URL(url).origin;
     if (!leases.has(origin) || (handoff && new URL(handoff).origin !== origin)) return false;
+    const document = await (watching ??= watchWindows().catch(error => {
+      watching = undefined;
+      throw error;
+    }));
+    signal.throwIfAborted();
+    // Plain relaunches raise the live window without discarding its work.
+    // New deep links and sign-ins still need their own verified launch.
+    const target = new URL(url);
+    target.searchParams.delete("__orqella_access");
+    if (!handoff) {
+      for (const entry of windows.values()) {
+        if (entry.target !== target.href) continue;
+        if (!(await windowCommand({ action: "focus", id: entry.id }, signal)).ok ||
+            !windows.has(entry.id)) return false;
+        entry.closed = () => { if (!signal.aborted) onClose(); };
+        return true;
+      }
+    }
     const id = crypto.randomUUID();
     const cancel = () => {
       signal.removeEventListener("abort", cancel);
-      window.removeEventListener("pagehide", cancel);
+      if (!windows.delete(id)) return;
       windowCommand({ action: "close", id }).catch(() => {});
     };
+    const entry = { id, cancel, finish() {
+      signal.removeEventListener("abort", cancel);
+      if (windows.delete(id)) entry.closed?.();
+    } };
+    windows.set(id, entry);
     signal.addEventListener("abort", cancel, { once: true });
-    window.addEventListener("pagehide", cancel, { once: true });
-    let active = false;
     try {
-      const response = await windowCommand({ action: "open", id, url, handoff: handoff || null }, signal);
+      const response = await windowCommand({ action: "open", document, id, url, handoff: handoff || null }, signal);
       if (!response.ok) return false;
-      // The first byte acknowledges WebKit load. EOF means the app closed.
-      const reader = response.body.getReader();
-      const first = await reader.read();
-      if (first.done || first.value[0] !== 49) return false;
+      if (!windows.has(id)) return false;
       if (handoff && (!await confirmHandoff() ||
           !(await windowCommand({ action: "confirm", id }, signal)).ok)) {
         throw Object.assign(new Error("Sign-in was not confirmed."), { code: "handoff_failed" });
       }
       signal.throwIfAborted();
-      active = true;
-      const finish = () => {
-        signal.removeEventListener("abort", cancel);
-        window.removeEventListener("pagehide", cancel);
-        if (!signal.aborted) onClose();
-      };
-      reader.read().then(finish, finish);
+      if (!windows.has(id)) return false;
+      // After acceptance the dashboard document owns the window, not the
+      // module's route. A stale close must not navigate a different page.
+      signal.removeEventListener("abort", cancel);
+      entry.target = target.href;
+      entry.closed = () => { if (!signal.aborted) onClose(); };
       return true;
     } finally {
-      if (!active && !signal.aborted) cancel();
+      if (!entry.closed) cancel();
     }
   }
+  window.addEventListener("pagehide", closeWindows);
   const adapter = Object.freeze({
     version: 1, client: "desktop",
-    ...("__APP_VIEW__" === "yes" ? { openApp, verifiedHandoff: true } : {}),
+    ...("__APP_VIEW__" === "yes" ? { openApp, verifiedHandoff: true, appWindows: true } : {}),
     async resolveApp({ node, mount, host }, signal) {
       const response = await post("/__orqella/native/app-origin", { node, mount, canonical_host: host }, signal);
       if (!response.ok) throw new Error("Could not allocate application origin.");
@@ -139,7 +189,10 @@
       } catch { /* unavailable */ }
       clearTimeout(timeout);
       if (session?.privileged === true) notice?.remove();
-      else if (session?.privileged === false) reconnect("Local session ended. Choose Reconnect local service in Desktop Settings. ");
+      else if (session?.privileged === false) {
+        closeWindows();
+        reconnect("Local session ended. Choose Reconnect local service in Desktop Settings. ");
+      }
       else reconnect("Local service unavailable. Copy unsaved work before leaving to reconnect. ");
       setTimeout(checkLocal, 10000);
     }

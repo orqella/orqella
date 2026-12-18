@@ -35,10 +35,11 @@
 - Confines app framing to the shell origin with `frame-ancestors`, and marks
   app responses `Origin-Agent-Cluster: ?1` so sibling app subdomains cannot
   relax to one another with `document.domain`.
-- Linux switches the same GTK window to a sibling WebView on the exact leased origin. Its
+- Linux opens an independent GTK window for each exact leased origin. Its
   private profile is keyed by hub profile, machine ID, node, mount and host.
   It gets no dashboard adapter or Tauri command capabilities. A native-token
-  request binds the view to the dashboard's response stream. A handoff
+  request binds each launch ID to one dashboard document's shared event
+  stream. Losing that stream retires all its windows. A handoff
   requires WebKit load and explicit confirmation before final navigation.
   Only responses to requests carrying the app-access cookie issued to that
   top-level launch can convert `Secure; SameSite=None; Partitioned` logins

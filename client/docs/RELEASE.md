@@ -84,6 +84,12 @@ headers and the Desktop runtime:
 bash tests/desktop-wayland.sh /path/to/orqella /path/to/orqella-desktop /path/to/orqella-shell-0.1.0.tar.gz
 ```
 
+Pass a window-aware official archive as a fourth argument to check that
+the launching module stays mounted even with an older embedded dashboard.
+For publication, sign and release Shell Kit 0.1.1 first. Update the official
+dashboard's verified kit and platform pins before its release checks: the
+0.1.0 adapter inventory predates `appWindows`.
+
 This starts a private, software-rendered Wayland session with only loopback
 networking. It reads the actual window pixels, tabs into an Atlas module,
 checks Cancel and continued editing, zoom and reduced motion. With an edit
@@ -91,7 +97,9 @@ focused, it stops the daemon, checks the offline Settings shortcut, rejects a
 different machine ID and reconnects to the original hub. It opens embedded
 recovery, reloads Atlas and escapes a failing dashboard. A disposable Node
 server exercises two app views on different mounts with the same upstream.
-The compositor must report the same single Desktop window throughout a launch.
+The compositor must retain the original dashboard window and show an
+independent top-level for each app. Check simultaneous windows, raising an
+existing app without reloading it and closing one via the window manager.
 The test covers module launches in Atlas and the embedded dashboard, opening
 without a login link, rejected and successful handoffs, HTTP and WebSocket
 login, rejection before Open, protocol selection, clean WebSocket closure

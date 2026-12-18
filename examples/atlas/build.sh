@@ -4,7 +4,7 @@ set -eu
 kit=$1
 out=$2
 src=$(dirname "$0")
-test "$(node -p 'require(process.argv[1]).version' "$(realpath "$kit/package.json")")" = 0.1.0
+test "$(node -p 'require(process.argv[1]).version' "$(realpath "$kit/package.json")")" = 0.1.1
 mkdir "$out"
 mkdir -p "$out/web/runtime"
 cp "$src/shell.json" "$out/"

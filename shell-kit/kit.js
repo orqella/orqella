@@ -1,5 +1,5 @@
-// Orqella Shell Kit 0.1.0 · MIT · browser ES module, no runtime dependencies.
-export const version = "0.1.0";
+// Orqella Shell Kit 0.1.1 · MIT · browser ES module, no runtime dependencies.
+export const version = "0.1.1";
 export const recovery = "/__orqella/recovery";
 
 /** Call after rendering usable navigation, before waiting for optional peers. */

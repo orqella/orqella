@@ -2,9 +2,13 @@
 # Run a packaged Linux Desktop executable in a private compositor. No host
 # display, session bus, writable home, daemon, network or checkout is visible.
 set -euo pipefail
-if [[ $# != 3 ]]; then
-  echo "Usage: $0 RELEASE_DAEMON DESKTOP_EXECUTABLE ATLAS_ARCHIVE" >&2
+if [[ $# != 3 && $# != 4 ]]; then
+  echo "Usage: $0 RELEASE_DAEMON DESKTOP_EXECUTABLE ATLAS_ARCHIVE [WINDOW_AWARE_OFFICIAL_ARCHIVE]" >&2
   exit 2
+fi
+official=()
+if [[ $# == 4 ]]; then
+  official=(--ro-bind "$(realpath "$4")" /official.tar.gz)
 fi
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
@@ -16,6 +20,7 @@ if ! timeout 120 bwrap --die-with-parent --unshare-all --clearenv \
   --tmpfs /tmp --dir /tmp/user --tmpfs /run --dev /dev --proc /proc \
   --ro-bind "$(realpath "$1")" /orqella --ro-bind "$(realpath "$2")" /orqella-desktop \
   --ro-bind "$(realpath "$3")" /atlas.tar.gz \
+  "${official[@]}" \
   --ro-bind "$(realpath "$(dirname "$0")/desktop-app.mjs")" /desktop-app.mjs \
   --setenv PATH /usr/bin --setenv HOME /tmp/user --setenv LANG C.UTF-8 \
   --setenv ORQELLA_HOME /tmp/hub --chdir /tmp dbus-run-session -- bash -eu -o pipefail \
@@ -174,15 +179,23 @@ JSON
 /orqella-desktop >client.log 2>&1 &
 client=$!
 expect() {
-  local text attempt
+  local text attempt rect
   for ((attempt = 0; attempt < ${2:-15}; attempt++)); do
     kill -0 "$client"
-    grim screen.png
+    # Adjacent windows can put unrelated text on the same OCR line.
+    if [[ -n ${3:-} ]] && rect=$(swaymsg -t get_tree | jq -er --arg title "$3 · local — Orqella" '
+      .. | objects | select(.name == $title) | .rect | "\(.x),\(.y) \(.width)x\(.height)"'); then
+      grim -g "$rect" screen.png 2>/dev/null || grim screen.png
+    else
+      grim screen.png
+    fi
     text=$(tesseract screen.png stdout --psm 11 2>/dev/null | tr '\n' ' ')
     if grep -Eiq "$1" <<<"$text"; then echo "Visible: $1"; return; fi
     sleep .2
   done
+  [[ ${4:-} == quiet ]] && return 1
   echo "Missing: $1" >&2
+  swaymsg -t get_tree | jq -c '[.. | objects | select(.app_id != null) | {id,focused,name}]' >&2
   if [[ "$1" == "Socket login verified" ]]; then
     grep -Eio 'Opening app|Open this application|unlocked Orqella|Waiting for socket|Socket ended [0-9]+ (after|before) greeting|Checking child messages|Signing in|Launch failed [a-z_]+|Application open|Application closed|Login missing|Reloaded app' <<<"$text" >&2 || true
   fi
@@ -190,11 +203,19 @@ expect() {
 }
 keys() { wtype -s 90 "$@" -s 100; sleep .25; }
 desktop_id() {
-  swaymsg -t get_tree | jq -er '[.. | objects | select(.app_id == "orqella-desktop")] |
+  swaymsg -t get_tree | jq -er '[.. | objects | select(.app_id == "orqella-desktop" and
+    (.name | endswith(" — Orqella") | not))] |
     select(length == 1) | .[0].id'
 }
-same_window() {
+windows() {
   test "$(desktop_id)" = "$main_id"
+  swaymsg -t get_tree | jq -e --arg names "$*" --argjson id "$main_id" '
+    [.. | objects | select(.app_id != null and .id != $id) | .name] | sort ==
+      ($names | split(" ") | map(. + " · local — Orqella") | sort)' >/dev/null
+}
+app_id() {
+  swaymsg -t get_tree | jq -er --arg title "$1 · local — Orqella" '
+    [.. | objects | select(.name == $title)] | select(length == 1) | .[0].id'
 }
 click_toolbar() {
   local x y
@@ -244,7 +265,7 @@ wait "$daemon" || true
 expect "Desktop Settings" 60
 test "$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:19479/healthz)" = 503
 expect "keep editing"
-same_window
+windows
 keys -M ctrl -k comma -m ctrl
 expect "fresh dashboard session"
 keys -k Tab -s 150 -k Return
@@ -268,7 +289,7 @@ sed -i 's/other-test/desktop-test/' hub/config/config.toml
 restart_service
 keys -k Return
 expect "desktop overview reduce normal"
-same_window
+windows
 echo "Local reconnect rejected a different installation and verified the original one"
 keys "${tabs[@]}"
 shortcut
@@ -281,8 +302,8 @@ keys -k F5
 expect "desktop overview reduce normal"
 keys "${tabs[@]}"
 keys -k Return
-expect "Socket login verified"
-same_window
+expect "Socket login verified" 15 saved
+windows saved
 expect "Close app"
 keys -M ctrl -k equal -m ctrl
 expect "App enlarged"
@@ -293,15 +314,15 @@ for _ in {1..40}; do
   if [[ -s "$HOME/Downloads/saved.txt" ]]; then break; fi
   sleep .05
 done
-printf 'same window download' | cmp - "$HOME/Downloads/saved.txt"
+printf 'app window download' | cmp - "$HOME/Downloads/saved.txt"
 echo "The app view saved the authenticated file"
 keys -k F5
 expect "Reloaded app"
-same_window
+windows saved
 keys -M ctrl -k w -m ctrl
 expect "desktop overview reduce normal"
-same_window
-echo "Atlas opened the app and returned to its card in the same window"
+windows
+echo "Atlas opened a separate app window and kept the dashboard"
 
 # A correctly packaged but unusable dashboard can also ship global CSS
 # that hides dialogs. The startup watchdog must still offer a way out.
@@ -318,12 +339,22 @@ JS
 /orqella shell pack broken >/dev/null
 activate broken/dist/orqella-shell-0.1.0.tar.gz org.example.broken
 revision=$(/orqella shell list | jq -er .revision)
+# A window-aware dashboard keeps focus inside the launching module. Move
+# to the dashboard before F5 so the shortcut reloads the whole document.
+swaymsg -q seat seat0 cursor set 12 12
+swaymsg -q seat seat0 cursor press button1
+swaymsg -q seat seat0 cursor release button1
 keys -k F5
 expect "script failed to start"
 keys -k Tab -s 100 -k Tab -s 100 -k Return
 expect "Open Sample"
 test "$revision" = "$(/orqella shell list | jq -er .revision)"
 echo "Linux Desktop offline recovery, keyboard editing, zoom, reload and failed startup passed"
+if [[ -e /official.tar.gz ]]; then
+  activate /official.tar.gz io.orqella.shell
+  keys -k F5
+  expect "Open Sample"
+fi
 keys -M ctrl -k k -m ctrl
 keys "Sample"
 keys -k Return
@@ -338,17 +369,22 @@ keys "f"
 expect "Fullscreen accepted"
 swaymsg -t get_tree | jq -e --argjson id "$main_id" '.. | objects | select(.id == $id) | .fullscreen_mode == 1' >/dev/null
 keys -k Return
-expect "Socket login verified"
-same_window
+expect "Socket login verified" 15 saved
+windows saved
 swaymsg -t get_tree | jq -e --argjson id "$main_id" '.. | objects | select(.id == $id) | .fullscreen_mode == 0' >/dev/null
-echo "Retiring the module exited native fullscreen"
+echo "The app launch exited native fullscreen"
+swaymsg -q "[con_id=$(app_id saved)] focus"
 keys -M ctrl -k w -m ctrl
-expect "Application closed"
-same_window
-# Home has focus; the preceding action must reopen this module at its root.
-keys -M shift -k Tab -m shift -s 150 -k Return
-expect "desktop page reduce normal"
-echo "Embedded official returned to the launcher in the same window"
+if [[ -e /official.tar.gz ]]; then
+  expect "desktop page reduce normal"
+  echo "Window-aware official kept its module mounted"
+elif ! expect "desktop page reduce normal" 2 "" quiet; then
+  # Earlier embedded dashboards use the native takeover/return callbacks.
+  expect "Application closed"
+  keys -M shift -k Tab -m shift -s 150 -k Return
+  expect "desktop page reduce normal"
+fi
+windows
 
 # Resolve the same mount on two peers in opposite orders across an actual
 # Desktop restart. No external app, network or saved user profile is used.
@@ -390,14 +426,20 @@ import { createSession } from "./runtime/kit.js";
     url: "http://saved.orqella.localhost:9477/", handoff: "/pair", path: "/panel" };
   // Same upstream, different app. Open without a handoff.
   const plain = new AbortController();
-  const closed = Promise.withResolvers();
-  await presentApp({ node: "local", mount: "fresh", host: "fresh.orqella.localhost",
-    url: "http://fresh.orqella.localhost:9477/", path: "/plain" }, {
+  const plainPayload = { node: "local", mount: "fresh", host: "fresh.orqella.localhost",
+    url: "http://fresh.orqella.localhost:9477/", path: "/plain" };
+  await presentApp(plainPayload, {
     hub, info, signal: plain.signal, onNative() { progress.textContent = "Plain app open"; },
-    onReturn() { closed.resolve(); },
   });
-  await closed.promise;
+  // Simulate leaving the launcher, then opening another app and raising
+  // the first one. The first document must survive both transitions.
   plain.abort();
+  await new Promise(resolve => addEventListener("keydown", function start(event) {
+    if (event.key === "n") {
+      removeEventListener("keydown", start);
+      resolve();
+    }
+  }));
   try {
     await presentApp({ ...payload, handoff: "/rejected", path: "/must-not-open" },
       { hub, info, signal: controller.signal });
@@ -411,25 +453,50 @@ import { createSession } from "./runtime/kit.js";
     onReturn() { progress.textContent = ++returns === 1 && progress.textContent === "Application open"
       ? "Application closed" : "Unexpected close"; },
   }).catch(error => { progress.textContent = "Launch failed " + error.code; });
+  addEventListener("keydown", event => {
+    if (event.key === "p") presentApp(plainPayload, { hub, info, signal: controller.signal });
+  });
 })();
 JS
 /orqella shell pack leases >/dev/null
 activate leases/dist/orqella-shell-0.1.0.tar.gz org.example.leases
 plain_app() {
   expect "Isolated plain app"
-  same_window
-  keys -M alt -k Left -m alt
+  windows fresh
+  plain_id=$(app_id fresh)
+  swaymsg -q "[con_id=$main_id] focus"
+  keys -k n
+  expect "Socket login verified"
+  windows fresh saved
+  echo "Verified two app windows beside dashboard"
+  swaymsg -q "[con_id=$main_id] focus"
+  keys -k p
+  sleep .4
+  windows fresh saved
+  test "$(app_id fresh)" = "$plain_id"
+  # Sway may mark an activation request urgent instead of granting focus.
+  swaymsg -t get_tree | jq -e --argjson id "$plain_id" '.. | objects | select(.id == $id) | .focused or .urgent' >/dev/null
+  swaymsg -q "[con_id=$plain_id] focus"
+  if [[ ${1:-} == wm ]]; then
+    swaymsg -q "[con_id=$plain_id] kill"
+  else
+    keys -M alt -k Left -m alt
+  fi
+  swaymsg -q "[con_id=$(app_id saved)] focus"
 }
+swaymsg -q seat seat0 cursor set 12 12
+swaymsg -q seat seat0 cursor press button1
+swaymsg -q seat seat0 cursor release button1
 keys -k F5
-plain_app
+plain_app wm
 expect "Socket login verified"
-same_window
+windows saved
 click_toolbar Back
 expect "Previous page"
 keys -M alt -k Left -m alt
 expect "Application closed"
 expect "Verified peer order one two"
-same_window
+windows
 jq -e '.peer_app_origins.local | .["one|demo|demo.one.orqella.localhost"].ip == 2 and
   .["two|demo|demo.two.orqella.localhost"].ip == 3' "$profile" >/dev/null
 test "$(stat -c %a "$profile")" = 600
@@ -442,15 +509,15 @@ main_id=$(desktop_id)
 keys -M ctrl -k comma -m ctrl
 expect "Manage your connection"
 expect "Local daemon"
-same_window
+windows
 keys -k Escape
 plain_app
 expect "Socket login verified"
-same_window
+windows saved
 click_toolbar Close
 expect "Application closed"
 expect "Verified peer order two one"
-same_window
+windows
 echo "Desktop retained private peer app addresses after restart"
 kill "$client"
 wait "$client" || true
@@ -468,11 +535,11 @@ plain_app
 jq -e '.mode == "local" and .auto_connect' "$profile" >/dev/null
 echo "Desktop waited for deliberate selection after sign-out"
 expect "Socket login verified"
-same_window
+windows saved
 shortcut
 expect "Hub: desktop-test"
 test ! -e unexpected
-same_window
+windows
 count=$(grep -c 'Orqella native notice' notices.log || true)
 echo "App-owner notifications: $count"
 test "$count" = 6

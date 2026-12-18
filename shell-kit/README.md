@@ -13,7 +13,7 @@ from the download being checked. In a fresh directory, with `set -e` enabled:
 
 ```sh
 set -e
-archive=orqella-shell-kit-0.1.0.tar.gz
+archive=orqella-shell-kit-0.1.1.tar.gz
 minisign -Vm "$archive.sha256" -p /trusted/orqella/release/orqella-update.pub
 sha256sum "$archive" | cmp - "$archive.sha256"
 mkdir kit
@@ -666,7 +666,12 @@ out of module replies, storage, diagnostics and history.
 launch controller: abort on replacement, session loss or navigation, but
 allow the app to outlive the module that launched it. A native `openApp`
 owns the launch instead of calling `show`. Never try both on failure.
-Pass `onNative({title, origin})` to release the launcher after native
+When `adapter.appWindows` and `adapter.openApp` are both present, keep the
+launcher mounted and omit `onNative` and `onReturn`. An accepted app lives
+in its own window until closed or the dashboard document or session ends.
+Aborting after acceptance detaches callbacks without closing that window.
+For a native app that takes over the dashboard, pass
+`onNative({title, origin})` to release the launcher after native
 acceptance. Supply `onReturn()` for browser Back or native Close and
 abort the launch controller there. Return to the preceding dashboard
 or shell view; a module page may auto-launch, so offer **Reopen module**

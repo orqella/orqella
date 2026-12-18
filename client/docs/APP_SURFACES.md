@@ -14,10 +14,14 @@ The desktop client keeps the hub's existing app-surface contract: a module calls
   entry and no sudo; core's Safari/browser hosts management is separate.
 - The gateway installs [adapter 1](../../docs/shell/WIRE.md) before dashboard
   scripts. `resolveApp({node, mount, host}, signal)` obtains a loopback origin.
-  The shell requests scoped app access. On Linux, `openApp` switches the
-  same window to a first-party WebView. **Close app** (Ctrl+W) returns to
-  the dashboard. **Back** (Alt+Left) steps through app history first.
-  Settings, recovery, switching hubs and leaving the app retire the WebView.
+  The shell requests scoped app access. On Linux, `openApp` and `appWindows`
+  let the dashboard stay visible while separate first-party windows run.
+  The same mount on different machines gets distinct windows. A repeated
+  plain launch raises the existing window; a new path or handoff replaces
+  only its view. **Close app** (Ctrl+W) closes that app. **Back** (Alt+Left)
+  steps through app history first. Changing dashboard pages leaves accepted
+  windows open. Dashboard reload, Desktop Settings, recovery, gateway
+  retirement and switching hubs retire all views.
   Windows and macOS use `registerFrame` with the
   connected iframe and leased origin before navigating. Dispose the registration
   after failure, cancellation or closure. The gateway rejects path-based apps.

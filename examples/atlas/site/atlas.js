@@ -141,6 +141,16 @@ function peerEnded(reason) {
   }).focus();
 }
 async function launch(payload, module, surface, dashboardId) {
+  if (hub.adapter.appWindows && hub.adapter.openApp) {
+    const { signal } = pending;
+    try {
+      await presentApp(payload, { hub, info, adapter: hub.adapter, signal });
+    } catch (error) {
+      if (!signal.aborted) line.textContent = error.message;
+      throw error;
+    }
+    return;
+  }
   clear();
   rememberPage(module, "app");
   const { signal } = pending;
@@ -247,6 +257,14 @@ function draw(module, surface, expanded = false, path = "/", dashboardId, replac
     heading.focus();
   }
   const loading = add(root, "p", "Connecting…");
+  let fullscreenOwner;
+  async function openWindow(payload, caller) {
+    if (hub.adapter.appWindows && fullscreenOwner && !fullscreenOwner.aborted) {
+      await fullscreen.request({ enabled: false }, { signal: fullscreenOwner });
+    }
+    caller.signal.throwIfAborted();
+    return launch(payload, module, surface, dashboardId);
+  }
   let paused;
   let offered;
   function external({ url }, { signal }) {
@@ -321,11 +339,14 @@ function draw(module, surface, expanded = false, path = "/", dashboardId, replac
         "modules.wake": wakeDestination,
         "modules.open": openPage,
         "external.open": external,
-        "shell.fullscreen": fullscreen.request,
-        "app.open": payload => launch(payload, module, surface, dashboardId),
+        "shell.fullscreen": (params, caller) => {
+          fullscreenOwner = caller.documentSignal;
+          return fullscreen.request(params, caller);
+        },
+        "app.open": openWindow,
         "hook.open": async (open, caller) => {
           if (open.external) return external(open, caller);
-          if (open.app) return launch(open.app, module, surface, dashboardId);
+          if (open.app) return openWindow(open.app, caller);
           if (!open.module) return false;
           await openPage({ node: open.node, module: open.module, path: open.path }, caller);
           return true;

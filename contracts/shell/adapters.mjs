@@ -15,6 +15,7 @@ const mobile = ["appUnavailable", "switchHub", "openConnectionSettings", "discon
   "setPullToRefresh", "download", "openExternal", "dashboardChoice"];
 const cases = {
   desktop: ["resolveApp", "registerFrame", "fullscreen", "notify", "settings", "openExternal"],
+  windowed: ["openApp", "verifiedHandoff", "appWindows"],
   connect: ["sharedOrigin", "transportId", "basePath", "resolveApp", "documentUrl"],
   mobile: [...mobile, "resolveApp", "openApp", "verifiedHandoff"],
   simulated: ["requireIsolation", "moduleOriginSuffix"],
@@ -39,7 +40,7 @@ export function verifyBridge(source, client, enabled = true, nativeView = false)
   const property = Object.getOwnPropertyDescriptor(window, "OrqellaClient");
   assert.ok(property.value === bridge && !property.writable && !property.configurable, `${client}: replaceable adapter`);
   const expected = kind === "mobile" && !enabled ? mobile :
-    kind === "desktop" && nativeView ? [...cases.desktop, "openApp", "verifiedHandoff"] : cases[kind];
+    kind === "desktop" && nativeView ? [...cases.desktop, ...cases.windowed] : cases[kind];
   assert.deepEqual(Reflect.ownKeys(bridge).sort(), [...base, ...expected].sort(), `${client}: adapter drift`);
   for (const key of expected) assert.equal(typeof bridge[key] === "function", adapter.operations.includes(key), key);
   assert.deepEqual(Object.getOwnPropertyNames(window).sort(),

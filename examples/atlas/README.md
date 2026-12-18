@@ -1,16 +1,16 @@
 # Atlas
 
 Atlas is one dashboard for browsers, Connect, Desktop, Android and iOS. Its
-only build inputs are this directory, a verified Shell Kit 0.1.0 archive,
+only build inputs are this directory, a verified Shell Kit 0.1.1 archive,
 Node and the `orqella` executable. No official shell source is needed.
 
 ```sh
 set -e
-archive=orqella-shell-kit-0.1.0.tar.gz
+archive=orqella-shell-kit-0.1.1.tar.gz
 minisign -Vm "$archive.sha256" -p /trusted/orqella/release/orqella-update.pub
 sha256sum "$archive" | cmp - "$archive.sha256"
 mkdir kit
-tar -xzf orqella-shell-kit-0.1.0.tar.gz -C kit
+tar -xzf "$archive" -C kit
 sh build.sh ./kit ./build
 orqella shell verify ./build/dist/orqella-shell-0.1.0.tar.gz
 sh check.sh ./kit ./build/dist/orqella-shell-0.1.0.tar.gz

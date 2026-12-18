@@ -48,7 +48,7 @@ const server = createServer((req, res) => {
     return;
   }
   if (req.url === "/saved.txt" && req.headers.cookie === "login=desktop") {
-    res.writeHead(200, { "Content-Type": "text/plain", "Content-Disposition": "attachment" }).end("same window download");
+    res.writeHead(200, { "Content-Type": "text/plain", "Content-Disposition": "attachment" }).end("app window download");
     return;
   }
   if (req.url !== "/panel" || req.headers.cookie !== "login=desktop") {
