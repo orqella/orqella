@@ -25,16 +25,26 @@ fitPage();
 // Sandboxed frames have opaque origins; their own subresources cannot
 // depend on the top-level document's worker or cookie.
 const adapter = { version: 1, client: /Android/.test(navigator.userAgent) ? "android" : "ios" };
-const { endpoint, assets } = document.documentElement.dataset;
+const { assets, hub: direct } = document.documentElement.dataset;
+let { endpoint } = document.documentElement.dataset;
 if (endpoint && /^[a-f0-9]{32}$/.test(assets)) {
   adapter.documentUrl = path => endpoint + path.replace(/^(\/(?:n\/[\w.-]+\/)?m\/[\w.-]+\/)/, `$1~oq-link-${assets}/`);
 }
-const hub = createSession({ adapter });
+const hub = createSession({ adapter, async transport(path, options) {
+  const response = await fetch(path, options);
+  if (endpoint && response.ok && path === "/api/v1/home-dashboard") {
+    const selected = response.headers.get("X-Orqella-Frame-Endpoint");
+    // The worker supplies only the original hub or the local bridge. CSP
+    // restricts frames to these same two origins.
+    if (selected && (selected === location.origin || selected === direct)) endpoint = selected;
+  }
+  return response;
+} });
 let view;
 const dialog = document.querySelector("dialog");
-function external({ url }, { signal }) {
+function external({ url }, { signal }, frame = view.frame) {
   if (dialog.open) throw new Error("Dismiss the previous link first.");
-  return openExternal(url, { signal, frame: view.frame, offer(prompt) {
+  return openExternal(url, { signal, frame, offer(prompt) {
     const open = dialog.querySelector("#open");
     const dismiss = dialog.querySelector("#dismiss");
     const error = dialog.querySelector("[role=alert]");
@@ -61,6 +71,11 @@ const closed = () => message("Page unavailable. Check the machine, unlock Orqell
 async function start() {
   if ((await hub.connect()).phase !== "authorized") return closed();
   const info = await hub.describe();
+  if (info.board) {
+    const { openBoard } = await import("./board.js");
+    view = await openBoard(hub, info.theme, message, external);
+    return;
+  }
   const { node: id, module: key } = info.page;
   const node = (await hub.nodes()).find(n => n.id === id && n.online && !n.access_denied);
   if (!node) return closed();

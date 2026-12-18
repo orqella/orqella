@@ -40,6 +40,9 @@ pub(super) struct SharedDashboard {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct DashboardDocument {
+    // Kept out of dashboard definitions, editor updates and peer sync.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    home_epochs: BTreeMap<String, uuid::Uuid>,
     #[serde(default = "document_version")]
     version: u32,
     #[serde(default)]
@@ -73,6 +76,7 @@ impl Default for DashboardDocument {
     fn default() -> Self {
         Self {
             version: document_version(),
+            home_epochs: BTreeMap::new(),
             revision: 0,
             dashboards: Vec::new(),
             layouts: BTreeMap::new(),
@@ -700,6 +704,7 @@ fn apply_synced_dashboard(
     }
     document.layouts_initialized = true;
     for old in removed_ids {
+        document.home_epochs.remove(&old);
         document.layouts.remove(&old);
         document.layout_revisions.remove(&old);
         document
@@ -799,7 +804,49 @@ fn write_document(
     if raw.len() > MAX_DOCUMENT_BYTES {
         return Err("dashboard store is too large".into());
     }
-    util::write_atomic(&store_path(state), &raw).map_err(|error| format!("{error:#}"))
+    util::write_atomic(&store_path(state), &raw).map_err(|error| format!("{error:#}"))?;
+    app_access::pages::board::changed(state, &document.dashboards);
+    Ok(())
+}
+
+impl SharedDashboard {
+    pub(super) fn shows(&self, key: &str, default: bool) -> bool {
+        self.visible
+            .get(key)
+            .copied()
+            .unwrap_or(self.id == DEFAULT_DASHBOARD_ID && default)
+    }
+
+    pub(super) fn home_icon(&self) -> Option<&str> {
+        self.extra.get("homeIcon")?.as_str().filter(|v| {
+            v.len() == 7
+                && v.bytes().all(|b| b.is_ascii_hexdigit())
+                && v.as_bytes()[0] <= b'1'
+                && *v != "0000000"
+        })
+    }
+}
+
+// Caller holds dashboards_lock. Never return the surrounding document to
+// the installed client, including extension fields or hidden card geometry.
+pub(super) fn home_snapshot(
+    state: &AppState,
+    id: &str,
+    create: bool,
+) -> Option<(SharedDashboard, uuid::Uuid, Value)> {
+    let mut doc = read_document(state).ok()??;
+    let dashboard = doc.dashboards.iter().find(|d| d.id == id)?.clone();
+    if create && !doc.home_epochs.contains_key(id) {
+        doc.home_epochs.insert(id.to_owned(), uuid::Uuid::new_v4());
+        write_document(state, &doc).ok()?;
+    }
+    // Match the official editor: only seed order from desktop before the
+    // first mobile profile exists. An explicit empty profile is independent.
+    let mut profiles = doc.layouts.remove(id).unwrap_or_default();
+    let layout = profiles
+        .remove("mobile")
+        .unwrap_or_else(|| json!({"order": profiles.get("desktop").and_then(|p| p.get("order"))}));
+    Some((dashboard, *doc.home_epochs.get(id)?, layout))
 }
 
 fn document_json(document: &DashboardDocument, initialized: bool) -> Value {
@@ -1156,6 +1203,9 @@ pub(super) async fn save_dashboards(
         document.layouts_initialized = true;
     }
     document.layouts.retain(|id, _| keep.contains(id.as_str()));
+    document
+        .home_epochs
+        .retain(|id, _| keep.contains(id.as_str()));
     document
         .layout_revisions
         .retain(|id, _| keep.contains(id.as_str()));

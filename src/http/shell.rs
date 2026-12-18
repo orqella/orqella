@@ -796,18 +796,17 @@ pub(super) async fn info(State(state): State<Arc<AppState>>, headers: HeaderMap)
     // An older bridge would treat the virtual page host as a proxy mount.
     // This hint only negotiates UI support; it never authorizes a request.
     let mut platform = capabilities::platform();
-    if headers
+    let ua = headers
         .get(header::USER_AGENT)
         .and_then(|v| v.to_str().ok())
-        .is_some_and(|ua| {
-            ua.split_ascii_whitespace()
-                .any(|part| part == "OrqellaPageBridge/1")
-        })
-    {
-        platform["features"]
-            .as_array_mut()
-            .expect("features")
-            .push(json!("modules.home"));
+        .unwrap_or_default();
+    let supports = |token: &str| ua.split_ascii_whitespace().any(|part| part == token);
+    if supports("OrqellaPageBridge/1") {
+        let features = platform["features"].as_array_mut().expect("features");
+        features.push(json!("modules.home"));
+        if supports("OrqellaDashboardBridge/1") {
+            features.push(json!("dashboards.home"));
+        }
     }
     let config = state.config();
     let shell = crate::shells::resolve(&state.paths, &config);

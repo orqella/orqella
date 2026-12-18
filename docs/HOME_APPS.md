@@ -1,8 +1,51 @@
-# Home Screen modules and independent web apps — preview
+# Home Screen dashboards, modules and independent web apps — preview
 
 Orqella 0.23.0 and Mobile 0.9.0 use a single browser installation for
 both routes. The shared transport has been exercised with simulated Serve
 and `whois`. Android pins and launcher entries still open the native view.
+
+## Standalone dashboards
+
+In a supporting Mobile build, open a saved dashboard in the official shell,
+choose **Add to Home Screen**, and review the listed cards and permissions.
+Continue in the setup sheet, install from the browser and compare the
+approval labels. In **Settings → Dashboards**, choose **Set icon** to draw
+a 5×5 mark before installing. The phone may retain the original name and
+icon until you install again.
+
+The standalone view uses the saved mobile order and row heights. Tap a
+card's title to open its page, then the dashboard name to return. Cards
+without a page stay interactive in place. While visible, the view refreshes
+name, layout and membership every five seconds without recreating retained
+frames. Removing a card retires its live access immediately. Deleting the
+dashboard invalidates the installation, even if the same ID is reused.
+
+Only visible, enabled overview cards with verified installation continuity
+are eligible. Automatic defaults apply locally; select remote cards explicitly
+on a verified Tailscale fleet machine. Unavailable machines are omitted.
+One installation supports up to 64 cards across the hub and 16 fleet peers.
+Use **Add to Home Screen** again to approve a new set of cards, replacement
+installations or changed permissions. A different approval set creates a
+separate browser identity. Disconnect obsolete installations in Mobile.
+
+**Wire contract.** `dashboards.home` is advertised to clients announcing
+both `OrqellaPageBridge/1` and `OrqellaDashboardBridge/1`. A live shell
+session and its revision are required to `POST /api/v1/dashboards/access`
+with `{machine, dashboard, review:true}`. Review returns `title`, `cards`,
+`limited` and an ordered `approved` digest list. After confirmation, send
+`{machine, dashboard, approved}` to get the one-use `code` and `origin`.
+The native scope uses `[machine,"local","dashboard:<id>:<comma-separated digests>"]`.
+Restore sends the same list as `approved` and requires the original host.
+The hub intersects the list with the live saved definition, verified machines,
+installation identities and granted permissions. Digests alone grant nothing.
+`homeIcon` is an optional seven-digit hexadecimal bitmap in the dashboard
+definition (bit zero is top left, row-major; empty resets to automatic).
+
+The page grant exposes only the projected `/api/v1/home-dashboard` view,
+scoped module and node data, and the same broker operations and resources
+as standalone modules. It cannot edit dashboards, install modules, review
+permissions or launch forwarded apps. Each card uses an opaque frame and
+the hub checks its own instance and permission generations on dispatch.
 
 ## Standalone module pages
 

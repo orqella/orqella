@@ -480,6 +480,10 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/api/v1/proxy/{mount}", get(proxies::proxy_status))
         .route("/api/v1/apps/access", post(app_access::issue))
         .route("/api/v1/pages/access", post(app_access::pages::issue))
+        .route(
+            "/api/v1/dashboards/access",
+            post(app_access::pages::board::issue),
+        )
         .route("/api/v1/apps/handoff", post(app_access::confirm))
         .route(
             "/api/v1/downloads/{id}",

@@ -37,6 +37,7 @@ impl Session {
             expires: self.expires,
             live: self.live.subscribe(),
             home: None,
+            card: None,
             pair: self.pair.clone(),
         }
     }
@@ -1095,7 +1096,8 @@ impl AppState {
             }) => Some(*id),
             _ => None,
         };
-        let page = delegated(&crate::pairing::current_access());
+        let current = crate::pairing::current_access();
+        let page = delegated(&current);
         self.ws_tokens
             .read()
             .expect("ws token lock")
@@ -1106,7 +1108,18 @@ impl AppState {
                     && grant.owner.as_ref().is_none_or(AccessLease::valid)
                     && delegated(&grant.owner) == page
             })
-            .map(|grant| (grant.owner.clone(), grant.backend))
+            // Inventory is read per node, but the authenticated socket route
+            // also carries the individual dashboard card's revocation watch.
+            .map(|grant| {
+                (
+                    if page.is_some() {
+                        current
+                    } else {
+                        grant.owner.clone()
+                    },
+                    grant.backend,
+                )
+            })
     }
 
     /// Rotate a module's WebSocket token when its identity/code changes.

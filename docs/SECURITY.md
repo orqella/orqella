@@ -105,6 +105,10 @@
   a verified system node, a signed request and a live parent session. It
   can continue while Mobile is locked or closed. Use **Disconnect web app**
   to revoke both routes. Removing the icon does not revoke access.
+  A dashboard target is bound to one dashboard lifetime and the reviewed
+  card identities. Its page host has no shell session. Saved edits can
+  withdraw cards and cancel their streams, but cannot add authority to
+  an existing installation. Remote cards require verified fleet routes.
 - Legacy independent HTTPS icons are disabled by default.
   A dedicated HTTPS service, exact local target, approved Serve login, fresh
   device identity, live parent grant and separate browser pairing are required.

@@ -13,6 +13,16 @@ pub(super) struct RpcRequest {
 }
 
 impl RpcRequest {
+    pub(super) fn within(&self, approved: &Value) -> bool {
+        self.grant_ids.as_ref().is_some_and(|ids| {
+            ids.iter().all(|(name, id)| {
+                approved
+                    .get(name)
+                    .is_some_and(|value| value == &id.to_string())
+            })
+        })
+    }
+
     pub(super) fn for_page(&self, instance: &str) -> bool {
         self.instance_id
             .is_some_and(|id| id.to_string() == instance)

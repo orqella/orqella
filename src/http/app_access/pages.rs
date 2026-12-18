@@ -1,9 +1,18 @@
 //! Native page origins are routing keys, never dial targets. Keep their
 //! grants out of the proxy grant tables and away from dashboard handlers.
 use super::*;
+pub(in crate::http) mod board;
+
+#[derive(Clone)]
+enum Scope {
+    Module,
+    Board(Arc<board::Board>),
+    Card { grants: Value, default: bool },
+}
 
 #[derive(Default)]
 pub(super) struct Pages {
+    boards: Vec<std::sync::Weak<board::Board>>,
     codes: HashMap<String, (Instant, Arc<Page>)>,
     pub(super) live: HashMap<String, Arc<Page>>,
 }
@@ -18,6 +27,7 @@ pub(in crate::http) struct Launch {
 
 #[derive(Clone)]
 pub(super) struct Page {
+    scope: Scope,
     launch: Launch,
     host: String,
     owner: AccessLease,
@@ -35,24 +45,42 @@ pub(super) struct Page {
 pub(in crate::http) struct Direct(pub(super) Arc<Page>, pub(super) bool);
 
 impl Page {
-    pub(super) fn same_instance(&self, other: &Self) -> bool {
-        self.host == other.host && self.instance == other.instance
+    fn root(&self) -> String {
+        if self.peer.is_some() {
+            format!("/n/{}/m/{}/", self.launch.node, self.launch.module)
+        } else {
+            format!("/m/{}/", self.launch.module)
+        }
     }
 
-    pub(super) fn link_target(&self, state: &AppState) -> Option<(String, String, AccessLease)> {
+    pub(super) fn resource_root(&self, path: &str) -> Option<(String, bool)> {
+        if let Scope::Board(board) = &self.scope {
+            return board.cards.values().find_map(|card| {
+                let root = card.root();
+                path.starts_with(&root).then_some((root, true))
+            });
+        }
+        let root = self.root();
+        path.starts_with(&root).then_some((root, false))
+    }
+    pub(super) fn same_instance(&self, other: &Self) -> bool {
+        self.host == other.host
+            && self.instance == other.instance
+            && match &self.scope {
+                Scope::Board(board) => board.cards.values().all(|card| card.owner.valid()),
+                _ => true,
+            }
+    }
+
+    pub(super) fn link_target(&self, state: &AppState) -> Option<(String, AccessLease)> {
         if !self.current(state) || !matches!(self.owner, AccessLease::Session { pair: None, .. }) {
             return None;
         }
-        let module = &self.launch.module;
-        let root = if self.peer.is_some() {
-            format!("/n/{}/m/{module}/", self.launch.node)
-        } else {
-            format!("/m/{module}/")
-        };
-        Some((root, self.binding.clone()?, self.owner.clone()))
+        Some((self.binding.clone()?, self.owner.clone()))
     }
     pub(super) fn independent(&self, state: &AppState, module: &str) -> Option<AccessLease> {
-        (self.peer.is_none()
+        (matches!(self.scope, Scope::Module)
+            && self.peer.is_none()
             && self.launch.module == module
             && self.current(state)
             && matches!(self.owner, AccessLease::Session { pair: None, .. }))
@@ -66,17 +94,34 @@ impl Page {
         })
     }
 
+    fn matches_entry(&self, m: &Value) -> bool {
+        m["instance_id"] == self.instance
+            && m["enabled"] == true
+            && match &self.scope {
+                Scope::Card { grants, .. } => {
+                    m["has_overview"] == true && m["grant_ids"] == *grants
+                }
+                _ => true,
+            }
+    }
+
     fn current(&self, state: &AppState) -> bool {
         let config = state.config();
         config.server.dashboard
             && config.machine_id == self.launch.machine
             && self.owner.valid()
             && self.destination.as_ref().is_none_or(PairLease::valid)
-            && match &self.peer {
-                Some(peer) => launches::same_route(state, &self.launch.node, peer),
-                None => state.modules.get(&self.launch.module).is_some_and(|m| {
+            && match (&self.scope, &self.peer) {
+                (Scope::Board(board), _) => board.active(),
+                (_, Some(peer)) => launches::same_route(state, &self.launch.node, peer),
+                (_, None) => state.modules.get(&self.launch.module).is_some_and(|m| {
                     m.state.enabled
-                        && m.manifest.entry.is_some()
+                        && match &self.scope {
+                            Scope::Card { grants, .. } => {
+                                m.manifest.overview.is_some() && json!(m.grant_ids()) == *grants
+                            }
+                            _ => m.manifest.entry.is_some(),
+                        }
                         && m.grant_id("")
                             .is_some_and(|id| id.to_string() == self.instance)
                 }),
@@ -84,20 +129,24 @@ impl Page {
     }
 }
 
-async fn selected(state: Arc<AppState>, launch: &Launch) -> Option<Value> {
-    let response = module_pages::node_modules(State(state), Path(launch.node.clone())).await;
+async fn inventory(state: Arc<AppState>, node: &str) -> Option<Vec<Value>> {
+    let response = module_pages::node_modules(State(state), Path(node.to_owned())).await;
     if response.status() != StatusCode::OK {
         return None;
     }
     let data = axum::body::to_bytes(response.into_body(), peers::JSON_LIMIT)
         .await
         .ok()?;
-    let entries: Vec<Value> = serde_json::from_slice(&data).ok()?;
+    serde_json::from_slice(&data).ok()
+}
+
+async fn selected(state: Arc<AppState>, launch: &Launch, card: bool) -> Option<Value> {
+    let entries = inventory(state, &launch.node).await?;
     let mut matches = entries.into_iter().filter(|m| m["id"] == launch.module);
     let entry = matches.next()?;
     (matches.next().is_none()
         && entry["enabled"] == true
-        && entry["has_page"] == true
+        && entry[if card { "has_overview" } else { "has_page" }] == true
         && entry["access_revision"].is_string()
         && entry["instance_id"].is_string())
     .then_some(entry)
@@ -117,22 +166,35 @@ fn fleet_continuity(peer: &crate::config::PeerConfig, entry: &Value) -> Option<S
         .then(|| format!("{}\0{id}", peer.tailnet_node_id))
 }
 
+fn parent(
+    state: &AppState,
+    headers: &HeaderMap,
+    machine: &str,
+) -> std::result::Result<AccessLease, StatusCode> {
+    let owner = cookie_value(headers, "orqella_session")
+        .and_then(|token| state.session_grant(token))
+        .ok_or(StatusCode::UNAUTHORIZED)?;
+    if !state.config().server.dashboard
+        || state.config().machine_id != machine
+        || !headers
+            .get("x-orqella-session-revision")
+            .is_some_and(|v| v == shell::session_revision(state, &owner).as_str())
+    {
+        return Err(StatusCode::FORBIDDEN);
+    }
+    Ok(owner)
+}
+
 pub(in crate::http) async fn issue(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
     Json(launch): Json<Launch>,
 ) -> Response {
-    let Some(mut owner) =
-        cookie_value(&headers, "orqella_session").and_then(|s| state.session_grant(s))
-    else {
-        return *denied();
+    let owner = match parent(&state, &headers, &launch.machine) {
+        Ok(owner) => owner,
+        Err(status) => return status.into_response(),
     };
-    if !state.config().server.dashboard
-        || state.config().machine_id != launch.machine
-        || !headers
-            .get("x-orqella-session-revision")
-            .is_some_and(|v| v == shell::session_revision(&state, &owner).as_str())
-        || util::validate_module_id(&launch.module).is_err()
+    if util::validate_module_id(&launch.module).is_err()
         || util::validate_module_id(&launch.node).is_err()
     {
         return StatusCode::FORBIDDEN.into_response();
@@ -155,7 +217,7 @@ pub(in crate::http) async fn issue(
         }
         (Some(peer), lease)
     };
-    let Some(entry) = selected(state.clone(), &launch).await else {
+    let Some(entry) = selected(state.clone(), &launch, false).await else {
         return StatusCode::NOT_FOUND.into_response();
     };
     let destination_id = peer
@@ -180,25 +242,29 @@ pub(in crate::http) async fn issue(
             .ok()
             .flatten()
     };
-    // Reuse parent expiry, revocation and pairing checks, never its socket
-    // or media identity. The independent browser gets a third generation.
-    let AccessLease::Session { id, home, .. } = &mut owner else {
-        return *denied();
-    };
-    *id = uuid::Uuid::new_v4();
-    let (live, watch) = tokio::sync::watch::channel(());
-    *home = Some(watch);
-    let page = Arc::new(Page {
-        _live: live,
+    let page = Page {
+        scope: Scope::Module,
+        _live: tokio::sync::watch::channel(()).0,
         launch,
-        host: host.clone(),
         owner,
         peer,
         destination,
         instance: entry["instance_id"].as_str().unwrap_or_default().to_owned(),
         binding: continuity.map(|value| hex::encode(fingerprint(&format!("{host}\0{value}")))),
-    });
-    if !page.current(&state) {
+        host,
+    };
+    offer(&state, page, json!({"title":entry["name"]}))
+}
+
+fn offer(state: &AppState, mut page: Page, mut response: Value) -> Response {
+    // Reuse parent expiry, revocation and pairing checks, never its socket
+    // or media identity. The independent browser gets a third generation.
+    let AccessLease::Session { id, home, .. } = &mut page.owner else {
+        return *denied();
+    };
+    *id = uuid::Uuid::new_v4();
+    *home = Some(page._live.subscribe());
+    if !page.current(state) {
         return *denied();
     }
     let mut access = state.app_access.lock().expect("app grants");
@@ -207,18 +273,19 @@ pub(in crate::http) async fn issue(
     pages
         .codes
         .retain(|_, (expiry, p)| *expiry > now && p.owner.valid());
-    pages.live.retain(|_, p| p.current(&state));
+    pages.live.retain(|_, p| p.current(state));
     if pages.codes.len() >= 256 || pages.codes.len() + pages.live.len() >= 4096 {
         return StatusCode::TOO_MANY_REQUESTS.into_response();
     }
     let code = random();
-    pages.codes.insert(code.clone(), (now + TTL, page));
-    (
-        [(header::CACHE_CONTROL, "no-store")],
-        Json(json!({"origin":format!("http://{host}"),
-        "code":code,"title":entry["name"]})),
-    )
-        .into_response()
+    if let Scope::Board(board) = &page.scope {
+        pages.boards.retain(|b| b.strong_count() > 0);
+        pages.boards.push(Arc::downgrade(board));
+    }
+    response["origin"] = json!(format!("http://{}", page.host));
+    response["code"] = json!(code);
+    pages.codes.insert(code, (now + TTL, Arc::new(page)));
+    ([(header::CACHE_CONTROL, "no-store")], Json(response)).into_response()
 }
 
 fn resolve(state: &AppState, request: &Request<Body>) -> Option<(Arc<Page>, bool)> {
@@ -276,8 +343,14 @@ pub(in crate::http) async fn serve(
     if redeem {
         let token = random();
         let mut res = redirect("/");
-        if let Some((_, binding, _)) = page.link_target(&state) {
+        if let Some((binding, _)) = page.link_target(&state) {
             link::advertise(&state, request.headers(), &mut res, &binding);
+        }
+        if let Scope::Board(board) = &page.scope
+            && let Some(icon) = &board.icon
+        {
+            res.headers_mut()
+                .insert("x-orqella-dashboard-icon", icon.parse().expect("hex icon"));
         }
         let independent = request_is_https(request.headers())
             && request.headers().contains_key("tailscale-user-login")
@@ -303,6 +376,9 @@ pub(in crate::http) async fn serve(
         return res;
     }
     if request.uri().path() == "/__orqella_home/manage" {
+        if !matches!(page.scope, Scope::Module) {
+            return *denied();
+        }
         return home::manage_page(state, &page.launch.module, request).await;
     }
     authorized(&state, &page, request, next).await
@@ -314,11 +390,27 @@ async fn authorized(
     request: Request<Body>,
     next: Next,
 ) -> Response {
+    let scoped;
+    let page = if let Scope::Board(board) = &page.scope
+        && let Some(card) = board.route(state, request.uri().path(), &page.owner)
+    {
+        scoped = card;
+        if !scoped.current(state) {
+            return *denied();
+        }
+        &scoped
+    } else {
+        page
+    };
     let owner = page.owner.clone();
     let work = crate::pairing::REQUEST_ACCESS.scope(
         Some(owner.clone()),
         crate::state::AUDIT_INITIATOR.scope(
-            Some("Home Screen module"),
+            Some(if matches!(page.scope, Scope::Module) {
+                "Home Screen module"
+            } else {
+                "Home Screen dashboard"
+            }),
             dispatch(state, page, request, next),
         ),
     );
@@ -343,11 +435,7 @@ async fn dispatch(
 ) -> Response {
     let Launch { node, module, .. } = &page.launch;
     let root = format!("/api/v1/nodes/{node}");
-    let prefix = if node == "local" {
-        format!("/m/{module}/")
-    } else {
-        format!("/n/{node}/m/{module}/")
-    };
+    let prefix = page.root();
     let path = request.uri().path();
     let headers = request.headers();
     if headers.contains_key("service-worker")
@@ -366,6 +454,15 @@ async fn dispatch(
     {
         return *denied();
     }
+    if let Scope::Board(board) = &page.scope {
+        if !matches!(*request.method(), Method::GET | Method::HEAD) {
+            return *denied();
+        }
+        match path {
+            "/" | "/__orqella/session" | "/assets/theme.css" | "/assets/module.css" => (),
+            _ => return board.read(state, path).await,
+        }
+    }
     if request.method() == Method::POST && path == format!("{root}/modules/{module}/rpc") {
         // Require the checked SDK generation, even for callers that bypass
         // the document broker. The RPC handler still verifies every grant.
@@ -375,12 +472,19 @@ async fn dispatch(
         let Ok(body) = serde_json::from_slice::<rpc::RpcRequest>(&body) else {
             return StatusCode::BAD_REQUEST.into_response();
         };
-        if !body.for_page(&page.instance) {
+        if !body.for_page(&page.instance)
+            || matches!(&page.scope, Scope::Card { grants, .. } if !body.within(grants))
+        {
             return StatusCode::FORBIDDEN.into_response();
         }
         // A direct peer can be replaced at the same address. Check after
         // reading the body, before sending even a single mutation.
-        if (page.peer.is_some() && launches::verified_machine(state, node).await.is_err())
+        if (page.peer.is_some()
+            && (launches::verified_machine(state, node).await.is_err()
+                || matches!(page.scope, Scope::Card { .. })
+                    && !selected(state.clone(), &page.launch, true)
+                        .await
+                        .is_some_and(|m| page.matches_entry(&m))))
             || !page.current(state)
         {
             return *denied();
@@ -396,7 +500,8 @@ async fn dispatch(
         return StatusCode::FORBIDDEN.into_response();
     }
     if let Some(rest) = path.strip_prefix(&prefix) {
-        if matches!(rest, "overview" | "settings") {
+        let card = matches!(page.scope, Scope::Card { .. });
+        if rest == "settings" || (!card && rest == "overview") {
             return StatusCode::FORBIDDEN.into_response();
         }
         // A peer may have been replaced or reinstalled without a local
@@ -404,9 +509,9 @@ async fn dispatch(
         if page.peer.is_some()
             && (module_document_path(path) || rest.starts_with("ws/") || rest.starts_with("media/"))
             && (launches::verified_machine(state, node).await.is_err()
-                || !selected(state.clone(), &page.launch)
+                || !selected(state.clone(), &page.launch, card)
                     .await
-                    .is_some_and(|m| m["instance_id"] == page.instance)
+                    .is_some_and(|m| page.matches_entry(&m))
                 || !page.current(state))
         {
             return *denied();
@@ -452,7 +557,7 @@ async fn dispatch(
         if page.peer.is_some() && launches::verified_machine(state, node).await.is_err() {
             return *denied();
         }
-        return match selected(state.clone(), &page.launch).await {
+        return match selected(state.clone(), &page.launch, false).await {
             Some(entry) if entry["instance_id"] == page.instance && page.current(state) => {
                 Json(json!([entry])).into_response()
             }
@@ -493,6 +598,7 @@ fn document() -> Response {
 fn script(path: &str) -> Response {
     let js = match path {
         "/page.js" => include_str!("../../../web-client/home-page.js"),
+        "/board.js" => include_str!("../../../web-client/home-board.js"),
         "/kit.js" => include_str!("../../../shell-kit/kit.js"),
         "/surfaces.js" => include_str!("../../../shell-kit/surfaces.js"),
         "/origins.js" => include_str!("../../../shell-kit/origins.js"),
@@ -556,6 +662,7 @@ async fn fleet_link_tracks_verified_node_and_live_instance() {
     changed.token = "paired".into();
     assert!(fleet_continuity(&changed, &entry).is_none());
     let page = Page {
+        scope: Scope::Module,
         launch: Launch {
             machine: "studio".into(),
             node: "remote".into(),
@@ -569,10 +676,7 @@ async fn fleet_link_tracks_verified_node_and_live_instance() {
         binding: Some(hex::encode(fingerprint(&continuity))),
         _live: tokio::sync::watch::channel(()).0,
     };
-    assert_eq!(
-        page.link_target(&state).unwrap().0,
-        "/n/remote/m/custom.probe/"
-    );
+    assert_eq!(page.root(), "/n/remote/m/custom.probe/");
     let mut restarted = page.clone();
     restarted.instance = random();
     assert!(!page.same_instance(&restarted));

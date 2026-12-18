@@ -74,6 +74,19 @@ destinations from the hub. **Apps** lists pinned apps first and can filter by
 machine. **By machine** groups apps by computer. This preference is local to
 the device. Pins and recents remain shared through the existing APIs below.
 
+### Add a dashboard to the Home Screen
+
+Offer the action on a saved dashboard when `dashboards.home` and the native
+app adapter are available. Finish pending saves first. Review the hub's
+actual card list and granted permissions, including machine IDs, before
+requesting the one-use preview code. Use the serving hub's machine ID even
+when a peer is selected. See [Standalone dashboards](HOME_APPS.md#standalone-dashboards)
+for the two requests, native scope and optional `homeIcon` field.
+
+The installed view follows the saved mobile layout. It can only open pages
+belonging to approved cards. Editing, adding cards and approving permissions
+remain in the full shell.
+
 ## Dashboard API 1.1
 
 This shell requires HTTP API `1.1`. Routes remain under `/api/v1`, and the

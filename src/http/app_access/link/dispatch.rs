@@ -115,7 +115,7 @@ pub(super) async fn send(
         );
     }
     let mut resp = match route.target {
-        TargetKind::Module(p, _) => {
+        TargetKind::Module(p) => {
             if socket || path.starts_with("/m/") || path.starts_with("/n/") {
                 return None;
             }
@@ -225,13 +225,16 @@ pub(super) async fn resource_response(
     route: Route,
     inner: String,
 ) -> Option<Response> {
-    let TargetKind::Module(p, root) = route.target else {
+    let TargetKind::Module(p) = route.target else {
         return None;
+    };
+    let (root, card) = if matches!(inner.as_str(), "/assets/module.css" | "/assets/theme.css") {
+        ("/assets/".to_owned(), false)
+    } else {
+        p.resource_root(&inner)?
     };
     let socket = req.headers().contains_key(header::UPGRADE);
     if !matches!(*req.method(), Method::GET | Method::HEAD)
-        || !inner.starts_with(&root)
-            && !matches!(inner.as_str(), "/assets/module.css" | "/assets/theme.css")
         || socket != module_websocket_path(&inner)
         || req
             .headers()
@@ -243,10 +246,9 @@ pub(super) async fn resource_response(
     let query = req.uri().query().map_or(String::new(), |q| format!("?{q}"));
     let uri = format!("{inner}{query}").parse().ok()?;
     let decoded = clean(&uri)?;
-    if decoded
-        .strip_prefix(&root)
-        .is_some_and(|s| matches!(s, "settings" | "overview") || s.starts_with("~oq-link-"))
-    {
+    if decoded.strip_prefix(&root).is_some_and(|s| {
+        s == "settings" || (!card && s == "overview") || s.starts_with("~oq-link-")
+    }) {
         return None;
     }
     let range = req.headers().get(header::RANGE).cloned();

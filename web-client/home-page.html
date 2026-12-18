@@ -17,6 +17,19 @@
     dialog::backdrop { background:color-mix(in srgb, var(--bg) 70%, transparent) }
     dialog button { min-height:44px }
     #dismiss { color:var(--ink); background:transparent }
+    [hidden] { display:none !important }
+    .board section { height:100%; box-sizing:border-box }
+    .stack { overflow:auto; padding:0 12px 16px }
+    .stack h1 { font-size:1.35rem; margin:14px 4px; overflow-wrap:anywhere }
+    .stack p:empty { display:none }
+    .stack p, .board small { color:var(--muted) }
+    .cards { display:flex; flex-direction:column; gap:12px }
+    .board article, .detail { display:grid; grid-template-rows:auto minmax(0,1fr) }
+    .board article { background:var(--panel); border:1px solid var(--line); border-radius:var(--radius); overflow:hidden }
+    .board header { display:flex; justify-content:space-between; align-items:center; padding-inline:4px }
+    .board button { text-align:start; min-height:44px; overflow-wrap:anywhere; color:var(--mint); background:transparent; font-weight:600 }
+    .board button:disabled { color:var(--ink) }
+    .board article > div, .detail > div { min-width:0; min-height:0 }
   </style>
 </head>
 <body>

@@ -41,7 +41,7 @@ pub(crate) struct Link {
 
 #[derive(Clone)]
 enum TargetKind {
-    Module(Arc<pages::Page>, String),
+    Module(Arc<pages::Page>),
     App(ProxyConfig, jar::Jar),
 }
 
@@ -82,11 +82,11 @@ fn device(id: &TailnetIdentity) -> String {
 impl Link {
     fn resolve(&self, state: &AppState, access: &Access) -> Option<Route> {
         let (mut lease, target) = if let Some(page) = access.pages.live.get(&self.grant) {
-            let (root, binding, lease) = page.link_target(state)?;
+            let (binding, lease) = page.link_target(state)?;
             if self.binding != binding {
                 return None;
             }
-            (lease, TargetKind::Module(page.clone(), root))
+            (lease, TargetKind::Module(page.clone()))
         } else {
             let g = access.cookies.get(&self.grant)?;
             let cfg = state.config();
@@ -253,7 +253,7 @@ fn manage(
             // digest. Keep document and stream leases only for the same
             // live module instance, never across such a restart.
             let same_target = match (&previous.target, &route.target) {
-                (TargetKind::Module(a, _), TargetKind::Module(b, _)) => a.same_instance(b),
+                (TargetKind::Module(a), TargetKind::Module(b)) => a.same_instance(b),
                 (TargetKind::App(..), TargetKind::App(..)) => true,
                 _ => false,
             };
