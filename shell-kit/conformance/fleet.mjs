@@ -1,7 +1,7 @@
 import { execFileSync, fork, spawn } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import { once } from "node:events";
-import { existsSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
@@ -77,7 +77,8 @@ export function atlasArchive(hub) {
   const examples = existsSync(join(kit, "examples")) ? join(kit, "examples") : join(kit, "../examples");
   execFileSync("sh", ["build.sh", kit, build], { cwd: join(examples, "atlas"),
     env: { PATH: process.env.PATH, ORQELLA_HOME: hub.home, ORQELLA: daemon } });
-  return join(build, "dist/orqella-shell-0.1.0.tar.gz");
+  const { version } = JSON.parse(readFileSync(join(build, "shell.json"), "utf8"));
+  return join(build, `dist/orqella-shell-${version}.tar.gz`);
 }
 
 export async function installProducts(hub, page) {

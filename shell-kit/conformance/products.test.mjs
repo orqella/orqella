@@ -213,9 +213,10 @@ test("public products: Terminal PTY, Files, provider policy and VM Lab nested gu
     second.setDefaultTimeout(8000);
     await hub.unlock(second, "/__orqella/recovery");
     await choose(second, "io.orqella.examples.atlas");
-    await second.waitForFunction(() => window.OrqellaShell?.version === "0.1.0");
     const spec = join(hub.home, "atlas/shell.json");
-    await writeFile(spec, JSON.stringify({ ...JSON.parse(await readFile(spec)), version: "0.2.0" }));
+    const atlas = JSON.parse(await readFile(spec));
+    await second.waitForFunction(version => window.OrqellaShell?.version === version, atlas.version);
+    await writeFile(spec, JSON.stringify({ ...atlas, version: "0.2.0" }));
     hub.shell("pack", "atlas");
     const update = "atlas/dist/orqella-shell-0.2.0.tar.gz";
     hub.shell("install", update, "--approve", JSON.parse(hub.shell("install", update)).digest);
@@ -223,10 +224,10 @@ test("public products: Terminal PTY, Files, provider policy and VM Lab nested gu
     await second.waitForFunction(() => window.OrqellaShell?.version === "0.2.0");
     await second.goto(hub.origin + "/__orqella/recovery");
     second.once("dialog", dialog => dialog.accept());
-    await second.getByRole("button", { name: "Restore 0.1.0", exact: true }).click();
+    await second.getByRole("button", { name: `Restore ${atlas.version}`, exact: true }).click();
     await second.getByRole("button", { name: "Restore 0.2.0", exact: true }).waitFor();
     await second.goto(hub.origin);
-    await second.waitForFunction(() => window.OrqellaShell?.version === "0.1.0");
+    await second.waitForFunction(version => window.OrqellaShell?.version === version, atlas.version);
     await second.goto(hub.origin + "/__orqella/recovery");
     await choose(second, "io.orqella.shell");
     await second.waitForFunction(id => window.OrqellaShell?.generation === id, original);
