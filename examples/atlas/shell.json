@@ -8,8 +8,8 @@
     "sdk": 1,
     "broker": 1
   },
-  "version": "0.1.2",
-  "build": { "builder": "Atlas build.sh", "kit": "0.1.2" },
+  "version": "0.1.3",
+  "build": { "builder": "Atlas build.sh", "kit": "0.1.3" },
   "api_min": "1.1",
   "api_max": "1.1"
 }

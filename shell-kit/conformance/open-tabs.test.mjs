@@ -22,6 +22,7 @@ test("open tabs: changes offer a checked reload and protect ongoing work", packa
   const official = product("io.orqella.shell");
   const atlas = product("io.orqella.examples.atlas");
   const old = atlas.releases[0].generation;
+  const original = `Atlas ${atlas.releases[0].version}`;
   change("select", official.key);
   const panel = page.getByLabel("Dashboard change");
   const button = label => panel.getByRole("button", { name: label, exact: true });
@@ -47,10 +48,12 @@ test("open tabs: changes offer a checked reload and protect ongoing work", packa
   await check();
   change("select", atlas.key);
   await check();
-  await panel.getByText(/Atlas 0\.1\.0/).waitFor();
+  await panel.getByText(original).waitFor();
   assert.equal(await page.inputValue("#newDashboardName"), "Unsaved name");
   page.once("dialog", async dialog => {
-    assert.match(dialog.message(), /Atlas 0\.1\.0.*\n.*Unsaved work/);
+    const [destination, warning] = dialog.message().split("\n");
+    assert.ok(destination.includes(original));
+    assert.match(warning, /Unsaved work/);
     await dialog.dismiss();
   });
   await button("Reload").press("Enter");
@@ -73,7 +76,7 @@ test("open tabs: changes offer a checked reload and protect ongoing work", packa
   change("rollback", atlas.key, { generation: old });
   page.once("dialog", dialog => dialog.accept());
   await button("Reload").click();
-  await panel.getByText(/Atlas 0\.1\.0/).waitFor();
+  await panel.getByText(original).waitFor();
   assert.equal(await page.inputValue("#newDashboardName"), "Unsaved name");
   await page.route("**/api/v1/shell/products", route => route.abort());
   page.once("dialog", dialog => dialog.accept());
