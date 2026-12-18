@@ -36,6 +36,7 @@ impl Session {
             id: self.id,
             expires: self.expires,
             live: self.live.subscribe(),
+            home: None,
             pair: self.pair.clone(),
         }
     }
@@ -281,8 +282,16 @@ impl AppState {
                 hosts.insert(host.to_ascii_lowercase());
             }
         }
-        *self.tailnet_hosts.write().expect("tailnet hosts lock") = hosts;
+        let changed = {
+            let mut previous = self.tailnet_hosts.write().expect("tailnet hosts lock");
+            let changed = *previous != hosts;
+            *previous = hosts;
+            changed
+        };
         *self.tailnet_origins.write().expect("tailnet origins lock") = origins;
+        if changed {
+            self.app_access.lock().expect("app grants").homes.clear();
+        }
     }
 
     pub fn tailnet_host_allowed(&self, host: &str) -> bool {
@@ -326,6 +335,7 @@ impl AppState {
     }
 
     pub fn stop_tailnet(&self) {
+        self.app_access.lock().expect("app grants").homes.clear();
         self.tailnet.write().expect("tailnet lock").take();
         self.set_tailnet_endpoints(None, None);
         // Keep the established discovery bindings during a Direct outage.
@@ -432,6 +442,20 @@ impl AppState {
         let updated = Arc::new(candidate);
         let previous = std::mem::replace(&mut *guard, updated.clone());
         drop(guard);
+        if !previous.tailnet.home_apps.is_empty()
+            && (previous.machine_id != updated.machine_id
+                || previous.tailnet.enabled != updated.tailnet.enabled
+                || previous.tailnet.browser_control != updated.tailnet.browser_control
+                || previous.tailnet.browser_users != updated.tailnet.browser_users
+                || previous.tailnet.home_apps != updated.tailnet.home_apps
+                || previous
+                    .tailnet
+                    .home_apps
+                    .iter()
+                    .any(|app| previous.proxy(&app.mount) != updated.proxy(&app.mount)))
+        {
+            self.app_access.lock().expect("app grants").homes.clear();
+        }
         if previous.peers != updated.peers {
             let mut probes = self.peer_probes.lock().expect("peer probes");
             let mut health = self.peer_health.write().expect("peer health lock");

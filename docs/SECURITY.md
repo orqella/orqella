@@ -100,6 +100,11 @@
   before forwarding requests and denies upstream attempts to set either.
   Session loss or daemon restart requires a new launch. Revoking a pairing
   also closes live app connections authorized by that device or paired route.
+- [Independent Home Screen apps](HOME_APPS.md) are disabled by default.
+  A dedicated HTTPS service, exact local target, approved Serve login, fresh
+  device identity, live parent grant and separate browser pairing are required.
+  The browser is independent of the native app lock. Service hosts must never
+  be reassigned: the browser may retain upstream credentials and site storage.
 - State-changing shell `/api/` requests require `X-Orqella: 1` in addition
   to authorization. This header alone never grants access.
 - Browser `Origin`, when present, must be loopback or the canonical/app host.

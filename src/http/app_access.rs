@@ -7,6 +7,8 @@ use std::collections::HashMap;
 use std::sync::Mutex;
 use std::time::Instant;
 
+pub(super) mod home;
+
 const COOKIE: &str = "orqella_app_access";
 const CODE: &str = "__orqella_access";
 const TTL: Duration = Duration::from_secs(30);
@@ -34,6 +36,7 @@ struct Grant {
     machine: String,
     destination: Option<PairLease>,
     handoff: Option<Handoff>,
+    confirmed: bool,
 }
 
 // A browser load event can mean an error page. Only a request carrying
@@ -136,6 +139,7 @@ impl Grant {
 pub(crate) struct Access {
     codes: HashMap<String, (Instant, Grant)>,
     cookies: HashMap<String, Grant>,
+    pub(crate) homes: HashMap<(String, String), home::Connection>,
 }
 
 fn random() -> String {
@@ -203,6 +207,7 @@ pub(super) async fn issue(
                 target,
                 machine,
                 destination,
+                confirmed: !handoff,
                 handoff: receipt.as_ref().map(|id| Handoff {
                     id: id.clone(),
                     until: now + TTL,
@@ -243,10 +248,13 @@ pub(super) async fn confirm(
                 && grant.session == session
                 && grant.owner(&state, &grant.target).is_some()
         })
-        .and_then(|grant| grant.handoff.take())
-        .is_some_and(|h| {
-            h.until > Instant::now()
-                && matches!(*h.phase.lock().expect("handoff phase"), Phase::Delivered)
+        .is_some_and(|grant| {
+            let Some(h) = grant.handoff.take() else {
+                return false;
+            };
+            grant.confirmed = h.until > Instant::now()
+                && matches!(*h.phase.lock().expect("handoff phase"), Phase::Delivered);
+            grant.confirmed
         });
     (
         [(header::CACHE_CONTROL, "no-store")],
@@ -331,7 +339,10 @@ pub(super) fn check(
             return Err(Box::new(redirect(&clean)));
         }
         let (until, grant) = access.codes.remove(code).ok_or_else(denied)?;
-        if until <= Instant::now() || grant.owner(state, &target).is_none() {
+        let Some(parent) = grant.owner(state, &target) else {
+            return Err(denied());
+        };
+        if until <= Instant::now() {
             return Err(denied());
         }
         if let Some(handoff) = &grant.handoff {
@@ -364,6 +375,16 @@ pub(super) fn check(
         response
             .headers_mut()
             .insert(header::SET_COOKIE, cookie.parse().expect("app cookie"));
+        if target.node == "local"
+            && matches!(parent, AccessLease::Session { pair: None, .. })
+            && request_is_https(headers)
+            && headers.contains_key("tailscale-user-login")
+            && home::route(state, &target.mount, &target.host).is_some()
+        {
+            response
+                .headers_mut()
+                .insert("x-orqella-home", HeaderValue::from_static("direct-v1"));
+        }
         return Err(Box::new(response));
     }
     if let Some(owner) = owner {

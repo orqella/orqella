@@ -897,6 +897,7 @@ mod tests {
             auto_serve: true,
             browser_control: true,
             browser_users: Vec::new(),
+            home_apps: Vec::new(),
             fleet: true,
         }
     }

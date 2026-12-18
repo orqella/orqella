@@ -83,7 +83,13 @@ pub async fn serve(
         let app = app.clone();
         let host_state = Arc::clone(&host_state);
         async move {
+            if app_access::home::reserved(&host_state, &request) {
+                return Ok(app_access::home::serve(host_state, request).await);
+            }
             if let Some((mount, node)) = app_route_for_state(&host_state, request.headers()) {
+                if node.is_none() && request.uri().path() == "/__orqella_home/manage" {
+                    return Ok(app_access::home::manage(host_state, &mount, request).await);
+                }
                 let path = request.uri().path().to_string();
                 let query = request
                     .uri()

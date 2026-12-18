@@ -120,6 +120,7 @@ pub(crate) enum AccessLease {
         id: uuid::Uuid,
         expires: Instant,
         live: tokio::sync::watch::Receiver<()>,
+        home: Option<tokio::sync::watch::Receiver<()>>,
         pair: Option<PairLease>,
     },
 }
@@ -140,8 +141,15 @@ impl AccessLease {
     }
 
     pub fn valid(&self) -> bool {
-        if let Self::Session { expires, live, .. } = self
-            && (*expires <= Instant::now() || live.has_changed().is_err())
+        if let Self::Session {
+            expires,
+            live,
+            home,
+            ..
+        } = self
+            && (*expires <= Instant::now()
+                || live.has_changed().is_err()
+                || home.as_ref().is_some_and(|h| h.has_changed().is_err()))
         {
             return false;
         }
@@ -154,11 +162,13 @@ impl AccessLease {
             Self::Session {
                 expires,
                 mut live,
+                home,
                 pair,
                 ..
             } => {
                 tokio::select! {
                     _ = live.changed() => {},
+                    _ = async { if let Some(mut home) = home { let _ = home.changed().await; } }, if home.is_some() => {},
                     _ = tokio::time::sleep(expires.saturating_duration_since(Instant::now())) => {},
                     _ = async { if let Some(pair) = pair { pair.revoked().await } }, if pair.is_some() => {},
                 }

@@ -532,6 +532,10 @@ pub struct TailnetConfig {
     /// list restricts every login, including the hub owner's.
     #[serde(default)]
     pub browser_users: Vec<String>,
+    /// Explicit, operator-owned service hostnames for independent mobile
+    /// web apps. One FQDN per local mount. Never configured by a module.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub home_apps: Vec<HomeApp>,
     /// Discover every Orqella hub on the tailnet and authorize peer API
     /// requests by verified Tailscale Serve identity. Tailscale ACLs decide
     /// which machines can reach this hub's Serve port; Orqella pairing is not
@@ -549,9 +553,20 @@ impl Default for TailnetConfig {
             auto_serve: true,
             browser_control: true,
             browser_users: Vec::new(),
+            home_apps: Vec::new(),
             fleet: true,
         }
     }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct HomeApp {
+    pub mount: String,
+    pub host: String,
+    pub machine_id: String,
+    pub app_host: String,
+    pub upstream: String,
 }
 
 fn default_tailnet_serve_port() -> u16 {
@@ -581,7 +596,7 @@ fn default_mcp_profile() -> String {
     "read".into()
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ProxyConfig {
     pub id: String,
     #[serde(default)]

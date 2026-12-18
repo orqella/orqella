@@ -95,6 +95,7 @@ pub(crate) fn raw_proxy_rest(path: &str, mount: &str) -> Option<String> {
 
 const SESSION_COOKIE: &str = "orqella_session";
 const APP_COOKIE: &str = "orqella_app_access";
+pub(crate) const HOME_COOKIE: &str = "__Host-orqella_home";
 
 /// Remove the dashboard session cookie from an upstream request while leaving
 /// application cookies intact. The shell cookie is authority over the local
@@ -119,7 +120,9 @@ pub(crate) fn strip_session_cookie(headers: &mut HeaderMap) {
             .filter(|part| !part.is_empty())
             .filter(|part| {
                 let name = part.split('=').next().unwrap_or_default().trim();
-                !name.eq_ignore_ascii_case(SESSION_COOKIE) && !name.eq_ignore_ascii_case(APP_COOKIE)
+                !name.eq_ignore_ascii_case(SESSION_COOKIE)
+                    && !name.eq_ignore_ascii_case(APP_COOKIE)
+                    && !name.eq_ignore_ascii_case(HOME_COOKIE)
             })
             .collect::<Vec<_>>();
         if !kept.is_empty()
@@ -135,7 +138,9 @@ pub(crate) fn strip_session_cookie(headers: &mut HeaderMap) {
 pub(crate) fn set_cookie_allowed(value: &HeaderValue) -> bool {
     value.to_str().ok().is_none_or(|text| {
         let name = text.split('=').next().unwrap_or_default().trim();
-        !name.eq_ignore_ascii_case(SESSION_COOKIE) && !name.eq_ignore_ascii_case(APP_COOKIE)
+        !name.eq_ignore_ascii_case(SESSION_COOKIE)
+            && !name.eq_ignore_ascii_case(APP_COOKIE)
+            && !name.eq_ignore_ascii_case(HOME_COOKIE)
     })
 }
 
@@ -172,6 +177,15 @@ pub async fn handle(
     else {
         return (StatusCode::NOT_FOUND, "unknown proxy mount").into_response();
     };
+    handle_config(state, config, rest, request).await
+}
+
+pub(crate) async fn handle_config(
+    state: Arc<AppState>,
+    config: ProxyConfig,
+    rest: String,
+    request: Request<Body>,
+) -> Response {
     let request_host = request
         .headers()
         .get(header::HOST)
@@ -212,7 +226,7 @@ pub async fn handle(
     // slash (`%2F`) into a real path separator. ComfyUI's userdata API uses
     // `workflows%2F<file>`, so forward the raw path instead and keep the
     // decoded value only for validation.
-    let raw_rest = raw_proxy_rest(request.uri().path(), &mount).unwrap_or_else(|| rest.clone());
+    let raw_rest = raw_proxy_rest(request.uri().path(), &config.id).unwrap_or_else(|| rest.clone());
     let (mut parts, body) = request.into_parts();
     if parts.headers.contains_key(header::UPGRADE) {
         if !config.websocket {
@@ -597,6 +611,9 @@ fn rewrite_location(
 }
 
 fn skip_request_header(name: &str) -> bool {
+    if name.to_ascii_lowercase().starts_with("tailscale-") {
+        return true;
+    }
     matches!(
         name.to_ascii_lowercase().as_str(),
         "host"
@@ -614,15 +631,13 @@ fn skip_request_header(name: &str) -> bool {
             | "x-orqella-bridge-token"
             | "x-orqella-peer-token"
             | "x-orqella-app-mode"
+            | "x-orqella-home"
             | "forwarded"
             | "x-forwarded-for"
             | "x-forwarded-host"
             | "x-forwarded-proto"
             | "x-forwarded-port"
             | "x-real-ip"
-            | "tailscale-user-login"
-            | "tailscale-user-name"
-            | "tailscale-user-profile-pic"
     )
 }
 

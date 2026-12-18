@@ -1339,6 +1339,7 @@ dependencies = [
  "mime_guess",
  "minisign-verify",
  "network-interface",
+ "percent-encoding",
  "rand 0.8.8",
  "reqwest",
  "rmcp",
