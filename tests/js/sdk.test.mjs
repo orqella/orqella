@@ -5,7 +5,7 @@ import vm from "node:vm";
 
 const source = readFileSync(new URL("../../src/assets/sdk.js", import.meta.url), "utf8");
 
-function harness({ hash = "", websocket = true } = {}) {
+function harness({ hash = "", pathname = "/m/demo/index.html", websocket = true } = {}) {
   const sent = [];
   const listeners = [];
   const appended = [];
@@ -43,11 +43,7 @@ function harness({ hash = "", websocket = true } = {}) {
   };
   const window = {
     crypto: { randomUUID: () => "test-document" },
-    location: {
-      hash,
-      href: `http://orqella.localhost:9477/m/demo/index.html${hash}`,
-      host: "orqella.localhost:9477",
-    },
+    location: new URL(`http://orqella.localhost:9477${pathname}${hash}`),
     scrollY: 0,
     addEventListener(type, callback) {
       listeners.push({ type, callback });
@@ -340,6 +336,19 @@ test("module websocket URLs receive the frame token but other URLs do not", () =
     "ws://orqella.localhost:9477/m/demo/ws?__orqella_ws=already",
   );
   assert.equal(new URL(existing.url).searchParams.get("__orqella_ws"), "already");
+});
+
+test("Home Screen sockets keep the frame's scope only on the selected machine and module", () => {
+  const root = "/n/laptop/m/demo/";
+  const scoped = `${root}~oq-link-${"a".repeat(32)}/`;
+  const h = harness({ hash: "#__orqella_ws=ws-secret", pathname: `${scoped}index.html` });
+  const socket = (path) => new URL(new h.window.WebSocket(`ws://${h.window.location.host}${path}`).url);
+  assert.equal(socket(`${root}ws/live`).pathname, `${scoped}ws/live`);
+  assert.equal(socket(`${scoped}ws/live`).pathname, `${scoped}ws/live`);
+  assert.equal(socket(`${root}ws/live`).searchParams.get("__orqella_ws"), "ws-secret");
+  for (const path of ["/m/demo/ws/live", "/n/laptop/m/other/ws/live", "/n/other/m/demo/ws/live"]) {
+    assert.equal(socket(path).pathname, path);
+  }
 });
 
 test("context updates refresh the theme stylesheet in place with a cache bust", () => {
