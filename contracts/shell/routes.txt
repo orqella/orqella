@@ -125,6 +125,7 @@ GET /api/v1/update/status daemon.status shell administration json
 GET /api/v1/update/peer-status daemon.fleet shell fleet json
 GET /api/v1/proxy/{mount} apps.status shell+ apps json
 POST /api/v1/apps/access apps.access shell apps json
+POST /api/v1/pages/access pages.access shell modules json
 POST /api/v1/apps/handoff apps.handoff shell apps json
 GET /api/v1/downloads/{id} downloads.bare shell modules stream
 GET /api/v1/downloads/{id}/{filename} downloads.file shell modules stream

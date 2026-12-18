@@ -8,6 +8,7 @@ use std::sync::Mutex;
 use std::time::Instant;
 
 pub(super) mod home;
+pub(super) mod pages;
 
 const COOKIE: &str = "orqella_app_access";
 const CODE: &str = "__orqella_access";
@@ -137,6 +138,7 @@ impl Grant {
 
 #[derive(Default)]
 pub(crate) struct Access {
+    pages: pages::Pages,
     codes: HashMap<String, (Instant, Grant)>,
     cookies: HashMap<String, Grant>,
     pub(crate) homes: HashMap<(String, String), home::Connection>,

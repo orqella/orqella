@@ -1075,6 +1075,13 @@ impl AppState {
         scope: &str,
         supplied: &str,
     ) -> Option<(Option<AccessLease>, Option<uuid::Uuid>)> {
+        let delegated = |lease: &Option<AccessLease>| match lease {
+            Some(AccessLease::Session {
+                id, home: Some(_), ..
+            }) => Some(*id),
+            _ => None,
+        };
+        let page = delegated(&crate::pairing::current_access());
         self.ws_tokens
             .read()
             .expect("ws token lock")
@@ -1083,6 +1090,7 @@ impl AppState {
             .find(|grant| {
                 crate::pairing::constant_time_eq(grant.token.as_bytes(), supplied.as_bytes())
                     && grant.owner.as_ref().is_none_or(AccessLease::valid)
+                    && delegated(&grant.owner) == page
             })
             .map(|grant| (grant.owner.clone(), grant.backend))
     }
@@ -1106,6 +1114,13 @@ impl AppState {
     }
 
     pub(crate) fn access_generation(&self, id: uuid::Uuid) -> Option<AccessLease> {
+        // A delegated page generation is only addressable through its
+        // authenticated route, never by presenting its media token alone.
+        if let Some(lease @ AccessLease::Session { home: Some(_), .. }) =
+            crate::pairing::current_access()
+        {
+            return (lease.id() == id && lease.valid()).then_some(lease);
+        }
         self.sessions
             .read()
             .expect("session lock")
@@ -1289,6 +1304,53 @@ mod coverage_tests {
         prune_audit(&path);
         // Invalid UTF-8 is left untouched rather than truncated to garbage.
         assert_eq!(std::fs::metadata(&path).unwrap().len(), 3 * 1024 * 1024);
+    }
+
+    #[tokio::test]
+    async fn page_capabilities_require_their_own_live_route_and_parent() {
+        let root = tempfile::tempdir().unwrap();
+        let state = AppState::new(paths(root.path()), Config::default())
+            .await
+            .unwrap();
+        let parent = state.session_grant(&state.issue_session(None)).unwrap();
+        let dashboard = crate::pairing::REQUEST_ACCESS
+            .scope(Some(parent.clone()), async { state.ws_token("probe") })
+            .await;
+        let make_page = || {
+            let mut lease = parent.clone();
+            let AccessLease::Session { id, home, .. } = &mut lease else {
+                unreachable!()
+            };
+            *id = uuid::Uuid::new_v4();
+            let (live, watch) = tokio::sync::watch::channel(());
+            *home = Some(watch);
+            (live, lease)
+        };
+        let (live, native) = make_page();
+        let (_connection, browser) = make_page();
+        let token = crate::pairing::REQUEST_ACCESS
+            .scope(Some(native.clone()), async {
+                let token = state.ws_token("probe");
+                assert!(state.socket_grant("probe", &token).is_some());
+                assert!(state.socket_grant("probe", &dashboard).is_none());
+                assert!(state.access_generation(native.id()).is_some());
+                assert!(state.access_generation(parent.id()).is_none());
+                token
+            })
+            .await;
+        assert!(state.socket_grant("probe", &token).is_none());
+        assert!(state.access_generation(native.id()).is_none());
+        crate::pairing::REQUEST_ACCESS
+            .scope(Some(browser.clone()), async {
+                assert!(state.socket_grant("probe", &token).is_none());
+                assert!(state.access_generation(native.id()).is_none());
+            })
+            .await;
+        drop(live);
+        assert!(!native.valid());
+        assert!(browser.valid());
+        state.end_session(parent.id());
+        assert!(!browser.valid());
     }
 
     #[tokio::test]

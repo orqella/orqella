@@ -14,6 +14,7 @@ const ROOT: &str = "/__orqella_home/";
 const INGRESS: &str = "/__orqella_home_service/";
 
 pub(crate) struct Connection {
+    generation: uuid::Uuid,
     route: HomeApp,
     login: String,
     grant: String,
@@ -42,8 +43,35 @@ pub(super) fn route(state: &AppState, mount: &str, app_host: &str) -> Option<Hom
     let config = state.config();
     let routes = &config.tailnet.home_apps;
     let app = routes.iter().find(|r| r.mount == mount)?;
-    let proxy = config.proxy(mount)?;
-    let upstream = url::Url::parse(&app.upstream).ok()?;
+    if let Some(module) = &app.module {
+        if util::validate_module_id(module).is_err()
+            || !app_host.is_empty()
+            || !app.app_host.is_empty()
+            || !app.upstream.is_empty()
+            || config.proxy(mount).is_some()
+            || routes
+                .iter()
+                .filter(|r| r.module.as_ref() == Some(module))
+                .count()
+                != 1
+        {
+            return None;
+        }
+    } else {
+        let proxy = config.proxy(mount)?;
+        let upstream = url::Url::parse(&app.upstream).ok()?;
+        if !matches!(upstream.scheme(), "http" | "https")
+            || !upstream.username().is_empty()
+            || upstream.password().is_some()
+            || upstream.query().is_some()
+            || upstream.fragment().is_some()
+            || proxy.host.as_deref() != Some(app_host)
+            || app.app_host != app_host
+            || proxy.base_url != app.upstream
+        {
+            return None;
+        }
+    }
     let (label, suffix) = app.host.split_once('.')?;
     let hosts = state.tailnet_hosts.read().expect("tailnet hosts");
     if !config.tailnet.enabled
@@ -62,11 +90,6 @@ pub(super) fn route(state: &AppState, mount: &str, app_host: &str) -> Option<Hom
             .iter()
             .any(|hub| hub.split_once('.').is_some_and(|(_, s)| s == suffix))
         || hosts.contains(&app.host)
-        || !matches!(upstream.scheme(), "http" | "https")
-        || !upstream.username().is_empty()
-        || upstream.password().is_some()
-        || upstream.query().is_some()
-        || upstream.fragment().is_some()
         || app.host == config.canonical_host()
         || config.proxy.iter().any(|p| {
             p.host
@@ -80,13 +103,20 @@ pub(super) fn route(state: &AppState, mount: &str, app_host: &str) -> Option<Hom
             != 1
         || config.machine_id.is_empty()
         || app.machine_id != config.machine_id
-        || proxy.host.as_deref() != Some(app_host)
-        || app.app_host != app_host
-        || proxy.base_url != app.upstream
     {
         return None;
     }
     Some(app.clone())
+}
+
+pub(super) fn page_route(state: &AppState, module: &str) -> Option<HomeApp> {
+    let config = state.config();
+    let binding = config
+        .tailnet
+        .home_apps
+        .iter()
+        .find(|a| a.module.as_deref() == Some(module))?;
+    route(state, &binding.mount, "")
 }
 
 async fn source(state: &AppState, headers: &HeaderMap) -> Option<TailnetIdentity> {
@@ -110,6 +140,9 @@ async fn source(state: &AppState, headers: &HeaderMap) -> Option<TailnetIdentity
 }
 
 fn owner(state: &AppState, access: &Access, route: &HomeApp, key: &str) -> Option<AccessLease> {
+    if let Some(module) = &route.module {
+        return access.pages.live.get(key)?.independent(state, module);
+    }
     let grant = access.cookies.get(key)?;
     // A handoff must have been consumed by the dashboard confirmation.
     if !grant.confirmed || grant.machine != route.machine_id {
@@ -146,19 +179,34 @@ pub(in crate::http) async fn manage(
     let Some(host) = host_name(headers) else {
         return unavailable();
     };
+    let Some(app) = route(&state, mount, host) else {
+        return unavailable();
+    };
+    manage_route(&state, app, request).await
+}
+
+pub(super) async fn manage_page(
+    state: Arc<AppState>,
+    module: &str,
+    request: Request<Body>,
+) -> Response {
+    let Some(app) = page_route(&state, module) else {
+        return unavailable();
+    };
+    manage_route(&state, app, request).await
+}
+
+async fn manage_route(state: &AppState, app: HomeApp, request: Request<Body>) -> Response {
+    let headers = request.headers();
     if request.method() != Method::POST
         || request.uri().query().is_some()
         || headers.contains_key(header::ORIGIN)
         || headers.contains_key("sec-fetch-site")
         || headers.contains_key(header::UPGRADE)
-        || route(&state, mount, host).is_none()
     {
         return unavailable();
     }
-    let Some(identity) = source(&state, headers).await else {
-        return unavailable();
-    };
-    let Some(app) = route(&state, mount, host) else {
+    let Some(identity) = source(state, headers).await else {
         return unavailable();
     };
     let Some(key) = cookie_value(headers, COOKIE) else {
@@ -168,7 +216,7 @@ pub(in crate::http) async fn manage(
         .get("x-orqella-home")
         .and_then(|v| v.to_str().ok())
         .unwrap_or("");
-    manage_verified(&state, app, &identity, key, action)
+    manage_verified(state, app, &identity, key, action)
 }
 
 fn manage_verified(
@@ -193,10 +241,21 @@ fn manage_verified(
         return (no_store, Json(json!({"stopped":true}))).into_response();
     }
     let now = Instant::now();
-    let Access { homes, cookies, .. } = &mut *access;
+    let Access {
+        homes,
+        cookies,
+        pages,
+        ..
+    } = &mut *access;
     homes.retain(|_, h| {
         (h.token.is_some() || h.until > now)
-            && cookies.get(&h.grant).is_some_and(|g| g.valid(state))
+            && match &h.route.module {
+                Some(id) => pages
+                    .live
+                    .get(&h.grant)
+                    .is_some_and(|p| p.independent(state, id).is_some()),
+                None => cookies.get(&h.grant).is_some_and(|g| g.valid(state)),
+            }
     });
     if action != "pair" || (homes.len() >= 1024 && !homes.contains_key(&slot)) {
         return unavailable();
@@ -206,6 +265,7 @@ fn manage_verified(
     homes.insert(
         slot,
         Connection {
+            generation: uuid::Uuid::new_v4(),
             route: app,
             login: identity.login_name.clone(),
             grant: key.to_owned(),
@@ -275,6 +335,17 @@ async fn serve_verified(
     let read = matches!(*request.method(), Method::GET | Method::HEAD)
         && !headers.contains_key(header::UPGRADE);
     let install = read && path == ROOT;
+    // Opaque frames omit SameSite cookies. Match the daemon's public static
+    // asset contract, but only behind this device's live pairing and whois.
+    // HTML still needs the browser cookie; media and sockets require their
+    // own capabilities and are scoped again by the page dispatcher.
+    let asset = app.module.as_ref().is_some_and(|id| {
+        let raw = request.uri().path();
+        (read || (request.method() == Method::GET && module_websocket_path(raw)))
+            && (raw.starts_with(&format!("/m/{id}/")) || raw.starts_with("/assets/"))
+            && !module_document_path(raw)
+            && headers.get(header::ORIGIN).is_none_or(|v| v == "null")
+    });
     if route(&state, &app.mount, &app.app_host).as_ref() != Some(&app)
         || !crate::tailnet::browser_identity_allowed(&state.config().tailnet, &identity.login_name)
         || headers.contains_key("service-worker")
@@ -282,6 +353,7 @@ async fn serve_verified(
             .get("sec-fetch-dest")
             .is_some_and(|v| v == "serviceworker")
         || (!install
+            && !asset
             && ((!same && (!read || headers.contains_key(header::ORIGIN)))
                 || headers
                     .get("sec-fetch-site")
@@ -313,7 +385,7 @@ async fn serve_verified(
     };
     state.refresh_shell_sessions();
     let slot = (app.host.clone(), identity.node_id);
-    let lease = {
+    let (lease, page_grant) = {
         let mut access = state.app_access.lock().expect("app grants");
         let Some(home) = access.homes.get(&slot) else {
             return unavailable();
@@ -324,6 +396,7 @@ async fn serve_verified(
         let Some(mut lease) = owner(&state, &access, &app, &home.grant) else {
             return unavailable();
         };
+        let page_grant = access.pages.live.get(&home.grant).cloned();
         let home = access.homes.get_mut(&slot).expect("slot held");
         if let Some(data) = pin {
             if home.attempts >= 5 || home.token.is_some() || home.until <= Instant::now() {
@@ -366,14 +439,34 @@ async fn serve_verified(
                 unavailable()
             };
         }
-        if !paired {
+        if !paired && !(asset && home.token.is_some()) {
             return unavailable();
         }
-        if let AccessLease::Session { home: watch, .. } = &mut lease {
+        if let AccessLease::Session {
+            id, home: watch, ..
+        } = &mut lease
+        {
+            *id = home.generation;
             *watch = Some(home.live.subscribe());
         }
-        lease
+        (lease, page_grant.map(|p| (p, !paired)))
     };
+    if app.module.is_some() {
+        let Some((page, anonymous)) = page_grant else {
+            return unavailable();
+        };
+        let Some(router) = request.extensions_mut().remove::<Router>() else {
+            return unavailable();
+        };
+        request
+            .extensions_mut()
+            .insert(pages::Direct(page.with_owner(lease.clone()), anonymous));
+        return tokio::select! {
+            biased;
+            _ = lease.revoked() => unavailable(),
+            response = router.oneshot(request) => response.unwrap_or_else(|_|unavailable()),
+        };
+    }
     // Bypass the dashboard router entirely, including for /api, /m, etc.
     // Freeze the reviewed mount so a concurrent reconfigure cannot retarget it.
     let Some(config) = state

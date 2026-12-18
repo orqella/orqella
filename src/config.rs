@@ -565,7 +565,11 @@ pub struct HomeApp {
     pub mount: String,
     pub host: String,
     pub machine_id: String,
+    #[serde(default)]
+    pub module: Option<String>,
+    #[serde(default)]
     pub app_host: String,
+    #[serde(default)]
     pub upstream: String,
 }
 

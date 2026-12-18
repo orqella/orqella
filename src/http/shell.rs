@@ -792,7 +792,23 @@ pub(super) async fn health(State(state): State<Arc<AppState>>, headers: HeaderMa
     .into_response()
 }
 
-pub(super) async fn info(State(state): State<Arc<AppState>>) -> Response {
+pub(super) async fn info(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
+    // An older bridge would treat the virtual page host as a proxy mount.
+    // This hint only negotiates UI support; it never authorizes a request.
+    let mut platform = capabilities::platform();
+    if headers
+        .get(header::USER_AGENT)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|ua| {
+            ua.split_ascii_whitespace()
+                .any(|part| part == "OrqellaPageBridge/1")
+        })
+    {
+        platform["features"]
+            .as_array_mut()
+            .expect("features")
+            .push(json!("modules.home"));
+    }
     let config = state.config();
     let shell = crate::shells::resolve(&state.paths, &config);
     let mut summary = config.config_summary();
@@ -813,7 +829,7 @@ pub(super) async fn info(State(state): State<Arc<AppState>>) -> Response {
             "min": crate::shells::API_FLOOR,
         },
         "shell": shell.to_json(),
-        "platform": capabilities::platform(),
+        "platform": platform,
         "sdk_protocol": crate::shells::SDK_PROTOCOL,
         "broker_protocol": crate::shells::BROKER_PROTOCOL,
         "dashboard_document": {

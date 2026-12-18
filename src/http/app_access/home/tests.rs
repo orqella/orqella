@@ -15,6 +15,7 @@ async fn independent_app_is_scoped_to_the_native_grant_machine_and_verified_devi
     let root = tempfile::tempdir().unwrap();
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let app = HomeApp {
+        module: None,
         mount: "demo".into(),
         host: "app.example.ts.net".into(),
         machine_id: "studio".into(),

@@ -1,8 +1,45 @@
-# Independent Home Screen apps — experimental
+# Home Screen modules and independent web apps — preview
 
 This is an opt-in contract for a test hub and Mobile 0.8.0. It has been
 exercised with simulated Serve and `whois`, not on a live tailnet. The
 ordinary mobile bridge, Android pins and launcher entries need no new route.
+
+## Standalone module pages
+
+Open an enabled module page on the selected machine. In the official
+dashboard open the menu and choose **Add to Home Screen**; in Atlas use
+the action on the expanded page. In the preview, use **Home Screen** for
+Android pins, launcher entries or a browser installation. The background
+option works with embedded or system Tailscale and needs Mobile running
+and unlocked. Browser approval belongs to one profile, hub and target.
+Open the installed icon before approving; compare the labels in both views.
+
+Custom modules need no changes. The icon opens the module's page entry
+on that machine, not a settings view, card or a saved internal location.
+The standalone host supports the module SDK, same-module navigation,
+fullscreen and the recording broker where the client permits them. It
+has no dashboard navigation, file picker, full-app launcher or download
+handler. Open the full dashboard for these actions. Enabling a page never
+grants additional permissions. A peer must support verified machine
+identity, module access revisions and checked grants.
+
+**Wire contract.** The hub advertises `modules.home` in `/api/v1/info`
+to dashboard clients announcing `OrqellaPageBridge/1`. This is a display
+hint only. `POST /api/v1/pages/access` requires a live dashboard session,
+its revision and `{machine, node, module}`. The one-use code expires after
+30 seconds. The `.pages.orqella.invalid` hostname identifies the hub,
+route, verified machine and module; it is never resolved. The bridge dials
+the original hub, retaining its Host and supplying `X-Orqella-Page-Host`.
+Never configure a proxy with a virtual page name.
+
+The page grant cannot authenticate the dashboard or another module. The
+host exposes one projected inventory entry, validates the installation
+and forwards checked RPC through the normal permission machinery. The
+module runs in an opaque sandbox. The bridge supplies `~oq-` paths for
+read-only frame resources, without giving the frame a cookie or a native
+adapter. Media and sockets have separate capabilities. Lock and grant
+replacement cancel the native and background streams. Reconnect by
+opening the same dashboard; never replay an interrupted submission.
 
 ## Operator configuration
 
@@ -20,7 +57,26 @@ upstream = "http://127.0.0.1:8080"
 
 `mount`, `app_host` and `upstream` must exactly match the local proxy's
 `id`, `host` and `base_url`. Do not put credentials, a query or a fragment
-in the upstream. The server must be loopback-only with the dashboard enabled,
+in the upstream.
+
+For a **local module page** use a separate service and a unique mount
+label, with no corresponding proxy, `app_host` or `upstream`:
+
+```toml
+[[tailnet.home_apps]]
+mount = "probe"
+module = "custom.probe"
+host = "probe.example.ts.net"
+machine_id = "replace-with-the-existing-hub-machine-id"
+```
+
+Map this service to `/__orqella_home_service/probe/` as below. One binding
+per module. A module browser gets a separate scoped page session and
+stream generation, not an upstream account or dashboard cookie. Static
+assets can load without a browser cookie from the paired device; top-level
+and module HTML require the cookie. Test nested HTML on the intended client.
+
+For either type the server must be loopback-only with the dashboard enabled,
 and `tailnet.enabled` and `tailnet.browser_control` must be true. Use a
 dedicated lowercase service name in the hub's own `.ts.net` DNS suffix, never
 the hub's name, an alias for another app, or a different port on the same
@@ -57,12 +113,13 @@ machine, even after removing a binding.
 ## Native and browser contract
 
 1. Open the local app normally from an authenticated system-Tailscale
-   dashboard. A successful one-use code exchange on its canonical app Host
+   dashboard, or open a local module preview. A successful one-use code exchange
    advertises `X-Orqella-Home: direct-v1` for an eligible binding. The
    native client waits for a successful app response and any verified
    handoff. The daemon also checks handoff confirmation.
 2. On explicit user action the native client sends `POST /__orqella_home/manage`
-   to the original HTTPS hub with the canonical app Host, current app grant
+   to the original HTTPS hub with the canonical app Host (or virtual page
+   routing header for modules), current grant
    cookie and `X-Orqella-Home: pair` or `stop`. No browser Origin, redirects
    or dashboard credential. The response contains either an install URL and
    eight-digit code, or `{"stopped":true}`. Never log cookies, codes or
@@ -78,7 +135,7 @@ machine, even after removing a binding.
    `whois`, the user and node, reviewed configuration and parent grant.
    Eight simultaneous lookups are allowed; the queue times out in five
    seconds. Measure app startup, fan-out and daemon load on a real hub.
-5. All app paths, including `/api` and `/m`, go only to the configured
+5. For forwarded apps all paths, including `/api` and `/m`, go only to the configured
    upstream. The proxy strips private cookies and identity headers and
    drops upstream Domain cookies. Service workers, cross-site sign-in
    returns and apps requiring shared-domain cookies are unsupported.

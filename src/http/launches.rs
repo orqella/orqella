@@ -61,7 +61,7 @@ async fn lookup(state: &AppState, peer: &PeerConfig, node: &str, cached: bool) -
     Ok(id.to_owned())
 }
 
-async fn verified_machine(state: &AppState, id: &str) -> Result<String> {
+pub(super) async fn verified_machine(state: &AppState, id: &str) -> Result<String> {
     let peer = route(state, id)?;
     let live = lookup(state, &peer, "local", false).await?;
     if live != peer.effective_machine_id() || !same_route(state, id, &peer) {

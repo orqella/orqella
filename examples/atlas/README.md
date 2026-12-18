@@ -1,19 +1,19 @@
 # Atlas
 
 Atlas is one dashboard for browsers, Connect, Desktop, Android and iOS. Its
-only build inputs are this directory, a verified Shell Kit 0.1.3 archive,
+only build inputs are this directory, a verified Shell Kit 0.1.4 archive,
 Node and the `orqella` executable. No official shell source is needed.
 
 ```sh
 set -e
-archive=orqella-shell-kit-0.1.3.tar.gz
+archive=orqella-shell-kit-0.1.4.tar.gz
 minisign -Vm "$archive.sha256" -p /trusted/orqella/release/orqella-update.pub
 sha256sum "$archive" | cmp - "$archive.sha256"
 mkdir kit
 tar -xzf "$archive" -C kit
 sh build.sh ./kit ./build
-orqella shell verify ./build/dist/orqella-shell-0.1.3.tar.gz
-sh check.sh ./kit ./build/dist/orqella-shell-0.1.3.tar.gz
+orqella shell verify ./build/dist/orqella-shell-0.1.4.tar.gz
+sh check.sh ./kit ./build/dist/orqella-shell-0.1.4.tar.gz
 ```
 
 For the last step, follow **Run a candidate offline** in the kit README
@@ -25,7 +25,7 @@ for real client checks before release.
 For shared-origin Connect, use the kit's **Public Connect** instructions with
 the Atlas archive and `navigation.json`. Pack the returned `connect_report`
 with `orqella shell pack ./build --connect-report report.json --output final`.
-Re-run `sh check.sh ./kit ./final/orqella-shell-0.1.3.tar.gz` with
+Re-run `sh check.sh ./kit ./final/orqella-shell-0.1.4.tar.gz` with
 `ORQELLA_CONNECT_SITE` set to check the final bytes on all five clients.
 The ordinary archive remains usable outside shared-origin Connect.
 

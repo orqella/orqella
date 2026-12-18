@@ -252,6 +252,21 @@ function draw(module, surface, expanded = false, path = "/", dashboardId, replac
   root.classList.toggle("expanded", expanded);
   if (expanded) {
     button(root, "Back to modules", () => show("Modules"));
+    if (surface === "page" && module.enabled && module.has_page && info.platform.features.includes("modules.home") &&
+        hub.adapter.resolveApp && hub.adapter.openApp) {
+      const target = { machine: info.config.machine_id, node: node.id, module: module.id };
+      button(root, "Add to Home Screen", async () => {
+        const signal = AbortSignal.timeout(15000);
+        const grant = await hub.request("/api/v1/pages/access", { method: "POST", body: target, signal });
+        const host = new URL(grant.origin).hostname;
+        if (grant.origin !== `http://${host}` || !/^[a-f0-9]{48}\.pages\.orqella\.invalid$/.test(host) ||
+            !/^[a-f0-9]{32}$/.test(grant.code)) throw new Error("Invalid page grant");
+        const base = await hub.adapter.resolveApp({ host, node: target.node, mount: module.id }, signal);
+        if (!root.isConnected || node.id !== target.node) return;
+        if (!await hub.adapter.openApp({ title: `${grant.title} · ${target.node}`,
+          url: `${base}/?__orqella_access=${grant.code}` })) throw new Error("Could not open the module");
+      });
+    }
     const heading = root.querySelector("h2");
     heading.tabIndex = -1;
     heading.focus();

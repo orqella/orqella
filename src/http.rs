@@ -84,6 +84,7 @@ pub async fn serve(
         let host_state = Arc::clone(&host_state);
         async move {
             if app_access::home::reserved(&host_state, &request) {
+                request.extensions_mut().insert(app);
                 return Ok(app_access::home::serve(host_state, request).await);
             }
             if let Some((mount, node)) = app_route_for_state(&host_state, request.headers()) {
@@ -472,6 +473,7 @@ pub fn router(state: Arc<AppState>) -> Router {
         )
         .route("/api/v1/proxy/{mount}", get(proxies::proxy_status))
         .route("/api/v1/apps/access", post(app_access::issue))
+        .route("/api/v1/pages/access", post(app_access::pages::issue))
         .route("/api/v1/apps/handoff", post(app_access::confirm))
         .route(
             "/api/v1/downloads/{id}",
@@ -835,6 +837,13 @@ async fn host_and_csrf(
     request: Request<Body>,
     next: Next,
 ) -> Response {
+    if request
+        .extensions()
+        .get::<app_access::pages::Direct>()
+        .is_some()
+    {
+        return app_access::pages::serve(state, request, next).await;
+    }
     let method = request.method().clone();
     let path = request.uri().path();
     if !host_allowed_state(&state, request.headers(), path) {
@@ -872,6 +881,9 @@ async fn host_and_csrf(
     // Every other API route, including reads, requires full access.
     // X-Orqella is only CSRF protection.
     state.refresh_shell_sessions();
+    if request.headers().contains_key("x-orqella-page-host") {
+        return app_access::pages::serve(state, request, next).await;
+    }
     if method == Method::GET
         && (matches!(path, "/" | "/__orqella/recovery" | "/__orqella/open-app")
             || path.starts_with("/__orqella/ui/"))

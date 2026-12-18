@@ -12,6 +12,15 @@ pub(super) struct RpcRequest {
     instance_id: Option<uuid::Uuid>,
 }
 
+impl RpcRequest {
+    pub(super) fn for_page(&self, instance: &str) -> bool {
+        self.instance_id
+            .is_some_and(|id| id.to_string() == instance)
+            && self.grant_ids.is_some()
+            && !matches!(self.method.as_str(), "app.open" | "download.prepare")
+    }
+}
+
 pub(super) async fn module_rpc(
     State(state): State<Arc<AppState>>,
     Path(id): Path<String>,
