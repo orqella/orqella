@@ -138,8 +138,12 @@ machine, even after removing a binding.
 5. For forwarded apps all paths, including `/api` and `/m`, go only to the configured
    upstream. The proxy strips private cookies and identity headers and
    drops upstream Domain cookies. Service workers, cross-site sign-in
-   returns and apps requiring shared-domain cookies are unsupported.
-   The independent browser signs into the upstream separately.
+    returns and apps requiring shared-domain cookies are unsupported.
+    The independent browser signs into the upstream separately.
+6. A stale JSON request denied by the independent gateway gets HTTP 403
+   with a JSON `message`. Upstream responses, including an application's
+   own 403, are not replaced with a pairing error. Never retry a submission
+   automatically after losing a connection.
 
 Stopping, replacing a pairing, ending its parent session, disabling Direct,
 or changing the reviewed route invalidates access and closes live streams

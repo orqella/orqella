@@ -161,9 +161,13 @@ fn owner(state: &AppState, access: &Access, route: &HomeApp, key: &str) -> Optio
     matches!(lease, AccessLease::Session { pair: None, .. }).then_some(lease)
 }
 
+#[derive(Clone)]
+struct HomeDenied;
+
 fn unavailable() -> Response {
     (
         StatusCode::FORBIDDEN,
+        axum::Extension(HomeDenied),
         [(header::CACHE_CONTROL, "no-store")],
         "Open this app in Orqella using system Tailscale and pair it again.",
     )
@@ -279,7 +283,33 @@ fn manage_verified(
     (no_store, Json(json!({"url":link, "code":pin}))).into_response()
 }
 
-pub(in crate::http) async fn serve(state: Arc<AppState>, mut request: Request<Body>) -> Response {
+pub(in crate::http) async fn serve(state: Arc<AppState>, request: Request<Body>) -> Response {
+    // Stale app documents can still submit after revocation. Preserve the
+    // upstream's own errors and never redirect a submission to the installer.
+    let json = [header::CONTENT_TYPE, header::ACCEPT].iter().any(|key| {
+        request.headers().get_all(key).iter().any(|v| {
+            v.to_str().is_ok_and(|list| {
+                list.split(',').any(|item| {
+                    let mime = item.split(';').next().unwrap_or_default().trim();
+                    mime.eq_ignore_ascii_case("application/json")
+                        || mime.to_ascii_lowercase().ends_with("+json")
+                })
+            })
+        })
+    });
+    let response = ingress(state, request).await;
+    if json && response.extensions().get::<HomeDenied>().is_some() {
+        return (
+            StatusCode::FORBIDDEN,
+            [(header::CACHE_CONTROL, "no-store")],
+            Json(json!({"message": "Web app disconnected. Check system Tailscale and pair the independent app again in Orqella. Check the app before resending."})),
+        )
+            .into_response();
+    }
+    response
+}
+
+async fn ingress(state: Arc<AppState>, mut request: Request<Body>) -> Response {
     let headers = request.headers();
     let Some(host) = headers.get(header::HOST).and_then(|v| v.to_str().ok()) else {
         return unavailable();
