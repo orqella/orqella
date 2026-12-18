@@ -27,9 +27,9 @@ cargo tauri build --bundles deb,rpm,appimage -- --locked
 Expected Linux artifacts:
 
 ```text
-target/release/bundle/deb/Orqella Desktop_0.5.1_amd64.deb
-target/release/bundle/rpm/Orqella Desktop-0.5.1-1.x86_64.rpm
-target/release/bundle/appimage/Orqella Desktop_0.5.1_amd64.AppImage
+target/release/bundle/deb/Orqella Desktop_0.5.2_amd64.deb
+target/release/bundle/rpm/Orqella Desktop-0.5.2-1.x86_64.rpm
+target/release/bundle/appimage/Orqella Desktop_0.5.2_amd64.AppImage
 ```
 
 ## Signing
@@ -86,9 +86,9 @@ bash tests/desktop-wayland.sh /path/to/orqella /path/to/orqella-desktop /path/to
 
 Pass a window-aware official archive as a fourth argument to check that
 the launching module stays mounted even with an older embedded dashboard.
-For publication, sign and release Shell Kit 0.1.1 first. Update the official
-dashboard's verified kit and platform pins before its release checks: the
-0.1.0 adapter inventory predates `appWindows`.
+The window-aware dashboards use the signed Shell Kit 0.1.1 runtime. Run
+the Desktop release check with the 0.1.2 or newer runner: 0.1.1 looked
+for the original Atlas filename even after the example version changed.
 
 This starts a private, software-rendered Wayland session with only loopback
 networking. It reads the actual window pixels, tabs into an Atlas module,
