@@ -98,6 +98,8 @@ jobs:
             const embedded = await page.evaluate(()=>OrqellaShell.installation==="official" && OrqellaShell.generation===null);
             if (embedded !== process.argv[3].startsWith("Embedded")) throw new Error("Unexpected installation");
             console.log("Desktop gateway loaded", id, embedded ? "embedded" : "installed");
+            // The official Home screen lists destinations; cards live on Dashboard.
+            if (id === "io.orqella.shell") await page.click("#moduleNav [data-dashboard]",{timeout:12000});
             const card = id === "io.orqella.shell" ? "iframe[data-overview-frame]" : "article iframe";
             await page.frameLocator(card).first().locator('body[data-stage="saved"]').waitFor({timeout:12000});
           } finally { await browser.close(); }
