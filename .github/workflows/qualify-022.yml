@@ -95,8 +95,11 @@ jobs:
             await page.waitForFunction(()=>window.OrqellaShell?.descriptor?.product?.id,null,{timeout:10000});
             const id = await page.evaluate(()=>window.OrqellaShell.descriptor.product.id);
             if (id!==process.argv[2]) throw new Error("Unexpected dashboard product");
-            console.log("Desktop gateway loaded", id);
-            await page.frameLocator("iframe").first().locator('body[data-stage="saved"]').waitFor({timeout:12000});
+            const embedded = await page.evaluate(()=>OrqellaShell.installation==="official" && OrqellaShell.generation===null);
+            if (embedded !== process.argv[3].startsWith("Embedded")) throw new Error("Unexpected installation");
+            console.log("Desktop gateway loaded", id, embedded ? "embedded" : "installed");
+            const card = id === "io.orqella.shell" ? "iframe[data-overview-frame]" : "article iframe";
+            await page.frameLocator(card).first().locator('body[data-stage="saved"]').waitFor({timeout:12000});
           } finally { await browser.close(); }
           '@ | Set-Content inspect.mjs
           & $daemon module install (Resolve-Path sample).Path | Out-Null
@@ -131,7 +134,7 @@ jobs:
                   if ($owner -ne $app.Id) { throw "Gateway not owned by installed Desktop" }
                   Invoke-WebRequest http://127.0.0.1:19477/healthz -TimeoutSec 5 | Out-Null
                   Write-Host "No automatic WebView2 receipt; testing installed Desktop gateway in headless Edge"
-                  node inspect.mjs $id
+                  node inspect.mjs $id $label
                 }
                 if ($app.HasExited -or $hub.HasExited) { throw "Exited: $label" }
                 if (Test-Path $file) {
