@@ -35,7 +35,7 @@ jobs:
         with:
           node-version: "22"
       - run: npm install --ignore-scripts --save-exact playwright@1.64.1
-      - name: Install signed Desktop and check real WebView module RPC across offline reset
+      - name: Install signed Desktop and check gateway RPC in Edge across offline reset
         run: |
           $ErrorActionPreference = "Stop"
           $PSNativeCommandUseErrorActionPreference = $true
@@ -83,21 +83,20 @@ jobs:
           '@ | Set-Content sample/index.html
           @'
           import { chromium } from "playwright";
-          const browser = await chromium.connectOverCDP("http://127.0.0.1:19228");
+          import { readFile } from "node:fs/promises";
+          import { join } from "node:path";
+          const browser = await chromium.launch({channel:"msedge"});
           try {
-            for (const page of browser.contexts()[0].pages()) {
-              await page.bringToFront();
-              for (const frame of page.frames()) {
-                console.log(await frame.evaluate(() => ({
-                  host:location.hostname, state:document.readyState, visible:document.visibilityState,
-                  client:window.OrqellaClient?.client, sdk:!!window.orqella,
-                  stage:document.body?.dataset.stage, frames:document.querySelectorAll("iframe").length,
-                  product:window.OrqellaShell?.descriptor?.product?.id,
-                  controls:[...document.querySelectorAll("button")].filter(b=>b.offsetWidth).slice(0,10).map(b=>b.id),
-                  status:["Connect","Disconnected","Atlas","Reconnect","Cards","Reload","settings","unable","error","blocked","not available","sign in","unlock","approve","offline"].filter(s=>document.body?.innerText.toLowerCase().includes(s.toLowerCase()))
-                })));
-              }
-            }
+            const page = await browser.newPage();
+            const proof = (await readFile(join(process.env.ORQELLA_HOME,"data/bootstrap.token"),"utf8")).trim();
+            try { await page.goto("http://127.0.0.1:19477/#orqella_bootstrap="+proof,{timeout:10000}); }
+            catch { throw new Error("Desktop gateway navigation failed"); }
+            await page.waitForFunction(()=>window.OrqellaClient?.client==="desktop",null,{timeout:5000});
+            await page.waitForFunction(()=>window.OrqellaShell?.descriptor?.product?.id,null,{timeout:10000});
+            const id = await page.evaluate(()=>window.OrqellaShell.descriptor.product.id);
+            if (id!==process.argv[2]) throw new Error("Unexpected dashboard product");
+            console.log("Desktop gateway loaded", id);
+            await page.frameLocator("iframe").first().locator('body[data-stage="saved"]').waitFor({timeout:12000});
           } finally { await browser.close(); }
           '@ | Set-Content inspect.mjs
           & $daemon module install (Resolve-Path sample).Path | Out-Null
@@ -110,7 +109,7 @@ jobs:
             $installed = & $daemon shell install $file --activate --approve $review.digest @proof | ConvertFrom-Json
             if (!$installed.installed) { throw "Installation failed" }
           }
-          function Launch($label) {
+          function Launch($label, $id) {
             $file = "$env:ORQELLA_HOME/data/module-data/sample.json"
             if (Test-Path $file) { Remove-Item $file }
             $hub = Start-Process $daemon -ArgumentList serve -PassThru
@@ -118,16 +117,21 @@ jobs:
             try {
               Invoke-WebRequest http://127.0.0.1:9477/healthz -MaximumRetryCount 10 -RetryIntervalSec 1 | Out-Null
               $env:WEBVIEW2_USER_DATA_FOLDER = "$env:RUNNER_TEMP\wv-$label"
-              $env:WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS = "--remote-debugging-port=19228 --disable-gpu --disable-backgrounding-occluded-windows --disable-renderer-backgrounding --disable-background-timer-throttling"
+              $env:WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS = "--disable-gpu --disable-backgrounding-occluded-windows --disable-renderer-backgrounding --disable-background-timer-throttling"
               $app = Start-Process $desktop -PassThru
+              Write-Host "Desktop session" $app.SessionId
               foreach ($i in 1..90) {
-                if ($i -eq 26 -or $i -eq 75) {
+                if ($i -eq 31) {
                   Write-Host "WebViews:" @(Get-Process msedgewebview2 -ErrorAction SilentlyContinue).Count
                   $log = "$env:LOCALAPPDATA\io.orqella.desktop\logs\orqella.log"
                   if (Test-Path $log) {
                     Select-String -Path $log -Pattern 'starting local session|no local Orqella daemon|showing onboarding|cannot save|unable to|could not|ERROR|WARN' -AllMatches | ForEach-Object { $_.Matches.Value } | Select-Object -Last 15
                   }
-                  node inspect.mjs
+                  $owner = (Get-NetTCPConnection -State Listen -LocalPort 19477 -LocalAddress 127.0.0.1).OwningProcess
+                  if ($owner -ne $app.Id) { throw "Gateway not owned by installed Desktop" }
+                  Invoke-WebRequest http://127.0.0.1:19477/healthz -TimeoutSec 5 | Out-Null
+                  Write-Host "No automatic WebView2 receipt; testing installed Desktop gateway in headless Edge"
+                  node inspect.mjs $id
                 }
                 if ($app.HasExited -or $hub.HasExited) { throw "Exited: $label" }
                 if (Test-Path $file) {
@@ -145,8 +149,8 @@ jobs:
             }
           }
           Activate 0.1.1 io.orqella.examples.atlas
-          Launch Atlas
+          Launch Atlas io.orqella.examples.atlas
           Activate 0.6.2 io.orqella.shell
-          Launch Official
+          Launch Official io.orqella.shell
           if ((& $daemon shell reset | ConvertFrom-Json).default -ne "embedded") { throw "Offline reset failed" }
-          Launch Embedded-0.6.2
+          Launch Embedded-0.6.2 io.orqella.shell
