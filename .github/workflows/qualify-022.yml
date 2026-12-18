@@ -1,0 +1,113 @@
+name: Windows pair 0.22.0
+on:
+  push:
+    branches: [qualification/windows-pair-022]
+permissions:
+  contents: read
+jobs:
+  pair:
+    runs-on: windows-2022
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          ref: f4f04cefe732b68cfcb52b99790d4c70e9061317
+          submodules: recursive
+          persist-credentials: false
+      - name: Verify Desktop setup, timestamp and dashboard inputs
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          ./scripts/windows-desktop.ps1 -Version 0.22.0
+          function Package($repo, $version, $hash) {
+            $archive = "orqella-shell-$version.tar.gz"
+            gh release download "shell-v$version" --repo "orqella/$repo" -p $archive
+            if ($LASTEXITCODE -or (Get-FileHash $archive).Hash -ne $hash) { throw "Unexpected $archive" }
+          }
+          Package orqella-atlas 0.1.1 1119db01aac2e3be88b93e8ad32a90e02e2e926fba20c01a09dc7e4059b45a24
+          Package orqella-shell 0.6.1 6a73019a7b27a70109c1ac305a8a1fa4873394d9858bd83fa4487848996864d2
+      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec
+      - uses: Swatinem/rust-cache@e9d7b9f1e587218970671bac74e5511ed9506e6a
+      - run: cargo build --release --locked --target x86_64-pc-windows-msvc
+      - name: Install signed Desktop and check real WebView module RPC across offline reset
+        run: |
+          $ErrorActionPreference = "Stop"
+          $PSNativeCommandUseErrorActionPreference = $true
+          $env:ORQELLA_HOME = "$env:RUNNER_TEMP\pair"
+          $daemon = (Resolve-Path target/x86_64-pc-windows-msvc/release/orqella.exe).Path
+          $desktop = "$env:LOCALAPPDATA\Orqella Desktop\orqella-desktop.exe"
+          $setup = (Get-Item dist/desktop/*.exe).FullName
+          if ((Start-Process $setup -ArgumentList /S -PassThru -Wait).ExitCode) { throw "Setup failed" }
+          if ((Get-AuthenticodeSignature $desktop).Status -ne "Valid") { throw "Desktop signature" }
+          New-Item -Type Directory "$env:ORQELLA_HOME/config", sample | Out-Null
+          @'
+          config_version = 3
+          machine_id = "desktop-test"
+          [tailnet]
+          enabled = false
+          auto_serve = false
+          fleet = false
+          [shell]
+          auto_check = false
+          auto_apply = false
+          [onboarding]
+          completed = true
+          '@ | Set-Content "$env:ORQELLA_HOME/config/config.toml"
+          @'
+          schema=1
+          id="sample"
+          name="Sample"
+          api_version="1"
+          version="1.0.0"
+          entry="index.html"
+          overview="index.html"
+          overview_default=true
+          permissions=["storage"]
+          '@ | Set-Content sample/module.toml
+          @'
+          <!doctype html><p>Desktop test</p><script>
+          window.orqella.ready(c => window.orqella.call("storage.set", {
+            key:"result", value:c.client + ":" + c.surface
+          }));
+          </script>
+          '@ | Set-Content sample/index.html
+          & $daemon module install (Resolve-Path sample).Path | Out-Null
+          function Activate($version, $id) {
+            $file = "orqella-shell-$version.tar.gz"
+            $review = & $daemon shell install $file --activate | ConvertFrom-Json
+            if ($review.manifest.product.id -ne $id) { throw "Unexpected package" }
+            $proof = @()
+            if ($review.manifest.connect_report) { $proof = @("--reviewed-connect", $review.manifest.connect_report.tree_sha256) }
+            $installed = & $daemon shell install $file --activate --approve $review.digest @proof | ConvertFrom-Json
+            if (!$installed.installed) { throw "Installation failed" }
+          }
+          function Launch($label) {
+            $file = "$env:ORQELLA_HOME/data/module-data/sample.json"
+            if (Test-Path $file) { Remove-Item $file }
+            $hub = Start-Process $daemon -ArgumentList serve -PassThru
+            $app = $null
+            try {
+              Invoke-WebRequest http://127.0.0.1:9477/healthz -MaximumRetryCount 10 -RetryIntervalSec 1 | Out-Null
+              $app = Start-Process $desktop -PassThru
+              foreach ($i in 1..90) {
+                if ($app.HasExited -or $hub.HasExited) { throw "Exited: $label" }
+                if (Test-Path $file) {
+                  $result = (Get-Content -Raw $file | ConvertFrom-Json).result
+                  if ($result -ne "desktop:overview") { throw "Wrong module context: $result" }
+                  Write-Host "PASS $label : $result"
+                  return
+                }
+                Start-Sleep -Milliseconds 500
+              }
+              throw "No module receipt: $label"
+            } finally {
+              if ($app -and !$app.HasExited) { $app.Kill($true); $app.WaitForExit() }
+              if (!$hub.HasExited) { $hub.Kill(); $hub.WaitForExit() }
+            }
+          }
+          Activate 0.1.1 io.orqella.examples.atlas
+          Launch Atlas
+          Activate 0.6.1 io.orqella.shell
+          Launch Official
+          if ((& $daemon shell reset | ConvertFrom-Json).default -ne "embedded") { throw "Offline reset failed" }
+          Launch Embedded-0.6.2
