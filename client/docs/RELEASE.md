@@ -27,9 +27,9 @@ cargo tauri build --bundles deb,rpm,appimage -- --locked
 Expected Linux artifacts:
 
 ```text
-target/release/bundle/deb/Orqella Desktop_0.5.0_amd64.deb
-target/release/bundle/rpm/Orqella Desktop-0.5.0-1.x86_64.rpm
-target/release/bundle/appimage/Orqella Desktop_0.5.0_amd64.AppImage
+target/release/bundle/deb/Orqella Desktop_0.5.1_amd64.deb
+target/release/bundle/rpm/Orqella Desktop-0.5.1-1.x86_64.rpm
+target/release/bundle/appimage/Orqella Desktop_0.5.1_amd64.AppImage
 ```
 
 ## Signing
@@ -81,7 +81,7 @@ curl, Node.js, tar, Tesseract (English), a C compiler, Wayland client
 headers and the Desktop runtime:
 
 ```bash
-bash tests/desktop-wayland.sh /path/to/orqella /path/to/orqella-desktop /path/to/orqella-shell-0.1.0.tar.gz
+bash tests/desktop-wayland.sh /path/to/orqella /path/to/orqella-desktop /path/to/orqella-shell-0.1.1.tar.gz
 ```
 
 Pass a window-aware official archive as a fourth argument to check that
