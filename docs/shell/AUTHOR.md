@@ -14,14 +14,14 @@ and your product have independent versions. Check the **served document**
 and hub capabilities rather than comparing their release numbers.
 
 From [core releases](https://github.com/orqella/orqella/releases) choose
-the `shell-kit-v0.1.0` release when available. Download the archive,
+the `shell-kit-v0.1.1` release. Download the archive,
 `.sha256` and `.sha256.minisig` together. Obtain `release/orqella-update.pub`
 independently from a trusted core distribution. From a fresh directory,
 substitute that key's path below. Stop if verification fails.
 
 ```sh
 set -e
-archive=orqella-shell-kit-0.1.0.tar.gz
+archive=orqella-shell-kit-0.1.1.tar.gz
 minisign -Vm "$archive.sha256" -p /trusted/orqella/release/orqella-update.pub
 sha256sum "$archive" | cmp - "$archive.sha256"
 mkdir kit
@@ -68,7 +68,7 @@ the directory containing `kit/`:
 daemon=$(command -v orqella)
 node kit/conformance/run.mjs "$daemon" "$bundle" core
 ORQELLA="$daemon" sh kit/examples/atlas/build.sh kit atlas
-node kit/conformance/run.mjs "$daemon" atlas/dist/orqella-shell-0.1.0.tar.gz \
+node kit/conformance/run.mjs "$daemon" atlas/dist/orqella-shell-0.1.1.tar.gz \
   core,modules,overview,settings,remote,apps,workspace,build,administration kit/examples/atlas/navigation.json
 ```
 

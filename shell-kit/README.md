@@ -854,7 +854,7 @@ export ORQELLA_TEST_DAEMON=/absolute/path/to/orqella
 node conformance/run.mjs "$ORQELLA_TEST_DAEMON" demo core
 ORQELLA="$ORQELLA_TEST_DAEMON" sh examples/atlas/build.sh . atlas
 node conformance/run.mjs "$ORQELLA_TEST_DAEMON" \
-  atlas/dist/orqella-shell-0.1.0.tar.gz core,modules,overview,settings,remote,apps,workspace,build,administration \
+  atlas/dist/orqella-shell-0.1.1.tar.gz core,modules,overview,settings,remote,apps,workspace,build,administration \
   examples/atlas/navigation.json
 ```
 

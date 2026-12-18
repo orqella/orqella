@@ -12,8 +12,8 @@ sha256sum "$archive" | cmp - "$archive.sha256"
 mkdir kit
 tar -xzf "$archive" -C kit
 sh build.sh ./kit ./build
-orqella shell verify ./build/dist/orqella-shell-0.1.0.tar.gz
-sh check.sh ./kit ./build/dist/orqella-shell-0.1.0.tar.gz
+orqella shell verify ./build/dist/orqella-shell-0.1.1.tar.gz
+sh check.sh ./kit ./build/dist/orqella-shell-0.1.1.tar.gz
 ```
 
 For the last step, follow **Run a candidate offline** in the kit README
@@ -25,7 +25,7 @@ for real client checks before release.
 For shared-origin Connect, use the kit's **Public Connect** instructions with
 the Atlas archive and `navigation.json`. Pack the returned `connect_report`
 with `orqella shell pack ./build --connect-report report.json --output final`.
-Re-run `sh check.sh ./kit ./final/orqella-shell-0.1.0.tar.gz` with
+Re-run `sh check.sh ./kit ./final/orqella-shell-0.1.1.tar.gz` with
 `ORQELLA_CONNECT_SITE` set to check the final bytes on all five clients.
 The ordinary archive remains usable outside shared-origin Connect.
 

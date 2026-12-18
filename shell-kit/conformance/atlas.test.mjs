@@ -27,7 +27,9 @@ test("atlas 01: packaged independent UI, target isolation, shared data and recov
     cwd: join(kit, "examples/atlas"),
     env: { PATH: process.env.PATH, ORQELLA_HOME: hub.home, ORQELLA: daemon },
   });
-  const archive = join(build, "dist/orqella-shell-0.1.0.tar.gz");
+  const descriptor = join(build, "shell.json");
+  const spec = JSON.parse(await readFile(descriptor));
+  const archive = join(build, `dist/orqella-shell-${spec.version}.tar.gz`);
   const manifest = JSON.parse(hub.shell("verify", archive));
   assert.equal(manifest.product.id, "io.orqella.examples.atlas");
   const browser = await chromium.launch({ executablePath: process.env.CHROMIUM_PATH, headless: true });
@@ -251,8 +253,6 @@ entry="index.html"
   // Keep the saved client choice and verify real workspace and grant state.
   const before = await get("dashboards");
   const grants = (await get("modules/sample")).granted_permissions;
-  const descriptor = join(build, "shell.json");
-  const spec = JSON.parse(await readFile(descriptor));
   await writeFile(descriptor, JSON.stringify({ ...spec, version: "0.2.0" }));
   await writeFile(join(build, "web", "revision.txt"), "second build");
   hub.shell("pack", build);
@@ -266,10 +266,10 @@ entry="index.html"
   await ready("page", "1.0.0");
   await page.getByRole("link", { name: "Shells and recovery" }).click();
   confirm();
-  await card.getByRole("button", { name: "Restore 0.1.0" }).click();
+  await card.getByRole("button", { name: `Restore ${spec.version}` }).click();
   await card.getByRole("button", { name: "Restore 0.2.0" }).waitFor();
   await page.goto(hub.origin);
-  await page.waitForFunction(() => window.OrqellaShell?.version === "0.1.0");
+  await page.waitForFunction(version => window.OrqellaShell?.version === version, spec.version);
   await ready("page", "1.0.0");
   assert.deepEqual(await get("dashboards"), before);
   assert.deepEqual((await get("modules/sample")).granted_permissions, grants);

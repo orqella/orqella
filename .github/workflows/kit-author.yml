@@ -44,9 +44,12 @@ jobs:
           daemon=$(command -v orqella)
           node kit/conformance/run.mjs "$daemon" "$bundle" core
           ORQELLA="$daemon" sh kit/examples/atlas/build.sh kit atlas
-          node kit/conformance/run.mjs "$daemon" atlas/dist/orqella-shell-0.1.0.tar.gz \
+          node kit/conformance/run.mjs "$daemon" atlas/dist/orqella-shell-ATLAS_VERSION.tar.gz \
             core,modules,overview,settings,remote,apps,workspace,build,administration kit/examples/atlas/navigation.json
           GUIDE
+          # The minimum supported kit ships an earlier Atlas example.
+          atlas_version=$(jq -er '.version | select(test("^[0-9]+[.][0-9]+[.][0-9]+$"))' kit/examples/atlas/shell.json)
+          sed -i "s/ATLAS_VERSION/$atlas_version/" "$RUNNER_TEMP/walkthrough.sh"
           awk '/^## / { section = ($0 == "## Start with one page" || $0 == "## Test the same bytes") }
                /^```/ { code = ($0 == "```sh"); next }
                section && code { print }' kit/shell/AUTHOR.md | diff -u "$RUNNER_TEMP/walkthrough.sh" -
