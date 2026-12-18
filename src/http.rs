@@ -87,6 +87,12 @@ pub async fn serve(
                 request.extensions_mut().insert(app);
                 return Ok(app_access::home::serve(host_state, request).await);
             }
+            if app_access::link::reserved(request.uri().path())
+                && host_name(request.headers())
+                    .is_some_and(|host| host_state.tailnet_host_allowed(host))
+            {
+                return Ok(app_access::link::serve(host_state, request, app).await);
+            }
             if let Some((mount, node)) = app_route_for_state(&host_state, request.headers()) {
                 if node.is_none() && request.uri().path() == "/__orqella_home/manage" {
                     return Ok(app_access::home::manage(host_state, &mount, request).await);

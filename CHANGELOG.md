@@ -3,6 +3,18 @@
 All notable changes to the open-source Orqella core, dashboard, browser client,
 and desktop client are recorded here.
 
+## 0.23.0 — 2026-12-18
+
+- Mobile 0.9.0 can use one Home Screen icon for a module or supported
+  forwarded app. Eligible icons automatically choose between verified
+  system Tailscale and the unlocked Mobile bridge without changing browser
+  storage or resending interrupted requests. No per-app HTTPS setup is needed.
+- Approved direct access can continue when Mobile locks or closes, up to
+  the original session expiry (at most 24 hours). Use **Disconnect web app**
+  to revoke access. See [Home Screen setup](docs/HOME_APPS.md).
+- Standalone module pages can open external links and better accommodate
+  phone safe areas and the on-screen keyboard.
+
 ## 0.22.0 — 2026-12-18
 
 - Open an enabled module page on its own from Mobile 0.8.0. The embedded

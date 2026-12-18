@@ -33,6 +33,10 @@
   // same-host module WebSocket URLs so the daemon can distinguish this frame
   // from a different module (or a navigated third-party page). Isolated module
   // origins use module-bridge.js instead; Worker sockets are not brokered yet.
+  const link = location.pathname.match(/^(\/(?:n\/[\w.-]+\/)?m\/[\w.-]+\/)(~oq-link-[0-9a-f]{32}\/)/);
+  function linkedResource(path) {
+    return link && path.startsWith(link[1]) && !path.startsWith(link[0]) ? link[0] + path.slice(link[1].length) : path;
+  }
   const NativeWebSocket = window.WebSocket;
   // On an isolated module origin, module-bridge.js owns WebSockets and adds
   // the module token shell-side. Do not wrap the native constructor twice.
@@ -48,6 +52,7 @@
       const modulePath = target.pathname.startsWith("/m/")
         || (target.pathname.startsWith("/n/") && target.pathname.includes("/m/"));
       if (!modulePath) return value;
+      target.pathname = linkedResource(target.pathname);
       if (!target.searchParams.has("__orqella_ws")) {
         target.searchParams.set("__orqella_ws", token);
       }
@@ -189,7 +194,7 @@
       if (pending.delete(id)) reject(new Error("Host did not respond. Check the result before retrying."));
     }, nested ? 20000 : 320000);
     nested?.signal.addEventListener("abort", cancel, { once: true });
-    pending.set(id, { resolve, reject, timer });
+    pending.set(id, { resolve, reject, timer, method });
     const request = nested ? { type: "orqella:nested", id, nonce: frameNonce, path: nested.path }
       : { type: "orqella:request", id, nonce: frameNonce, method, params: params || {} };
     try {
@@ -430,7 +435,9 @@
       if (!request) return;
       pending.delete(message.id);
       clearTimeout(request.timer);
-      if (message.ok) request.resolve(message.result);
+      if (message.ok && link && request.method === "media.capability" && typeof message.result?.prefix === "string") {
+        request.resolve({ ...message.result, prefix: linkedResource(message.result.prefix) });
+      } else if (message.ok) request.resolve(message.result);
       else request.reject(new Error(message.error || "Orqella request failed"));
     }
   };

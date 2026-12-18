@@ -24,6 +24,7 @@ pub(super) struct Page {
     peer: Option<crate::config::PeerConfig>,
     destination: Option<PairLease>,
     instance: String,
+    binding: Option<String>,
     // Keep the page's socket generation alive only while its grant exists.
     _live: tokio::sync::watch::Sender<()>,
 }
@@ -34,6 +35,22 @@ pub(super) struct Page {
 pub(in crate::http) struct Direct(pub(super) Arc<Page>, pub(super) bool);
 
 impl Page {
+    pub(super) fn same_instance(&self, other: &Self) -> bool {
+        self.host == other.host && self.instance == other.instance
+    }
+
+    pub(super) fn link_target(&self, state: &AppState) -> Option<(String, String, AccessLease)> {
+        if !self.current(state) || !matches!(self.owner, AccessLease::Session { pair: None, .. }) {
+            return None;
+        }
+        let module = &self.launch.module;
+        let root = if self.peer.is_some() {
+            format!("/n/{}/m/{module}/", self.launch.node)
+        } else {
+            format!("/m/{module}/")
+        };
+        Some((root, self.binding.clone()?, self.owner.clone()))
+    }
     pub(super) fn independent(&self, state: &AppState, module: &str) -> Option<AccessLease> {
         (self.peer.is_none()
             && self.launch.module == module
@@ -86,6 +103,20 @@ async fn selected(state: Arc<AppState>, launch: &Launch) -> Option<Value> {
     .then_some(entry)
 }
 
+// Only discovered fleet routes authenticate independently of a pair
+// token. A direct peer may also report a digest; that is not sufficient.
+fn fleet_continuity(peer: &crate::config::PeerConfig, entry: &Value) -> Option<String> {
+    if peer.transport != crate::config::PeerTransport::Tailnet
+        || !peer.token.is_empty()
+        || peer.tailnet_node_id.is_empty()
+    {
+        return None;
+    }
+    let id = entry["resume_id"].as_str()?;
+    (id.len() == 64 && id.bytes().all(|b| b.is_ascii_hexdigit()))
+        .then(|| format!("{}\0{id}", peer.tailnet_node_id))
+}
+
 pub(in crate::http) async fn issue(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
@@ -135,6 +166,20 @@ pub(in crate::http) async fn issue(
         launch.machine, launch.node, destination_id, launch.module
     ));
     let host = format!("{}.pages.orqella.invalid", hex::encode(&digest[..24]));
+    // Instance IDs are live grants, not stable across a daemon restart.
+    // Only link a verified fleet peer that supplies a continuity digest.
+    let continuity = if !link::available(&state) {
+        None
+    } else if let Some(peer) = &peer {
+        fleet_continuity(peer, &entry)
+    } else {
+        let module = state.modules.get(&launch.module);
+        let machine = launch.machine.clone();
+        tokio::task::spawn_blocking(move || module?.resume_id(&machine))
+            .await
+            .ok()
+            .flatten()
+    };
     // Reuse parent expiry, revocation and pairing checks, never its socket
     // or media identity. The independent browser gets a third generation.
     let AccessLease::Session { id, home, .. } = &mut owner else {
@@ -151,6 +196,7 @@ pub(in crate::http) async fn issue(
         peer,
         destination,
         instance: entry["instance_id"].as_str().unwrap_or_default().to_owned(),
+        binding: continuity.map(|value| hex::encode(fingerprint(&format!("{host}\0{value}")))),
     });
     if !page.current(&state) {
         return *denied();
@@ -229,6 +275,10 @@ pub(in crate::http) async fn serve(
     }
     if redeem {
         let token = random();
+        let mut res = redirect("/");
+        if let Some((_, binding, _)) = page.link_target(&state) {
+            link::advertise(&state, request.headers(), &mut res, &binding);
+        }
         let independent = request_is_https(request.headers())
             && request.headers().contains_key("tailscale-user-login")
             && page.independent(&state, &page.launch.module).is_some()
@@ -240,7 +290,6 @@ pub(in crate::http) async fn serve(
             .pages
             .live
             .insert(token.clone(), page);
-        let mut res = redirect("/");
         if independent {
             res.headers_mut()
                 .insert("x-orqella-home", HeaderValue::from_static("direct-v1"));
@@ -459,4 +508,75 @@ fn script(path: &str) -> Response {
         js,
     )
         .into_response()
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn fleet_link_tracks_verified_node_and_live_instance() {
+    use crate::fleet::FleetPeer;
+    use crate::tailnet::TailnetManager;
+
+    let root = tempfile::tempdir().unwrap();
+    let mut config = Config {
+        machine_id: "studio".into(),
+        ..Default::default()
+    };
+    config.tailnet.enabled = true;
+    config.tailnet.fleet = true;
+    let state = AppState::new(Paths::from_root(root.path()).unwrap(), config)
+        .await
+        .unwrap();
+    *state.tailnet.write().unwrap() = Some(TailnetManager::fixture(
+        state.config().tailnet.clone(),
+        json!({"BackendState":"Running",
+            "Peer":{"peer":{"ID":"original","DNSName":"peer.example.ts.net.","Online":true}}}),
+    ));
+    let mut fleet = FleetPeer {
+        reserved: false,
+        changed: false,
+        node_id: "original".into(),
+        machine_id: "remote".into(),
+        name: "Peer".into(),
+        dns_name: "peer.example.ts.net".into(),
+        url: "https://peer.example.ts.net:9443".into(),
+        online: true,
+        version: String::new(),
+        latency_ms: 1,
+        checked_at: String::new(),
+        error: None,
+    };
+    state.set_fleet_peers(vec![fleet.clone()]);
+    let peer = state.resolve_peer("remote").unwrap();
+    let entry = json!({"resume_id": "a".repeat(64)});
+    let continuity = fleet_continuity(&peer, &entry).unwrap();
+    assert!(fleet_continuity(&peer, &json!({})).is_none());
+    let mut changed = peer.clone();
+    changed.tailnet_node_id = "replacement".into();
+    assert_ne!(fleet_continuity(&changed, &entry).unwrap(), continuity);
+    changed.token = "paired".into();
+    assert!(fleet_continuity(&changed, &entry).is_none());
+    let page = Page {
+        launch: Launch {
+            machine: "studio".into(),
+            node: "remote".into(),
+            module: "custom.probe".into(),
+        },
+        host: "test.pages.orqella.invalid".into(),
+        owner: state.session_grant(&state.issue_session(None)).unwrap(),
+        peer: Some(peer),
+        destination: None,
+        instance: random(),
+        binding: Some(hex::encode(fingerprint(&continuity))),
+        _live: tokio::sync::watch::channel(()).0,
+    };
+    assert_eq!(
+        page.link_target(&state).unwrap().0,
+        "/n/remote/m/custom.probe/"
+    );
+    let mut restarted = page.clone();
+    restarted.instance = random();
+    assert!(!page.same_instance(&restarted));
+    fleet.changed = true;
+    state.set_fleet_peers(vec![fleet]);
+    assert!(page.link_target(&state).is_none());
 }

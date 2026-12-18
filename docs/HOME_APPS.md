@@ -1,24 +1,26 @@
 # Home Screen modules and independent web apps — preview
 
-This is an opt-in contract for a test hub and Mobile 0.8.0. It has been
-exercised with simulated Serve and `whois`, not on a live tailnet. The
-ordinary mobile bridge, Android pins and launcher entries need no new route.
+Orqella 0.23.0 and Mobile 0.9.0 use a single browser installation for
+both routes. The shared transport has been exercised with simulated Serve
+and `whois`. Android pins and launcher entries still open the native view.
 
 ## Standalone module pages
 
 Open an enabled module page on the selected machine. In the official
 dashboard open the menu and choose **Add to Home Screen**; in Atlas use
-the action on the expanded page. In the preview, use **Home Screen** for
-Android pins, launcher entries or a browser installation. The background
-option works with embedded or system Tailscale and needs Mobile running
-and unlocked. Browser approval belongs to one profile, hub and target.
+the action on the expanded page. Choose **Add to Home Screen** in the
+setup sheet, then use the browser's install action. For a forwarded app,
+open **Home Screen** after sign-in. Browser approval belongs to one
+profile, hub and target.
 Open the installed icon before approving; compare the labels in both views.
 
 Custom modules need no changes. The icon opens the module's page entry
 on that machine, not a settings view, card or a saved internal location.
 The standalone host supports the module SDK, same-module navigation,
-fullscreen and the recording broker where the client permits them. It
-has no dashboard navigation, file picker, full-app launcher or download
+[external HTTP(S) links](HOST_API.md#externalopen), fullscreen and the
+recording broker where the client permits them. If the browser blocks a
+new tab, the host offers **Open** or **Dismiss** with the destination host.
+It has no dashboard navigation, file picker, full-app launcher or download
 handler. Open the full dashboard for these actions. Enabling a page never
 grants additional permissions. A peer must support verified machine
 identity, module access revisions and checked grants.
@@ -41,7 +43,51 @@ adapter. Media and sockets have separate capabilities. Lock and grant
 replacement cancel the native and background streams. Reconnect by
 opening the same dashboard; never replay an interrupted submission.
 
-## Operator configuration
+## Automatic connections
+
+Standard builds offer both routes on loopback-only dashboard hubs with
+Direct over Tailscale and browser control enabled. Mobile discovers the
+protocol during native grant redemption. The existing Serve listener
+handles all eligible icons. No `home_apps` entry, per-app DNS or certificate
+is involved. Older hubs keep the background bridge.
+
+The icon prefers verified system Tailscale and can use the unlocked Mobile
+bridge if that connection is unavailable. Direct access can continue after
+Mobile closes or locks. **Disconnect web app** revokes access; deleting the
+icon does not. If the hub cannot confirm disconnection, reconnect and retry.
+Use **Upgrade existing icon** to review and renew a previous bridge approval.
+
+- The native client obtains a short-lived, single-use system node proof
+  separately from the application grant. Registration binds the approved
+  browser key, destination digest, native relay and verified system node.
+  Only the installation owner can replace or disconnect the registration.
+  With no system proof, the relay can still enroll. A later unlocked Mobile
+  renewal can add the first verified system node. A changed node requires
+  explicit approval.
+  Device-paired sessions and unsupported destinations keep the bridge path.
+- An icon signs each operation with its origin, generation, route, timestamp,
+  unique ID, method, path, selected headers and body digest. The hub checks
+  the Serve identity and admits each ID once across both routes. The
+  worker only chooses a route before dispatch. Check uncertain results in
+  the app before submitting again.
+- Forwarded responses travel as bytes plus selected metadata. Third-party
+  scripts execute on the icon origin. Explicit app bearer headers and the
+  ComfyUI user selector travel inside the signed HTTP envelope; ambient
+  transport credentials are discarded. An in-memory cookie store belongs to
+  one link; neither the browser nor a sibling receives the upstream cookies.
+  The original parent session limits access to at most 24 hours. Disconnect,
+  expiry and daemon restart invalidate live access. A new grant cannot
+  recreate a previous upstream session after the jar has been discarded.
+- Page links retain the Kit sandbox, instance checks and RPC grants.
+  Only scoped module resources are available to opaque frames. A verified
+  fleet peer must also provide a module continuity digest. A different live
+  instance gets a new generation even if the installed code is unchanged.
+  Forwarded applications on remote machines remain bridge-only.
+
+## Legacy independent HTTPS icons (0.8) — operator configuration
+
+The following setup applies only to the separate HTTPS installation path.
+It is not required for automatic connections.
 
 Use a trusted local full app that already opens through its own `[[proxy]]`
 host. In the hub's existing configuration, add a binding like this:

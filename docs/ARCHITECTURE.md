@@ -109,9 +109,15 @@ source. Verify the signature, archive checksum, exact inventory and tree digest
 before publishing. A local installation requires approval of the specific
 package and has no update source. See [`SHELL.md`](SHELL.md).
 
-## Independent Home Screen apps (experimental)
+## Home Screen apps
 
-An operator can reserve a different HTTPS service host for each local app.
+An approved icon keeps its browser origin across the Mobile bridge and
+system Tailscale. The daemon handles signed requests on the existing Serve
+listener, binding each route to its own identity and both to one target.
+The module host retains its sandbox. Forwarded apps share one in-memory
+upstream cookie jar per approval across the two routes.
+
+Legacy installations can reserve a different HTTPS service host for each local app.
 The existing loopback listener checks a fixed ingress path and the service
 host before any dashboard or module routing. A paired browser reaches the
 reviewed app directly over system Tailscale, including when the mobile

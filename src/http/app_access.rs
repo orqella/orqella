@@ -8,6 +8,7 @@ use std::sync::Mutex;
 use std::time::Instant;
 
 pub(super) mod home;
+pub(crate) mod link;
 pub(super) mod pages;
 
 const COOKIE: &str = "orqella_app_access";
@@ -33,6 +34,9 @@ struct Target {
 
 struct Grant {
     target: Target,
+    // A launch issued before a mount replacement cannot enroll that
+    // replacement, even if the alias and machine are unchanged.
+    binding: Option<String>,
     session: String,
     machine: String,
     destination: Option<PairLease>,
@@ -138,6 +142,8 @@ impl Grant {
 
 #[derive(Default)]
 pub(crate) struct Access {
+    pub(crate) links: HashMap<String, link::Link>,
+    devices: HashMap<String, link::DeviceProof>,
     pages: pages::Pages,
     codes: HashMap<String, (Instant, Grant)>,
     cookies: HashMap<String, Grant>,
@@ -189,6 +195,14 @@ pub(super) async fn issue(
         };
         (peer.effective_machine_id().to_owned(), lease)
     };
+    let binding = if target.node == "local" && link::available(&state) {
+        state
+            .config()
+            .proxy(&target.mount)
+            .map(|app| link::app_binding(&state, app))
+    } else {
+        None
+    };
     let mut access = state.app_access.lock().expect("app grants");
     let now = Instant::now();
     access
@@ -205,6 +219,7 @@ pub(super) async fn issue(
         (
             now + TTL,
             Grant {
+                binding,
                 session: session.to_owned(),
                 target,
                 machine,
@@ -351,6 +366,7 @@ pub(super) fn check(
             *handoff.phase.lock().expect("handoff phase") = Phase::Expected(fingerprint(&clean));
         }
         let token = random();
+        let binding = grant.binding.clone();
         access.cookies.insert(token.clone(), grant);
         let mut response = if document {
             let suffix = if rest.is_empty() {
@@ -362,6 +378,14 @@ pub(super) fn check(
         } else {
             redirect(&clean)
         };
+        if target.node == "local"
+            && let Some(binding) = binding
+            && let Some(config) = state.config().proxy(&target.mount)
+            && link::app_binding(state, config) == binding
+            && matches!(parent, AccessLease::Session { pair: None, .. })
+        {
+            link::advertise(state, headers, &mut response, &binding);
+        }
         let policy = if headers
             .get("sec-fetch-site")
             .is_some_and(|v| v == "cross-site")

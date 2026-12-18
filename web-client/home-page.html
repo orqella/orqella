@@ -2,19 +2,32 @@
 <html lang="en">
 <head>
   <meta charset="utf-8">
-  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=contain">
+  <meta name="apple-mobile-web-app-status-bar-style" content="default">
   <title>Orqella module</title>
   <link rel="stylesheet" href="/assets/theme.css">
   <style>
     body { margin:0; background:var(--bg); color:var(--ink); font:1rem/1.5 var(--font-sans,system-ui) }
-    main, iframe { display:block; border:0; width:100%; height:100dvh }
-    aside { position:fixed; inset:0 0 auto; background:var(--panel); padding:1rem; overflow-wrap:anywhere }
+    body { position:fixed; top:0; left:0; width:100%; height:100dvh; overflow:hidden; box-sizing:border-box;
+      padding:env(safe-area-inset-top,0px) env(safe-area-inset-right,0px) env(safe-area-inset-bottom,0px) env(safe-area-inset-left,0px) }
+    main, iframe { display:block; border:0; width:100%; height:100% }
+    aside { position:absolute; inset:env(safe-area-inset-top,0px) env(safe-area-inset-right,0px) auto env(safe-area-inset-left,0px); background:var(--panel); padding:1rem; overflow-wrap:anywhere }
     button { color:var(--bg); background:var(--mint); font:inherit; border:0; border-radius:var(--radius); padding:.4rem .8rem }
+    dialog { color:var(--ink); background:var(--panel); border:1px solid var(--line); border-radius:var(--radius); max-width:min(24rem,80vw); overflow-wrap:anywhere }
+    dialog::backdrop { background:color-mix(in srgb, var(--bg) 70%, transparent) }
+    dialog button { min-height:44px }
+    #dismiss { color:var(--ink); background:transparent }
   </style>
 </head>
 <body>
   <main></main>
   <aside role="status"><span>Connecting to Orqella…</span> <button hidden>Reopen</button></aside>
+  <dialog aria-labelledby="destination">
+    <p id="destination"></p>
+    <p role="alert" hidden>Couldn’t open the link. Check your browser’s pop-up settings.</p>
+    <button id="open">Open</button>
+    <button id="dismiss" autofocus>Dismiss</button>
+  </dialog>
   <script type="module" src="/page.js"></script>
 </body>
 </html>

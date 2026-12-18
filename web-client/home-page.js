@@ -1,12 +1,54 @@
 import { createSession } from "./kit.js";
-import { mount, createMicrophone, createFullscreen } from "./surfaces.js";
+import { mount, createMicrophone, createFullscreen, openExternal } from "./surfaces.js";
 
 const status = document.querySelector("aside");
 const retry = status.querySelector("button");
-// The bridge supplies one cookie-protected origin, with opaque module
-// frames. It has no wildcard bootstrap listener or service worker.
-const hub = createSession({ adapter: { version: 1, client: /Android/.test(navigator.userAgent) ? "android" : "ios" } });
+// iOS can pan the layout viewport as well as resize the visible area
+// when focusing an input in the sandbox. Leave pinch zoom to the browser.
+const viewport = window.visualViewport;
+function fitPage() {
+  if (!viewport || viewport.scale !== 1 || !viewport.height || !viewport.width) return;
+  Object.assign(document.body.style, {
+    top: `${viewport.offsetTop}px`, left: `${viewport.offsetLeft}px`,
+    width: `${viewport.width}px`, height: `${viewport.height}px`,
+  });
+}
+function resync() {
+  requestAnimationFrame(fitPage);
+  setTimeout(fitPage, 350);
+}
+viewport?.addEventListener("resize", fitPage);
+viewport?.addEventListener("scroll", fitPage);
+window.addEventListener("orientationchange", resync);
+window.addEventListener("pageshow", resync);
+fitPage();
+// Sandboxed frames have opaque origins; their own subresources cannot
+// depend on the top-level document's worker or cookie.
+const adapter = { version: 1, client: /Android/.test(navigator.userAgent) ? "android" : "ios" };
+const { endpoint, assets } = document.documentElement.dataset;
+if (endpoint && /^[a-f0-9]{32}$/.test(assets)) {
+  adapter.documentUrl = path => endpoint + path.replace(/^(\/(?:n\/[\w.-]+\/)?m\/[\w.-]+\/)/, `$1~oq-link-${assets}/`);
+}
+const hub = createSession({ adapter });
 let view;
+const dialog = document.querySelector("dialog");
+function external({ url }, { signal }) {
+  if (dialog.open) throw new Error("Dismiss the previous link first.");
+  return openExternal(url, { signal, frame: view.frame, offer(prompt) {
+    const open = dialog.querySelector("#open");
+    const dismiss = dialog.querySelector("#dismiss");
+    const error = dialog.querySelector("[role=alert]");
+    dialog.querySelector("#destination").textContent = `Open ${prompt.host} in your browser?`;
+    error.hidden = true;
+    open.onclick = () => { if (!prompt.open()) error.hidden = false; };
+    dismiss.onclick = dialog.oncancel = prompt.dismiss;
+    dialog.showModal();
+    return () => {
+      open.onclick = dismiss.onclick = dialog.oncancel = null;
+      dialog.close();
+    };
+  } });
+}
 function message(text, allowRetry = false) {
   status.hidden = !text;
   status.querySelector("span").textContent = text;
@@ -29,6 +71,7 @@ async function start() {
   view = mount(document.querySelector("main"), {
     hub, module, node, theme: info.theme, microphone: createMicrophone(),
     handlers: {
+      "external.open": external,
       "shell.fullscreen": fullscreen.request,
       "module.open"({ path }) {
         setTimeout(() => { if (view.frame.isConnected) view.navigate(path); }, 0);

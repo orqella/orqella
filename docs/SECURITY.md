@@ -100,7 +100,12 @@
   before forwarding requests and denies upstream attempts to set either.
   Session loss or daemon restart requires a new launch. Revoking a pairing
   also closes live app connections authorized by that device or paired route.
-- [Independent Home Screen apps](HOME_APPS.md) are disabled by default.
+- [Home Screen icons](HOME_APPS.md) require browser approval for a single
+  target. Direct access over the existing Serve endpoint additionally needs
+  a verified system node, a signed request and a live parent session. It
+  can continue while Mobile is locked or closed. Use **Disconnect web app**
+  to revoke both routes. Removing the icon does not revoke access.
+- Legacy independent HTTPS icons are disabled by default.
   A dedicated HTTPS service, exact local target, approved Serve login, fresh
   device identity, live parent grant and separate browser pairing are required.
   The browser is independent of the native app lock. Service hosts must never

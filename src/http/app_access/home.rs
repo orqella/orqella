@@ -119,7 +119,7 @@ pub(super) fn page_route(state: &AppState, module: &str) -> Option<HomeApp> {
     route(state, &binding.mount, "")
 }
 
-async fn source(state: &AppState, headers: &HeaderMap) -> Option<TailnetIdentity> {
+pub(super) async fn source(state: &AppState, headers: &HeaderMap) -> Option<TailnetIdentity> {
     // Each fresh verification runs whois. Bound the number of processes
     // even when an app fans out many requests over a single HTTP/2 session.
     static CHECKS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(8);

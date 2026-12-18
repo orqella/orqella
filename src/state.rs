@@ -290,7 +290,9 @@ impl AppState {
         };
         *self.tailnet_origins.write().expect("tailnet origins lock") = origins;
         if changed {
-            self.app_access.lock().expect("app grants").homes.clear();
+            let mut access = self.app_access.lock().expect("app grants");
+            access.homes.clear();
+            access.links.clear();
         }
     }
 
@@ -442,6 +444,18 @@ impl AppState {
         let updated = Arc::new(candidate);
         let previous = std::mem::replace(&mut *guard, updated.clone());
         drop(guard);
+        if previous.machine_id != updated.machine_id
+            || previous.tailnet.enabled != updated.tailnet.enabled
+            || previous.tailnet.serve_port != updated.tailnet.serve_port
+            || previous.tailnet.browser_control != updated.tailnet.browser_control
+            || previous.tailnet.browser_users != updated.tailnet.browser_users
+            || previous.tailnet.fleet != updated.tailnet.fleet
+            || previous.server.allow_remote != updated.server.allow_remote
+            || previous.proxy != updated.proxy
+            || previous.server.dashboard != updated.server.dashboard
+        {
+            self.app_access.lock().expect("app grants").links.clear();
+        }
         if !previous.tailnet.home_apps.is_empty()
             && (previous.machine_id != updated.machine_id
                 || previous.tailnet.enabled != updated.tailnet.enabled

@@ -391,7 +391,7 @@ pub(crate) fn reconcile_restored_grants(state_file: &Path, modules: &Path) -> Re
 }
 
 impl InstalledModule {
-    fn resume_id(&self, machine: &str) -> Option<String> {
+    pub(crate) fn resume_id(&self, machine: &str) -> Option<String> {
         use sha2::{Digest, Sha256};
         if !self.state.enabled
             || self.state.document_epoch.is_nil()
