@@ -3,7 +3,17 @@
 All notable changes to the open-source Orqella core, dashboard, browser client,
 and desktop client are recorded here.
 
-## 0.21.0 — unreleased
+## 0.22.0 — 2026-12-18
+
+- Open an enabled module page on its own from Mobile 0.8.0. The embedded
+  official dashboard 0.6.2 offers **Add to Home Screen** on supported
+  clients. Each launch is limited to the selected machine and module.
+- Optionally pair a local module or forwarded web app with a dedicated
+  HTTPS service over system Tailscale. Independent access can outlive a
+  Mobile lock or exit. See [setup, revocation and preview limitations](docs/HOME_APPS.md).
+- Pair the Windows installer with the existing Desktop 0.5.2 release.
+
+## 0.21.0 — 2026-12-17
 
 - Choose an approved dashboard for this visit, this client or the whole
   hub. Use **Shells and recovery** or Ctrl/⌘+Shift+Period to return to the
