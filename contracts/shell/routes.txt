@@ -40,6 +40,7 @@ GET /api/v1/dashboards dashboards.list shell workspace json
 PUT /api/v1/dashboards dashboards.save shell workspace json
 PUT /api/v1/dashboards/{id}/layout/{profile} dashboards.layout shell workspace json
 POST /api/v1/dashboards/{id}/sync dashboards.sync shell workspace json
+POST /api/v1/dashboards/{id}/sync/fleet dashboards.syncFleet shell workspace json
 POST /api/v1/dashboards/{id}/sync/retry dashboards.syncRetry shell workspace json
 GET /api/v1/ecosystem/pins pins.list shell workspace json
 PUT /api/v1/ecosystem/pins pins.unchecked shell workspace json
@@ -189,6 +190,7 @@ GET /api/v1/peer/downloads/{id} peer.downloadBare peer remote stream
 GET /api/v1/peer/downloads/{id}/{filename} peer.download peer remote stream
 POST /api/v1/peer/dashboards/sync peer.sync peer remote json
 POST /api/v1/peer/dashboards/sync/checked peer.syncChecked peer remote json
+POST /api/v1/peer/dashboards/sync/fleet peer.syncFleet peer remote json
 GET /api/v1/peer/update/check peer.check peer fleet json
 POST /api/v1/peer/update/apply peer.applyAlias peer fleet json
 POST /api/v1/peer/update/reviewed peer.apply peer fleet json

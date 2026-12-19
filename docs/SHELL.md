@@ -259,7 +259,8 @@ visible}`, profile maps, pins and recents. Each target owns its installed
 modules, data, configuration, grants and Build records. Navigation, grid
 rendering, rail preferences and offline drafts belong to a client and shell.
 Only the first read of an absent store seeds `dashboard-default`. Its missing
-visibility keys follow the module's `overview_default`; elsewhere absence
+local visibility keys follow the module's `overview_default` unless the
+definition has `fixedCards: true`. On every remote machine and other board absence
 means hidden. Explicit `false` always wins. Empty lists stay empty. Never
 seed a deleted dashboard or save generated placements on open.
 On definition writes, omitting `visible` keeps the existing overrides
@@ -276,7 +277,24 @@ are independent. Preserve empty profiles, unknown fields and unavailable
 cards. A profile is at most 128 KiB. Never serialize presentation state
 such as `defaultVisible` or the active route into a definition.
 
-**Sync** is explicit and uses the internal, authenticated checked peer route.
+**Fleet Sync** (`dashboards.sync.fleet`) is the normal explicit **Sync**.
+POST `{"revision": N}` to `/api/v1/dashboards/{id}/sync/fleet`. Finish pending
+writes first. The hub snapshots visible and hidden keys, both profiles and
+the dashboard icon. It materializes implicit local defaults and sets
+`fixedCards: true` on a received default board, so the destination does not
+silently add its own defaults. The source qualifies bare IDs with its own
+machine ID. The receiver strips only its own prefix. For example, `cpu`,
+`b:cpu` and `c:cpu` on A become `a:cpu`, `cpu` and `c:cpu` on B, including in
+order, sizes, positions and full-width entries. Preserve missing machine and
+module references as unavailable cards. Never substitute a local module.
+No machine binding, route, credential, grant, Home Screen approval, installation
+or module data travels with a dashboard. The authenticated destination must
+verify its identity and support the separate fleet route. Older peers fail
+individually; never retry via template Sync. The same revision, collision,
+extension and retry rules below apply, with the original mode and default
+card snapshot retained for retries. Sync is a push, not ongoing replication.
+
+**Use local modules** is the checked template operation (`/{id}/sync`).
 Finish pending writes first. A stale source revision returns 409 before any
 fan-out. Visibility, order and geometry prefer destination-specific entries,
 then local defaults; unrelated peers' keys are omitted. Each destination
@@ -298,8 +316,9 @@ dashboard, a document revision change or a daemon restart. A 409 requires
 review and a new explicit Sync. A timeout may mean that machines already
 applied the snapshot; check their state before repeating a write.
 
-**Extensions stay on their own hub.** Sync transfers only the dashboard ID,
-name, visibility and documented layout fields. This includes only `width`
+**Extensions stay on their own hub.** Besides the fleet icon and fixed
+default behavior, Sync transfers only the dashboard ID, name, visibility
+and documented layout fields. This includes only `width`
 and `height` inside sizes and `x` and `y` inside positions. The destination
 keeps its own unknown definition and profile fields for the same dashboard
 ID, and its own nested fields for retained local cards, even when standard
@@ -312,6 +331,9 @@ write and keeps its previous document.
 with `modules` (ID and sanitized release version) and a top-level `layout`
 with desktop/mobile `profiles`. An optional per-slot `layout` distinguishes
 copies of the same card; use the top-level geometry for files without it.
+Optional `order.desktop` and `order.mobile` are lists of distinct zero-based
+indices into the concatenated `machines[].modules` arrays. Validate the
+indices and map them after resolving the slots to preserve interleaved order.
 All recipe card keys are bare. Remap both profiles and visibility on import.
 Reject duplicate mapped keys, not absent modules. Limit files to 512 KiB
 and 512 cards. Import creates a new dashboard only. It never transfers

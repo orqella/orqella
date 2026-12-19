@@ -41,9 +41,10 @@ dashboard definitions belong to the serving hub. An unavailable peer is
 never substituted with the local machine. The kit chooses opaque or isolated
 frames and handles service-worker and inline delivery for isolated modules.
 
-In **Dashboards**, create a board, expand **Cards on …** and save the cards
-for the selected machine. **Sync** sends the saved hub board to the other
-machines. Review the results and retry only failed destinations. For a
+In **Dashboards**, create a board, expand **Cards on all machines** and save
+the cards. **View cards** displays each copy on its own machine. **Sync**
+preserves those sources and both layouts. **Use local modules** distributes
+a local-only template. Review the results and retry only failed destinations. For a
 changed source, reopen the dashboard before starting a new sync.
 
 In **Modules → Manage**, edit a setting or review grants on the displayed

@@ -266,6 +266,10 @@ pub fn router(state: Arc<AppState>) -> Router {
             post(dashboards::sync_dashboard),
         )
         .route(
+            "/api/v1/dashboards/{id}/sync/fleet",
+            post(dashboards::sync_fleet),
+        )
+        .route(
             "/api/v1/dashboards/{id}/sync/retry",
             post(dashboards::retry_dashboard_sync),
         )
@@ -512,6 +516,10 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route(
             "/api/v1/peer/dashboards/sync/checked",
             post(dashboards::peer_sync_dashboard),
+        )
+        .route(
+            "/api/v1/peer/dashboards/sync/fleet",
+            post(dashboards::peer_sync_fleet),
         )
         .route("/api/v1/peer/ping", get(peer_routes::peer_ping))
         .route("/api/v1/peer/info", get(peer_routes::peer_info))

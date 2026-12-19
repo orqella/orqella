@@ -109,7 +109,7 @@ test("checked edits, recipe transfer, Sync and review progress survive a full sw
     assert.deepEqual(saved.layouts.studio.desktop, seeded.layouts.studio.desktop);
     assert.deepEqual(saved.layouts.studio.mobile, { future: [1, 2], order: ["second", "sample"] });
     await row.locator("summary", { hasText: /^Sync$/ }).click();
-    await button(row, "Sync to all machines").click();
+    await button(row, "Use local modules").click();
     await row.getByText(/Peer \(peer\) · Saved/).waitFor();
     const synced = await read(peer);
     assert.deepEqual(synced.layouts.studio, {

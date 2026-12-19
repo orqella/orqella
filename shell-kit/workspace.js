@@ -35,7 +35,28 @@ export function cardKey(node, module) {
 export function visibleCard(dashboard, node, module) {
   const key = cardKey(node, module.id);
   return Object.hasOwn(dashboard.visible, key) ? dashboard.visible[key] === true
-    : dashboard.id === "dashboard-default" && module.overview_default !== false;
+    : node === "local" && dashboard.id === "dashboard-default" && dashboard.fixedCards !== true && module.overview_default !== false;
+}
+
+// A layout key is never a transport identifier. Keep the original checked
+// module alongside its owner, including when peers have the same module ID.
+export function dashboardCards(dashboard, inventories, layout = {}) {
+  const cards = new Map();
+  for (const [node, modules] of inventories) {
+    for (const module of modules) {
+      if ((module.remote_node || "local") !== node) throw new Error("Module target mismatch");
+      if (!module.enabled || !module.has_overview || !visibleCard(dashboard, node, module)) continue;
+      const key = cardKey(node, module.id);
+      cards.set(key, { key, node, id: module.id, module });
+    }
+  }
+  for (const [key, shown] of Object.entries(dashboard.visible)) {
+    if (!shown || cards.has(key)) continue;
+    const [node, id] = key.includes(":") ? key.split(":") : ["local", key];
+    cards.set(key, { key, node, id, module: null });
+  }
+  const rank = new Map((layout.order || []).map((key, i) => [key, i]));
+  return [...cards.values()].sort((a, b) => (rank.get(a.key) ?? Infinity) - (rank.get(b.key) ?? Infinity));
 }
 
 // Refill just the moved slots. Disabled, hidden and unavailable cards retain
@@ -231,6 +252,11 @@ export async function syncDashboard(hub, doc, id, signal) {
   return sendSync(hub, id, doc.revision, null, signal);
 }
 
+export async function syncFleetDashboard(hub, doc, id, signal) {
+  if (!byId(document3(doc).dashboards).has(segment(id))) throw new Error("Dashboard not found");
+  return sendSync(hub, id, doc.revision, null, signal, true);
+}
+
 export async function retryDashboardSync(hub, id, previous, signal) {
   segment(id);
   if (!Number.isSafeInteger(previous?.revision) || previous.revision < 0 ||
@@ -240,13 +266,14 @@ export async function retryDashboardSync(hub, id, previous, signal) {
   return sendSync(hub, id, previous.revision, previous.retry, signal);
 }
 
-async function sendSync(hub, id, revision, retry, signal) {
+async function sendSync(hub, id, revision, retry, signal, fleet = false) {
   const info = await hub.describe();
   const features = info.platform?.features;
-  if (!features?.includes("dashboards.sync.checked") || (retry && !features.includes("dashboards.sync.retry"))) {
+  if (!features?.includes("dashboards.sync.checked") || (retry && !features.includes("dashboards.sync.retry")) ||
+      (fleet && !features.includes("dashboards.sync.fleet"))) {
     throw new Error("Update this hub before syncing dashboards.");
   }
-  const result = await hub.request(`${path}/${id}/sync${retry ? "/retry" : ""}`, {
+  const result = await hub.request(`${path}/${id}/sync${retry ? "/retry" : fleet ? "/fleet" : ""}`, {
     method: "POST", body: retry ? { revision, retry } : { revision }, signal, timeoutMs: 60000,
   });
   if (result?.local?.ok !== true || !Array.isArray(result.peers) ||

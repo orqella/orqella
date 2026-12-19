@@ -169,7 +169,10 @@ export const schemas = {
   Recipe: { ...input({ format: literal("orqella.dashboard-recipe"), version: literal(1),
     machines: array(input({ modules: array(input({ id: moduleId }, { version: nullable(recipeVersion) }),
       { minItems: 1, maxItems: 512, "x-unique-by": "id" }) }, { layout: ref("RecipeLayout") }),
-    { minItems: 1, maxItems: 512 }), layout: ref("RecipeLayout") }),
+    { minItems: 1, maxItems: 512 }), layout: ref("RecipeLayout") }, { order: input({
+      desktop: array(integer(0, 511), { maxItems: 512, uniqueItems: true }),
+      mobile: array(integer(0, 511), { maxItems: 512, uniqueItems: true }),
+    }) }),
     description: "Portable export, at most 512 KiB and 512 cards total. Anonymous slots, distinct bare IDs per slot. No private extensions." },
   Layout: row({}, {
     columns: integer(1, 48), order: array(card, { maxItems: 4096 }), fullWidth: array(card, { maxItems: 4096 }),
@@ -277,6 +280,7 @@ bind("dashboards.list", ref("Workspace"));
 bind("dashboards.save", ref("Workspace"), ref("Definitions"));
 bind("dashboards.layout", ref("Workspace"), input({ revision: count, layout: ref("Layout") }), "dashboards.layouts");
 bind("dashboards.sync", ref("SyncReport"), input({ revision: count }), "dashboards.sync.checked");
+bind("dashboards.syncFleet", ref("SyncReport"), input({ revision: count }), "dashboards.sync.fleet");
 bind("dashboards.syncRetry", ref("SyncReport"), input({ revision: count, retry: uuid }), "dashboards.sync.retry");
 bind("pins.list", ref("PinSnapshot"), null, "ecosystem.pins");
 bind("pins.save", ref("PinSnapshot"), ref("PinEdit"), "ecosystem.pins");

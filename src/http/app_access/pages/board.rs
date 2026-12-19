@@ -58,7 +58,9 @@ async fn source(
         if !peer.token.is_empty() || peer.transport != crate::config::PeerTransport::Tailnet {
             return None;
         }
-        launches::verified_machine(state, node).await.ok()?;
+        if launches::verified_machine(state, node).await.ok()? != node {
+            return None;
+        }
         Some(peer)
     };
     let entries = inventory(state.clone(), node).await?;
@@ -241,6 +243,7 @@ pub(in crate::http) async fn issue(
     };
     if epoch != generation
         || definition.visible != current.visible
+        || definition.automatic_cards() != current.automatic_cards()
         || cards.values().any(|p| !p.current(&state))
     {
         return StatusCode::CONFLICT.into_response();

@@ -69,7 +69,7 @@ export async function openBoard(hub, theme, message, external) {
     el.innerHTML = `<header><button type="button"></button><small role="status"></small></header><div></div>`;
     const button = el.querySelector("button");
     button.disabled = !module.has_page;
-    button.textContent = `${module.name}${node.id === "local" ? "" : ` · ${node.name}`}${module.has_page ? " ›" : ""}`;
+    button.textContent = `${module.name} · ${node.name || node.id}${module.has_page ? " ›" : ""}`;
     const card = { key: item.key, el, button, module, node, status: el.querySelector("small") };
     button.onclick = () => showPage(card);
     stack.querySelector(".cards").append(el);

@@ -2,7 +2,7 @@ import { createInventory, createPreferences, createSession, machineLabels, shell
 import { buildWorkshop, moduleAdmin, settingsFields, saveModuleSettings, themeCatalog, themeAdmin, reloadTheme } from "./runtime/admin.js";
 import { presentApp } from "./runtime/apps.js";
 import { createDownload, createFullscreen, createMicrophone, mount, openExternal, permissionReview } from "./runtime/surfaces.js";
-import { cardKey, downloadDraft, draftShelf, prepareEdit, readWorkspace, retryDashboardSync, saveEdit, syncDashboard, visibleCard } from "./runtime/workspace.js";
+import { cardKey, dashboardCards, downloadDraft, draftShelf, prepareEdit, readWorkspace, retryDashboardSync, saveEdit, syncDashboard, syncFleetDashboard, visibleCard } from "./runtime/workspace.js";
 
 const machine = document.querySelector("select");
 const main = document.querySelector("main");
@@ -96,7 +96,7 @@ if (hub.adapter.setPullToRefresh) window.addEventListener("scroll", () => refres
 // The chooser replaces the history entry on reload. Keep only a tab-scoped
 // marker; never save the private route, an app URL or a handoff.
 function rememberPage(module, kind) {
-  if (module) preferences.setItem("page", JSON.stringify({ node: node.id, module: module.id, kind }));
+  if (module) preferences.setItem("page", JSON.stringify({ node: module.remote_node || "local", module: module.id, kind }));
   else preferences?.removeItem("page");
 }
 function clear() {
@@ -177,7 +177,8 @@ async function launch(payload, module, surface, dashboardId) {
     if (signal.aborted) return;
     root.querySelector("iframe")?.remove();
     notice.textContent = error.message;
-    button(root, "Retry", () => chooseSurface(module, module.has_page ? "page" : surface)).focus();
+    button(root, dashboardId ? "Back to dashboard" : "Retry", () => dashboardId ? show("Dashboards", dashboardId)
+      : chooseSurface(module, module.has_page ? "page" : surface)).focus();
   }
 }
 async function wakeDestination({ node: id, start }, { signal }) {
@@ -225,7 +226,7 @@ async function chooseSurface(module, surface) {
   }
   draw(module, surface, true);
 }
-async function openPage(link, caller) {
+async function openPage(link, caller, dashboardId) {
   const { signal } = caller;
   const destination = nodes.find(entry => entry.id === link.node);
   if (!destination) throw new Error("Select the destination machine manually.");
@@ -241,20 +242,21 @@ async function openPage(link, caller) {
   machine.value = destination.id;
   node = destination;
   modules = inventory;
-  draw(viewer, "page", true, link.path || "/");
+  draw(viewer, "page", true, link.path || "/", dashboardId);
   line.textContent = `${destination.name} · ${viewer.name}`;
   return { ok: true, module: viewer.id, node: destination.id, path: link.path || "/", woke: !!link.woke };
 }
-function draw(module, surface, expanded = false, path = "/", dashboardId, replace) {
+function draw(module, surface, expanded = false, path = "/", dashboardId, replace, owner = node, onUnavailable) {
   if (expanded && !replace) clear();
-  const root = article(module.name, `${node.name} · ${surface}`);
+  const root = article(module.name, `${dashboardId ? owner.label : owner.name} · ${surface}`);
   replace?.replaceWith(root);
   root.classList.toggle("expanded", expanded);
   if (expanded) {
-    button(root, "Back to modules", () => show("Modules"));
+    if (dashboardId) button(root, "Back to dashboard", () => show("Dashboards", dashboardId));
+    else button(root, "Back to modules", () => show("Modules"));
     if (surface === "page" && module.enabled && module.has_page && info.platform.features.includes("modules.home") &&
         hub.adapter.resolveApp && hub.adapter.openApp) {
-      const target = { machine: info.config.machine_id, node: node.id, module: module.id };
+      const target = { machine: info.config.machine_id, node: owner.id, module: module.id };
       button(root, "Add to Home Screen", async () => {
         const signal = AbortSignal.timeout(15000);
         const grant = await hub.request("/api/v1/pages/access", { method: "POST", body: target, signal });
@@ -271,6 +273,8 @@ function draw(module, surface, expanded = false, path = "/", dashboardId, replac
     heading.tabIndex = -1;
     heading.focus();
   }
+  const open = !expanded && dashboardId && module.has_page && button(root, "Open", () =>
+    openPage({ node: owner.id, module: module.id }, pending, dashboardId));
   const loading = add(root, "p", "Connecting…");
   let fullscreenOwner;
   async function openWindow(payload, caller) {
@@ -300,7 +304,7 @@ function draw(module, surface, expanded = false, path = "/", dashboardId, replac
   }
   try {
     const view = mount(root, {
-      hub, node, module, surface, path, microphone, theme: activeTheme(),
+      hub, node: owner, module, surface, path, microphone, theme: activeTheme(),
       onEvent(event) {
         if (event.type === "paused" && !paused) {
           paused = add(root, "p", "Connection interrupted. Module access paused while reconnecting…");
@@ -324,11 +328,13 @@ function draw(module, surface, expanded = false, path = "/", dashboardId, replac
           });
         }
         if (event.type === "unavailable") {
-          if (event.withdrawal) return peerEnded(event.withdrawal);
+          if (event.withdrawal && !dashboardId) return peerEnded(event.withdrawal);
           if (expanded) { activePage = undefined; rememberPage(); }
           loading.hidden = false;
-          loading.textContent = "Module disabled or removed.";
+          loading.textContent = event.withdrawal ? "Machine access ended." : "Module disabled or removed.";
+          if (open) open.remove();
           views.delete(view);
+          onUnavailable?.(root);
         }
         if (event.type === "replaced") {
           if (expanded) { activePage = undefined; rememberPage(); }
@@ -340,19 +346,20 @@ function draw(module, surface, expanded = false, path = "/", dashboardId, replac
             if (!root.isConnected) return;
             view.dispose();
             views.delete(view);
-            modules = modules.map(item => item.id === next.id ? next : item);
-            draw(next, surface, expanded, "/", dashboardId, root);
+            if (owner.id === node.id) modules = modules.map(item => item.id === next.id ? next : item);
+            draw(next, surface, expanded, "/", dashboardId, root, owner, onUnavailable);
           });
         }
       },
       handlers: {
         download: createDownload(),
-        "module.open": ({ path }) => {
+        "module.open": ({ path }, caller) => {
+          if (dashboardId) return openPage({ node: owner.id, module: module.id, path }, caller, dashboardId);
           draw(module, "page", true, path);
           return { ok: true };
         },
         "modules.wake": wakeDestination,
-        "modules.open": openPage,
+        "modules.open": (link, caller) => openPage(link, caller, dashboardId),
         "external.open": external,
         "shell.fullscreen": (params, caller) => {
           fullscreenOwner = caller.documentSignal;
@@ -363,7 +370,7 @@ function draw(module, surface, expanded = false, path = "/", dashboardId, replac
           if (open.external) return external(open, caller);
           if (open.app) return openWindow(open.app, caller);
           if (!open.module) return false;
-          await openPage({ node: open.node, module: open.module, path: open.path }, caller);
+          await openPage({ node: open.node || owner.id, module: open.module, path: open.path }, caller, dashboardId);
           return true;
         },
       },
@@ -597,6 +604,88 @@ function software() {
     }
   });
 }
+async function boardMachines(signal) {
+  const current = machineLabels(await hub.nodes(signal));
+  signal.throwIfAborted();
+  // A machine may have appeared since startup. Keep page links and Wake
+  // in sync with the same discovery result used to populate the board.
+  const selected = machine.value;
+  nodes = current;
+  machine.replaceChildren();
+  for (const entry of current) add(machine, "option", entry.label).value = entry.id;
+  machine.value = selected;
+  return current;
+}
+
+async function boardInventories(owners, signal) {
+  const result = new Map();
+  const queue = owners.filter(owner => !owner.access_denied && owner.online !== false);
+  async function load() {
+    while (queue.length && !signal.aborted) {
+      const owner = queue.shift();
+      try { result.set(owner.id, await hub.target(owner.id).modules(signal)); }
+      catch { /* Show unavailable slots without substituting another owner. */ }
+    }
+  }
+  await Promise.all(Array.from({ length: Math.min(4, queue.length) }, load));
+  return result;
+}
+
+function viewDashboard(dashboard, cards, owners) {
+  clear();
+  const { signal } = pending;
+  const missing = new Map();
+  let timer, loading = false;
+  function attach(item, module, owner, slot) {
+    draw(module, "overview", false, "/", dashboard.id, slot, owner, root => {
+      if (signal.aborted) return;
+      missing.set(item, root);
+      if (!loading && !timer) timer = setTimeout(reconnect, 10000);
+    });
+  }
+  for (const item of cards) {
+    const owner = owners.find(n => n.id === item.node);
+    if (item.module) {
+      attach(item, item.module, owner);
+      continue;
+    }
+    const slot = article(item.id, `${owner?.label || item.node} · Card unavailable`);
+    if (!item.id || !item.node || cardKey(item.node, item.id) !== item.key) continue;
+    missing.set(item, slot);
+    if (owner?.wake && !owner.online && !owner.access_denied) button(slot, "Wake", async () => {
+      if (await ensureOnline(item.node, signal) !== null) await reconnect();
+    });
+  }
+  line.textContent = `${dashboard.name} · ${cards.length} cards`;
+  // Share discovery and one inventory per machine across missing cards.
+  // Live documents monitor their own grants and reconnect independently.
+  async function reconnect() {
+    if (loading || signal.aborted || !missing.size) return;
+    clearTimeout(timer);
+    timer = undefined;
+    loading = true;
+    try {
+      if (document.hidden) return;
+      const wanted = new Set([...missing.keys()].map(item => item.node));
+      const live = (await boardMachines(signal)).filter(n => wanted.has(n.id));
+      const inventories = await boardInventories(live, signal);
+      if (signal.aborted) return;
+      for (const [item, slot] of missing) {
+        const next = inventories.get(item.node)?.find(m => m.id === item.id && m.enabled && m.has_overview);
+        if (!next || !slot.isConnected) continue;
+        missing.delete(item);
+        attach(item, next, live.find(n => n.id === item.node), slot);
+      }
+    } catch { /* Keep the authored slots during discovery failures. */ }
+    finally {
+      loading = false;
+      if (missing.size && !signal.aborted) timer = setTimeout(reconnect, 10000);
+    }
+  }
+  if (missing.size) timer = setTimeout(reconnect, 10000);
+  signal.addEventListener("abort", () => clearTimeout(timer), { once: true });
+}
+
 function syncControls(root, doc, dashboard, signal) {
   const details = add(root, "details", "");
   add(details, "summary", "Sync");
@@ -604,16 +693,19 @@ function syncControls(root, doc, dashboard, signal) {
     add(details, "p", "Update this hub to sync a saved dashboard.");
     return;
   }
-  add(details, "p", "Send this saved hub dashboard to all connected machines. This can replace their matching dashboards.");
+  const fleet = info.platform.features.includes("dashboards.sync.fleet");
+  add(details, "p", `${fleet ? "Sync keeps machine assignments." : "Update this hub to sync machine assignments."} Use local modules projects a template instead. Both replace matching dashboards on other machines.`);
   const results = add(details, "section", "");
   results.setAttribute("aria-live", "polite");
   const start = button(details, "Sync to all machines", () => send());
-  async function send(previous) {
-    start.disabled = true;
+  start.hidden = !fleet;
+  const template = button(details, "Use local modules", () => send(null, true));
+  async function send(previous, local = false) {
+    template.disabled = start.disabled = true;
     results.textContent = "Syncing…";
     try {
       const report = previous ? await retryDashboardSync(hub, dashboard.id, previous, signal)
-        : await syncDashboard(hub, doc, dashboard.id, signal);
+        : await (local ? syncDashboard : syncFleetDashboard)(hub, doc, dashboard.id, signal);
       if (signal.aborted) return;
       results.replaceChildren();
       if (!report.peers.length) add(results, "p", "No other machines to sync.");
@@ -629,7 +721,7 @@ function syncControls(root, doc, dashboard, signal) {
       if (!signal.aborted) results.textContent = error.status === 409
         ? "The saved dashboard changed. Reopen Dashboards and review it before syncing again."
         : "Sync not confirmed. Check the destinations before trying again.";
-    } finally { start.disabled = false; }
+    } finally { template.disabled = start.disabled = false; }
   }
 }
 
@@ -680,7 +772,7 @@ async function show(tab, dashboardId, prepared, pageId) {
   for (const item of nav.children) item.setAttribute("aria-pressed", String(item.textContent === tab));
   line.textContent = `Loading ${node.name}…`;
   try {
-    const items = prepared ?? (await selection.select(node.id, signal)).modules;
+    const items = tab === "Dashboards" ? [] : prepared ?? (await selection.select(node.id, signal)).modules;
     if (active !== generation) return;
     modules = items;
     if (pageId && tab === "Cards") {
@@ -718,7 +810,10 @@ async function show(tab, dashboardId, prepared, pageId) {
       }
       for (const record of shelf.list()) offer(record, "Save not confirmed. Free space on the hub before retrying if the list is full.");
       const doc = await readWorkspace(hub, signal);
+      const owners = await boardMachines(signal);
+      const inventories = await boardInventories(owners, signal);
       if (active !== generation) return;
+      modules = inventories.get(node.id) || [];
       const commit = async (id, change) => {
         const edit = prepareEdit(doc, id, change);
         const { record, durable } = shelf.save(edit.copyId, edit);
@@ -738,16 +833,8 @@ async function show(tab, dashboardId, prepared, pageId) {
       for (const dashboard of doc.dashboards) {
         const root = article(dashboard.name, "Shared on this hub");
         const profile = matchMedia("(max-width: 680px)").matches ? "mobile" : "desktop";
-        const order = doc.layouts[dashboard.id]?.[profile]?.order || [];
-        const ranks = new Map(order.map((key, i) => [key, i]));
-        const rank = item => ranks.get(cardKey(node.id, item.id)) ?? Infinity;
-        const cards = modules.filter(m => m.enabled && m.has_overview && visibleCard(dashboard, node.id, m))
-          .sort((a, b) => rank(a) - rank(b));
-        function viewCards() {
-          clear();
-          for (const item of cards) draw(item, "overview", false, "/", dashboard.id);
-          line.textContent = `${dashboard.name} · ${views.size} cards`;
-        }
+        const cards = dashboardCards(dashboard, owners.map(n => [n.id, inventories.get(n.id) || []]), doc.layouts[dashboard.id]?.[profile]);
+        const viewCards = () => viewDashboard(dashboard, cards, owners);
         if (dashboardId === dashboard.id) return viewCards();
         button(root, "View cards", viewCards);
         button(root, "Rename", async () => {
@@ -756,17 +843,33 @@ async function show(tab, dashboardId, prepared, pageId) {
           await commit(dashboard.id, { name });
         });
         const editor = add(root, "details", "");
-        add(editor, "summary", `Cards on ${node.name} (${node.id})`);
-        const toggles = modules.filter(m => m.enabled && m.has_overview).map(module => {
+        add(editor, "summary", "Cards on all machines");
+        const search = add(editor, "input", "");
+        search.placeholder = "Search cards and machines";
+        search.type = "search";
+        const toggles = [];
+        function toggle(key, text, checked) {
           const label = add(editor, "label", "");
           const input = add(label, "input", "");
           input.type = "checkbox";
-          input.value = cardKey(node.id, module.id);
-          input.checked = visibleCard(dashboard, node.id, module);
-          label.append(`${module.name} · ${module.id}`);
-          return { input, original: input.checked };
-        });
-        if (!toggles.length) add(editor, "p", "No enabled cards on this machine.");
+          input.value = key;
+          input.checked = checked;
+          label.append(text);
+          toggles.push({ input, label, original: checked });
+        }
+        for (const owner of owners) {
+          for (const module of inventories.get(owner.id) || []) {
+            if (module.enabled && module.has_overview) toggle(cardKey(owner.id, module.id),
+              `${owner.label} · ${module.name} · ${module.id}`, visibleCard(dashboard, owner.id, module));
+          }
+        }
+        for (const item of cards) if (!item.module) toggle(item.key, `${item.key} · unavailable`, true);
+        search.oninput = () => {
+          for (const { label, input } of toggles) {
+            label.hidden = !`${label.textContent} ${input.value}`.toLowerCase().includes(search.value.trim().toLowerCase());
+          }
+        };
+        if (!toggles.length) add(editor, "p", "No enabled cards.");
         else button(editor, "Save cards", () => {
           const changes = toggles.filter(({ input, original }) => input.checked !== original);
           if (changes.length) return commit(dashboard.id, {
@@ -776,8 +879,9 @@ async function show(tab, dashboardId, prepared, pageId) {
         syncControls(root, doc, dashboard, signal);
         if (cards.length > 1) {
           for (const item of cards.slice(1)) {
-            button(root, `Move ${item.name} first · ${profile}`, () => {
-              const moved = [item, ...cards.filter(card => card !== item)].map(card => cardKey(node.id, card.id));
+            const label = `${item.module?.name || item.id}${item.node === "local" ? "" : ` (${item.node})`}`;
+            button(root, `Move ${label} first · ${profile}`, () => {
+              const moved = [item, ...cards.filter(card => card !== item)].map(card => card.key);
               return commit(dashboard.id, { profile, layout: { order: moved } });
             });
           }
@@ -815,7 +919,8 @@ async function show(tab, dashboardId, prepared, pageId) {
         return;
       }
     }
-    line.textContent = main.children.length ? `${tab} · ${node.name}` : `No ${tab.toLowerCase()} on ${node.name}.`;
+    line.textContent = tab === "Dashboards" ? "Dashboards · All machines"
+      : main.children.length ? `${tab} · ${node.name}` : `No ${tab.toLowerCase()} on ${node.name}.`;
   } catch (error) {
     if (active !== generation) return;
     line.textContent = `${node.name}: ${error.message}`;
@@ -877,6 +982,10 @@ async function start() {
     }
     machine.value = destination.id;
     node = destination;
+    if (!activePage && nav.querySelector('[aria-pressed="true"]')?.textContent === "Dashboards") {
+      modules = prepared || [];
+      return;
+    }
     return show("Cards", undefined, prepared, activePage);
   };
   const url = new URL(location.href);

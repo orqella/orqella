@@ -121,7 +121,25 @@ async function visit(page, hub, node, atlas, isolated) {
   }
   if (atlas) await page.getByRole("button", { name: "Cards", exact: true }).click();
   else await page.click("#moduleNav [data-dashboard]");
-  const card = (id, name) => page.frameLocator(atlas ? `iframe[title^="${name} ·"]` : `[data-overview-frame="${id}"]`);
+  let prefix = "";
+  if (!atlas && node === "peer") {
+    await page.click("#overviewEditToggle");
+    // Earlier official products follow the selected machine; workspace
+    // products need explicit selection and can keep both copies running.
+    if (await page.locator("#overviewFilter").count()) {
+      prefix = "peer:";
+      for (const id of ["system", "voice-assistant"]) {
+        const toggle = page.locator(`[data-overview-toggle="peer:${id}"]`);
+        await toggle.waitFor();
+        if (await toggle.isChecked()) continue;
+        const saved = page.waitForResponse(r => r.url().endsWith("/dashboards") && r.request().method() === "PUT");
+        await toggle.check();
+        assert.equal((await saved).status(), 200);
+      }
+    }
+    await page.click("#overviewEditDone");
+  }
+  const card = (id, name) => page.frameLocator(atlas ? `iframe[title^="${name} ·"]` : `[data-overview-frame="${prefix}${id}"]`);
   const system = card("system", "System");
   await system.locator("#state.ok", { hasText: "live" }).waitFor();
   for (const id of ["cpu", "mem"]) assert.match(await system.locator(`#${id}`).textContent(), /^\d+%$/);

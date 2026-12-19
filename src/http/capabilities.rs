@@ -42,6 +42,7 @@ fn local() -> Support {
             "build.workshop",
             "dashboards.sync",
             "dashboards.sync.checked",
+            "dashboards.sync.fleet",
             "shell.status",
             "updates.reviewed",
         ]
@@ -59,7 +60,7 @@ pub(super) fn platform() -> Value {
         "local": local(),
         "features": ["targets.capabilities", "targets.wake.verified", "shell.products", "shell.recovery", "shell.document", "apps.access", "apps.handoff", "modules.navigation.checked",
             "shell.product-updates", "updates.reviewed", "config.agent.checked", "config.theme.checked", "pairing.disconnect", "dashboards.layouts", "dashboards.initial-layouts",
-            "dashboards.sync.checked", "dashboards.sync.retry", "dashboards.recents", "ecosystem.pins"],
+            "dashboards.sync.checked", "dashboards.sync.retry", "dashboards.sync.fleet", "dashboards.recents", "ecosystem.pins"],
     })
 }
 

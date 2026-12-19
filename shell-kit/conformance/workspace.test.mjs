@@ -4,7 +4,7 @@ import { createServer } from "node:http";
 import { once } from "node:events";
 import { fileURLToPath } from "node:url";
 import { machine } from "./fleet.mjs";
-import { createActivity, createPinQueue, draftShelf, mergeDashboards, orderDashboards, pinKey, prepareEdit, readWorkspace, retryDashboardSync, saveEdit, syncDashboard, visibleCard } from "../workspace.js";
+import { createActivity, createPinQueue, dashboardCards, draftShelf, mergeDashboards, orderDashboards, pinKey, prepareEdit, readWorkspace, retryDashboardSync, saveEdit, syncDashboard, syncFleetDashboard, visibleCard } from "../workspace.js";
 
 async function clientFor(browser, target) {
   const page = await browser.newPage();
@@ -22,6 +22,71 @@ async function clientFor(browser, target) {
   };
   return client;
 }
+
+test("fleet sync: stable owners, unavailable cards, implicit defaults and exact retries", { timeout: 60000 }, async t => {
+  const { chromium } = await import(process.env.PLAYWRIGHT_MODULE || "playwright");
+  const b = await machine(t, { machineId: "b", secondCard: true });
+  const c = await machine(t, { machineId: "c" });
+  const a = await machine(t, { machineId: "a", routes: [b.routeAs("b-link"), c.routeAs("c-link")] });
+  const browser = await chromium.launch({ executablePath: process.env.CHROMIUM_PATH });
+  t.after(() => browser.close());
+  const [source, target] = await Promise.all([a, b].map(item => clientFor(browser, item)));
+  const start = await readWorkspace(source);
+  let sent = false;
+  await assert.rejects(syncFleetDashboard({
+    describe: () => ({ platform: { features: ["dashboards.sync.checked", "dashboards.sync.retry"] } }),
+    request: () => { sent = true; },
+  }, start, "dashboard-default"), /Update this hub/);
+  assert.equal(sent, false);
+  const order = ["sample", "b:sample", "c:sample", "missing:sample"];
+  const doc = await source.request("/api/v1/dashboards", { method: "PUT", body: {
+    revision: start.revision, dashboards: [...start.dashboards, { id: "ops", name: "Ops",
+      visible: Object.fromEntries(order.map(key => [key, true])), homeIcon: "1abc123", private: 42 }],
+    initialLayouts: { ops: { desktop: { order, sizes: { "b:sample": { height: 5 } } },
+      mobile: { order: order.slice().reverse() } } },
+  } });
+  await c.stop();
+  await assert.rejects(syncFleetDashboard(source, start, "dashboard-default"), { status: 409 });
+  const report = await syncFleetDashboard(source, doc, "ops");
+  assert.deepEqual(report.peers.filter(p => p.ok).map(p => p.id), ["b"], JSON.stringify(report));
+  const saved = await readWorkspace(target);
+  const board = saved.dashboards.find(d => d.id === "ops");
+  assert.equal(board.homeIcon, "1abc123");
+  assert.equal(board.private, undefined);
+  const keys = ["a:sample", "sample", "c:sample", "missing:sample"];
+  assert.deepEqual(saved.layouts.ops.desktop.order, keys);
+  assert.deepEqual(saved.layouts.ops.mobile.order, keys.slice().reverse());
+  assert.deepEqual(saved.layouts.ops.desktop.sizes, { sample: { height: 5 } });
+  const local = await target.request("/api/v1/modules");
+  const cards = dashboardCards(board, [["local", local]], saved.layouts.ops.desktop);
+  assert.deepEqual(cards.map(card => card.key), keys);
+  assert.deepEqual(cards.filter(card => card.module).map(card => card.key), ["sample"]);
+  await c.restart();
+  const retry = await retryDashboardSync(source, "ops", report);
+  assert.deepEqual(retry.peers.map(p => [p.id, p.ok]), [["c", true]]);
+  const third = await readWorkspace(await clientFor(browser, c));
+  assert.deepEqual(third.layouts.ops.desktop.order, ["a:sample", "b:sample", "sample", "missing:sample"]);
+  assert.deepEqual(await readWorkspace(target), saved);
+  await assert.rejects(retryDashboardSync(source, "ops", report), { status: 409 });
+  await syncFleetDashboard(source, doc, "dashboard-default");
+  const fixed = (await readWorkspace(target)).dashboards.find(d => d.id === "dashboard-default");
+  assert.equal(fixed.fixedCards, true);
+  assert.equal(visibleCard(fixed, "local", { id: "second" }), false);
+  assert.equal(visibleCard(fixed, "a", { id: "sample" }), true);
+});
+
+test("fleet sync: a different machine at the saved address cannot receive the board", async t => {
+  const { chromium } = await import(process.env.PLAYWRIGHT_MODULE || "playwright");
+  const other = await machine(t, { machineId: "replacement" });
+  const hub = await machine(t, { machineId: "a", routes: [other.routeAs("saved-route", "b")] });
+  const browser = await chromium.launch({ executablePath: process.env.CHROMIUM_PATH });
+  t.after(() => browser.close());
+  const [source, destination] = await Promise.all([hub, other].map(m => clientFor(browser, m)));
+  const before = await readWorkspace(destination);
+  const report = await syncFleetDashboard(source, await readWorkspace(source), "dashboard-default");
+  assert.deepEqual(report.peers.map(p => [p.id, p.ok]), [["b", false]]);
+  assert.deepEqual(await readWorkspace(destination), before);
+});
 
 test("sync: failed destinations only, no fallback on old peers, stale or repeated retries", { timeout: 60000 }, async t => {
   const { chromium } = await import(process.env.PLAYWRIGHT_MODULE || "playwright");

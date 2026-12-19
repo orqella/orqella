@@ -131,12 +131,14 @@ pub(super) struct RetryRequest {
     retry: uuid::Uuid,
 }
 
-// Only the most recent attempt per dashboard can be retried. No routes,
-// credentials or workspace contents are kept. A restart invalidates receipts.
+// Only the most recent attempt per dashboard can be retried. Keep just the
+// failed destinations and implicit card IDs, never routes or credentials.
 pub(crate) struct SyncAttempt {
     revision: u64,
     token: uuid::Uuid,
     failed: BTreeMap<String, String>,
+    // None is the legacy local template. Freeze implicit defaults for retries.
+    defaults: Option<Vec<String>>,
 }
 
 #[derive(Deserialize)]
@@ -326,6 +328,13 @@ pub(super) fn product_routes() -> Router<Arc<AppState>> {
 }
 
 const DASHBOARD_SYNC_TIMEOUT_SECS: u64 = 15;
+mod fleet_sync;
+use fleet_sync::FleetSnapshot;
+
+enum SyncMode {
+    LocalTemplate,
+    Fleet { icon: Option<String> },
+}
 
 /// One dashboard definition and its layouts sent to another machine.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -405,9 +414,8 @@ fn preserve_layout_extensions(old: &Value, next: &mut Value, retained: Option<&H
     }
 }
 
-// Project before the peer request. A peer receives only bare, target-local
-// keys, even when it predates scoped layout support. Preserve target order
-// first and append hub cards that have no explicit target order.
+// For templates only, project before the peer request. Preserve target
+// order first and append hub cards that have no explicit target order.
 impl DashboardSyncPayload {
     fn for_target(&self, node: &str) -> Self {
         let mut out = self.clone();
@@ -481,10 +489,8 @@ struct DashboardSyncOutcome {
     replaced: Option<String>,
 }
 
-/// Dashboard visibility keys use bare module IDs on the local machine and
-/// `node:module` for cards on peers. Synced dashboards apply to every machine's
-/// own local modules, so strip remote prefixes while preferring the local key
-/// when both exist.
+/// A template applies to the destination's own local modules. Strip remote
+/// prefixes while preferring the local key when both exist.
 fn canonical_visibility(visible: &BTreeMap<String, bool>) -> BTreeMap<String, bool> {
     let mut canonical = BTreeMap::new();
     let mut prefixed = Vec::new();
@@ -590,6 +596,14 @@ fn apply_synced_dashboard(
     payload: DashboardSyncPayload,
     installed: &HashSet<String>,
 ) -> std::result::Result<DashboardSyncOutcome, String> {
+    merge_dashboard(document, payload, Some(installed))
+}
+
+fn merge_dashboard(
+    document: &mut DashboardDocument,
+    payload: DashboardSyncPayload,
+    template: Option<&HashSet<String>>,
+) -> std::result::Result<DashboardSyncOutcome, String> {
     let DashboardSyncPayload {
         id,
         name,
@@ -609,11 +623,15 @@ fn apply_synced_dashboard(
         validate_layout(profile, layout)?;
     }
 
-    let incoming_visible = canonical_visibility(&incoming.visible);
+    let incoming_visible = if template.is_some() {
+        canonical_visibility(&incoming.visible)
+    } else {
+        incoming.visible
+    };
     let mut omitted = HashSet::new();
     let mut visible = BTreeMap::new();
     for (module, shown) in incoming_visible {
-        if installed.contains(&module) {
+        if template.is_none_or(|installed| installed.contains(&module)) {
             visible.insert(module, shown);
         } else {
             omitted.insert(module);
@@ -622,6 +640,10 @@ fn apply_synced_dashboard(
     let mut filtered_layouts = BTreeMap::new();
     for (profile, mut layout) in layouts {
         strip_sync_extensions(&mut layout);
+        let Some(installed) = template else {
+            filtered_layouts.insert(profile, layout);
+            continue;
+        };
         let mut referenced = HashSet::new();
         collect_layout_ids(&layout, &mut referenced);
         omitted.extend(referenced.into_iter().filter(|id| !installed.contains(id)));
@@ -673,7 +695,18 @@ fn apply_synced_dashboard(
             extra: BTreeMap::new(),
         });
     }
-    let dashboards = normalize(dashboards)?;
+    let mut dashboards = normalize(dashboards)?;
+    if id == DEFAULT_DASHBOARD_ID {
+        let entry = dashboards
+            .iter_mut()
+            .find(|d| d.id == id)
+            .expect("merged dashboard");
+        if template.is_none() {
+            entry.extra.insert("fixedCards".into(), json!(true));
+        } else {
+            entry.extra.remove("fixedCards");
+        }
+    }
     let replaced = removed_ids.first().cloned();
 
     // The response reports only the public projection, never local fields.
@@ -810,21 +843,30 @@ fn write_document(
 }
 
 impl SharedDashboard {
+    pub(super) fn automatic_cards(&self) -> bool {
+        self.id == DEFAULT_DASHBOARD_ID && self.extra.get("fixedCards") != Some(&Value::Bool(true))
+    }
+
     pub(super) fn shows(&self, key: &str, default: bool) -> bool {
         self.visible
             .get(key)
             .copied()
-            .unwrap_or(self.id == DEFAULT_DASHBOARD_ID && default)
+            .unwrap_or(self.automatic_cards() && default)
     }
 
     pub(super) fn home_icon(&self) -> Option<&str> {
-        self.extra.get("homeIcon")?.as_str().filter(|v| {
-            v.len() == 7
-                && v.bytes().all(|b| b.is_ascii_hexdigit())
-                && v.as_bytes()[0] <= b'1'
-                && *v != "0000000"
-        })
+        self.extra
+            .get("homeIcon")?
+            .as_str()
+            .filter(|v| valid_icon(v))
     }
+}
+
+fn valid_icon(v: &str) -> bool {
+    v.len() == 7
+        && v.bytes().all(|b| b.is_ascii_hexdigit())
+        && v.as_bytes()[0] <= b'1'
+        && v != "0000000"
 }
 
 // Caller holds dashboards_lock. Never return the surrounding document to
@@ -874,11 +916,8 @@ fn document_json(document: &DashboardDocument, initialized: bool) -> Value {
     })
 }
 
-/// Seed the dashboard document for a daemon that has never written one.
-///
-/// Existing daemons with an empty (but present) document keep it empty: that
-/// is how an explicit deletion of the default dashboard is remembered.
-fn default_document(state: &AppState) -> DashboardDocument {
+/// The serving hub is the only source of implicit overview cards.
+fn default_visibility(state: &AppState) -> BTreeMap<String, bool> {
     let mut visible = BTreeMap::new();
     for module in state.modules.installed() {
         let summary = module.manifest.summary();
@@ -886,11 +925,17 @@ fn default_document(state: &AppState) -> DashboardDocument {
             visible.insert(summary.id, true);
         }
     }
+    visible
+}
+
+/// Seed only an absent store. An existing empty document records an
+/// explicit deletion of the default dashboard.
+fn default_document(state: &AppState) -> DashboardDocument {
     let mut document = DashboardDocument::default();
     document.dashboards.push(SharedDashboard {
         id: DEFAULT_DASHBOARD_ID.to_string(),
         name: DEFAULT_DASHBOARD_NAME.to_string(),
-        visible,
+        visible: default_visibility(state),
         extra: BTreeMap::new(),
     });
     document
@@ -1315,8 +1360,20 @@ pub(super) async fn sync_dashboard(
         id,
         body.and_then(|Json(request)| request.revision),
         None,
+        false,
     )
     .await
+}
+
+pub(super) async fn sync_fleet(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<String>,
+    Json(request): Json<SyncRequest>,
+) -> Response {
+    if request.revision.is_none() {
+        return upgrade_required();
+    }
+    run_sync(state, id, request.revision, None, true).await
 }
 
 // A distinct operation prevents an older hub ignoring a retry selector and
@@ -1326,7 +1383,14 @@ pub(super) async fn retry_dashboard_sync(
     Path(id): Path<String>,
     Json(request): Json<RetryRequest>,
 ) -> Response {
-    run_sync(state, id, Some(request.revision), Some(request.retry)).await
+    run_sync(
+        state,
+        id,
+        Some(request.revision),
+        Some(request.retry),
+        false,
+    )
+    .await
 }
 
 async fn run_sync(
@@ -1334,12 +1398,13 @@ async fn run_sync(
     id: String,
     expected: Option<u64>,
     retry: Option<uuid::Uuid>,
+    fleet: bool,
 ) -> Response {
     if id.is_empty() || id.chars().count() > MAX_ID_LEN {
         return (StatusCode::BAD_REQUEST, "invalid dashboard id").into_response();
     }
     let token = uuid::Uuid::new_v4();
-    let (payload, revision, targets) = {
+    let (payload, revision, targets, mode) = {
         let _guard = state.dashboards_lock.lock().await;
         let document = match read_document(&state) {
             Ok(Some(document)) => document,
@@ -1375,7 +1440,9 @@ async fn run_sync(
                 .entry(profile.to_string())
                 .or_insert_with(|| json!({}));
         }
-        let payload = DashboardSyncPayload {
+        let icon = dashboard.home_icon().map(str::to_owned);
+        let automatic = dashboard.automatic_cards();
+        let mut payload = DashboardSyncPayload {
             id: dashboard.id,
             name: dashboard.name,
             visible: dashboard.visible,
@@ -1384,7 +1451,7 @@ async fn run_sync(
         let mut attempts = state.dashboard_syncs.lock().expect("dashboard sync lock");
         // Bound this table by the current document (at most 50 dashboards).
         attempts.retain(|_, attempt| attempt.revision == document.revision);
-        let targets = if let Some(prior) = retry {
+        let (targets, defaults) = if let Some(prior) = retry {
             let Some(attempt) = attempts
                 .get_mut(&id)
                 .filter(|a| a.token == prior && !a.failed.is_empty())
@@ -1395,9 +1462,29 @@ async fn run_sync(
                     "Retry expired. Review the dashboard and start a new Sync.",
                 );
             };
-            Some(std::mem::take(&mut attempt.failed))
+            (Some(attempt.failed.clone()), attempt.defaults.clone())
         } else {
-            None
+            (
+                None,
+                fleet.then(|| {
+                    if automatic {
+                        default_visibility(&state).into_keys().collect()
+                    } else {
+                        Vec::new()
+                    }
+                }),
+            )
+        };
+        let mode = if let Some(keys) = &defaults {
+            for key in keys {
+                payload.visible.entry(key.clone()).or_insert(true);
+            }
+            if let Err(error) = payload.qualify(&state.config().machine_id) {
+                return (StatusCode::BAD_REQUEST, error).into_response();
+            }
+            SyncMode::Fleet { icon }
+        } else {
+            SyncMode::LocalTemplate
         };
         attempts.insert(
             id.clone(),
@@ -1405,9 +1492,10 @@ async fn run_sync(
                 revision: document.revision,
                 token,
                 failed: BTreeMap::new(),
+                defaults,
             },
         );
-        (payload, document.revision, targets)
+        (payload, document.revision, targets, mode)
     };
     let local = json!({
         "id": "local",
@@ -1423,7 +1511,7 @@ async fn run_sync(
     let mut results = futures_util::future::join_all(
         peers
             .iter()
-            .map(|peer| sync_peer_dashboard(&state, peer, &payload)),
+            .map(|peer| sync_peer_dashboard(&state, peer, &payload, &mode)),
     )
     .await;
     results.extend(missing.into_iter().map(|(id, name)| {
@@ -1458,7 +1546,7 @@ async fn run_sync(
     };
     state.audit(
         "dashboards.sync",
-        json!({ "dashboard": id, "machines": results.len(), "failed": failed, "retry": retry.is_some() }),
+        json!({ "dashboard": id, "machines": results.len(), "failed": failed, "retry": retry.is_some(), "fleet": matches!(mode, SyncMode::Fleet { .. }) }),
     );
     Json(json!({ "local": local, "peers": results, "revision": revision, "retry": receipt }))
         .into_response()
@@ -1468,6 +1556,7 @@ async fn sync_peer_dashboard(
     state: &AppState,
     peer: &crate::config::PeerConfig,
     payload: &DashboardSyncPayload,
+    mode: &SyncMode,
 ) -> Value {
     let Some(url) = state.peer_url(peer) else {
         return json!({
@@ -1479,18 +1568,48 @@ async fn sync_peer_dashboard(
     };
     // Older peer handlers can silently replace two different dashboards.
     // Use a distinct path so they fail closed even across a daemon downgrade.
-    let target = format!(
-        "{}/api/v1/peer/dashboards/sync/checked",
-        url.trim_end_matches('/')
-    );
-    let request = crate::peers::with_auth(
+    let base = format!("{}/api/v1/peer/dashboards/sync", url.trim_end_matches('/'));
+    let request = if let SyncMode::Fleet { icon } = mode {
+        match capabilities::supports(state, peer, "dashboards.sync.fleet").await {
+            Ok(true) => {}
+            Ok(false) => {
+                return json!({
+                    "id": peer.id, "name": peer.name, "ok": false,
+                    "error": "Update Orqella on this machine to sync machine assignments.",
+                });
+            }
+            Err(_) => {
+                return json!({
+                    "id": peer.id, "name": peer.name, "ok": false,
+                    "error": "Cannot check dashboard sync support. Check connectivity and machine access.",
+                });
+            }
+        }
+        if launches::verified_machine(state, &peer.id)
+            .await
+            .as_deref()
+            .ok()
+            != Some(peer.id.as_str())
+            || !launches::same_route(state, &peer.id, peer)
+        {
+            return json!({"id":peer.id,"name":peer.name,"ok":false,"error":"Cannot verify destination machine. Check access and update Orqella."});
+        }
         state
             .client
-            .post(target)
-            .json(&payload.for_target(&peer.id)),
-        peer,
-    )
-    .timeout(Duration::from_secs(DASHBOARD_SYNC_TIMEOUT_SECS));
+            .post(format!("{base}/fleet"))
+            .json(&FleetSnapshot {
+                destination: peer.id.clone(),
+                dashboard: payload.clone(),
+                icon: icon.clone(),
+            })
+    } else {
+        state
+            .client
+            .post(format!("{base}/checked"))
+            .json(&payload.for_target(&peer.id))
+    };
+    let request = crate::peers::with_auth(request, peer)
+        .timeout(Duration::from_secs(DASHBOARD_SYNC_TIMEOUT_SECS));
     let response = match request.send().await {
         Ok(response) => response,
         Err(error) => {
@@ -1509,8 +1628,8 @@ async fn sync_peer_dashboard(
             "name": peer.name,
             "ok": false,
             "error": format!(
-                "{} does not support collision-checked dashboard sync; update Orqella on that machine",
-                peer.name
+                "{} does not support {} dashboard sync; update Orqella on that machine",
+                peer.name, if matches!(mode, SyncMode::Fleet { .. }) { "fleet" } else { "collision-checked" }
             ),
         });
     }
@@ -1575,12 +1694,38 @@ pub(super) async fn peer_sync_dashboard(
     if !peer_authorized(&state, &headers) {
         return (StatusCode::UNAUTHORIZED, "invalid peer token").into_response();
     }
-    let installed: HashSet<String> = state
-        .modules
-        .installed()
-        .into_iter()
-        .map(|module| module.manifest.id)
-        .collect();
+    receive_dashboard(state, payload, SyncMode::LocalTemplate).await
+}
+
+pub(super) async fn peer_sync_fleet(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(mut snapshot): Json<FleetSnapshot>,
+) -> Response {
+    if !peer_authorized(&state, &headers) {
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
+    if snapshot.destination != state.config().machine_id {
+        return (StatusCode::CONFLICT, "Dashboard destination changed").into_response();
+    }
+    if let Err(error) = snapshot.localize() {
+        return (StatusCode::BAD_REQUEST, error).into_response();
+    }
+    receive_dashboard(
+        state,
+        snapshot.dashboard,
+        SyncMode::Fleet {
+            icon: snapshot.icon,
+        },
+    )
+    .await
+}
+
+async fn receive_dashboard(
+    state: Arc<AppState>,
+    payload: DashboardSyncPayload,
+    mode: SyncMode,
+) -> Response {
     let _guard = state.dashboards_lock.lock().await;
     let mut document = match read_document(&state) {
         Ok(Some(document)) => document,
@@ -1589,10 +1734,34 @@ pub(super) async fn peer_sync_dashboard(
             return (StatusCode::INTERNAL_SERVER_ERROR, format!("{error:#}")).into_response();
         }
     };
-    let outcome = match apply_synced_dashboard(&mut document, payload, &installed) {
+    let result = match mode {
+        SyncMode::Fleet { .. } => merge_dashboard(&mut document, payload, None),
+        SyncMode::LocalTemplate => {
+            let installed = state
+                .modules
+                .installed()
+                .into_iter()
+                .map(|module| module.manifest.id)
+                .collect();
+            apply_synced_dashboard(&mut document, payload, &installed)
+        }
+    };
+    let outcome = match result {
         Ok(outcome) => outcome,
         Err(error) => return (StatusCode::BAD_REQUEST, error).into_response(),
     };
+    if let SyncMode::Fleet { icon } = mode {
+        let entry = document
+            .dashboards
+            .iter_mut()
+            .find(|d| d.id == outcome.id)
+            .expect("merged dashboard");
+        if let Some(icon) = icon {
+            entry.extra.insert("homeIcon".into(), json!(icon));
+        } else {
+            entry.extra.remove("homeIcon");
+        }
+    }
     if let Err(error) = write_document(&state, &document) {
         return (StatusCode::INTERNAL_SERVER_ERROR, error).into_response();
     }

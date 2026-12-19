@@ -5,6 +5,123 @@ import { installProducts, machine } from "./fleet.mjs";
 import { checkTraffic } from "./traffic.mjs";
 
 const official = process.env.ORQELLA_OFFICIAL_PACKAGE;
+test("fleet board: independent duplicate modules, detail navigation, disconnect and both products",
+  { skip: !official && "requires a packaged official UI", timeout: 75000 }, async t => {
+    const { chromium } = await import(process.env.PLAYWRIGHT_MODULE || "playwright");
+    const permissions = ["storage"];
+    const [b, c] = await Promise.all(["b", "c"].map((machineId, i) =>
+      machine(t, { machineId, permissions, version: `${i + 2}.0.0` })));
+    const hub = await machine(t, { permissions, machineId: "a", routes: [b.routeAs("b-link"), c.routeAs("c-link")] });
+    const browser = await chromium.launch({ executablePath: process.env.CHROMIUM_PATH });
+    t.after(() => browser.close());
+    const page = await browser.newPage();
+    page.setDefaultTimeout(10000);
+    const errors = [];
+    page.on("pageerror", e => errors.push(e.message));
+    await checkTraffic(t, page, hub.origin);
+    await installProducts(hub, page);
+    const choose = product => page.locator("article", { hasText: product }).getByText("Use on this client").click();
+    await choose("io.orqella.shell");
+    const id = "dashboard-default";
+    await page.click(`#moduleNav [data-dashboard="${id}"]`);
+    await page.click("#overviewEditToggle");
+    if (!await page.locator("#overviewFilter").count()) {
+      // A separately pinned pre-fleet product must preserve the workspace
+      // even though it cannot render it. Verify Atlas can open the same data.
+      const path = hub.origin + "/api/v1/dashboards";
+      const { revision, dashboards } = await (await page.request.get(path)).json();
+      Object.assign(dashboards.find(d => d.id === id).visible, { "b:sample": true, "c:sample": true });
+      const saved = await page.request.put(path, { headers: { "X-Orqella": "1" }, data: { revision, dashboards } });
+      assert.equal(saved.status(), 200);
+      await page.reload();
+      await page.locator("[data-overview-card=sample]").waitFor();
+      await page.goto(hub.origin + "/__orqella/recovery");
+      await choose("io.orqella.examples.atlas");
+      await page.getByRole("button", { name: "Dashboards", exact: true }).click();
+      await page.getByText("View cards").click();
+      await page.locator("main article iframe").nth(2).waitFor();
+      return;
+    }
+    for (const key of ["b:sample", "c:sample"]) {
+      const write = page.waitForResponse(r => r.url().endsWith("/dashboards") && r.request().method() === "PUT");
+      await page.check(`[data-overview-toggle="${key}"]`);
+      assert.equal((await write).status(), 200);
+    }
+    await page.click("#overviewEditDone");
+    const body = key => page.frameLocator(`[data-overview-frame="${key}"]`).locator("p");
+    const keys = ["sample", "b:sample", "c:sample"];
+    for (const [i, key] of keys.entries()) {
+      await body(key).filter({ hasText: `local:overview:sample:${i + 1}.0.0` }).waitFor();
+      await body(key).evaluate((_, value) => window.orqella.call("storage.set", { key: "same", value }), key);
+    }
+    const read = key => body(key).evaluate(() => window.orqella.call("storage.get", { key: "same" }));
+    assert.deepEqual(await Promise.all(keys.map(read)), keys);
+    await body("sample").evaluate(p => p.dataset.draft = "unfinished");
+    await page.click("#nodeButton");
+    await page.click("#nodeMenu [data-node-id=c]");
+    await page.waitForFunction(() => OrqellaStore.storage().getItem("orqella.node") === "c");
+    await b.stop();
+    await page.locator('[data-overview-card="b:sample"] [role=status]').filter({ hasText: /paused/i }).waitFor({ timeout: 18000 });
+    assert.equal(await read("c:sample"), "c:sample");
+    assert.equal(await body("sample").getAttribute("data-draft"), "unfinished");
+    await b.restart();
+    await page.locator('[data-overview-card="b:sample"] [role=status]').filter({ hasText: /paused/i }).waitFor({ state: "hidden", timeout: 20000 });
+    const reopen = page.locator('[data-overview-card="b:sample"]').getByText("Reopen");
+    if (await reopen.count()) {
+      page.once("dialog", d => d.accept());
+      await reopen.click();
+    }
+    assert.equal(await read("b:sample"), "b:sample");
+    await page.click('[data-overview-card="b:sample"] .overview-open');
+    await page.frameLocator("#moduleFrame").getByText("local:page:sample:2.0.0").waitFor();
+    await page.click("#cardReturn");
+    await body("sample").waitFor();
+    await body("c:sample").evaluate(() => {
+      // A successful navigation can retire the caller before the SDK reply.
+      void window.orqella.call("module.open", { path: "/" }).catch(error => {
+        if (error.message !== "Module disconnected.") throw error;
+      });
+    });
+    await page.frameLocator("#moduleFrame").getByText("local:page:sample:3.0.0").waitFor();
+    await page.click("#cardReturn");
+    await body("b:sample").filter({ hasText: "local:overview:sample:2.0.0" }).waitFor();
+    const peer = await browser.newPage();
+    await b.unlock(peer, "/__orqella/recovery");
+    await peer.locator("#install").waitFor();
+    const change = action => peer.request.post(`${b.origin}/api/v1/modules/sample/${action}`, { headers: { "X-Orqella": "1" } });
+    assert.ok((await change("disable")).ok());
+    await page.locator('[data-overview-frame="b:sample"]').waitFor({ state: "detached" });
+    assert.equal(await read("c:sample"), "c:sample");
+    assert.equal(await read("sample"), "sample");
+    assert.ok((await change("enable")).ok());
+    await body("b:sample").filter({ hasText: "local:overview:sample:2.0.0" }).waitFor({ timeout: 17000 });
+    await page.click("[data-view=settings]");
+    await page.click("[data-settings-tab=dashboards]");
+    const posted = page.waitForResponse(r => r.url().endsWith(`/${id}/sync/fleet`));
+    await page.click(`[data-dashboard-sync="${id}"]`);
+    assert.ok((await (await posted).json()).peers.every(result => result.ok));
+    await page.goto(hub.origin + "/__orqella/recovery");
+    await choose("io.orqella.examples.atlas");
+    await page.getByRole("button", { name: "Dashboards", exact: true }).click();
+    await page.getByText("View cards").click();
+    for (const version of [1, 2, 3]) {
+      await page.frameLocator(`main article:nth-of-type(${version}) iframe`).getByText(`local:overview:sample:${version}.0.0`).waitFor();
+    }
+    const source = page.locator("main article").nth(1);
+    const retained = page.frameLocator("main article:nth-of-type(3) iframe").locator("p");
+    await retained.evaluate(p => p.dataset.draft = "keep");
+    assert.ok((await change("disable")).ok());
+    await source.getByText("Module disabled or removed.").waitFor();
+    assert.ok((await change("enable")).ok());
+    await source.frameLocator("iframe").getByText("local:overview:sample:2.0.0").waitFor({ timeout: 17000 });
+    assert.equal(await retained.getAttribute("data-draft"), "keep");
+    await source.getByRole("button", { name: "Open", exact: true }).click();
+    await page.frameLocator("main article.expanded iframe").getByText("local:page:sample:2.0.0").waitFor();
+    await page.getByRole("button", { name: "Back to dashboard" }).click();
+    await retained.waitFor();
+    assert.deepEqual(errors, []);
+  });
+
 test("pins: offline sibling tabs recover independently, keep a newer hub choice and offer a checked override",
   { skip: !official, timeout: 45000 }, async t => {
     const { chromium } = await import(process.env.PLAYWRIGHT_MODULE || "playwright");
@@ -233,7 +350,9 @@ test("workspace: two packaged products, desktop and compact profiles, conflict c
     assert.deepEqual(kept.layouts[id].mobile, kept.layouts[copy.id].mobile);
     await desktop.reload();
     await settings();
-    await desktop.click(`[data-dashboard-sync="${id}"]`);
+    const template = desktop.locator(`[data-dashboard-template="${id}"]`);
+    if (await template.count()) await template.click();
+    else await desktop.click(`[data-dashboard-sync="${id}"]`);
     await desktop.locator("#toasts", { hasText: "Dashboard synced" }).waitFor();
     await peer.unlock(destination, recovery);
     await destination.locator("#install").waitFor();

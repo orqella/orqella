@@ -42,7 +42,7 @@ test("OpenAPI: validate emitted examples and live local/peer exchanges", async t
       }
     }
   }
-  const peer = await machine(t);
+  const peer = await machine(t, { machineId: "peer" });
   let respond;
   const old = createServer((request, response) => {
     if (request.url.startsWith("/api/v1/peer/modules")) return respond(response);
@@ -179,6 +179,9 @@ token = "fixture"`] });
     params: { id: "probe", profile: "mobile" }, body: { revision: 0, layout: { order: ["peer:sample", "sample"] } },
   });
   await sample("dashboards.sync", { params: { id: "probe" }, body: { revision: workspace.revision } });
+  const fleet = await sample("dashboards.syncFleet", { params: { id: "probe" }, body: { revision: workspace.revision } });
+  assert.equal(fleet.peers.find(p => p.id === "peer").ok, true);
+  assert.equal(fleet.peers.find(p => p.id === "legacy").ok, false);
   const pins = await sample("pins.list");
   const key = "peer\0sample";
   await sample("pins.save", { body: { changes: { [key]: 1 }, expected: { [key]: pins.revision } } });

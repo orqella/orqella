@@ -43,6 +43,7 @@ export const examples = {
     { targets: [review, { ...review, review: "b".repeat(64) }] }],
   "daemon.applyNode": [{ review: digest }, { confirm: true }],
   "dashboards.sync": [{ revision: 1 }, { revision: -1 }],
+  "dashboards.syncFleet": [{ revision: 1 }, {}],
   "nodes.launchTarget": [{ action: "wake", node: "studio", expected: "studio" }, { action: "wake", node: "studio" }],
   "modules.install": [{ index_id: "sample", index_version: "1.0.0" }, { url: null }],
   "modules.update": [{ allow_unsigned: false }, { allow_unsigned: "false" }],
@@ -201,7 +202,7 @@ sameReply("shell.apply", "daemon.applyNode");
 sameReply("shell.applyFleet", "daemon.applyFleet");
 sameReply("shell.fleet", "daemon.fleet");
 sameReply("dashboards.list", "dashboards.save dashboards.layout");
-sameReply("dashboards.sync", "dashboards.syncRetry");
+sameReply("dashboards.sync", "dashboards.syncRetry dashboards.syncFleet");
 sameReply("pins.list", "pins.save");
 sameReply("recents.list", "recents.record recents.clear");
 sameReply("nodes.list", "nodes.probe nodes.refresh");

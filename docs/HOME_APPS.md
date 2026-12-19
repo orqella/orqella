@@ -14,8 +14,11 @@ approval labels. In **Settings → Dashboards**, choose **Set icon** to draw
 a 5×5 mark before installing. The phone may retain the original name and
 icon until you install again.
 
-The standalone view uses the saved mobile order and row heights. Tap a
-card's title to open its page, then the dashboard name to return. Cards
+The standalone view identifies each card's source and uses the saved
+mobile order and row heights. Copies of the same module on different
+machines require separate approval and keep separate storage. A dashboard
+received through Fleet Sync needs its own review on the destination.
+Tap a card's title to open its page, then the dashboard name to return. Cards
 without a page stay interactive in place. While visible, the view refreshes
 name, layout and membership every five seconds without recreating retained
 frames. Removing a card retires its live access immediately. Deleting the

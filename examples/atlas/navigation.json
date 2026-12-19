@@ -5,7 +5,7 @@
   "workspace": [{ "button": "Dashboards" }, { "fill": "input[name=dashboard]", "value": "Fixture board" }, { "button": "Create dashboard" }],
   "workspaceCard": [{ "click": "article:has(h2:text-is('Fixture board')) summary:text('Cards on')" },
     { "check": "article:has(h2:text-is('Fixture board')) input[value=sample]" }, { "button": "Save cards" }],
-  "workspaceSync": [{ "click": "article:has(h2:text-is('Fixture board')) summary:text-is('Sync')" }, { "button": "Sync to all machines" }],
+  "workspaceSync": [{ "click": "article:has(h2:text-is('Fixture board')) summary:text-is('Sync')" }, { "button": "Use local modules" }],
   "administration": [{ "button": "Modules" }, { "button": "Manage" },
     { "fill": "input[name=caption]", "value": "Fixture caption" }, { "button": "Save settings" }],
   "administrationGrant": [{ "button": "Manage" }, { "check": "input[value='app.open']" }, { "button": "Save permissions" }],

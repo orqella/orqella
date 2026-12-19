@@ -531,7 +531,16 @@ revision, layout)` can attempt a final write on page exit before closing the
 session. It requires a verified session revision and skips bodies over 64 KiB.
 This is not an acknowledgement. Retain the draft for normal reconciliation.
 
-`syncDashboard(hub, saved, dashboardId)` explicitly pushes a saved snapshot.
+`dashboardCards(dashboard, inventories, layout)` accepts a map of machine IDs
+to checked `hub.target(id).modules()` arrays. Use each result's `key` in the
+grid and its `node` and original `module` for `mount`. A null module is an
+unavailable slot. Keep one handle per key. The selected machine controls
+ordinary pages, not board visibility. Only local defaults are implicit.
+
+Use `syncFleetDashboard(hub, saved, dashboardId)` for **Sync**. It requires
+`dashboards.sync.fleet` and preserves sources and unavailable references.
+`syncDashboard(hub, saved, dashboardId)` is the older **Use local modules**
+template operation. Never use it as an automatic fallback.
 Resolve unsaved work first and show per-machine `peers` outcomes. Never call
 internal peer routes. See `SHELL.md` for visibility, profile and recipe rules.
 If `report.retry` is present, offer

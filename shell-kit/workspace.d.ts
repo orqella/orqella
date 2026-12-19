@@ -33,6 +33,9 @@ export interface SyncResult {
 export function readWorkspace(hub: Session, signal?: AbortSignal): Promise<Workspace>;
 export function cardKey(node: string, module: string): string;
 export function visibleCard(dashboard: Dashboard, node: string, module: { id: string; overview_default?: boolean }): boolean;
+export function dashboardCards<T extends { id: string; remote_node?: string; enabled: boolean; has_overview: boolean; overview_default?: boolean }>(
+  dashboard: Dashboard, inventories: Iterable<[string, T[]]>, layout?: Layout
+): Array<{ key: string; node: string; id: string; module: T | null }>;
 export function reorderCards(order: string[], moved: string[]): string[];
 export function copyName(name: string, list: Dashboard[]): string;
 export function orderDashboards(dashboards: Dashboard[], order: string[]): Dashboard[];
@@ -49,6 +52,7 @@ export interface SyncReport {
   local: SyncResult; peers: SyncResult[]; revision?: number; retry?: string | null;
 }
 export function syncDashboard(hub: Session, doc: Workspace, id: string, signal?: AbortSignal): Promise<SyncReport>;
+export function syncFleetDashboard(hub: Session, doc: Workspace, id: string, signal?: AbortSignal): Promise<SyncReport>;
 export function retryDashboardSync(hub: Session, id: string, previous: SyncReport, signal?: AbortSignal): Promise<SyncReport>;
 export interface Draft<T> { id: string; at: number; token: string; data: T }
 export function draftShelf<T = Edit>(scope: {
