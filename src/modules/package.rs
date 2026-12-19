@@ -2,6 +2,8 @@ use crate::modules::signing::{self, PackageSignature};
 use crate::modules::store::InstalledModule;
 use anyhow::{Context, Result, bail};
 use std::io::{Cursor, Seek, Write};
+#[cfg(unix)]
+use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use zip::write::SimpleFileOptions;
 use zip::{ZipArchive, ZipWriter};
@@ -73,6 +75,13 @@ fn export_inner(module: &InstalledModule, signature: Option<PackageSignature>) -
     Ok(cursor.into_inner())
 }
 
+// The tree digest covers executability, not the source's other permissions.
+// Never grant group, world or special permissions from an incoming archive.
+#[cfg(unix)]
+fn package_mode(mode: u32) -> u32 {
+    if mode & 0o111 != 0 { 0o700 } else { 0o600 }
+}
+
 fn add_dir<W: Write + Seek>(
     zip: &mut ZipWriter<W>,
     root: &Path,
@@ -110,8 +119,11 @@ fn add_dir<W: Write + Seek>(
                     "TASK.md contains a previous private build request. Inspect and remove the request before exporting or sharing this module."
                 );
             }
-            zip.start_file(relative.to_string_lossy().replace('\\', "/"), options)?;
             let mut file = std::fs::File::open(&path)?;
+            #[cfg(unix)]
+            let options =
+                options.unix_permissions(package_mode(file.metadata()?.permissions().mode()));
+            zip.start_file(relative.to_string_lossy().replace('\\', "/"), options)?;
             std::io::copy(&mut file, zip)?;
         }
     }
@@ -143,6 +155,8 @@ pub fn import(bytes: &[u8]) -> Result<tempfile::TempDir> {
             std::fs::create_dir_all(&target)?;
         } else {
             let mut out = std::fs::File::create(&target)?;
+            #[cfg(unix)]
+            let mode = package_mode(file.unix_mode().unwrap_or_default());
             let mut limited = std::io::Read::take(file, MAX_ENTRY_BYTES + 1);
             let copied = std::io::copy(&mut limited, &mut out)?;
             if copied > MAX_ENTRY_BYTES {
@@ -152,6 +166,8 @@ pub fn import(bytes: &[u8]) -> Result<tempfile::TempDir> {
             if total > MAX_TOTAL_BYTES {
                 bail!("module package expands beyond the size limit");
             }
+            #[cfg(unix)]
+            out.set_permissions(std::fs::Permissions::from_mode(mode))?;
         }
     }
     Ok(dir)
@@ -212,6 +228,12 @@ entry = "ui/index.html"
         page.read_to_string(&mut content).unwrap();
         assert_eq!(content, "page");
 
+        #[cfg(unix)]
+        {
+            let script = root.path().join("run.sh");
+            std::fs::write(&script, "#!/bin/sh\nexit 0\n").unwrap();
+            std::fs::set_permissions(script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
         let key = signing::SigningKey::generate(&aws_lc_rs::signature::ML_DSA_65_SIGNING).unwrap();
         let signed = export_signed(&module, &key).unwrap();
         let imported = import(&signed).unwrap();
@@ -220,6 +242,16 @@ entry = "ui/index.html"
             label: "test".into(),
         }];
         signing::verify_tree(imported.path(), &trusted, false, false).unwrap();
+        #[cfg(unix)]
+        {
+            let script = imported.path().join("run.sh");
+            assert_eq!(
+                script.metadata().unwrap().permissions().mode() & 0o7777,
+                0o700
+            );
+            std::fs::set_permissions(script, std::fs::Permissions::from_mode(0o600)).unwrap();
+            assert!(signing::verify_tree(imported.path(), &trusted, false, false).is_err());
+        }
         let task = root.path().join("TASK.md");
         std::fs::write(
             &task,
