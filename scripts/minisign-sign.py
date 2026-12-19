@@ -28,12 +28,12 @@ def main() -> int:
         print(__doc__.strip(), file=sys.stderr)
         return 2
     key, target, trusted = sys.argv[1:4]
-    password = os.environ.get("MINISIGN_PASSWORD", "").rstrip("\r\n")
+    password = os.environ.pop("MINISIGN_PASSWORD", "").rstrip("\r\n")
     if not password:
         print("MINISIGN_PASSWORD is empty", file=sys.stderr)
         return 2
 
-    args = ["minisign", "-S", "-s", key, "-m", target, "-t", trusted]
+    args = ["minisign", "-S", "-s", key, "-m", target, "-x", target + ".minisig", "-t", trusted]
     pid, master = pty.fork()
     if pid == 0:
         try:
@@ -64,7 +64,8 @@ def main() -> int:
         if not chunk:
             break
         captured.extend(chunk)
-        if not answered and re.search(rb"Password( \(one more time\))?:", bytes(captured)):
+        # Minisign 2 includes the signing key's filename in the prompt.
+        if not answered and re.search(rb"Password(?: \([^\r\n]*\))?:", captured):
             os.write(master, pending + b"\n")
             answered = True
     os.close(master)

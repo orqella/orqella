@@ -4097,7 +4097,7 @@ esac
     state.client = reqwest::Client::builder()
         .no_proxy()
         .redirect(reqwest::redirect::Policy::none())
-        .add_root_certificate(cert)
+        .tls_certs_only([cert])
         .build()
         .unwrap();
     state

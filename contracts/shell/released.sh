@@ -24,7 +24,7 @@ gh release download "shell-kit-v$previous" --pattern "$archive" --pattern "$arch
   --pattern "$archive.sha256.minisig" --dir "$temp"
 (
   cd "$temp"
-  minisign -Vm "$archive.sha256" -p "$key"
+  minisign -VHm "$archive.sha256" -x "$archive.sha256.minisig" -p "$key"
   sha256sum "$archive" | cmp - "$archive.sha256"
   mkdir previous
   tar -xzf "$archive" -C previous --no-same-owner

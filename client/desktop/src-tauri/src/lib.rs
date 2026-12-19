@@ -931,6 +931,9 @@ fn configure_linux_gstreamer_plugins() {
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    rustls::crypto::aws_lc_rs::default_provider()
+        .install_default()
+        .expect("install the desktop TLS provider before initializing plugins");
     #[cfg(target_os = "linux")]
     configure_linux_wayland();
     #[cfg(target_os = "linux")]

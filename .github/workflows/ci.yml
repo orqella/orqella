@@ -75,8 +75,8 @@ jobs:
       - name: Public Shell Kit
         run: |
           set -euo pipefail
-          sudo apt-get update
-          sudo apt-get install -y minisign
+          source scripts/ci-minisign.sh
+          cargo test --locked --lib minisign2 -- --ignored
           cargo build --locked --release
           sh shell-kit/archive.sh
           node --test contracts/shell/adapters.test.mjs
@@ -280,8 +280,16 @@ jobs:
           cargo deny --config ../deny.toml check --hide-inclusion-graph
       - name: Build desktop binary
         run: cargo build -p orqella-desktop
+      - name: Verify a signed installer with the Desktop updater
+        run: |
+          source ../scripts/ci-minisign.sh
+          npm install -g @tauri-apps/cli@2.13.0
+          (cd desktop/src-tauri && tauri bundle --debug --bundles deb --config '{"bundle":{"createUpdaterArtifacts":false}}')
+          bash ../tests/desktop-updater.sh target/debug/bundle/deb/*.deb
 
   core-cross-platform:
+    env:
+      AWS_LC_SYS_PREBUILT_NASM: "1"
     if: ${{ !inputs.desktop_only }}
     name: Core check (${{ matrix.os }})
     strategy:
@@ -303,6 +311,8 @@ jobs:
         run: 'cargo test --locked --lib -- shells::tests:: backup::tests::'
 
   desktop-cross-platform:
+    env:
+      AWS_LC_SYS_PREBUILT_NASM: "1"
     if: github.event_name == 'workflow_dispatch' && inputs.desktop_only
     name: Unsigned Desktop (${{ matrix.os }})
     strategy:

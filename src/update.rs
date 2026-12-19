@@ -344,15 +344,22 @@ fn configured_public_key(config: &Config) -> String {
 }
 
 fn update_public_key(config: &Config) -> Result<(PublicKey, String)> {
-    let mut value = configured_public_key(config);
+    let value = configured_public_key(config);
     if value.is_empty() {
         bail!(
             "no update signing key is configured; set [update] public_key or build with ORQELLA_UPDATE_PUBLIC_KEY"
         );
     }
+    let encoded = publisher_key(value)?;
+    let key = PublicKey::from_base64(&encoded).context("invalid update signing public key")?;
+    Ok((key, hex::encode(Sha256::digest(encoded.as_bytes()))))
+}
+
+/// Resolve only local configuration. Network publishers supply literal keys.
+pub(crate) fn publisher_key(mut value: String) -> Result<String> {
     let path = Path::new(&value);
     if !value.starts_with("untrusted comment:")
-        && value.contains(std::path::MAIN_SEPARATOR)
+        && (value.ends_with(".pub") || value.contains(std::path::MAIN_SEPARATOR))
         && path.is_file()
     {
         value = std::fs::read_to_string(path).context("cannot read update signing public key")?;
@@ -362,8 +369,15 @@ fn update_public_key(config: &Config) -> Result<(PublicKey, String)> {
     } else {
         value.trim()
     };
-    let key = PublicKey::from_base64(encoded).context("invalid update signing public key")?;
-    Ok((key, hex::encode(Sha256::digest(encoded.as_bytes()))))
+    Ok(encoded.to_string())
+}
+
+pub(crate) fn signed_version(signature: &Signature, expected: &str) -> bool {
+    let mut versions = signature
+        .trusted_comment()
+        .split_whitespace()
+        .filter_map(|word| word.strip_prefix("version:"));
+    versions.next() == Some(expected) && versions.next().is_none()
 }
 
 fn verify_release_manifest(
@@ -395,11 +409,7 @@ fn verify_release_manifest(
         std::str::from_utf8(signature_bytes).context("update signature is not UTF-8")?;
     let signature =
         Signature::decode(signature_text).context("update manifest signature is malformed")?;
-    let trusted = signature.trusted_comment();
-    if !trusted
-        .split_whitespace()
-        .any(|part| part == format!("version:{}", manifest.version))
-    {
+    if !signed_version(&signature, &manifest.version) {
         bail!("update manifest signature does not cover its version");
     }
     let (key, signer) = update_public_key(config)?;
@@ -1429,6 +1439,41 @@ fn truncate(value: String, max_chars: usize) -> String {
 }
 
 #[cfg(test)]
+pub(crate) fn minisign2_fixture(bytes: &[u8], comment: &str) -> (String, Vec<u8>) {
+    let root = tempfile::tempdir().unwrap();
+    std::fs::write(root.path().join("data"), bytes).unwrap();
+    for args in [
+        &["-G", "-W", "-s", "key", "-p", "key.pub"][..],
+        &[
+            "-S",
+            "-s",
+            "key",
+            "-m",
+            "data",
+            "-x",
+            "proof.minisig",
+            "-t",
+            comment,
+        ],
+    ] {
+        let output = std::process::Command::new("minisign")
+            .args(args)
+            .current_dir(root.path())
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "minisign: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+    let key = publisher_key(root.path().join("key.pub").to_string_lossy().into_owned()).unwrap();
+    let proof = std::fs::read(root.path().join("proof.minisig")).unwrap();
+    assert!(proof.len() > 10_000, "expected an SLH-DSA signature");
+    (key, proof)
+}
+
+#[cfg(test)]
 mod coverage_tests {
     use super::*;
     use base64::Engine;
@@ -1644,6 +1689,50 @@ mod coverage_tests {
         config.machine_id = "one".into();
         config.update.repository = "fork/orqella".into();
         assert!(resolved.require_review(&config, &review).is_err());
+    }
+
+    #[test]
+    #[ignore = "requires pinned Minisign 2 CLI"]
+    fn minisign2_update_binds_publisher_version_and_hashes() {
+        let release = ReleaseCandidate {
+            version: Version::new(9, 9, 9),
+            tag: "v9.9.9".into(),
+            notes: String::new(),
+            published_at: String::new(),
+            assets: vec![],
+        };
+        let manifest = serde_json::to_vec(&json!({
+            "schema":2,"version":"9.9.9","commit":"a".repeat(40),
+            "archives":[{"name":"release.zip","sha256":"b".repeat(64)}]
+        }))
+        .unwrap();
+        let (key, proof) = minisign2_fixture(&manifest, "version:9.9.9");
+        let mut cfg = Config::default();
+        cfg.update.public_key = key;
+        let verify = |data: &[u8], sig: &[u8]| verify_release_manifest(&cfg, &release, data, sig);
+        assert_eq!(
+            verify(&manifest, &proof)
+                .unwrap()
+                .0
+                .archive_hash("release.zip")
+                .unwrap(),
+            "b".repeat(64)
+        );
+        let changed = String::from_utf8(manifest.clone())
+            .unwrap()
+            .replace(&"b".repeat(64), &"a".repeat(64));
+        assert!(verify(changed.as_bytes(), &proof).is_err());
+        assert!(verify(&manifest, &proof[..100]).is_err());
+        let old = sign_manifest(
+            &manifest,
+            &SigningKey::from_bytes(&[9; 32]),
+            [1; 8],
+            "version:9.9.9",
+        );
+        assert!(verify(&manifest, old.as_bytes()).is_err());
+        let (key, wrong) = minisign2_fixture(&manifest, "version:9.9.9 version:9.9.8");
+        cfg.update.public_key = key;
+        assert!(verify_release_manifest(&cfg, &release, &manifest, &wrong).is_err());
     }
 
     #[test]

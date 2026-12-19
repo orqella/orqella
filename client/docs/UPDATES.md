@@ -45,3 +45,17 @@ the downloaded bytes and version, not the JSON release notes.
   manifest to `https://orqella.io/desktop/latest.json`.
 - Build release binaries with `ORQELLA_DESKTOP_UPDATER=1`.
 - Validate the signature before shipping a beta.
+
+## SLH-DSA releases
+
+The updater verifies both Minisign 2 SLH-DSA and existing Ed25519 signatures,
+each under its own pinned key. The public key is base64 of the complete
+two-line Minisign public file. Keep signed versions required and downgrades off.
+For an SLH-DSA pin, provision `DESKTOP_MINISIGN_KEY_B64` (base64 secret-key
+file) and `DESKTOP_MINISIGN_PASSWORD` in the protected signing environment.
+The native jobs build and check the platform-signed payloads. The Linux job
+checks their receipts, signs those exact bytes with pinned Minisign 2, and
+verifies every signature and version before publishing. Do not use the Tauri
+2.13.0 CLI's built-in signer for an SLH-DSA pin. The published `.sig` is
+still base64 of the detached signature; `latest.json` retains the same shape.
+Test key transitions with an installed prior client before switching feeds.

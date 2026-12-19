@@ -18,14 +18,14 @@ pub fn export(module: &InstalledModule) -> Result<Vec<u8>> {
     export_inner(module, None)
 }
 
-pub fn export_signed(module: &InstalledModule, key: &ed25519_dalek::SigningKey) -> Result<Vec<u8>> {
+pub fn export_signed(module: &InstalledModule, key: &signing::SigningKey) -> Result<Vec<u8>> {
     let signature = signing::signature_record(&module.root, key)?;
     export_inner(module, Some(signature))
 }
 
 pub fn export_signed_to(
     module: &InstalledModule,
-    key: &ed25519_dalek::SigningKey,
+    key: &signing::SigningKey,
     destination: &Path,
 ) -> Result<()> {
     let signature = signing::signature_record(&module.root, key)?;
@@ -212,7 +212,7 @@ entry = "ui/index.html"
         page.read_to_string(&mut content).unwrap();
         assert_eq!(content, "page");
 
-        let key = ed25519_dalek::SigningKey::generate(&mut rand::rngs::OsRng);
+        let key = signing::SigningKey::generate(&aws_lc_rs::signature::ML_DSA_65_SIGNING).unwrap();
         let signed = export_signed(&module, &key).unwrap();
         let imported = import(&signed).unwrap();
         let trusted = vec![crate::config::TrustedKey {
@@ -289,7 +289,7 @@ entry = "ui/index.html"
         std::fs::create_dir(root.path().join(".git")).unwrap();
         std::fs::write(root.path().join(".git/config"), "secret").unwrap();
         assert_eq!(signing::digest_tree(root.path()).unwrap(), baseline);
-        let key = ed25519_dalek::SigningKey::generate(&mut rand::rngs::OsRng);
+        let key = signing::SigningKey::generate(&aws_lc_rs::signature::ML_DSA_65_SIGNING).unwrap();
         signing::sign_tree(root.path(), &key).unwrap();
         assert_eq!(signing::digest_tree(root.path()).unwrap(), baseline);
         assert!(signing::read_signature(root.path()).unwrap().is_some());
@@ -300,7 +300,7 @@ entry = "ui/index.html"
         let root = tempfile::tempdir().unwrap();
         std::fs::create_dir(root.path().join("ui")).unwrap();
         std::fs::write(root.path().join("ui/index.html"), "page").unwrap();
-        let key = ed25519_dalek::SigningKey::generate(&mut rand::rngs::OsRng);
+        let key = signing::SigningKey::generate(&aws_lc_rs::signature::ML_DSA_65_SIGNING).unwrap();
         signing::sign_tree(root.path(), &key).unwrap();
         let report = signing::verify_tree(root.path(), &[], false, true).unwrap();
         assert!(report.signed);

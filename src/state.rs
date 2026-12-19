@@ -1191,6 +1191,7 @@ fn tighten_runtime_permissions(paths: &Paths) {
         paths.data_dir.join("update.log"),
         paths.data_dir.join("wake.json"),
         paths.data_dir.join("module-signing.key"),
+        signing::key_path(paths),
         paths.config_file.clone(),
         paths.data_dir.join("admin.token"),
         paths.data_dir.join("bootstrap.token"),

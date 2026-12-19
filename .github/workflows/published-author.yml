@@ -9,8 +9,10 @@ jobs:
     steps:
       - name: Install signature verifier
         run: |
-          sudo apt-get update
-          sudo apt-get install -y minisign
+          curl -fsSL --proto '=https' https://github.com/jedisct1/minisign/releases/download/2.0.1/minisign-2.0.1-linux.tar.gz -o tool.tgz
+          echo 'a6e6f0eb5affcd13b730fcd04acc0537c9260ef03eee0b510af2c35255c4273d  tool.tgz' | sha256sum -c -
+          tar -xzf tool.tgz minisign-linux/x86_64/minisign
+          echo "$PWD/minisign-linux/x86_64" >> "$GITHUB_PATH"
       # Pin the public minimum separately from development and release builds.
       # No checkout or private inputs: a dashboard author can repeat this step.
       - name: Authenticate the minimum supported daemon and kit
@@ -34,10 +36,10 @@ jobs:
           for file in "$binary" ORQELLA_UPDATE.json ORQELLA_UPDATE.json.minisig; do
             fetch "v$daemon" "$file"
           done
-          test "$(minisign -VHQ -P "$key" -m "$archive.sha256")" = "Orqella Shell Kit $kit"
+          test "$(minisign -VHQ -P "$key" -m "$archive.sha256" -x "$archive.sha256.minisig")" = "Orqella Shell Kit $kit"
           printf '%s  %s\n' "$kit_hash" "$archive" | cmp - "$archive.sha256"
           sha256sum "$archive" | cmp - "$archive.sha256"
-          test "$(minisign -VHQ -P "$key" -m ORQELLA_UPDATE.json)" = "version:$daemon commit:$commit channel:stable"
+          test "$(minisign -VHQ -P "$key" -m ORQELLA_UPDATE.json -x ORQELLA_UPDATE.json.minisig)" = "version:$daemon commit:$commit channel:stable"
           jq -e --arg version "$daemon" --arg commit "$commit" --arg name "$binary" --arg hash "$daemon_hash" '
             .schema == 2 and .channel == "stable" and .version == $version and .commit == $commit and
             [.archives[] | select(.name == $name) | .sha256] == [$hash]' ORQELLA_UPDATE.json

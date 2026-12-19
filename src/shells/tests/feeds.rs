@@ -34,7 +34,7 @@ fn start(root: &Path) -> (Server, String, FeedClients) {
     let direct = reqwest::Client::builder()
         .no_proxy()
         .redirect(reqwest::redirect::Policy::none())
-        .add_root_certificate(certificate)
+        .tls_certs_only([certificate])
         .build()
         .unwrap();
     (

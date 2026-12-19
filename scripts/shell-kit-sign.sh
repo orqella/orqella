@@ -29,7 +29,7 @@ comment="Orqella Shell Kit $version"
 if [[ -n ${MINISIGN_PASSWORD:-} ]]; then
   python3 "$root/scripts/minisign-sign.py" "$key" "$checksum" "$comment"
 else
-  minisign -S -s "$key" -m "$checksum" -t "$comment"
+  minisign -S -s "$key" -m "$checksum" -x "$checksum.minisig" -t "$comment"
 fi
-minisign -Vm "$checksum" -p "$root/release/orqella-update.pub"
+minisign -VHm "$checksum" -x "$checksum.minisig" -p "$root/release/orqella-update.pub"
 sha256sum "$archive" | cmp - "$checksum"

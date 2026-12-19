@@ -24,6 +24,9 @@ pub struct TailnetPeer {
     pub hostname: String,
     pub dns_name: String,
     pub online: bool,
+    /// Reported WireGuard session, independent of the HTTPS key exchange.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub hybrid_handshake: Option<bool>,
     pub os: String,
     pub tags: Vec<String>,
     /// Whether this peer has an Orqella pairing route on this machine.
@@ -720,6 +723,11 @@ fn parse_status(value: &Value, config: &TailnetConfig) -> TailnetStatus {
                         .trim_end_matches('.')
                         .to_string(),
                     online: peer.get("Online").and_then(Value::as_bool).unwrap_or(false),
+                    hybrid_handshake: match peer["Protocol"].as_str() {
+                        Some("wg-v1-ts-pqh-v1") => Some(true),
+                        Some("wg-v1") => Some(false),
+                        _ => None,
+                    },
                     os: peer
                         .get("OS")
                         .and_then(Value::as_str)
@@ -960,6 +968,19 @@ mod tests {
         assert_eq!(status.peers[0].dns_name, "server.tailnet-name.ts.net");
         assert!(status.peers[0].online);
         assert!(!status.peers[0].paired);
+        assert_eq!(status.peers[0].hybrid_handshake, None);
+        let mut value = value;
+        for (protocol, expected) in [
+            ("wg-v1", Some(false)),
+            ("wg-v1-ts-pqh-v1", Some(true)),
+            ("unknown", None),
+        ] {
+            value["Peer"]["key"]["Protocol"] = json!(protocol);
+            assert_eq!(
+                parse_status(&value, &config()).peers[0].hybrid_handshake,
+                expected
+            );
+        }
     }
 
     #[test]
@@ -1094,6 +1115,7 @@ mod tests {
                 online: true,
                 os: "linux".into(),
                 tags: Vec::new(),
+                hybrid_handshake: None,
                 paired: false,
                 fleet: false,
             }],
@@ -1127,6 +1149,7 @@ mod tests {
                 online: true,
                 os: "linux".into(),
                 tags: Vec::new(),
+                hybrid_handshake: None,
                 paired: false,
                 fleet: false,
             }],
@@ -1156,6 +1179,7 @@ mod tests {
                     online: true,
                     os: "linux".into(),
                     tags: Vec::new(),
+                    hybrid_handshake: None,
                     paired: false,
                     fleet: false,
                 },
@@ -1166,6 +1190,7 @@ mod tests {
                     online: true,
                     os: "linux".into(),
                     tags: Vec::new(),
+                    hybrid_handshake: None,
                     paired: false,
                     fleet: false,
                 },
@@ -1195,6 +1220,7 @@ mod tests {
                     online: true,
                     os: "linux".into(),
                     tags: Vec::new(),
+                    hybrid_handshake: None,
                     paired: false,
                     fleet: false,
                 },
@@ -1205,6 +1231,7 @@ mod tests {
                     online: true,
                     os: "linux".into(),
                     tags: Vec::new(),
+                    hybrid_handshake: None,
                     paired: false,
                     fleet: false,
                 },

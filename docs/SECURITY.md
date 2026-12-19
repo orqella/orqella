@@ -465,6 +465,25 @@ leaves the published code installed.
   it must add `__orqella_ws` itself. Isolated views use the host broker instead;
   the credential is absent from their context.
 
+## Post-quantum transition
+
+Core and Desktop prefer X25519MLKEM768 in TLS 1.3 for HTTPS and WSS,
+with authenticated classical TLS for older endpoints. HTTP clients use
+platform certificate verification; WSS uses bundled WebPKI roots.
+Hybrid exchange protects session secrets; it does not replace certificate
+authentication. The loopback listener is still HTTP.
+
+`orqella tailnet peers` and Direct settings show the WireGuard handshake
+reported by Tailscale. Missing or unfamiliar protocol values mean unknown.
+Update Tailscale at both ends; version alone cannot prove a hybrid session.
+Browser, Serve and system TLS policies are controlled by their respective
+runtimes.
+
+New module signatures use ML-DSA-65 (see [signing](SIGNING.md)). Minisign 2
+verification supports SLH-DSA and existing Ed25519 releases under their
+respective pinned public keys. Installing a capable verifier does not
+rotate a publisher. See [publisher migration](RELEASE.md#publisher-migration).
+
 ## Updates
 
 The updater checks the configured GitHub repository for the newest stable daemon release. A review ID binds the destination machine, running version, repository, tag, trusted key, signed manifest and platform archive. The separate updater verifies this binding and the downloaded bytes before replacing the executable. A high-water mark in `<data>/update-state.json` and the running version reject rollbacks. Dashboard mutations require the shell CSRF header. Authenticated peers resolve their own configuration and verify their own review IDs.

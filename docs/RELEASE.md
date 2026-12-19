@@ -1,5 +1,31 @@
 # Release checklist
 
+## Publisher migration
+
+Linux CI pins Minisign 2.0.1 by SHA-256. Keep the explicit `-x FILE.minisig`
+for both signing and verification: SLH-DSA otherwise uses a different suffix.
+Desktop uses the existing base64 `.sig` envelope and exact signed version.
+The pinned public key determines the algorithm. No fallback to another
+publisher or to unsigned checksums is permitted.
+
+1. Publish verifier-capable clients with the current keys. Ship the new Kit
+   and update dashboard pins before publishing ML-DSA modules.
+2. Create new offline keys with Minisign 2 `-G` (without `-E`). Use separate
+   keys for Core/official dashboard/Kit, Desktop and each independent product.
+   Record owner, key ID, public fingerprint, date and recovery location;
+   test restoring encrypted offline backups. Keep private keys out of Git.
+3. Coordinate a bridge release signed by each **old** publisher embedding
+   its successor's independently verified public key. Update Core's
+   `release/orqella-update.pub`, dashboard and authoring pins, and Desktop's
+   base64 `plugins.updater.pubkey` separately. Rehearse verification against
+   the old pin and the next release against the new pin before promotion.
+   The normal same-key publication checks cannot publish a key change;
+   use a separately reviewed rollover process. A changed shell publisher
+   requires explicit approval. Keep earlier public keys for archived proofs.
+4. Verify native updater installation on all platforms, including the exact
+   Desktop signer/CLI and pinned key, before switching production signing.
+   Never rewrite an already published artifact or silently migrate trust.
+
 ## Release workflows
 
 Release tags are independent:
@@ -9,7 +35,7 @@ Release tags are independent:
 | Daemon / CLI | `v<version>` | `.github/workflows/release.yml` | Linux x86_64, macOS Intel/Apple Silicon, Windows x86_64, Windows combined setup, `install.sh` |
 | Desktop | `desktop-v<version>` | `.github/workflows/release-desktop.yml` | Tauri bundles for Linux, macOS, Windows |
 | Shell | `shell-v<version>` | `orqella-shell` `.github/workflows/release.yml` | Signed shell bundle, checksum, `ORQELLA_SHELL_V2.json` |
-| Shell Kit and runner | `shell-kit-v0.1.0` | `.github/workflows/release-shell-kit.yml` | Versioned tarball, `.sha256` and `.sha256.minisig` |
+| Shell Kit and runner | `shell-kit-v<version>` | `.github/workflows/release-shell-kit.yml` | Versioned tarball, `.sha256` and `.sha256.minisig` |
 
 Daemon and Desktop workflows can also be dispatched manually with an existing tag. The version
 in `Cargo.toml` (daemon) or `client/Cargo.toml` (desktop) must match the tag.

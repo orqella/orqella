@@ -8,6 +8,7 @@ import re
 import shutil
 import subprocess
 import sys
+import time
 from datetime import datetime, timezone
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -28,6 +29,19 @@ def gh(*args):
 
 
 config = json.loads(Path("client/desktop/src-tauri/tauri.conf.json").read_bytes())
+public = base64.b64decode(config["plugins"]["updater"]["pubkey"], validate=True)
+pin = base64.b64decode(public.splitlines()[1], validate=True)
+require(len(pin) == 42 and pin[:2] in (b"Ed", b"SL"), "Unsupported Desktop publisher")
+if sys.argv[1:] == ["signer"]:
+    print(f"DESKTOP_SLH_DSA={int(pin[:2] == b'SL')}")
+    sys.exit(0)
+
+# Keep the signing secrets out of git, gh and verification subprocesses.
+secret_key = os.environ.pop("DESKTOP_MINISIGN_KEY_B64", "")
+password = os.environ.pop("DESKTOP_MINISIGN_PASSWORD", "")
+external_signer = os.environ.get("DESKTOP_SLH_DSA") == "1"
+if external_signer:
+    require(pin[:2] == b"SL", "External Desktop signing requires the pinned SLH-DSA public key")
 version = config["version"]
 tag = os.environ["RELEASE_TAG"]
 repo = os.environ["GITHUB_REPOSITORY"]
@@ -79,7 +93,7 @@ def stage(directory, platform):
     for pattern, name, ids in bundles[platform]:
         matches = list(root.glob(pattern))
         require(len(matches) == 1, f"Expected exactly one {pattern}")
-        for suffix in ("", ".sig") if ids else ("",):
+        for suffix in ("", ".sig") if ids and not external_signer else ("",):
             source = Path(str(matches[0]) + suffix)
             require(source.is_file() and not source.is_symlink() and source.stat().st_size,
                     f"Missing or empty {name}{suffix}")
@@ -91,10 +105,46 @@ def stage(directory, platform):
     Path(f"receipts/{platform}.json").write_text(json.dumps(hashes))
 
 
+def sign_receipted_bundles(directory, hashes):
+    # Only sign the exact bytes from the native build jobs. Never accept
+    # publisher-provided filenames, versions or receipts from the draft.
+    for platform, entries in bundles.items():
+        receipt = json.loads(Path(f"receipts/{platform}.json").read_bytes())
+        require(receipt == {name: hashes[name] for _, name, _ in entries},
+                f"Desktop build receipt mismatch: {platform}")
+    signatures = []
+    with TemporaryDirectory() as tmp:
+        require(secret_key, "Missing Desktop signing key")
+        key = Path(tmp) / "updater.key"
+        key.write_bytes(base64.b64decode(secret_key, validate=True))
+        key.chmod(0o600)
+        for entries in bundles.values():
+            for _, name, ids in entries:
+                if not ids:
+                    continue
+                target = directory / name
+                comment = f"timestamp:{int(time.time())}\tfile:{name}\tversion:{version}"
+                proof = directory / (name + ".minisig")
+                env = {"PATH": os.environ["PATH"]}
+                if password:
+                    env["MINISIGN_PASSWORD"] = password
+                    args = [sys.executable, Path(__file__).with_name("minisign-sign.py"), key, target, comment]
+                else:
+                    args = ["minisign", "-S", "-s", key, "-m", target, "-x", proof, "-t", comment]
+                subprocess.run(args, check=True, env=env, stdin=subprocess.DEVNULL, timeout=200)
+                signature = directory / (name + ".sig")
+                signature.write_bytes(base64.b64encode(proof.read_bytes()))
+                proof.unlink()
+                hashes[signature.name] = digest(signature)
+                signatures.append(signature)
+    return signatures
+
+
 def metadata(directory, hashes):
     platforms = {}
     updater = config["plugins"]["updater"]
     require(updater["requireSignedVersion"] is True, "Desktop must require signed versions")
+    require(updater["allowDowngrades"] is False, "Desktop must reject downgrades")
     with TemporaryDirectory() as tmp:
         key, proof = Path(tmp) / "key", Path(tmp) / "proof"
         key.write_bytes(base64.b64decode(updater["pubkey"], validate=True))
@@ -105,13 +155,14 @@ def metadata(directory, hashes):
                 expected[name] = hashes[name]
                 if not ids:
                     continue
-                expected[name + ".sig"] = hashes[name + ".sig"]
+                if not external_signer:
+                    expected[name + ".sig"] = hashes[name + ".sig"]
                 signature = (directory / (name + ".sig")).read_text("ascii").strip()
                 proof.write_bytes(base64.b64decode(signature, validate=True))
-                subprocess.run(["minisign", "-Vm", directory / name, "-p", key, "-x", proof],
+                subprocess.run(["minisign", "-VHm", directory / name, "-p", key, "-x", proof],
                                check=True, stdout=subprocess.DEVNULL)
                 lines = proof.read_bytes().splitlines()
-                require(len(lines) == 4 and re.fullmatch(
+                require(len(lines) in (3, 4) and re.fullmatch(
                     rb"trusted comment: timestamp:\d+\tfile:[^\t]+\tversion:" + re.escape(version.encode()),
                     lines[2]), f"Wrong signed Desktop version: {name}")
                 for identifier in ids:
@@ -139,7 +190,7 @@ def publish(directory):
     for entries in bundles.values():
         for _, name, ids in entries:
             expected.add(name)
-            if ids:
+            if ids and not external_signer:
                 expected.add(name + ".sig")
     before = snapshot()
     require(before.keys() == expected and all(size and state == "uploaded" for _, size, state in before.values()),
@@ -147,7 +198,8 @@ def publish(directory):
     gh("release", "download", tag, "--dir", directory, "--repo", repo)
     hashes = {file.name: digest(file) for file in directory.iterdir()}
     require(hashes.keys() == expected, "Downloaded inventory changed")
-    files = metadata(directory, hashes)
+    files = sign_receipted_bundles(directory, hashes) if external_signer else []
+    files.extend(metadata(directory, hashes))
     require(snapshot() == before, "Draft changed during verification")
     gh("release", "upload", tag, *files, "--repo", repo)
     final = snapshot()

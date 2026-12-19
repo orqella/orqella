@@ -78,7 +78,7 @@ rm draft/"$manifest"* staged/"$manifest"*
 ARCHIVE_DIR=staged scripts/release-sign.sh test.key
 cp staged/"$manifest"* draft/
 cp "draft/$manifest.minisig" valid
-minisign -S -s test.key -m "draft/$manifest" -t 'wrong comment'
+minisign -S -s test.key -m "draft/$manifest" -x "draft/$manifest.minisig" -t 'wrong comment'
 reject publish
 mv valid "draft/$manifest.minisig"
 echo extra > draft/unreviewed

@@ -51,7 +51,7 @@ if [[ -n "${MINISIGN_PASSWORD:-}" ]]; then
   MINISIGN_PASSWORD="$MINISIGN_PASSWORD" \
     python3 "$ROOT/scripts/minisign-sign.py" "$KEY" "$OUT" "$trusted"
 else
-  minisign -S -s "$KEY" -m "$OUT" -t "$trusted"
+  minisign -S -s "$KEY" -m "$OUT" -x "$OUT.minisig" -t "$trusted"
 fi
 
 echo "Signed release $VERSION for commit $COMMIT. Verify before attaching $OUT and $OUT.minisig."

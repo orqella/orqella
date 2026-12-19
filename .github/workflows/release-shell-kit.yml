@@ -24,8 +24,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
       - id: build
         run: |
-          sudo apt-get update
-          sudo apt-get install -y minisign
+          source scripts/ci-minisign.sh
           bash tests/shell-kit-release.sh
           test "shell-kit-v$(node -p 'require("./shell-kit/package.json").version')" = "$GITHUB_REF_NAME"
           node --test shell-kit/conformance/session.test.mjs
@@ -64,8 +63,7 @@ jobs:
         env:
           EXPECTED: ${{ needs.archive.outputs.digest }}
         run: |
-          sudo apt-get update
-          sudo apt-get install -y minisign
+          source scripts/ci-minisign.sh
           test "$EXPECTED" = "$(sha256sum inputs/shell-kit/*.tar.gz | cut -d ' ' -f1)"
       - name: Sign with the official update key
         env:
@@ -78,7 +76,7 @@ jobs:
         working-directory: inputs/shell-kit
         run: |
           archive="orqella-shell-kit-${GITHUB_REF_NAME#shell-kit-v}.tar.gz"
-          minisign -Vm "$archive.sha256" -p ../../release/orqella-update.pub
+          minisign -VHm "$archive.sha256" -x "$archive.sha256.minisig" -p ../../release/orqella-update.pub
           sha256sum "$archive" | cmp - "$archive.sha256"
           gh release create "$GITHUB_REF_NAME" --verify-tag --latest=false --generate-notes \
             "$archive" "$archive.sha256" "$archive.sha256.minisig"

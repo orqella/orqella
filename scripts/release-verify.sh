@@ -38,7 +38,7 @@ else
   printf 'untrusted comment: Orqella update key\n%s\n' "$PUBLIC_KEY" >"$key_file"
 fi
 
-minisign -Vm "$MANIFEST" -p "$key_file"
+minisign -VHm "$MANIFEST" -x "$SIGNATURE" -p "$key_file"
 
 commit="$(git -C "$ROOT" rev-parse "${COMMIT:-HEAD}^{commit}")"
 declared="$(git -C "$ROOT" show "$commit:Cargo.toml" | sed -n 's/^version = "\(.*\)"/\1/p' | head -1)"

@@ -266,6 +266,11 @@ own host allow-list on top of the shell's Host check.
 
 ## Machines and Tailscale
 
+Outbound Core and Desktop HTTPS and WSS prefer X25519MLKEM768 with
+Rustls/AWS-LC. Peers can negotiate compatible classical groups. The
+Tailscale tunnel reports its own handshake separately; neither changes
+the machine identity or grants access. See [security](SECURITY.md#post-quantum-transition).
+
 Tailscale is the transport for reaching another Orqella daemon. The daemon
 detects the local Tailscale node, publishes its Serve endpoint, and stores paired
 peer routes with Tailscale node ids and Serve URLs. When `[tailnet] fleet` is

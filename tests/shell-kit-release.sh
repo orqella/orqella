@@ -82,7 +82,7 @@ fi
 test ! -e "$archive.sha256.minisig"
 sha256sum "$archive" > "$archive.sha256"
 MINISIGN_PRIVATE_KEY=$(cat test.key) bash scripts/shell-kit-sign.sh 0.1.10 "$temp"
-minisign -Vm "$archive.sha256" -p release/orqella-update.pub
+minisign -VHm "$archive.sha256" -x "$archive.sha256.minisig" -p release/orqella-update.pub
 printf 'export type Removed = string;\n' > "$temp/old/kit.d.ts"
 pack
 reject "missing migration"

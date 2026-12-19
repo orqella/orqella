@@ -52,6 +52,14 @@ fn tls(root: &std::path::Path) -> (TlsAcceptor, ClientConfig) {
 async fn discovery(peer: &TcpListener, acceptor: &TlsAcceptor, support: Value) {
     let (stream, _) = peer.accept().await.unwrap();
     let mut tls = acceptor.accept(stream).await.unwrap();
+    assert_eq!(
+        tls.get_ref()
+            .1
+            .negotiated_key_exchange_group()
+            .unwrap()
+            .name(),
+        rustls::NamedGroup::X25519MLKEM768
+    );
     let mut request = Vec::new();
     while !request.ends_with(b"\r\n\r\n") {
         assert!(request.len() < 4096);
@@ -105,7 +113,7 @@ async fn peer_wss_verifies_before_upgrade_and_forwards_module_and_app_frames() {
     state.client = reqwest::Client::builder()
         .no_proxy()
         .redirect(reqwest::redirect::Policy::none())
-        .add_root_certificate(reqwest::Certificate::from_pem(&cert).unwrap())
+        .tls_certs_only([reqwest::Certificate::from_pem(&cert).unwrap()])
         .build()
         .unwrap();
     let state = Arc::new(state);
@@ -142,6 +150,14 @@ async fn peer_wss_verifies_before_upgrade_and_forwards_module_and_app_frames() {
             }
             let (stream, _) = peer.accept().await.unwrap();
             let tls = acceptor.accept(stream).await.unwrap();
+            assert_eq!(
+                tls.get_ref()
+                    .1
+                    .negotiated_key_exchange_group()
+                    .unwrap()
+                    .name(),
+                rustls::NamedGroup::X25519MLKEM768
+            );
             // Tungstenite fixes the callback error type to an HTTP response.
             #[allow(clippy::result_large_err)]
             let check = |req: &Request, mut reply: Response| {

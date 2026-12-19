@@ -51,13 +51,16 @@ sources instead starts fresh and retains old data separately.
 
 ## Keys
 
-Each daemon creates `module-signing.key` under its data directory on first use.
+Each daemon creates `module-signing-ml-dsa-65.key` in its data directory
+on first use. The tagged seed is independent of the older `module-signing.key`.
+Both are private backup material. Restoring an older archive without a new
+key keeps the destination's ML-DSA identity.
 The private key is user-only on Unix. Show the public identity:
 
 ```bash
 orqella module key
-# public-key <64 hex chars>
-# fingerprint ed25519:<sha256 hex>
+# public-key <3904 hex chars>
+# fingerprint ml-dsa-65:<sha256 hex>
 ```
 
 Trust a publisher on the receiving machine:
@@ -118,8 +121,17 @@ path bytes, file length, file bytes), excluding:
 - `sidecar.log`
 - `ORQELLA_SIGNATURE.json`
 
-The signature format is Ed25519 over that SHA-256 digest. The package carries
-the public key, fingerprint, digest, and signature.
+Schema 2 uses ML-DSA-65 over the ASCII string
+`orqella:module:v2:ml-dsa-65:sha256:<lowercase hex digest>`. The fingerprint
+hashes the lowercase hex public key as ASCII. The signature is 3309 bytes
+encoded in hex. Signature files are limited to 16 KiB.
+
+Upgrade receiving daemons and dashboard kits before publishing schema 2
+or transferring modules. Verify the sender's new fingerprint independently
+and trust its new public key on each receiver. Schema 1 Ed25519 verification
+remains for existing releases; the old key does not authorize the new one.
+An older dashboard may decline to preview the new signer. Use an updated
+dashboard or the CLI; do not remove the signature.
 
 ## Peer sync
 

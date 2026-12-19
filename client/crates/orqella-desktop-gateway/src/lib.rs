@@ -903,7 +903,7 @@ impl Gateway {
             .no_proxy();
         #[cfg(all(test, target_os = "linux"))]
         let client = match &config.upstream.test_trust {
-            Some(trust) => client.add_root_certificate(trust.http.clone()),
+            Some(trust) => client.tls_certs_only([trust.http.clone()]),
             None => client,
         };
         let client = client.build().context("build gateway HTTP client")?;

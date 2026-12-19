@@ -14,7 +14,7 @@ for name in official atlas; do
   version=$(jq -er .version "$manifest")
   [[ $version =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
   minisign -G -W -s "$pair/$name.key" -p "$dest/publisher.pub" >/dev/null
-  minisign -S -s "$pair/$name.key" -m "$manifest" -t "version:$version"
+  minisign -S -s "$pair/$name.key" -m "$manifest" -x "$manifest.minisig" -t "version:$version"
 done
 cargo test --locked --lib -- shells::tests::feeds::signed_pair_survives_feed_outage_switch_and_offline_restore \
   --exact | tee "$pair/test.log"

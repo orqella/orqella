@@ -61,3 +61,14 @@ cargo deny --config ../deny.toml check --hide-inclusion-graph
 
 Keep the advisory ignores in `.cargo/audit.toml` and `deny.toml` in sync.
 Remove each ignore when its dependency can move to a fixed release.
+
+## TLS and signing builds
+
+Core and Desktop use Rustls with AWS-LC and `prefer-post-quantum`.
+Build with a native C/C++ toolchain and CMake; provision NASM for Windows
+x86-64 assembly builds. If NASM is absent on Windows, CI permits the
+prebuilt assembly objects in the locked AWS-LC crate with
+`AWS_LC_SYS_PREBUILT_NASM=1`. Keep the locked updater verifier and run the Linux
+HTTPS/WSS tests and `cargo test --locked --lib minisign2 -- --ignored` with
+the pinned Minisign 2 binary. Check the resolved Rustls features before
+adding a second TLS provider. Other uses of ring are independent of TLS.

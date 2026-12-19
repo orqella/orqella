@@ -130,6 +130,7 @@ jobs:
             archive: zip
     runs-on: ${{ matrix.os }}
     env:
+      AWS_LC_SYS_PREBUILT_NASM: "1"
       ARTIFACT_SIGNING_ENDPOINT: ${{ vars.ARTIFACT_SIGNING_ENDPOINT }}
       ARTIFACT_SIGNING_ACCOUNT: ${{ vars.ARTIFACT_SIGNING_ACCOUNT }}
       ARTIFACT_SIGNING_PROFILE: ${{ vars.ARTIFACT_SIGNING_PROFILE }}
@@ -464,8 +465,7 @@ jobs:
           SETUP_DIGEST: ${{ needs.windows-installer.outputs.digest }}
         run: |
           set -euo pipefail
-          sudo apt-get update
-          sudo apt-get install -y minisign
+          source scripts/ci-minisign.sh
           bash scripts/release-draft.sh stage
       - name: Sign with the official key or wait for offline signature
         env:
@@ -494,6 +494,5 @@ jobs:
         run: |
           set -euo pipefail
           test "$(git rev-parse HEAD)" = "$COMMIT"
-          sudo apt-get update
-          sudo apt-get install -y minisign
+          source scripts/ci-minisign.sh
           bash scripts/release-draft.sh publish

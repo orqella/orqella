@@ -949,7 +949,7 @@ impl Channel {
             let channel = Self {
                 product: OFFICIAL.into(),
                 repository: config.shell.repository.trim().into(),
-                key: shell_public_key(config),
+                key: crate::update::publisher_key(shell_public_key(config))?,
             };
             if Some(channel.target()) != official_key() {
                 bail!("approve this publisher explicitly before updating");
@@ -1309,11 +1309,7 @@ fn verify_signed(
         std::str::from_utf8(signature_bytes).context("shell signature is not UTF-8")?;
     let signature =
         Signature::decode(signature_text).context("shell manifest signature is malformed")?;
-    if !signature
-        .trusted_comment()
-        .split_whitespace()
-        .any(|word| word == format!("version:{expected}"))
-    {
+    if !crate::update::signed_version(&signature, &expected.to_string()) {
         bail!("shell manifest signature does not cover its version");
     }
     PublicKey::from_base64(key)
@@ -1831,6 +1827,29 @@ mod tests {
             axum::serve(listener, router).await.unwrap();
         });
         base
+    }
+
+    #[test]
+    #[ignore = "requires pinned Minisign 2 CLI"]
+    fn minisign2_shell_checks_exact_publisher_and_version() {
+        let manifest = read_manifest(bundle("0.2.0", "new", PAGE).path()).unwrap();
+        let raw = serde_json::to_vec(&manifest).unwrap();
+        let version = Version::new(0, 2, 0);
+        let (key, signature) = crate::update::minisign2_fixture(&raw, "shell version:0.2.0");
+        assert_eq!(
+            verify_signed(&key, &raw, &signature, &version).unwrap(),
+            manifest
+        );
+        assert!(verify_signed(&key, &raw, &signature, &Version::new(0, 2, 1)).is_err());
+        assert!(
+            verify_signed(
+                &public_key_base64(&SigningKey::from_bytes(&[5; 32])),
+                &raw,
+                &signature,
+                &version
+            )
+            .is_err()
+        );
     }
 
     #[test]

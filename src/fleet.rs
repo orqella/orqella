@@ -683,6 +683,7 @@ mod tests {
             online: true,
             os: "linux".into(),
             tags: Vec::new(),
+            hybrid_handshake: None,
             paired: false,
             fleet: false,
         };

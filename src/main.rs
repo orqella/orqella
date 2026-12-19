@@ -329,15 +329,15 @@ enum ModuleCommand {
     Import { file: PathBuf },
     /// Push an installed module to a paired machine.
     Push { id: String, peer: String },
-    /// Print this daemon's module signing public key and fingerprint.
+    /// Print this daemon's ML-DSA-65 module public key and fingerprint.
     Key,
-    /// Trust a publisher public key (hex).
+    /// Trust a publisher public key (ML-DSA-65 or legacy Ed25519, hex).
     Trust {
         public_key: String,
         #[arg(long, default_value = "publisher")]
         label: String,
     },
-    /// Sign a module directory in place.
+    /// Sign a module directory in place with ML-DSA-65 (schema 2).
     Sign { path: PathBuf },
     /// Verify a module package file.
     Verify { file: PathBuf },
@@ -447,6 +447,9 @@ enum UpdateCommand {
 
 #[tokio::main]
 async fn main() -> Result<()> {
+    rustls::crypto::aws_lc_rs::default_provider()
+        .install_default()
+        .expect("install the TLS provider before creating clients");
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()
@@ -913,7 +916,12 @@ async fn tailnet_command(paths: &Paths, config: &Config, command: TailnetCommand
                 } else {
                     ""
                 };
-                println!("{hostname:<24} {dns_name:<48} {state}{paired}{fleet}");
+                let protocol = match peer["hybrid_handshake"].as_bool() {
+                    Some(true) => " · hybrid PQ WireGuard",
+                    Some(false) => " · classical WireGuard",
+                    None => "",
+                };
+                println!("{hostname:<24} {dns_name:<48} {state}{paired}{fleet}{protocol}");
             }
         }
         TailnetCommand::Whois { ip, json } => {
@@ -1439,8 +1447,8 @@ async fn module_command(command: ModuleCommand, paths: Paths, config: Config) ->
             println!("fingerprint {}", modules::signing::fingerprint(&public));
         }
         ModuleCommand::Trust { public_key, label } => {
-            if public_key.len() != 64 || hex::decode(&public_key).is_err() {
-                bail!("public key must be 32 bytes of hex");
+            if !modules::signing::valid_public_key(&public_key) {
+                bail!("expected an ML-DSA-65 or legacy Ed25519 hex public key");
             }
             let token = admin_header(&paths);
             let client = local_client();

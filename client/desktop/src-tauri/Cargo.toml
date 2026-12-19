@@ -24,13 +24,15 @@ keyring = { version = "3.6.3", features = ["apple-native", "windows-native", "sy
 percent-encoding.workspace = true
 regex.workspace = true
 reqwest.workspace = true
+rustls.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 tauri = { version = "2.13.0", features = ["tray-icon"] }
 tauri-plugin-deep-link = "2"
 tauri-plugin-notification = "2"
 tauri-plugin-single-instance = { version = "2", features = ["deep-link"] }
-tauri-plugin-updater = "2"
+# Use the workspace reqwest rustls backend, not the plugin's ring installer.
+tauri-plugin-updater = { version = "2.14.1", default-features = false, features = ["system-proxy", "zip"] }
 tauri-plugin-window-state = "2"
 tokio.workspace = true
 tracing.workspace = true
@@ -40,6 +42,7 @@ uuid = { version = "1", features = ["v4"] }
 
 [dev-dependencies]
 axum.workspace = true
+tauri = { version = "2.13.0", features = ["test"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 gtk = "0.19"

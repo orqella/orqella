@@ -100,8 +100,9 @@ async fn git_review_is_bound_to_the_verified_release_and_destination() {
     std::fs::write(source.join("page.html"), "first").unwrap();
     git::init_checkout(&source, "initial").unwrap();
     let url = format!("file://{}", source.display());
-    let key = ed25519_dalek::SigningKey::generate(&mut rand::rngs::OsRng);
-    let replacement = ed25519_dalek::SigningKey::generate(&mut rand::rngs::OsRng);
+    let key = signing::SigningKey::generate(&aws_lc_rs::signature::ML_DSA_65_SIGNING).unwrap();
+    let replacement =
+        signing::SigningKey::generate(&aws_lc_rs::signature::ML_DSA_65_SIGNING).unwrap();
     let trusted = state.config().trusted_module_keys.len();
     let prepare = |action: &str| Lifecycle {
         action: action.into(),
@@ -847,10 +848,10 @@ pub(super) async fn add_trusted_key(
         return (StatusCode::UNAUTHORIZED, "invalid admin token").into_response();
     }
     let public_key = body.public_key.trim();
-    if public_key.len() != 64 || hex::decode(public_key).is_err() {
+    if !crate::modules::signing::valid_public_key(public_key) {
         return (
             StatusCode::BAD_REQUEST,
-            "public key must be 32 bytes of hex",
+            "expected an ML-DSA-65 or legacy Ed25519 hex public key",
         )
             .into_response();
     }

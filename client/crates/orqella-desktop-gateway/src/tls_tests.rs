@@ -87,6 +87,14 @@ async fn serve(hub: TcpListener, acceptor: TlsAcceptor) {
         };
         let (stream, _) = hub.accept().await.unwrap();
         let mut tls = acceptor.accept(stream).await.unwrap();
+        assert_eq!(
+            tls.get_ref()
+                .1
+                .negotiated_key_exchange_group()
+                .unwrap()
+                .name(),
+            rustls::NamedGroup::X25519MLKEM768
+        );
         let mut request = Vec::new();
         while !request.ends_with(b"\r\n\r\n") {
             assert!(request.len() < 4096);
@@ -104,6 +112,14 @@ async fn serve(hub: TcpListener, acceptor: TlsAcceptor) {
 
         let (stream, _) = hub.accept().await.unwrap();
         let tls = acceptor.accept(stream).await.unwrap();
+        assert_eq!(
+            tls.get_ref()
+                .1
+                .negotiated_key_exchange_group()
+                .unwrap()
+                .name(),
+            rustls::NamedGroup::X25519MLKEM768
+        );
         #[allow(clippy::result_large_err)]
         let check = |req: &Request, mut reply: Response| {
             assert_eq!(req.uri(), if app { APP } else { MODULE });

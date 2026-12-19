@@ -462,7 +462,10 @@ function reviewPlan(plan, request) {
         !/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(plan.git_revision)) invalid();
     if (p.signed) {
       if (plan.git_signer !== p.fingerprint) invalid();
-      if (!digest(p.public_key) || !/^ed25519:[a-f0-9]{64}$/.test(p.fingerprint)) invalid();
+      const legacy = /^ed25519:[a-f0-9]{64}$/.test(p.fingerprint) && digest(p.public_key);
+      const pq = /^ml-dsa-65:[a-f0-9]{64}$/.test(p.fingerprint) &&
+        typeof p.public_key === "string" && /^[a-f0-9]{3904}$/.test(p.public_key);
+      if (!legacy && !pq) invalid();
       if (!p.trusted) approval = p.fingerprint;
     } else {
       if (p.trusted || p.fingerprint !== null || p.public_key !== null || plan.git_signer !== "unsigned") invalid();

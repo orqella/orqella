@@ -12,7 +12,7 @@ cd "$tmp"
 minisign -G -W -s fixture.key -p fixture.pub >/dev/null
 minisign -G -W -s foreign.key -p foreign.pub >/dev/null
 jq -n --arg key "$(base64 -w0 fixture.pub)" \
-  '{version:"1.2.3",plugins:{updater:{requireSignedVersion:true,pubkey:$key}}}' \
+  '{version:"1.2.3",plugins:{updater:{requireSignedVersion:true,allowDowngrades:false,pubkey:$key}}}' \
   > client/desktop/src-tauri/tauri.conf.json
 git init -q
 git add client/desktop/src-tauri/tauri.conf.json
@@ -116,3 +116,23 @@ jq -e '.version == "1.2.3" and (.platforms | length == 11) and
 sha256sum -c --quiet SHA256SUMS.txt
 test "$(wc -l < SHA256SUMS.txt)" = 17
 echo "Verified Desktop private draft and rejection cases"
+cd ..
+if [[ $(python3 desktop-release.py signer) == DESKTOP_SLH_DSA=1 ]]; then
+  rm -f published
+  rm -r draft pristine receipts
+  mkdir draft
+  export DESKTOP_SLH_DSA=1
+  for platform in linux-x86_64 macos-arm64 macos-x86_64 windows-x86_64; do
+    python3 desktop-release.py stage "$platform"
+  done
+  cp -r draft pristine
+  echo replaced >> "$file"
+  reject publish
+  grep -q 'receipt mismatch' rejection.log
+  DESKTOP_MINISIGN_KEY_B64=$(base64 -w0 foreign.key) reject publish
+  DESKTOP_MINISIGN_KEY_B64=$(base64 -w0 fixture.key) python3 desktop-release.py publish
+  test -f published
+  (cd draft && sha256sum -c --quiet SHA256SUMS.txt)
+  test "$(wc -l < draft/SHA256SUMS.txt)" = 17
+  echo "Verified SLH-DSA signing after native receipts"
+fi
