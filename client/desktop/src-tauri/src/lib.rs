@@ -2423,6 +2423,7 @@ fn daemon_peers(status: &DaemonTailnetStatus) -> Vec<SystemTailnetPeer> {
         .peers
         .iter()
         .map(|peer| SystemTailnetPeer {
+            hybrid_handshake: peer.hybrid_handshake,
             node_id: peer.node_id.clone(),
             hostname: peer.hostname.clone(),
             dns_name: peer.dns_name.clone(),
@@ -4368,6 +4369,7 @@ mod tests {
         )
         .unwrap();
         let peers = [SystemTailnetPeer {
+            hybrid_handshake: None,
             node_id: "original".into(),
             dns_name: "studio.test".into(),
             hostname: "Studio".into(),

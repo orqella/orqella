@@ -41,6 +41,8 @@ impl std::fmt::Debug for TailnetHub {
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct TailnetPeerView {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub hybrid_handshake: Option<bool>,
     #[serde(default)]
     pub node_id: String,
     #[serde(default)]
@@ -93,6 +95,8 @@ pub struct NativeCode {
 /// One peer in the local system Tailscale netmap.
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct SystemTailnetPeer {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub hybrid_handshake: Option<bool>,
     pub node_id: String,
     pub hostname: String,
     pub dns_name: String,
@@ -117,6 +121,8 @@ pub struct SystemTailnetStatus {
 /// A hub that answered the Orqella health check on the tailnet.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct DiscoveredHub {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub hybrid_handshake: Option<bool>,
     pub node_id: String,
     pub name: String,
     pub url: String,
@@ -157,6 +163,8 @@ struct TailscaleNetJson {
 
 #[derive(Debug, Clone, Default, Deserialize)]
 struct TailscaleNodeJson {
+    #[serde(rename = "Protocol")]
+    protocol: Option<String>,
     #[serde(rename = "ID", default)]
     node_id: String,
     #[serde(rename = "HostName", default)]
@@ -220,6 +228,11 @@ fn parse_system_tailnet_status(raw: &str) -> Result<SystemTailnetStatus> {
         .peers
         .into_values()
         .map(|peer| SystemTailnetPeer {
+            hybrid_handshake: match peer.protocol.as_deref() {
+                Some("wg-v1-ts-pqh-v1") => Some(true),
+                Some("wg-v1") => Some(false),
+                _ => None,
+            },
             node_id: peer.node_id,
             hostname: peer.hostname.trim().to_string(),
             dns_name: peer.dns_name.trim().trim_end_matches('.').to_string(),
@@ -402,6 +415,7 @@ pub fn verified_hub(
         bail!("Invalid Tailscale address");
     }
     Ok(DiscoveredHub {
+        hybrid_handshake: peer.hybrid_handshake,
         node_id: peer.node_id.clone(),
         name: if peer.hostname.trim().is_empty() {
             dns.split('.').next().unwrap_or(dns).to_string()
@@ -923,7 +937,9 @@ mod coverage_tests {
 
     #[test]
     fn parses_system_tailscale_status_and_online_peers() {
-        let raw = serde_json::to_string(&system_status_fixture()).unwrap();
+        let mut fixture = system_status_fixture();
+        fixture["Peer"]["nodekey:one"]["Protocol"] = "wg-v1-ts-pqh-v1".into();
+        let raw = serde_json::to_string(&fixture).unwrap();
         let status = parse_system_tailnet_status(&raw).unwrap();
         assert!(status.installed);
         assert!(status.running);
@@ -936,6 +952,7 @@ mod coverage_tests {
         assert_eq!(
             candidates,
             vec![DiscoveredHub {
+                hybrid_handshake: Some(true),
                 node_id: "server-id".into(),
                 name: "eoluSERV".into(),
                 url: "https://server.tailnet-name.ts.net:9443".into(),
@@ -985,24 +1002,28 @@ mod coverage_tests {
     fn candidate_hubs_skip_offline_and_duplicate_peers() {
         let peers = vec![
             SystemTailnetPeer {
+                hybrid_handshake: None,
                 node_id: "a".into(),
                 hostname: "a".into(),
                 dns_name: "a.tail.ts.net.".into(),
                 online: true,
             },
             SystemTailnetPeer {
+                hybrid_handshake: None,
                 node_id: "a-copy".into(),
                 hostname: "a-copy".into(),
                 dns_name: "a.tail.ts.net.".into(),
                 online: true,
             },
             SystemTailnetPeer {
+                hybrid_handshake: None,
                 node_id: "b".into(),
                 hostname: "b".into(),
                 dns_name: "b.tail.ts.net.".into(),
                 online: false,
             },
             SystemTailnetPeer {
+                hybrid_handshake: None,
                 node_id: "c".into(),
                 hostname: "".into(),
                 dns_name: "c.tail.ts.net.".into(),
@@ -1013,6 +1034,7 @@ mod coverage_tests {
         assert_eq!(
             candidates,
             vec![DiscoveredHub {
+                hybrid_handshake: None,
                 node_id: "c".into(),
                 name: "c".into(),
                 url: "https://c.tail.ts.net:9443".into(),

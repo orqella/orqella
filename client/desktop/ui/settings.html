@@ -279,7 +279,9 @@
     label.textContent = "Orqella hubs on your tailnet";
     root.append(label);
     for (const hub of hubs) {
-      root.append(hubRow(hub.name, hub.url, "Open", false, () => connectTailnetHub(hub)));
+      const protocol = hub.hybrid_handshake === true ? " · Hybrid PQ WireGuard"
+        : hub.hybrid_handshake === false ? " · Classical WireGuard" : "";
+      root.append(hubRow(hub.name + protocol, hub.url, "Open", false, () => connectTailnetHub(hub)));
     }
   }
 
