@@ -324,8 +324,14 @@ bind("nodes.workshopInfo", row({ protocol: literal(1), clear_finished: bool, age
 bind("nodes.workshop", union(started, cleared), ref("Workshop"), "build.workshop");
 bind("apps.status", row({ ok: bool, id, title: string, url: string, latency_ms: count }));
 bind("apps.access", ref("AppAccess"), ref("AppLaunch"), "apps.access");
-bind("pages.access", row({ title: string, origin: { ...id, pattern: "^http://[a-f0-9]{48}\\.pages\\.orqella\\.invalid$" },
-  code: { ...id, pattern: "^[a-f0-9]{32}$" } }), input({ machine: id, node: moduleId, module: moduleId }), "modules.home");
+const preview = { origin: { ...id, pattern: "^http://[a-f0-9]{48}\\.pages\\.orqella\\.invalid$" },
+  code: { ...id, pattern: "^[a-f0-9]{32}$" } };
+bind("pages.access", row({ title: string, ...preview }), input({ machine: id, node: moduleId, module: moduleId }), "modules.home");
+const board = { machine: id, dashboard: dashboard.id };
+const approved = array(digest, { minItems: 1, maxItems: 64 });
+bind("dashboards.access", row({ title: string, limited: bool, approved,
+  cards: distinct(row({ key: card, name: string, permissions }), "key", { minItems: 1, maxItems: 64 }) }, preview),
+  union(input({ ...board, review: ok }), input({ ...board, approved }, { review: literal(false) })), "dashboards.home");
 bind("apps.handoff", row({ delivered: bool }), input({ handoff_id: id }), "apps.handoff");
 bind("config.get", ref("Configuration"));
 bind("config.audit", row({ ok, enabled: bool }), input({ enabled: bool }));
