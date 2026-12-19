@@ -31,5 +31,6 @@ if [[ -n ${MINISIGN_PASSWORD:-} ]]; then
 else
   minisign -S -s "$key" -m "$checksum" -x "$checksum.minisig" -t "$comment"
 fi
+[[ $(sed -n '2p' "$root/release/orqella-update.pub") =~ ^U0[wxyz][A-Za-z0-9+/]{53}$ ]] || { echo "expected a Minisign 2 SLH-DSA key" >&2; exit 1; }
 minisign -VHm "$checksum" -x "$checksum.minisig" -p "$root/release/orqella-update.pub"
 sha256sum "$archive" | cmp - "$checksum"

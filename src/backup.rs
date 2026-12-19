@@ -165,12 +165,6 @@ pub fn create_backup_reviewed(
             "audit.jsonl",
             &paths.data_dir.join("audit.jsonl"),
         )?;
-        add_file(
-            zip,
-            options,
-            "module-signing.key",
-            &paths.data_dir.join("module-signing.key"),
-        )?;
         add_file(zip, options, signing::KEY_FILE, &signing::key_path(paths))?;
         let shell = paths.shell_dir();
         add_file(
@@ -952,7 +946,6 @@ impl Transaction {
                 data.join("paired-devices.json"),
                 false,
             ),
-            ("module-signing.key", data.join("module-signing.key"), false),
             (signing::KEY_FILE, signing::key_path(paths), false),
             ("themes", paths.config_dir.join("themes"), true),
             ("modules", paths.modules_dir.clone(), true),
@@ -962,10 +955,7 @@ impl Transaction {
         ]
         .into_iter()
         // Older backups should keep a local machine's signing key.
-        .filter(|(name, _, _)| {
-            !matches!(*name, "module-signing.key" | signing::KEY_FILE)
-                || journal.incoming.contains(*name)
-        })
+        .filter(|(name, _, _)| *name != signing::KEY_FILE || journal.incoming.contains(*name))
         .map(|(name, target, directory)| Swap {
             stage: target.with_file_name(format!(".restore-{}-{name}", journal.id)),
             name,
@@ -1194,6 +1184,11 @@ fn plan_restore(archive: &mut ZipArchive<std::fs::File>, label: &str) -> Result<
             }
             continue;
         }
+        // A retired seed is not restore material. Keep the surrounding user
+        // data recoverable without extracting or decoding that identity.
+        if name == "module-signing.key" {
+            continue;
+        }
         let (kind, relative) = classify_entry(&name)?;
         if !seen.insert(relative.clone()) {
             bail!("{label} contains duplicate entry {name:?}");
@@ -1358,7 +1353,7 @@ fn classify_entry(name: &str) -> Result<(EntryKind, PathBuf)> {
         "paired-devices.json" if parts.len() == 1 => EntryKind::Pairing,
         "dashboards.json" if parts.len() == 1 => EntryKind::Dashboards,
         "audit.jsonl" if parts.len() == 1 => EntryKind::Audit,
-        "module-signing.key" | signing::KEY_FILE if parts.len() == 1 => EntryKind::ModuleSigningKey,
+        signing::KEY_FILE if parts.len() == 1 => EntryKind::ModuleSigningKey,
         "modules" if parts.len() >= 2 => EntryKind::Module,
         "module-data" if parts.len() >= 2 => EntryKind::ModuleData,
         "retained-modules" if parts.len() >= 2 => EntryKind::Retained,
@@ -1471,14 +1466,8 @@ fn validate_store(entry: &PlannedEntry, bytes: &[u8]) -> Result<()> {
         return Ok(());
     }
     if entry.kind == EntryKind::ModuleSigningKey {
-        if entry.relative == Path::new(signing::KEY_FILE) {
-            anyhow::ensure!(bytes.len() <= 128, "oversized module signing key");
-            signing::decode_key(bytes)?;
-            return Ok(());
-        }
-        if hex::decode(std::str::from_utf8(bytes)?.trim())?.len() != 32 {
-            bail!("expected a 32-byte signing key");
-        }
+        anyhow::ensure!(bytes.len() <= 128, "oversized module signing key");
+        signing::decode_key(bytes)?;
         return Ok(());
     }
     if bytes.iter().find(|b| !b.is_ascii_whitespace()) != Some(&b'{') {
@@ -1746,7 +1735,6 @@ mod tests {
             "paired-devices.json",
             "dashboards.json",
             "audit.jsonl",
-            "module-signing.key",
             signing::KEY_FILE,
             "modules/demo/ui/index.html",
             "modules/demo/data/private.json",
@@ -2106,10 +2094,7 @@ command=["demo"]
             std::fs::read_to_string(target.data_dir.join("audit.jsonl")).unwrap(),
             "{\"event\":1}\n"
         );
-        assert_eq!(
-            std::fs::read_to_string(target.data_dir.join("module-signing.key")).unwrap(),
-            "ab".repeat(32)
-        );
+        assert!(!target.data_dir.join("module-signing.key").exists());
         assert_eq!(
             signing::public_key_hex(&signing::load_or_create_key(&target).unwrap()),
             signing::public_key_hex(&original)
@@ -2224,7 +2209,6 @@ command=["demo"]
             ("module-data/demo.json", "[]"),
             ("retained-modules/demo/id/storage.json", "false"),
             ("retained-modules/demo/id/snapshot.json", "{}"),
-            ("module-signing.key", "deadbeef"),
             (signing::KEY_FILE, "deadbeef"),
             ("shell/current.json", r#"{"version":3}"#),
             ("shell/checks/embedded.json", "{}"),

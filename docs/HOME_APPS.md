@@ -1,12 +1,16 @@
 # Home Screen dashboards, modules and independent web apps — preview
 
-Orqella 0.23.0 and Mobile 0.9.0 use a single browser installation for
+Orqella 0.26.0 and a Mobile build with Home Screen v2 use a single browser installation for
 both routes. The shared transport has been exercised with simulated Serve
 and `whois`. Android pins and launcher entries still open the native view.
 
+Upgrade both ends together. Re-enroll once from Mobile to replace the old
+browser signing identity with ML-DSA-65. Keep the same origin and browser
+storage for drafts and app data. An interrupted operation needs a new action.
+
 ## Standalone dashboards
 
-With Orqella 0.24.0, Dashboard 0.7.0 and Mobile 0.10.0 or later,
+With the matching Home Screen v2 clients and Dashboard 0.8.1 or later,
 open a saved dashboard in the official shell,
 choose **Add to Home Screen**, and review the listed cards and permissions.
 Continue in the setup sheet, install from the browser and compare the

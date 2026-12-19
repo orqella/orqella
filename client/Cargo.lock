@@ -3000,10 +3000,11 @@ dependencies = [
 
 [[package]]
 name = "orqella-desktop"
-version = "0.5.2"
+version = "0.6.0"
 dependencies = [
  "anyhow",
  "axum",
+ "base64 0.22.1",
  "gtk",
  "hostname",
  "if-addrs",
@@ -3014,6 +3015,7 @@ dependencies = [
  "regex",
  "reqwest",
  "rustls",
+ "rustls-platform-verifier",
  "serde",
  "serde_json",
  "sha2 0.10.9",
@@ -3036,7 +3038,7 @@ dependencies = [
 
 [[package]]
 name = "orqella-desktop-gateway"
-version = "0.5.2"
+version = "0.6.0"
 dependencies = [
  "anyhow",
  "axum",
@@ -3058,7 +3060,7 @@ dependencies = [
 
 [[package]]
 name = "orqella-desktop-transport"
-version = "0.5.2"
+version = "0.6.0"
 dependencies = [
  "anyhow",
  "axum",

@@ -48,7 +48,7 @@
  	}
  }
  
-@@ -554,6 +572,114 @@
+@@ -554,6 +572,115 @@
  	})
  }
  
@@ -72,7 +72,8 @@
 +		tlsConn := tls.Client(raw, &tls.Config{
 +			ServerName: host,
 +			RootCAs:    bakedroots.Get(),
-+			MinVersion: tls.VersionTLS12,
++			MinVersion: tls.VersionTLS13,
++			CurvePreferences: []tls.CurveID{tls.X25519MLKEM768},
 +		})
 +		if err := tlsConn.HandshakeContext(ctx); err != nil {
 +			_ = raw.Close()

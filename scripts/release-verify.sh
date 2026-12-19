@@ -38,6 +38,7 @@ else
   printf 'untrusted comment: Orqella update key\n%s\n' "$PUBLIC_KEY" >"$key_file"
 fi
 
+[[ $(sed -n '2p' "$key_file") =~ ^U0[wxyz][A-Za-z0-9+/]{53}$ ]] || { echo "expected a Minisign 2 SLH-DSA key" >&2; exit 1; }
 minisign -VHm "$MANIFEST" -x "$SIGNATURE" -p "$key_file"
 
 commit="$(git -C "$ROOT" rev-parse "${COMMIT:-HEAD}^{commit}")"

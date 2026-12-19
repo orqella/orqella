@@ -31,17 +31,11 @@ def gh(*args):
 config = json.loads(Path("client/desktop/src-tauri/tauri.conf.json").read_bytes())
 public = base64.b64decode(config["plugins"]["updater"]["pubkey"], validate=True)
 pin = base64.b64decode(public.splitlines()[1], validate=True)
-require(len(pin) == 42 and pin[:2] in (b"Ed", b"SL"), "Unsupported Desktop publisher")
-if sys.argv[1:] == ["signer"]:
-    print(f"DESKTOP_SLH_DSA={int(pin[:2] == b'SL')}")
-    sys.exit(0)
+require(len(pin) == 42 and pin[:2] == b"SL", "Desktop requires an SLH-DSA publisher")
 
 # Keep the signing secrets out of git, gh and verification subprocesses.
 secret_key = os.environ.pop("DESKTOP_MINISIGN_KEY_B64", "")
 password = os.environ.pop("DESKTOP_MINISIGN_PASSWORD", "")
-external_signer = os.environ.get("DESKTOP_SLH_DSA") == "1"
-if external_signer:
-    require(pin[:2] == b"SL", "External Desktop signing requires the pinned SLH-DSA public key")
 version = config["version"]
 tag = os.environ["RELEASE_TAG"]
 repo = os.environ["GITHUB_REPOSITORY"]
@@ -93,11 +87,10 @@ def stage(directory, platform):
     for pattern, name, ids in bundles[platform]:
         matches = list(root.glob(pattern))
         require(len(matches) == 1, f"Expected exactly one {pattern}")
-        for suffix in ("", ".sig") if ids and not external_signer else ("",):
-            source = Path(str(matches[0]) + suffix)
-            require(source.is_file() and not source.is_symlink() and source.stat().st_size,
-                    f"Missing or empty {name}{suffix}")
-            shutil.copyfile(source, directory / (name + suffix))
+        source = matches[0]
+        require(source.is_file() and not source.is_symlink() and source.stat().st_size,
+                f"Missing or empty {name}")
+        shutil.copyfile(source, directory / name)
     hashes = {file.name: digest(file) for file in directory.iterdir()}
     require(not hashes.keys() & snapshot().keys(), "Refusing to overwrite a staged platform")
     gh("release", "upload", tag, *sorted(directory.iterdir()), "--repo", repo)
@@ -155,8 +148,6 @@ def metadata(directory, hashes):
                 expected[name] = hashes[name]
                 if not ids:
                     continue
-                if not external_signer:
-                    expected[name + ".sig"] = hashes[name + ".sig"]
                 signature = (directory / (name + ".sig")).read_text("ascii").strip()
                 proof.write_bytes(base64.b64decode(signature, validate=True))
                 subprocess.run(["minisign", "-VHm", directory / name, "-p", key, "-x", proof],
@@ -190,15 +181,13 @@ def publish(directory):
     for entries in bundles.values():
         for _, name, ids in entries:
             expected.add(name)
-            if ids and not external_signer:
-                expected.add(name + ".sig")
     before = snapshot()
     require(before.keys() == expected and all(size and state == "uploaded" for _, size, state in before.values()),
             "Incomplete or unexpected Desktop draft inventory")
     gh("release", "download", tag, "--dir", directory, "--repo", repo)
     hashes = {file.name: digest(file) for file in directory.iterdir()}
     require(hashes.keys() == expected, "Downloaded inventory changed")
-    files = sign_receipted_bundles(directory, hashes) if external_signer else []
+    files = sign_receipted_bundles(directory, hashes)
     files.extend(metadata(directory, hashes))
     require(snapshot() == before, "Draft changed during verification")
     gh("release", "upload", tag, *files, "--repo", repo)

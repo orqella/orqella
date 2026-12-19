@@ -269,7 +269,7 @@ impl Registry {
                     bail!("signed approvals require a reviewed dashboard history");
                 }
                 validate_source(repository)?;
-                PublicKey::from_base64(key).context("invalid shell publisher key")?;
+                crate::update::slh_publisher(key).context("invalid shell publisher key")?;
                 item.signed_versions.validate()?;
                 item.record_versions()?;
             } else if !item.signed_versions.0.is_empty() {

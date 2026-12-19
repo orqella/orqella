@@ -1,4 +1,4 @@
-//! Home Screen link v1. A Serve origin carries framed responses, never a
+//! Home Screen link v2. A Serve origin carries framed responses, never a
 //! navigable third-party application. Mobile and the system VPN are distinct
 //! authenticated nodes. Only a native caller with a confirmed grant can enroll.
 use super::*;
@@ -337,13 +337,15 @@ fn verify(
 ) -> Option<Operation> {
     let (encoded, proof) = raw.split_once('.')?;
     let (key, sig) = proof.split_once('.')?;
-    let public = B64.decode(key).ok()?;
-    // Home Screen v1 pins the uncompressed Web Crypto P-256 public key.
-    if public.len() != 65 || public[0] != 4 || hex::encode(Sha256::digest(&public)) != link.key {
+    if key.len() != 2603 || sig.len() != 4412 {
         return None;
     }
-    let signed = format!("orqella-link-v1\n{origin}\n{encoded}");
-    signature::UnparsedPublicKey::new(&signature::ECDSA_P256_SHA256_FIXED, public)
+    let public = B64.decode(key).ok()?;
+    if hex::encode(Sha256::digest(&public)) != link.key {
+        return None;
+    }
+    let signed = format!("orqella-link-v2\n{origin}\n{encoded}");
+    signature::UnparsedPublicKey::new(&signature::ML_DSA_65, public)
         .verify(signed.as_bytes(), &B64.decode(sig).ok()?)
         .ok()?;
     let op: Operation = serde_json::from_slice(&B64.decode(encoded).ok()?).ok()?;
@@ -522,7 +524,7 @@ async fn run(state: Arc<AppState>, mut req: Request<Body>, router: Router) -> Op
     } else {
         return None;
     };
-    if raw.len() > 16384 {
+    if raw.len() > 24 * 1024 {
         return None;
     }
     let raw = raw.to_owned();

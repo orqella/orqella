@@ -421,8 +421,18 @@ impl SidecarManager {
     }
 
     async fn download_artifact(&self, artifact: &BackendArtifact, path: &Path) -> Result<()> {
-        let response = self
-            .artifact_client
+        let github;
+        let client = if artifact.url.trim().starts_with("https://github.com/") {
+            github = reqwest::Client::builder()
+                .https_only(true)
+                .tls_backend_preconfigured(crate::update::distribution_tls()?)
+                .redirect(reqwest::redirect::Policy::limited(5))
+                .build()?;
+            &github
+        } else {
+            &self.artifact_client
+        };
+        let response = client
             .get(artifact.url.trim())
             .header(
                 reqwest::header::USER_AGENT,

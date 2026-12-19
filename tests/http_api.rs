@@ -2822,7 +2822,15 @@ async fn trusted_key_endpoint_requires_admin_and_valid_hex() {
         .await;
     assert_eq!(response.status(), StatusCode::BAD_REQUEST);
 
-    let key = "ab".repeat(32);
+    let legacy = harness
+        .json(
+            Method::POST,
+            "/api/v1/trusted-keys",
+            json!({"public_key": "ab".repeat(32), "label": "legacy"}),
+        )
+        .await;
+    assert_eq!(legacy.status(), StatusCode::BAD_REQUEST);
+    let key = "ab".repeat(1952);
     let response = harness
         .json(
             Method::POST,

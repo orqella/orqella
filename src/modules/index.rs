@@ -799,6 +799,20 @@ async fn download_limited(
     label: &str,
 ) -> Result<Vec<u8>> {
     validate_remote_url(url)?;
+    let github;
+    let client = if url.starts_with("https://github.com/")
+        || url.starts_with("https://codeload.github.com/")
+    {
+        github = reqwest::Client::builder()
+            .https_only(true)
+            .tls_backend_preconfigured(crate::update::distribution_tls()?)
+            .no_proxy()
+            .redirect(reqwest::redirect::Policy::limited(5))
+            .build()?;
+        &github
+    } else {
+        client
+    };
     let response = client
         .get(url)
         .header(

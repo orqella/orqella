@@ -207,7 +207,7 @@ async fn trust_changes_require_the_private_admin_token() {
         axum::serve(listener, app).await.unwrap();
     });
     let client = reqwest::Client::new();
-    let public_key = "a".repeat(64);
+    let public_key = "ab".repeat(1952);
     let body = serde_json::json!({ "public_key": public_key, "label": "test" });
 
     let denied = client

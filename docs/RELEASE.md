@@ -5,26 +5,31 @@
 Linux CI pins Minisign 2.0.1 by SHA-256. Keep the explicit `-x FILE.minisig`
 for both signing and verification: SLH-DSA otherwise uses a different suffix.
 Desktop uses the existing base64 `.sig` envelope and exact signed version.
-The pinned public key determines the algorithm. No fallback to another
-publisher or to unsigned checksums is permitted.
+Only SLH-DSA-SHA2-128s publishers are accepted. This cutover requires a
+fresh trusted installation; old clients cannot authenticate their successor.
+Do not reissue an existing tag or use a bridge signature. Distribute the
+new fingerprint independently. Review new dashboard publishers and module
+keys explicitly. Re-enroll Home Screen identities without clearing app storage.
 
-1. Publish verifier-capable clients with the current keys. Ship the new Kit
-   and update dashboard pins before publishing ML-DSA modules.
-2. Create new offline keys with Minisign 2 `-G` (without `-E`). Use separate
-   keys for Core/official dashboard/Kit, Desktop and each independent product.
-   Record owner, key ID, public fingerprint, date and recovery location;
-   test restoring encrypted offline backups. Keep private keys out of Git.
-3. Coordinate a bridge release signed by each **old** publisher embedding
-   its successor's independently verified public key. Update Core's
-   `release/orqella-update.pub`, dashboard and authoring pins, and Desktop's
-   base64 `plugins.updater.pubkey` separately. Rehearse verification against
-   the old pin and the next release against the new pin before promotion.
-   The normal same-key publication checks cannot publish a key change;
-   use a separately reviewed rollover process. A changed shell publisher
-   requires explicit approval. Keep earlier public keys for archived proofs.
-4. Verify native updater installation on all platforms, including the exact
-   Desktop signer/CLI and pinned key, before switching production signing.
-   Never rewrite an already published artifact or silently migrate trust.
+Candidate public inventory (2026-12-19; SHA-256 of each complete public file):
+
+| Owner / use | Minisign ID | SHA-256 |
+| --- | --- | --- |
+| Core, official Dashboard and Kit | `2941C8198FAD6431` | `c880d3424be044d053235543e884217e7402c5d5c69926ef36c48aeb03a1aa1f` |
+| Desktop | `423706C678A5C21F` | `be0e325c75f9d162f6659fe4bb729ee8fef5bfa2fef2718141eeba2e60070ea8` |
+| Atlas | `7EF4F213CCE8B971` | `db42cf88411b7f93f1814c7c41181adcbdcd3612513e6fbf2d0088b1872f0557` |
+
+The first-party module publisher is a separate ML-DSA-65 identity:
+`ml-dsa-65:6fa5f2c2e015c1b052aca3d6eb2910de4b65a0fa00016fb398d3ee3468436a61`.
+Verify each clean Git tree before tagging; update the public module index
+only after its exact commits or archives are publicly available.
+
+Before promotion, back up each encrypted secret key offline separately
+from its passphrase. Record the custodian and recovery location privately,
+rehearse restore with a signed test file, then provision the corresponding
+protected release environment. Rotate with Minisign 2 `-G` (without `-E`).
+Repeat installer and feed verification for each native platform. The
+previous Kit 0.1.4 comparison fixture is pinned by archive digest only.
 
 ## Release workflows
 
@@ -50,7 +55,7 @@ Desktop releases sign macOS with a Developer ID certificate and notarize with
 Apple. Windows desktop bundles and the daemon/CLI Windows assets are signed
 with Azure Artifact Signing; see `docs/WINDOWS_SIGNING.md` for the required
 release environment secrets and variables. Tauri updater signing is separate
-and uses `TAURI_SIGNING_PRIVATE_KEY` and `TAURI_SIGNING_PRIVATE_KEY_PASSWORD`.
+and uses `DESKTOP_MINISIGN_KEY_B64` and `DESKTOP_MINISIGN_PASSWORD`.
 Use only `release-desktop.yml` to publish Desktop. Each platform uploads
 its final files to one private draft after native checks, with a separate
 hash receipt for the publishing job. That job verifies the original tag,
@@ -112,8 +117,7 @@ Expected secrets:
   `APPLE_SIGNING_IDENTITY`, `APPLE_API_KEY`, `APPLE_API_KEY_P8`,
   `APPLE_API_ISSUER`, `APPLE_TEAM_ID`
 - Windows: `AZURE_CLIENT_ID`, `AZURE_TENANT_ID`, `AZURE_SUBSCRIPTION_ID`
-- Tauri updater: `TAURI_SIGNING_PRIVATE_KEY`,
-  `TAURI_SIGNING_PRIVATE_KEY_PASSWORD`
+- Desktop updater: `DESKTOP_MINISIGN_KEY_B64`, `DESKTOP_MINISIGN_PASSWORD`
 
 Windows signing also uses the `ARTIFACT_SIGNING_ENDPOINT`,
 `ARTIFACT_SIGNING_ACCOUNT`, and `ARTIFACT_SIGNING_PROFILE` environment

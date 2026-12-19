@@ -938,6 +938,10 @@ impl Config {
     /// Run one-time config migrations. Returns whether the config changed.
     fn migrate_config(&mut self) -> bool {
         let mut changed = self.ensure_machine_id();
+        let before = self.trusted_module_keys.len();
+        self.trusted_module_keys
+            .retain(|key| crate::modules::signing::valid_public_key(&key.public_key));
+        changed |= before != self.trusted_module_keys.len();
         if self.config_version < 3 {
             let removed = self.prune_legacy_peers();
             if removed > 0 {

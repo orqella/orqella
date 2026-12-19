@@ -5,6 +5,13 @@ and desktop client are recorded here.
 
 ## Unreleased
 
+- Install Core 0.26.0 and Desktop 0.6.0 from independently verified
+  downloads. Their update feeds, Dashboard 0.8.1 and Shell Kit 0.1.5
+  require new Minisign 2 SLH-DSA publishers. Review dashboard publishers
+  again and re-sign Git modules with ML-DSA-65.
+- Hub HTTPS and WSS require TLS 1.3 with X25519MLKEM768. Update Mobile
+  and re-enroll Home Screen installations without clearing browser data.
+  Direct settings report the WireGuard protocol when Tailscale provides it.
 - Startup and backup restore retire old Tailscale pairings that lack a
   verified node ID. This lets fleet discovery reconnect to verified hubs
   without a pairing code. Clients that relied on an old pairing need a new

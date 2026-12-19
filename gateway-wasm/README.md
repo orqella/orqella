@@ -13,7 +13,8 @@ build tool: the website's Pages workflow runs it, then copies the generated
 - `vendor/pkg.js`, `vendor/pkg.css`, `vendor/main.wasm` — the pinned
   `@tailscale/connect` package.
 - A patched Tailscale WASM module that adds `ipn.dialTLS` / `ipn.dialTCP`
-  through Tailscale's netstack (`wasm-dial-tls.patch`).
+  through Tailscale's netstack (`wasm-dial-tls.patch`). `dialTLS` requires
+  TLS 1.3 and X25519MLKEM768; this is separate from WireGuard negotiation.
 
 Generated files are not committed; `vendor/` and `.build/` are gitignored.
 

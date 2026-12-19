@@ -4,7 +4,7 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
-unset GH_TOKEN GITHUB_TOKEN TAURI_SIGNING_PRIVATE_KEY TAURI_SIGNING_PRIVATE_KEY_PASSWORD
+unset GH_TOKEN GITHUB_TOKEN DESKTOP_MINISIGN_PASSWORD
 export PATH="$tmp/bin:$PATH" GITHUB_REPOSITORY=test/desktop DRAFT_ID=91 RELEASE_TAG=desktop-v1.2.3
 mkdir -p "$tmp"/{bin,draft,client/desktop/src-tauri}
 cp scripts/desktop-release.py "$tmp/"
@@ -50,10 +50,7 @@ case "$*" in
 esac
 SH
 chmod +x bin/gh
-sign() {
-  minisign -S -s "$2" -m "$1" -x proof -t $'timestamp:100\tfile:Orqella Desktop\tversion:'"$3"
-  base64 -w0 proof > "$1.sig"
-}
+export DESKTOP_MINISIGN_KEY_B64=$(base64 -w0 fixture.key)
 for platform in linux-x86_64 macos-arm64 macos-x86_64 windows-x86_64; do
   root=client/target
   case $platform in
@@ -69,7 +66,6 @@ for platform in linux-x86_64 macos-arm64 macos-x86_64 windows-x86_64; do
     path="$root/release/bundle/$file"
     mkdir -p "$(dirname "$path")"
     echo "$platform $file" > "$path"
-    if [[ $file != *.dmg ]]; then sign "$path" fixture.key 1.2.3; fi
   done
   python3 desktop-release.py stage "$platform"
 done
@@ -91,22 +87,15 @@ RACE=1 reject publish
 BAD_METADATA=1 reject publish
 touch draft/unreviewed
 reject publish
-rm draft/*x64.app.tar.gz.sig
+rm draft/*x64.app.tar.gz
 reject publish
 echo altered >> draft/Orqella.Desktop_1.2.3_x64.dmg
 reject publish
 file=draft/Orqella.Desktop_1.2.3_x64-setup.exe
 echo altered >> "$file"
 reject publish
-sign "$file" foreign.key 1.2.3
-reject publish
-sign "$file" fixture.key 1.2.30
-reject publish
-grep -q 'Wrong signed Desktop version' rejection.log
-echo replaced >> "$file"
-sign "$file" fixture.key 1.2.3
-reject publish
 grep -q 'receipt mismatch' rejection.log
+DESKTOP_MINISIGN_KEY_B64=$(base64 -w0 foreign.key) reject publish
 python3 desktop-release.py publish
 test -f published
 cd draft
@@ -116,23 +105,3 @@ jq -e '.version == "1.2.3" and (.platforms | length == 11) and
 sha256sum -c --quiet SHA256SUMS.txt
 test "$(wc -l < SHA256SUMS.txt)" = 17
 echo "Verified Desktop private draft and rejection cases"
-cd ..
-if [[ $(python3 desktop-release.py signer) == DESKTOP_SLH_DSA=1 ]]; then
-  rm -f published
-  rm -r draft pristine receipts
-  mkdir draft
-  export DESKTOP_SLH_DSA=1
-  for platform in linux-x86_64 macos-arm64 macos-x86_64 windows-x86_64; do
-    python3 desktop-release.py stage "$platform"
-  done
-  cp -r draft pristine
-  echo replaced >> "$file"
-  reject publish
-  grep -q 'receipt mismatch' rejection.log
-  DESKTOP_MINISIGN_KEY_B64=$(base64 -w0 foreign.key) reject publish
-  DESKTOP_MINISIGN_KEY_B64=$(base64 -w0 fixture.key) python3 desktop-release.py publish
-  test -f published
-  (cd draft && sha256sum -c --quiet SHA256SUMS.txt)
-  test "$(wc -l < draft/SHA256SUMS.txt)" = 17
-  echo "Verified SLH-DSA signing after native receipts"
-fi

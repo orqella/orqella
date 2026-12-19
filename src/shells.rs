@@ -15,7 +15,7 @@ pub mod store;
 use anyhow::{Context, Result, bail};
 use axum::http::header;
 use bytes::Bytes;
-use minisign_verify::{PublicKey, Signature};
+use minisign_verify::Signature;
 use rust_embed::RustEmbed;
 use semver::Version;
 use serde::{Deserialize, Serialize};
@@ -934,7 +934,7 @@ impl Channel {
 
     fn validate(&self) -> Result<()> {
         validate_source(&self.repository)?;
-        PublicKey::from_base64(&self.key).context("expected a base64 minisign public key")?;
+        crate::update::slh_publisher(&self.key)?;
         package::Product::core(&self.product, "Publisher").validate()?;
         Ok(())
     }
@@ -1085,6 +1085,8 @@ impl FeedClients {
         let client = || reqwest::Client::builder().connect_timeout(Duration::from_secs(10));
         Ok(Self {
             github: client()
+                .https_only(true)
+                .tls_backend_preconfigured(crate::update::distribution_tls()?)
                 .redirect(reqwest::redirect::Policy::limited(5))
                 .build()?,
             direct: client()
@@ -1095,7 +1097,7 @@ impl FeedClients {
 
     pub(crate) fn for_hub(state: &crate::state::AppState) -> Self {
         Self {
-            github: state.index_client.clone(),
+            github: state.github_client.clone(),
             direct: state.client.clone(),
         }
     }
@@ -1312,7 +1314,7 @@ fn verify_signed(
     if !crate::update::signed_version(&signature, &expected.to_string()) {
         bail!("shell manifest signature does not cover its version");
     }
-    PublicKey::from_base64(key)
+    crate::update::slh_publisher(key)
         .context("invalid shell signing key")?
         .verify(manifest_bytes, &signature, false)
         .context("shell manifest signature did not verify")?;
@@ -1769,34 +1771,37 @@ mod tests {
     use super::*;
     #[cfg(target_os = "linux")]
     mod feeds;
-    use base64::Engine;
-    use blake2::{Blake2b512, Digest};
-    use ed25519_dalek::{Signer, SigningKey};
+    use minisign::{KeyAlgorithm, KeyPair};
+    use std::sync::{Arc, LazyLock, Mutex};
 
-    const TEST_KEY_ID: [u8; 8] = [1, 2, 3, 4, 5, 6, 7, 8];
+    // Re-use identities across simulated restarts, independently of key material.
+    struct SigningKey(Arc<KeyPair>);
+    impl SigningKey {
+        fn fixture(id: u8) -> Self {
+            static KEYS: LazyLock<Mutex<std::collections::HashMap<u8, Arc<KeyPair>>>> =
+                LazyLock::new(Default::default);
+            Self(
+                KEYS.lock()
+                    .unwrap()
+                    .entry(id)
+                    .or_insert_with(|| {
+                        Arc::new(
+                            KeyPair::generate_unencrypted_keypair(KeyAlgorithm::SlhDsa).unwrap(),
+                        )
+                    })
+                    .clone(),
+            )
+        }
+    }
 
     fn sign_manifest(manifest: &[u8], key: &SigningKey, trusted: &str) -> String {
-        let digest = Blake2b512::digest(manifest);
-        let signature = key.sign(&digest);
-        let mut signature_bin = vec![b'E', b'D'];
-        signature_bin.extend_from_slice(&TEST_KEY_ID);
-        signature_bin.extend_from_slice(&signature.to_bytes());
-        let mut global_input = signature.to_bytes().to_vec();
-        global_input.extend_from_slice(trusted.as_bytes());
-        let global = key.sign(&global_input);
-        let encoder = base64::engine::general_purpose::STANDARD;
-        format!(
-            "untrusted comment: test\n{}\ntrusted comment: {trusted}\n{}",
-            encoder.encode(signature_bin),
-            encoder.encode(global.to_bytes())
-        )
+        minisign::sign(Some(&key.0.pk), &key.0.sk, manifest, Some(trusted), None)
+            .unwrap()
+            .to_string()
     }
 
     fn public_key_base64(key: &SigningKey) -> String {
-        let mut bin = vec![b'E', b'd'];
-        bin.extend_from_slice(&TEST_KEY_ID);
-        bin.extend_from_slice(key.verifying_key().as_bytes());
-        base64::engine::general_purpose::STANDARD.encode(bin)
+        key.0.pk.to_base64()
     }
 
     async fn serve(routes: Vec<(&'static str, String)>) -> String {
@@ -1843,7 +1848,7 @@ mod tests {
         assert!(verify_signed(&key, &raw, &signature, &Version::new(0, 2, 1)).is_err());
         assert!(
             verify_signed(
-                &public_key_base64(&SigningKey::from_bytes(&[5; 32])),
+                &public_key_base64(&SigningKey::fixture(5)),
                 &raw,
                 &signature,
                 &version
@@ -1859,7 +1864,7 @@ mod tests {
 
     #[tokio::test]
     async fn newest_compatible_skips_a_newer_incompatible_release() {
-        let key = SigningKey::from_bytes(&[9u8; 32]);
+        let key = SigningKey::fixture(9u8);
         let mut newer = read_manifest(bundle("0.2.0", "new", PAGE).path()).unwrap();
         newer.api_min = "2".into();
         newer.api_max = "3".into();
@@ -1920,7 +1925,7 @@ mod tests {
             tag: "shell-v0.1.0".into(),
             assets,
         }];
-        let key = SigningKey::from_bytes(&[9u8; 32]);
+        let key = SigningKey::fixture(9u8);
         let error = newest_compatible(
             &reqwest::Client::new(),
             "test",
@@ -1935,8 +1940,8 @@ mod tests {
     #[tokio::test]
     async fn a_signature_from_a_different_key_is_refused() {
         let manifest = r#"{"schema":1,"version":"0.1.0","api_min":"1","api_max":"1"}"#;
-        let signer = SigningKey::from_bytes(&[9u8; 32]);
-        let other = SigningKey::from_bytes(&[7u8; 32]);
+        let signer = SigningKey::fixture(9u8);
+        let other = SigningKey::fixture(7u8);
         let base = serve(vec![
             ("/m", manifest.to_string()),
             (
@@ -2127,7 +2132,7 @@ mod tests {
         let home = tempfile::tempdir().unwrap();
         let paths = test_paths(home.path());
         paths.ensure().unwrap();
-        let signer = SigningKey::from_bytes(&[11u8; 32]);
+        let signer = SigningKey::fixture(11u8);
         let channel = Channel {
             product: "test".into(),
             repository: "org/test".into(),
@@ -2300,7 +2305,7 @@ mod tests {
             .profiles
             .push("connect-shared-origin".into());
         let metadata = serde_json::to_string_pretty(&manifest).unwrap();
-        let signer = SigningKey::from_bytes(&[9; 32]);
+        let signer = SigningKey::fixture(9);
         let origin = Origin::Publisher {
             key: public_key_base64(&signer),
             repository: "org/test".into(),
@@ -2511,7 +2516,7 @@ mod tests {
         let metadata = serde_json::to_string_pretty(&manifest).unwrap();
         let mut keys = Vec::new();
         for seed in [5, 7] {
-            let signer = SigningKey::from_bytes(&[seed; 32]);
+            let signer = SigningKey::fixture(seed);
             let origin = Origin::Publisher {
                 key: public_key_base64(&signer),
                 repository: "org/test".into(),
@@ -2602,7 +2607,7 @@ mod tests {
                             let mut proof: store::Proof = serde_json::from_slice(&bytes).unwrap();
                             proof.signature = sign_manifest(
                                 metadata.as_bytes(),
-                                &SigningKey::from_bytes(&[17; 32]),
+                                &SigningKey::fixture(17),
                                 "shell version:1.2.3",
                             );
                             bytes = serde_json::to_vec(&proof).unwrap();
@@ -3327,7 +3332,7 @@ mod tests {
         );
         assert_eq!(build("second location", true), (bytes, manifest.clone()));
         let encoded = serde_json::to_vec(&manifest).unwrap();
-        let key = SigningKey::from_bytes(&[7; 32]);
+        let key = SigningKey::fixture(7);
         let signature = sign_manifest(&encoded, &key, "version:1.2.3");
         let verify = |bytes: &[u8]| {
             verify_signed(

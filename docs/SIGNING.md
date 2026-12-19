@@ -52,9 +52,9 @@ sources instead starts fresh and retains old data separately.
 ## Keys
 
 Each daemon creates `module-signing-ml-dsa-65.key` in its data directory
-on first use. The tagged seed is independent of the older `module-signing.key`.
-Both are private backup material. Restoring an older archive without a new
-key keeps the destination's ML-DSA identity.
+on first use. Backups include this tagged seed. The retired key file is
+neither exported nor restored. An archive without a signing identity leaves
+the destination's key in place.
 The private key is user-only on Unix. Show the public identity:
 
 ```bash
@@ -128,10 +128,9 @@ encoded in hex. Signature files are limited to 16 KiB.
 
 Upgrade receiving daemons and dashboard kits before publishing schema 2
 or transferring modules. Verify the sender's new fingerprint independently
-and trust its new public key on each receiver. Schema 1 Ed25519 verification
-remains for existing releases; the old key does not authorize the new one.
-An older dashboard may decline to preview the new signer. Use an updated
-dashboard or the CLI; do not remove the signature.
+and trust its new public key on each receiver. Schema 1 and classical keys are
+rejected, even with an unsigned exception. Re-sign the clean distribution;
+never strip a signature to bypass verification.
 
 ## Peer sync
 

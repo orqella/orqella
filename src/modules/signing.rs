@@ -2,7 +2,6 @@ use crate::config::{Paths, TrustedKey};
 use anyhow::{Context, Result, bail};
 pub use aws_lc_rs::signature::PqdsaKeyPair as SigningKey;
 use aws_lc_rs::signature::{KeyPair, ML_DSA_65, ML_DSA_65_SIGNING, UnparsedPublicKey};
-use ed25519_dalek::{Signature, VerifyingKey};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::io::{Read, Write};
@@ -79,18 +78,13 @@ pub fn public_key_hex(key: &SigningKey) -> String {
 }
 
 pub fn valid_public_key(key: &str) -> bool {
-    (key.len() == 64 || key.len() == 2 * ML_DSA_65_SIGNING.public_key_len())
+    key.len() == 2 * ML_DSA_65_SIGNING.public_key_len()
         && key.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
 pub fn fingerprint(public_key_hex: &str) -> String {
     let digest = Sha256::digest(public_key_hex.as_bytes());
-    let algorithm = if public_key_hex.len() == 64 {
-        "ed25519"
-    } else {
-        "ml-dsa-65"
-    };
-    format!("{algorithm}:{}", hex::encode(digest))
+    format!("ml-dsa-65:{}", hex::encode(digest))
 }
 
 fn signing_input(digest: &str) -> String {
@@ -182,7 +176,6 @@ pub fn verify_tree(
             ML_DSA_65_SIGNING.public_key_len(),
             ML_DSA_65_SIGNING.signature_len(),
         ),
-        (1, "ed25519") => (32, 64), // Verification only for existing publishers.
         _ => bail!("unsupported package signature format"),
     };
     anyhow::ensure!(
@@ -195,15 +188,9 @@ pub fn verify_tree(
     if digest != record.digest {
         bail!("package signature does not match package contents");
     }
-    if record.schema == 2 {
-        UnparsedPublicKey::new(&ML_DSA_65, &public_bytes)
-            .verify(signing_input(&digest).as_bytes(), &signature)
-            .map_err(|_| anyhow::anyhow!("package signature verification failed"))?;
-    } else {
-        VerifyingKey::from_bytes(public_bytes.as_slice().try_into()?)?
-            .verify_strict(digest.as_bytes(), &Signature::from_slice(&signature)?)
-            .context("package signature verification failed")?;
-    }
+    UnparsedPublicKey::new(&ML_DSA_65, &public_bytes)
+        .verify(signing_input(&digest).as_bytes(), &signature)
+        .map_err(|_| anyhow::anyhow!("package signature verification failed"))?;
     let public_key = hex::encode(public_bytes);
     if record.fingerprint != fingerprint(&public_key) {
         bail!("package fingerprint does not match its signing key");
@@ -383,7 +370,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn legacy_signatures_remain_bound_to_their_original_publisher() {
+    fn legacy_signatures_are_rejected_even_with_an_explicit_trust_record() {
         use ed25519_dalek::Signer;
         let root = tempfile::tempdir().unwrap();
         let tree = root.path();
@@ -394,7 +381,10 @@ mod tests {
         let legacy = PackageSignature {
             schema: 1,
             algorithm: "ed25519".into(),
-            fingerprint: fingerprint(&public_key),
+            fingerprint: format!(
+                "ed25519:{}",
+                hex::encode(Sha256::digest(public_key.as_bytes()))
+            ),
             public_key: public_key.clone(),
             signature: hex::encode(old.sign(digest.as_bytes()).to_bytes()),
             digest,
@@ -406,7 +396,15 @@ mod tests {
             public_key,
             label: "old publisher".into(),
         }];
-        assert!(verify_tree(tree, &trusted, false, false).unwrap().trusted);
+        assert!(!valid_public_key(&trusted[0].public_key));
+        for allow in [false, true] {
+            assert!(
+                verify_tree(tree, &trusted, allow, allow)
+                    .unwrap_err()
+                    .to_string()
+                    .contains("unsupported package signature")
+            );
+        }
         let new = SigningKey::generate(&ML_DSA_65_SIGNING).unwrap();
         let signed = sign_tree(tree, &new).unwrap();
         assert!(!verify_tree(tree, &trusted, false, true).unwrap().trusted);

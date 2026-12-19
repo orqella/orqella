@@ -124,7 +124,7 @@ async fn signed_pair_survives_feed_outage_switch_and_offline_restore() {
             }
             (id, key.lines().nth(1).unwrap().to_owned())
         } else {
-            let signer = SigningKey::from_bytes(&[seed; 32]);
+            let signer = SigningKey::fixture(seed);
             release(&feed, &signer, "1.0.0", name, true);
             index(&feed, &["1.0.0"]);
             ("test", public_key_base64(&signer))
@@ -214,7 +214,7 @@ async fn history_loss_requires_separate_destination_review_even_after_restore() 
     let paths = test_paths(root);
     paths.ensure().unwrap();
     fs::write(&paths.config_file, "config_version = 3\n").unwrap();
-    let signer = SigningKey::from_bytes(&[63; 32]);
+    let signer = SigningKey::fixture(63);
     let channel = Channel {
         product: "test".into(),
         key: public_key_base64(&signer),
@@ -329,7 +329,7 @@ async fn damaged_signed_history_allows_exact_retained_repair_and_reviewed_partia
     let paths = test_paths(root);
     paths.ensure().unwrap();
     fs::write(&paths.config_file, "config_version = 3\n").unwrap();
-    let signer = SigningKey::from_bytes(&[73; 32]);
+    let signer = SigningKey::fixture(73);
     let channel = Channel {
         product: "test".into(),
         key: public_key_base64(&signer),
@@ -518,7 +518,7 @@ async fn previously_installed_high_survives_pruning_and_requires_manual_review_a
         machine_id: "review".into(),
         ..Config::default()
     };
-    let signer = SigningKey::from_bytes(&[47; 32]);
+    let signer = SigningKey::fixture(47);
     let channel = Channel {
         product: "test".into(),
         key: public_key_base64(&signer),
@@ -761,7 +761,7 @@ async fn signed_feeds_isolate_mirrors_opt_ins_and_reviewed_default_updates() {
         machine_id: "hub".into(),
         ..Default::default()
     };
-    let signing = SigningKey::from_bytes(&[42; 32]);
+    let signing = SigningKey::fixture(42);
     let source = |name: &str| Channel {
         product: "test".into(),
         key: public_key_base64(&signing),
@@ -952,13 +952,7 @@ async fn signed_feeds_isolate_mirrors_opt_ins_and_reviewed_default_updates() {
         "review_changed"
     );
     let committed = Registry::read(&paths).unwrap();
-    release(
-        &main,
-        &SigningKey::from_bytes(&[15; 32]),
-        "3.0.0",
-        "wrong key",
-        false,
-    );
+    release(&main, &SigningKey::fixture(15), "3.0.0", "wrong key", false);
     assert!(review_default(&feeds, &config, &paths).await.is_err());
     assert!(read_update_status(&paths).error.is_some());
     assert_eq!(Registry::read(&paths).unwrap().revision, committed.revision);

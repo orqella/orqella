@@ -467,8 +467,13 @@ leaves the published code installed.
 
 ## Post-quantum transition
 
-Core and Desktop prefer X25519MLKEM768 in TLS 1.3 for HTTPS and WSS,
-with authenticated classical TLS for older endpoints. HTTP clients use
+Core and Desktop require X25519MLKEM768 in TLS 1.3 for hub HTTPS and WSS.
+GitHub's API and download hosts rejected a hybrid-only handshake in the
+cutover rehearsal. Dedicated public distribution clients and the Desktop
+updater offer hybrid first and permit classical exchange with TLS 1.3.
+Release signatures remain mandatory. Setting `ORQELLA_GITHUB_TOKEN` keeps
+the API request on hybrid-only TLS, which can prevent private updates.
+HTTP clients use
 platform certificate verification; WSS uses bundled WebPKI roots.
 Hybrid exchange protects session secrets; it does not replace certificate
 authentication. The loopback listener is still HTTP.
@@ -479,16 +484,14 @@ Update Tailscale at both ends; version alone cannot prove a hybrid session.
 Browser, Serve and system TLS policies are controlled by their respective
 runtimes.
 
-Home Screen v1 still uses a non-exportable Web Crypto P-256 key for
-installation proofs and signed operations across routes. That identity
-is separate from TLS, module publishers and release keys. Migrating it
-requires support in the browser, Mobile and Core and a new enrollment
-protocol. Do not replace a stored installation key during an upgrade.
+Home Screen v2 signs single-use enrollment challenges and route-bound
+operations with ML-DSA-65. The browser wraps the secret with a non-exportable
+AES-256-GCM key in IndexedDB. Signing exposes plaintext key material briefly
+to trusted JavaScript; isolation of the installation origin remains essential.
+Re-enroll from the native app after the cutover. Do not clear app storage.
 
-New module signatures use ML-DSA-65 (see [signing](SIGNING.md)). Minisign 2
-verification supports SLH-DSA and existing Ed25519 releases under their
-respective pinned public keys. Installing a capable verifier does not
-rotate a publisher. See [publisher migration](RELEASE.md#publisher-migration).
+Modules require ML-DSA-65 (see [signing](SIGNING.md)). Updates, dashboards
+and kits require Minisign 2 SLH-DSA. See [publisher migration](RELEASE.md#publisher-migration).
 
 ## Updates
 

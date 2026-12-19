@@ -851,7 +851,7 @@ pub(super) async fn add_trusted_key(
     if !crate::modules::signing::valid_public_key(public_key) {
         return (
             StatusCode::BAD_REQUEST,
-            "expected an ML-DSA-65 or legacy Ed25519 hex public key",
+            "expected an ML-DSA-65 hex public key",
         )
             .into_response();
     }

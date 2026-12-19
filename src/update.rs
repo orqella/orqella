@@ -105,6 +105,17 @@ enum RestartMode {
     Manual,
 }
 
+/// GitHub's release API and asset redirects do not all support ML-KEM.
+/// Keep this exception on distribution clients, never hub or peer sessions.
+pub(crate) fn distribution_tls() -> Result<rustls::ClientConfig> {
+    use rustls_platform_verifier::BuilderVerifierExt;
+    let provider = rustls::crypto::aws_lc_rs::default_provider();
+    Ok(rustls::ClientConfig::builder_with_provider(provider.into())
+        .with_protocol_versions(&[&rustls::version::TLS13])?
+        .with_platform_verifier()?
+        .with_no_client_auth())
+}
+
 fn github_client() -> Result<reqwest::blocking::Client> {
     let mut headers = reqwest::header::HeaderMap::new();
     headers.insert(
@@ -119,6 +130,7 @@ fn github_client() -> Result<reqwest::blocking::Client> {
         "X-GitHub-Api-Version",
         reqwest::header::HeaderValue::from_static("2022-11-28"),
     );
+    let mut builder = reqwest::blocking::Client::builder().https_only(true);
     if let Ok(token) = std::env::var("ORQELLA_GITHUB_TOKEN")
         && !token.trim().is_empty()
     {
@@ -126,8 +138,10 @@ fn github_client() -> Result<reqwest::blocking::Client> {
             reqwest::header::AUTHORIZATION,
             reqwest::header::HeaderValue::from_str(&format!("Bearer {}", token.trim()))?,
         );
+    } else {
+        builder = builder.tls_backend_preconfigured(distribution_tls()?);
     }
-    reqwest::blocking::Client::builder()
+    builder
         .default_headers(headers)
         .timeout(Duration::from_secs(20))
         .build()
@@ -136,6 +150,8 @@ fn github_client() -> Result<reqwest::blocking::Client> {
 
 fn download_client() -> Result<reqwest::blocking::Client> {
     reqwest::blocking::Client::builder()
+        .https_only(true)
+        .tls_backend_preconfigured(distribution_tls()?)
         .user_agent(format!("orqella/{}", env!("CARGO_PKG_VERSION")))
         .timeout(Duration::from_secs(300))
         .build()
@@ -302,6 +318,8 @@ fn resolve_release(config: &Config, release: ReleaseCandidate) -> Result<Resolve
     let signature_asset = metadata(UPDATE_SIGNATURE)?;
     // Release asset URLs must never receive the GitHub API token.
     let client = reqwest::blocking::Client::builder()
+        .https_only(true)
+        .tls_backend_preconfigured(distribution_tls()?)
         .timeout(Duration::from_secs(20))
         .build()?;
     let manifest = download_bytes(&client, &manifest_asset, MAX_METADATA_BYTES)?;
@@ -351,8 +369,20 @@ fn update_public_key(config: &Config) -> Result<(PublicKey, String)> {
         );
     }
     let encoded = publisher_key(value)?;
-    let key = PublicKey::from_base64(&encoded).context("invalid update signing public key")?;
+    let key = slh_publisher(&encoded)?;
     Ok((key, hex::encode(Sha256::digest(encoded.as_bytes()))))
+}
+
+/// Minisign also recognizes classical pins. Require the SL wire tag before
+/// constructing a verifier; the verifier binds signatures to the key algorithm.
+pub(crate) fn slh_publisher(encoded: &str) -> Result<PublicKey> {
+    use base64::Engine;
+    let raw = base64::engine::general_purpose::STANDARD.decode(encoded)?;
+    anyhow::ensure!(
+        raw.len() == 42 && raw.starts_with(b"SL"),
+        "expected a Minisign 2 SLH-DSA public key"
+    );
+    PublicKey::from_base64(encoded).context("invalid SLH-DSA public key")
 }
 
 /// Resolve only local configuration. Network publishers supply literal keys.
@@ -1476,9 +1506,7 @@ pub(crate) fn minisign2_fixture(bytes: &[u8], comment: &str) -> (String, Vec<u8>
 #[cfg(test)]
 mod coverage_tests {
     use super::*;
-    use base64::Engine;
-    use blake2::{Blake2b512, Digest};
-    use ed25519_dalek::{Signer, SigningKey};
+    use minisign::{KeyAlgorithm, KeyPair};
 
     fn paths(root: &Path) -> Paths {
         Paths {
@@ -1493,28 +1521,20 @@ mod coverage_tests {
         }
     }
 
-    fn sign_manifest(manifest: &[u8], key: &SigningKey, key_id: [u8; 8], trusted: &str) -> String {
-        let digest = Blake2b512::digest(manifest);
-        let signature = key.sign(&digest);
-        let mut signature_bin = vec![b'E', b'D'];
-        signature_bin.extend_from_slice(&key_id);
-        signature_bin.extend_from_slice(&signature.to_bytes());
-        let mut global_input = signature.to_bytes().to_vec();
-        global_input.extend_from_slice(trusted.as_bytes());
-        let global = key.sign(&global_input);
-        let encoder = base64::engine::general_purpose::STANDARD;
-        format!(
-            "untrusted comment: test\n{}\ntrusted comment: {trusted}\n{}",
-            encoder.encode(signature_bin),
-            encoder.encode(global.to_bytes())
-        )
+    fn sign_manifest(manifest: &[u8], key: &KeyPair, trusted: &str) -> String {
+        minisign::sign(Some(&key.pk), &key.sk, manifest, Some(trusted), None)
+            .unwrap()
+            .to_string()
     }
 
-    fn public_key_base64(key: &SigningKey, key_id: [u8; 8]) -> String {
-        let mut bin = vec![b'E', b'd'];
-        bin.extend_from_slice(&key_id);
-        bin.extend_from_slice(key.verifying_key().as_bytes());
-        base64::engine::general_purpose::STANDARD.encode(bin)
+    #[test]
+    fn classical_publisher_is_rejected_even_with_matching_signature() {
+        let old = KeyPair::generate_unencrypted_keypair(KeyAlgorithm::Ed25519).unwrap();
+        let mut config = Config::default();
+        config.update.public_key = old.pk.to_base64();
+        let proof = sign_manifest(b"manifest", &old, "version:1");
+        assert!(Signature::decode(&proof).is_ok());
+        assert!(update_public_key(&config).is_err());
     }
 
     fn asset(name: &str) -> GithubAsset {
@@ -1725,8 +1745,7 @@ mod coverage_tests {
         assert!(verify(&manifest, &proof[..100]).is_err());
         let old = sign_manifest(
             &manifest,
-            &SigningKey::from_bytes(&[9; 32]),
-            [1; 8],
+            &KeyPair::generate_unencrypted_keypair(KeyAlgorithm::Ed25519).unwrap(),
             "version:9.9.9",
         );
         assert!(verify(&manifest, old.as_bytes()).is_err());
@@ -1737,8 +1756,7 @@ mod coverage_tests {
 
     #[test]
     fn signed_manifest_must_match_the_release_version() {
-        let key = SigningKey::from_bytes(&[9u8; 32]);
-        let key_id = [1, 2, 3, 4, 5, 6, 7, 8];
+        let key = KeyPair::generate_unencrypted_keypair(KeyAlgorithm::SlhDsa).unwrap();
         let release = ReleaseCandidate {
             version: Version::new(9, 9, 9),
             tag: "v9.9.9".into(),
@@ -1753,9 +1771,9 @@ mod coverage_tests {
             "archives":[{"name":"release.zip","sha256":"b".repeat(64)}],
         }))
         .unwrap();
-        let signature = sign_manifest(&manifest, &key, key_id, "version:9.9.9");
+        let signature = sign_manifest(&manifest, &key, "version:9.9.9");
         let mut config = Config::default();
-        config.update.public_key = public_key_base64(&key, key_id);
+        config.update.public_key = key.pk.to_base64();
         let (mut proof, _) =
             verify_release_manifest(&config, &release, &manifest, signature.as_bytes()).unwrap();
         assert_eq!(proof.archive_hash("release.zip").unwrap(), "b".repeat(64));
@@ -1770,7 +1788,7 @@ mod coverage_tests {
                 .is_err()
         );
         let old = br#"{"schema":1,"version":"9.9.9"}"#;
-        let old_sig = sign_manifest(old, &key, key_id, "version:9.9.9");
+        let old_sig = sign_manifest(old, &key, "version:9.9.9");
         assert!(verify_release_manifest(&config, &release, old, old_sig.as_bytes()).is_err());
 
         let mut wrong = release.clone();

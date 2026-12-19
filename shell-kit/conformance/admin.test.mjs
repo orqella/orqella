@@ -74,6 +74,7 @@ test("lifecycle: old peers, changed signers and uncertain writes need individual
   await assert.rejects(admin.preview({ action: "remove", id: "sample" }), { code: "field" });
   assert.equal(sent.length, 0);
   known = true;
+  await assert.rejects(admin.preview(request), { code: "invalid_response" });
   plan.publisher.fingerprint = plan.git_signer = `ml-dsa-65:${"b".repeat(64)}`;
   await assert.rejects(admin.preview(request), { code: "invalid_response" });
   plan.publisher.public_key = "c".repeat(3904);

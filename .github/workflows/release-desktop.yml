@@ -11,8 +11,7 @@ name: Release Orqella Desktop
 #   vars: ARTIFACT_SIGNING_ENDPOINT, ARTIFACT_SIGNING_ACCOUNT,
 #         ARTIFACT_SIGNING_PROFILE
 # Required for signed Tauri updater artifacts:
-#   TAURI_SIGNING_PRIVATE_KEY, TAURI_SIGNING_PRIVATE_KEY_PASSWORD
-# SLH-DSA pins instead use DESKTOP_MINISIGN_KEY_B64, DESKTOP_MINISIGN_PASSWORD.
+#   DESKTOP_MINISIGN_KEY_B64, DESKTOP_MINISIGN_PASSWORD.
 # Windows artifacts are Authenticode-signed with Azure Artifact Signing. The
 # required release environment secrets and variables are documented in
 # docs/WINDOWS_SIGNING.md.
@@ -253,27 +252,14 @@ jobs:
       - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
         with:
           python-version: "3.12"
-      - name: Select updater signer from the embedded key
-        shell: bash
-        run: |
-          python scripts/desktop-release.py signer >> "$GITHUB_ENV"
       - name: Build and sign Desktop bundles
         timeout-minutes: 45
         working-directory: client/desktop/src-tauri
         shell: bash
         env:
           ORQELLA_DESKTOP_UPDATER: "1"
-          TAURI_SIGNING_PRIVATE_KEY: ${{ env.DESKTOP_SLH_DSA == '0' && secrets.TAURI_SIGNING_PRIVATE_KEY || '' }}
-          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ env.DESKTOP_SLH_DSA == '0' && secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD || '' }}
         run: |
-          extra=()
-          if [[ $DESKTOP_SLH_DSA == 1 ]]; then
-            # Only the updater signature moves to the receipt-checked Linux job.
-            extra=(--config '{"bundle":{"createUpdaterArtifacts":false}}')
-          else
-            : "${TAURI_SIGNING_PRIVATE_KEY:?missing Desktop updater key}"
-          fi
-          tauri build --ci ${{ matrix.args }} "${extra[@]}" -- --locked
+          tauri build --ci ${{ matrix.args }} -- --locked
       - name: Verify Windows signatures
         if: matrix.os == 'windows-2022'
         shell: pwsh
@@ -299,10 +285,8 @@ jobs:
           set -euo pipefail
           arch=${PLATFORM#macos-}
           root="client/target/${arch/arm64/aarch64}-apple-darwin/release/bundle"
-          if [[ $DESKTOP_SLH_DSA == 1 ]]; then
-            COPYFILE_DISABLE=1 tar -czf "$root/macos/Orqella Desktop.app.tar.gz" \
+          COPYFILE_DISABLE=1 tar -czf "$root/macos/Orqella Desktop.app.tar.gz" \
               -C "$root/macos" "Orqella Desktop.app"
-          fi
           shopt -s nullglob
           images=("$root"/dmg/*.dmg)
           archives=("$root"/macos/*.app.tar.gz)
@@ -366,14 +350,13 @@ jobs:
           path: receipts
           pattern: desktop-receipt-*
           merge-multiple: true
-      - name: Prepare pinned verifier and identify updater signer
+      - name: Prepare pinned Minisign 2 verifier
         run: |
           source scripts/ci-minisign.sh
-          python3 scripts/desktop-release.py signer >> "$GITHUB_ENV"
       - name: Verify build receipts and updater signatures before publication
         env:
-          DESKTOP_MINISIGN_KEY_B64: ${{ env.DESKTOP_SLH_DSA == '1' && secrets.DESKTOP_MINISIGN_KEY_B64 || '' }}
-          DESKTOP_MINISIGN_PASSWORD: ${{ env.DESKTOP_SLH_DSA == '1' && secrets.DESKTOP_MINISIGN_PASSWORD || '' }}
+          DESKTOP_MINISIGN_KEY_B64: ${{ secrets.DESKTOP_MINISIGN_KEY_B64 }}
+          DESKTOP_MINISIGN_PASSWORD: ${{ secrets.DESKTOP_MINISIGN_PASSWORD }}
           GH_TOKEN: ${{ github.token }}
           DRAFT_ID: ${{ needs.prepare-release.outputs.id }}
           COMMIT: ${{ needs.prepare.outputs.commit }}

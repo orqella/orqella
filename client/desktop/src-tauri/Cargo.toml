@@ -12,6 +12,8 @@ name = "orqella_desktop_lib"
 crate-type = ["lib", "cdylib", "staticlib"]
 
 [build-dependencies]
+base64 = "0.22"
+serde_json.workspace = true
 tauri-build = { version = "2.8.0", features = [] }
 
 [dependencies]
@@ -25,6 +27,7 @@ percent-encoding.workspace = true
 regex.workspace = true
 reqwest.workspace = true
 rustls.workspace = true
+rustls-platform-verifier = "0.7.1"
 serde.workspace = true
 serde_json.workspace = true
 tauri = { version = "2.13.0", features = ["tray-icon"] }

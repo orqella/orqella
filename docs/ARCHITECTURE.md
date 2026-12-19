@@ -266,8 +266,9 @@ own host allow-list on top of the shell's Host check.
 
 ## Machines and Tailscale
 
-Outbound Core and Desktop HTTPS and WSS prefer X25519MLKEM768 with
-Rustls/AWS-LC. Peers can negotiate compatible classical groups. The
+Outbound Core and Desktop hub HTTPS and WSS require TLS 1.3 and
+X25519MLKEM768 with Rustls/AWS-LC. Public GitHub distribution clients
+have a separate TLS policy (see SECURITY.md). The
 Tailscale tunnel reports its own handshake separately; neither changes
 the machine identity or grants access. See [security](SECURITY.md#post-quantum-transition).
 

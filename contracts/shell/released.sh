@@ -24,7 +24,14 @@ gh release download "shell-kit-v$previous" --pattern "$archive" --pattern "$arch
   --pattern "$archive.sha256.minisig" --dir "$temp"
 (
   cd "$temp"
-  minisign -VHm "$archive.sha256" -x "$archive.sha256.minisig" -p "$key"
+  if [[ $previous == 0.1.4 ]]; then
+    # Immutable, independently reviewed comparison input for the cutover.
+    # Never load the retired publisher or install this baseline as a release.
+    printf '%s  %s\n' a231c9e2752d47de190fd910056d07e4a77686e64a3ea5132e55ffc0469aac1e "$archive" | cmp - "$archive.sha256"
+  else
+    [[ $(sed -n '2p' "$key") =~ ^U0[wxyz][A-Za-z0-9+/]{53}$ ]]
+    minisign -VHm "$archive.sha256" -x "$archive.sha256.minisig" -p "$key"
+  fi
   sha256sum "$archive" | cmp - "$archive.sha256"
   mkdir previous
   tar -xzf "$archive" -C previous --no-same-owner

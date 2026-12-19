@@ -331,7 +331,7 @@ enum ModuleCommand {
     Push { id: String, peer: String },
     /// Print this daemon's ML-DSA-65 module public key and fingerprint.
     Key,
-    /// Trust a publisher public key (ML-DSA-65 or legacy Ed25519, hex).
+    /// Trust a publisher public key (ML-DSA-65, hex).
     Trust {
         public_key: String,
         #[arg(long, default_value = "publisher")]
@@ -447,7 +447,12 @@ enum UpdateCommand {
 
 #[tokio::main]
 async fn main() -> Result<()> {
-    rustls::crypto::aws_lc_rs::default_provider()
+    let mut provider = rustls::crypto::aws_lc_rs::default_provider();
+    provider.kx_groups = vec![rustls::crypto::aws_lc_rs::kx_group::X25519MLKEM768];
+    provider
+        .cipher_suites
+        .retain(|suite| suite.tls13().is_some());
+    provider
         .install_default()
         .expect("install the TLS provider before creating clients");
     tracing_subscriber::fmt()
@@ -1448,7 +1453,7 @@ async fn module_command(command: ModuleCommand, paths: Paths, config: Config) ->
         }
         ModuleCommand::Trust { public_key, label } => {
             if !modules::signing::valid_public_key(&public_key) {
-                bail!("expected an ML-DSA-65 or legacy Ed25519 hex public key");
+                bail!("expected an ML-DSA-65 hex public key");
             }
             let token = admin_header(&paths);
             let client = local_client();

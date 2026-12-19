@@ -104,6 +104,7 @@ pub struct AppState {
     /// loopback client, it follows a small number of redirects for public
     /// release assets.
     pub index_client: reqwest::Client,
+    pub(crate) github_client: reqwest::Client,
     pub started: Instant,
     /// Local CLI capability for trust-store changes and privileged local API
     /// mutations. It is stored outside the module sandbox and is never returned
@@ -188,6 +189,13 @@ impl AppState {
             .pool_idle_timeout(std::time::Duration::from_secs(30))
             .pool_max_idle_per_host(8)
             .build()?;
+        let github_client = reqwest::Client::builder()
+            .https_only(true)
+            .tls_backend_preconfigured(crate::update::distribution_tls()?)
+            .redirect(reqwest::redirect::Policy::limited(5))
+            .no_proxy()
+            .connect_timeout(std::time::Duration::from_secs(10))
+            .build()?;
         let index_client = reqwest::Client::builder()
             .redirect(reqwest::redirect::Policy::limited(5))
             .no_proxy()
@@ -243,6 +251,7 @@ impl AppState {
             #[cfg(test)]
             test_peer_tls: Default::default(),
             index_client,
+            github_client,
             started: Instant::now(),
             admin_token,
             bootstrap_token,

@@ -931,7 +931,12 @@ fn configure_linux_gstreamer_plugins() {
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
-    rustls::crypto::aws_lc_rs::default_provider()
+    let mut provider = rustls::crypto::aws_lc_rs::default_provider();
+    provider.kx_groups = vec![rustls::crypto::aws_lc_rs::kx_group::X25519MLKEM768];
+    provider
+        .cipher_suites
+        .retain(|suite| suite.tls13().is_some());
+    provider
         .install_default()
         .expect("install the desktop TLS provider before initializing plugins");
     #[cfg(target_os = "linux")]
@@ -2639,6 +2644,28 @@ fn updater_configured() -> bool {
     option_env!("ORQELLA_DESKTOP_UPDATER").is_some()
 }
 
+// Public installer downloads redirect to GitHub. Do not change the global
+// hybrid-only provider used for authenticated hub sessions.
+fn distribution_updater(app: &tauri::AppHandle) -> Result<tauri_plugin_updater::Updater, String> {
+    use rustls_platform_verifier::BuilderVerifierExt;
+    use tauri_plugin_updater::UpdaterExt;
+    let tls = rustls::ClientConfig::builder_with_provider(
+        rustls::crypto::aws_lc_rs::default_provider().into(),
+    )
+    .with_protocol_versions(&[&rustls::version::TLS13])
+    .and_then(|builder| builder.with_platform_verifier())
+    .map_err(|error| error.to_string())?
+    .with_no_client_auth();
+    app.updater_builder()
+        .configure_client(move |client| {
+            client
+                .https_only(true)
+                .tls_backend_preconfigured(tls.clone())
+        })
+        .build()
+        .map_err(|error| error.to_string())
+}
+
 #[tauri::command]
 async fn check_updates(app: tauri::AppHandle) -> Result<Option<UpdateInfo>, String> {
     if option_env!("ORQELLA_DESKTOP_UPDATER").is_none() {
@@ -2646,8 +2673,7 @@ async fn check_updates(app: tauri::AppHandle) -> Result<Option<UpdateInfo>, Stri
             "Release updates are not configured in this preview build. See docs/UPDATES.md.".into(),
         );
     }
-    use tauri_plugin_updater::UpdaterExt;
-    let updater = app.updater().map_err(|error| error.to_string())?;
+    let updater = distribution_updater(&app)?;
     let update = updater.check().await.map_err(|error| error.to_string())?;
     Ok(update.map(|update| UpdateInfo {
         version: update.version,
@@ -2663,8 +2689,7 @@ async fn install_update(app: tauri::AppHandle) -> Result<Option<String>, String>
             "Release updates are not configured in this preview build. See docs/UPDATES.md.".into(),
         );
     }
-    use tauri_plugin_updater::UpdaterExt;
-    let updater = app.updater().map_err(|error| error.to_string())?;
+    let updater = distribution_updater(&app)?;
     let Some(update) = updater.check().await.map_err(|error| error.to_string())? else {
         return Ok(None);
     };

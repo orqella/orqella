@@ -74,7 +74,7 @@ const snapshot = row({ id: moduleId, snapshot: id, at: instant, source: string, 
 const reviewed = (name, fields, optional = {}, git = false) => [
   action(name, { ...fields, preview: ok }, optional),
   action(name, { ...fields, confirmation: digest }, { ...optional, preview: literal(false),
-    ...(git ? { approve_once: { ...string, pattern: "^(unsigned|(ed25519|ml-dsa-65):[a-f0-9]{64})$" } } : {}) }),
+    ...(git ? { approve_once: { ...string, pattern: "^(unsigned|ml-dsa-65:[a-f0-9]{64})$" } } : {}) }),
 ];
 const snapshotKey = { id: moduleId, snapshot: id, source: id };
 const order = array(moduleId, { maxItems: 512, uniqueItems: true });
@@ -147,7 +147,6 @@ export const schemas = {
   ),
   GitPublisher: union(
     row({ signed: literal(false), trusted: literal(false), fingerprint: literal(null), public_key: literal(null) }),
-    row({ signed: ok, trusted: bool, fingerprint: { ...id, pattern: "^ed25519:[a-f0-9]{64}$" }, public_key: digest }),
     row({ signed: ok, trusted: bool, fingerprint: { ...id, pattern: "^ml-dsa-65:[a-f0-9]{64}$" }, public_key: { ...id, pattern: "^[a-f0-9]{3904}$" } }),
   ),
   ConfigChanges: row({ removed: strings, reset: strings, restored: strings }),
