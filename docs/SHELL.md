@@ -398,9 +398,10 @@ An address change follows that ID, never a display name. During an identity
 conflict, a missing identity, or while Direct is off, the affected route is
 paused. Show the machine's `error` and allow a refresh; never offer Wake for
 an unverified destination. A verified second route can still be used. A
-returning original node resumes automatically. A replacement device or an
-old pairing without a node ID requires a fresh pairing. Direct LAN routes
-are independent of this setting.
+returning original node resumes automatically. Startup and restore retire
+old Tailnet credentials without a node ID. Verified fleet machines need no
+pairing. For a replacement device or an explicit paired connection, use a
+fresh pairing. Direct LAN routes are independent of this setting.
 
 With `platform.features` containing `pairing.disconnect`, show active
 `devices` with name, machine ID, transport and `current` (this session).

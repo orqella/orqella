@@ -31,6 +31,12 @@ error, correct it and retry before using the installation.
 
 ### Peer access
 
+Startup and restore remove obsolete Tailnet pairings that lack a verified
+node ID on the credential. With Direct and fleet discovery enabled, reachable
+hubs appear automatically once verified. If a native client or a hub with
+discovery disabled needs paired access, use a new code. Direct LAN pairings
+and existing node-bound credentials are unaffected.
+
 If revocation isn't confirmed, refresh **Paired devices** on the serving
 hub. Use another client if your session ended. Fix the storage problem,
 check the machine ID and choose **Retry revocation**. If the warning says

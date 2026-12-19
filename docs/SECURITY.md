@@ -287,7 +287,10 @@ permission-checked RPC. `moduleOrigins=0` is the fail-closed kill switch.
   unique current node ID to DNS mapping. Bind that ID at pairing, before
   using a saved credential. Never adopt a node by matching a saved name.
   Missing or conflicting identity pauses the route, including background
-  checks and Wake. Re-pair a replacement or an older unbound route.
+  checks and Wake. Re-pair a replacement. Startup and restore permanently
+  retire old Tailnet credentials recorded without a node ID and remove their
+  routes. Never infer a credential's identity from a saved route. Fleet
+  discovery can still verify the machine independently without that token.
   On a Tailnet pairing claim, verify the source with Serve and `whois`,
   including when no reverse URL is requested. Check the node again when
   a paired peer uses its token and when issuing and redeeming a native

@@ -3,6 +3,13 @@
 All notable changes to the open-source Orqella core, dashboard, browser client,
 and desktop client are recorded here.
 
+## Unreleased
+
+- Startup and backup restore retire old Tailscale pairings that lack a
+  verified node ID. This lets fleet discovery reconnect to verified hubs
+  without a pairing code. Clients that relied on an old pairing need a new
+  code. LAN and node-bound pairings keep working.
+
 ## 0.25.0 — 2026-12-18
 
 - Use cards from several machines side by side, including multiple copies

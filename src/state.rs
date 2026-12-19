@@ -144,7 +144,8 @@ impl AppState {
         let pairing = Arc::new(PairingStore::load(
             paths.data_dir.join("paired-devices.json"),
         ));
-        // A crash after revocation can leave the old route in config.toml.
+        // Retired credentials and interrupted revocations must not leave a
+        // saved route shadowing an independently verified fleet machine.
         let before = config.peers.len();
         if pairing.available().is_ok() {
             config
@@ -1431,6 +1432,109 @@ mod coverage_tests {
             .await
             .unwrap();
         assert!(restarted.resolve_peer("device").is_none());
+    }
+
+    #[tokio::test]
+    async fn unbound_pair_is_retired_before_discovery_and_on_fresh_restore() {
+        let root = tempfile::tempdir().unwrap();
+        let local = paths(root.path());
+        let mut config = Config::load_or_create(&local).unwrap();
+        config.tailnet.enabled = false;
+        let file = local.data_dir.join("paired-devices.json");
+        let store = PairingStore::load(file.clone());
+        let mut peer = route(
+            "pair-studio",
+            "studio",
+            "Studio",
+            PeerTransport::Tailnet,
+            10,
+            "https://studio.example.ts.net:9443",
+        );
+        peer.tailnet_node_id = "original".into();
+        store
+            .register_peer("studio", "Studio", "hub", "direct", &peer.token, None)
+            .unwrap();
+        store
+            .register_peer("lan", "LAN", "hub", "direct", "independent", None)
+            .unwrap();
+        store
+            .register_bound(
+                &crate::pairing::PairingSource {
+                    machine_id: "desktop".into(),
+                    name: "Desktop".into(),
+                    kind: "desktop".into(),
+                    url: None,
+                    transport: "tailnet".into(),
+                },
+                "bound",
+                "desktop-node",
+                |_| Ok(()),
+            )
+            .unwrap();
+        drop(store);
+        // Old installs had a node ID on the route only, not the credential.
+        let mut saved: Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+        let old = &mut saved["devices"][0];
+        old["transport"] = json!("tailnet");
+        old.as_object_mut().unwrap().remove("tailnet_node_id");
+        std::fs::write(&file, saved.to_string()).unwrap();
+        config.peers.push(peer.clone());
+        config.save(&local).unwrap();
+        let archive = root.path().join("before.zip");
+        crate::backup::create_backup(&local, &archive).unwrap();
+
+        let state = AppState::new(local.clone(), config).await.unwrap();
+        assert!(state.resolve_peer("studio").is_none());
+        assert!(Config::load_or_create(&local).unwrap().peers.is_empty());
+        let restarted = PairingStore::load(file);
+        assert!(restarted.verify_peer_token(&peer.token).is_none());
+        assert!(restarted.start_native(&peer.token).is_none());
+        assert!(restarted.start_native("independent").is_some());
+        assert!(restarted.start_native("bound").is_some());
+        assert!(restarted.list()[0].revoked);
+        assert!(
+            restarted
+                .register_peer("other", "Other", "hub", "direct", &peer.token, None)
+                .is_err()
+        );
+
+        state
+            .update_config(|cfg| cfg.tailnet.enabled = true)
+            .unwrap();
+        *state.tailnet.write().unwrap() = Some(TailnetManager::fixture(
+            state.config().tailnet.clone(),
+            json!({
+                "BackendState":"Running",
+                "Peer":{"peer":{"ID":"original","DNSName":"studio.example.ts.net.","Online":true}}
+            }),
+        ));
+        crate::fleet::publish(
+            &state,
+            vec![
+                serde_json::from_value(json!({
+                    "machine_id":"studio","node_id":"original","name":"Studio",
+                    "dns_name":"studio.example.ts.net","url":peer.url,"online":true,
+                    "version":"1.0.0","latency_ms":1,"checked_at":"now"
+                }))
+                .unwrap(),
+            ],
+        )
+        .unwrap();
+        let discovered = state.resolve_peer("studio").unwrap();
+        assert_eq!(discovered.url, peer.url);
+        assert!(discovered.token.is_empty());
+        assert!(state.machine_views()[0].online);
+
+        let fresh = paths(&root.path().join("fresh"));
+        fresh.ensure().unwrap();
+        Config::load_or_create(&fresh).unwrap();
+        let report = crate::backup::restore_backup(&fresh, &archive).unwrap();
+        assert_eq!(report.blocked_pairings, 1);
+        assert!(Config::load_or_create(&fresh).unwrap().peers.is_empty());
+        let restored = PairingStore::load(fresh.data_dir.join("paired-devices.json"));
+        assert!(restored.verify_peer_token(&peer.token).is_none());
+        assert!(restored.start_native("independent").is_some());
+        assert!(restored.start_native("bound").is_some());
     }
 
     #[tokio::test]

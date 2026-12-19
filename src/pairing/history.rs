@@ -109,6 +109,24 @@ impl PairingData {
         Ok(())
     }
 
+    // Pre-binding Tailnet credentials cannot prove who received the token.
+    // A node ID in config (or a matching DNS name) is not pairing evidence.
+    pub(super) fn retire_unbound(&mut self, history: &mut History) -> usize {
+        let mut retired = 0;
+        for device in &mut self.devices {
+            if device.revoked_at.is_none()
+                && device.transport == "tailnet"
+                && device.tailnet_node_id.trim().is_empty()
+            {
+                history.blocked.insert(device.token_hash.clone());
+                device.block();
+                device.pending = None;
+                retired += 1;
+            }
+        }
+        retired
+    }
+
     pub(super) fn block(&mut self, history: &History) -> usize {
         let mut count = 0;
         for device in &mut self.devices {
@@ -180,14 +198,19 @@ pub(crate) fn reconcile_restore(
     let current = destination
         .and_then(|cfg| cfg.get("peer_token")?.as_str())
         .filter(|secret| !secret.trim().is_empty());
-    let mut history = History::load(path, &PairingData::read(path)?)?;
+    let mut local = PairingData::read(path)?;
+    let mut history = History::load(path, &local)?;
+    local.retire_unbound(&mut history);
     history.resolve_rotation(current);
     if !history.blocked.is_empty() || path.with_file_name(FILE).try_exists()? {
         history.save(path)?;
     }
     let mut incoming = PairingData::read(staged)?;
+    // Only use incoming fingerprints to filter this archive. Never let an
+    // untrusted restore write new denials into the destination's history.
+    let retired = incoming.retire_unbound(&mut history);
     let mut changes = RestoreChanges {
-        blocked_pairings: incoming.block(&history),
+        blocked_pairings: retired + incoming.block(&history),
         ..Default::default()
     };
     if changes.blocked_pairings > 0 {

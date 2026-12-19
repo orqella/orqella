@@ -268,7 +268,15 @@ impl PairingStore {
             if path.try_exists()? {
                 crate::util::restrict_file(&path)?;
             }
-            let history = History::load(&path, &data)?;
+            let mut history = History::load(&path, &data)?;
+            let retired = data.retire_unbound(&mut history);
+            if retired != 0 {
+                // Persist denial before removing credentials. AppState prunes
+                // their routes before the first discovery pass, even on retry.
+                history.save(&path)?;
+                data.save(&path)?;
+                tracing::info!(retired, "retired unbound Tailnet pairings");
+            }
             data.block(&history);
             Ok(data)
         };
@@ -471,9 +479,12 @@ impl PairingStore {
         if history.replacing.is_some() || !history.blocked.is_empty() {
             history.save(&self.path)?;
         }
-        self.save(&data)?;
+        data.save(&self.path)?;
         if let Err(error) = publish(token) {
-            self.save(&self.data.read().expect("pairing data lock"))
+            self.data
+                .read()
+                .expect("pairing data lock")
+                .save(&self.path)
                 .map_err(|rollback| {
                     anyhow::anyhow!("{error}; restoring paired devices failed: {rollback}")
                 })?;
@@ -520,7 +531,7 @@ impl PairingStore {
             }
             h.save(&self.path)
         });
-        let devices = self.save(&data);
+        let devices = data.save(&self.path);
         if history.is_err() || devices.is_err() {
             let unsaved = history.is_err() && devices.is_err();
             tracing::warn!(?history, ?devices, "pairing revocation incomplete");
@@ -675,11 +686,13 @@ impl PairingStore {
             .expect("native pending lock")
             .retain(|_, pending| verified(&pending.lease));
     }
+}
 
-    fn save(&self, data: &PairingData) -> Result<()> {
-        let raw = serde_json::to_vec_pretty(data)?;
-        crate::util::write_atomic(&self.path, &raw)?;
-        crate::util::sync_dir(self.path.parent().context("missing pairing directory")?)
+impl PairingData {
+    fn save(&self, path: &std::path::Path) -> Result<()> {
+        let raw = serde_json::to_vec_pretty(self)?;
+        crate::util::write_atomic(path, &raw)?;
+        crate::util::sync_dir(path.parent().context("missing pairing directory")?)
     }
 }
 
