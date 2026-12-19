@@ -479,6 +479,12 @@ Update Tailscale at both ends; version alone cannot prove a hybrid session.
 Browser, Serve and system TLS policies are controlled by their respective
 runtimes.
 
+Home Screen v1 still uses a non-exportable Web Crypto P-256 key for
+installation proofs and signed operations across routes. That identity
+is separate from TLS, module publishers and release keys. Migrating it
+requires support in the browser, Mobile and Core and a new enrollment
+protocol. Do not replace a stored installation key during an upgrade.
+
 New module signatures use ML-DSA-65 (see [signing](SIGNING.md)). Minisign 2
 verification supports SLH-DSA and existing Ed25519 releases under their
 respective pinned public keys. Installing a capable verifier does not

@@ -4,8 +4,8 @@
 use super::*;
 use crate::config::ProxyConfig;
 use crate::tailnet::TailnetIdentity;
+use aws_lc_rs::signature;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD as B64;
-use ring::signature;
 
 mod dispatch;
 mod jar;
@@ -338,7 +338,8 @@ fn verify(
     let (encoded, proof) = raw.split_once('.')?;
     let (key, sig) = proof.split_once('.')?;
     let public = B64.decode(key).ok()?;
-    if hex::encode(Sha256::digest(&public)) != link.key {
+    // Home Screen v1 pins the uncompressed Web Crypto P-256 public key.
+    if public.len() != 65 || public[0] != 4 || hex::encode(Sha256::digest(&public)) != link.key {
         return None;
     }
     let signed = format!("orqella-link-v1\n{origin}\n{encoded}");
