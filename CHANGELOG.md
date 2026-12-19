@@ -3,6 +3,18 @@
 All notable changes to the open-source Orqella core, dashboard, browser client,
 and desktop client are recorded here.
 
+## 0.25.0 — 2026-12-18
+
+- Use cards from several machines side by side, including multiple copies
+  of the same module. In Dashboard 0.8.0, choose **Edit** to search by
+  machine or module. Open a card on its own machine and return to the board.
+- **Sync** keeps the source machines, dashboard icon and both layouts. Update
+  both hubs to 0.25.0 for this option. Choose **Use local modules** for the
+  previous behavior. Missing machines keep their places on the dashboard.
+- Sync leaves installations, permissions and Home Screen approvals on their
+  original machines. Remote Home Screen cards still need a verified Tailscale
+  fleet route. See [Home Screen setup](docs/HOME_APPS.md).
+
 ## 0.24.0 — 2026-12-18
 
 - Install a saved dashboard from Mobile 0.10.0 with **Add to Home Screen**.
