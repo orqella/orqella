@@ -4,8 +4,8 @@
 #   curl -fsSL https://orqella.io/install.sh | sh
 #
 # Installs the daemon and CLI, the desktop app, and the per-user service for the
-# current user. Release archives are verified against the published SHA-256
-# checksums. The installer never uses sudo and does not need Rust, Git, or a
+# current user. Authenticates the daemon manifest and Desktop archive with
+# Minisign 2. The installer never uses sudo and does not need Rust, Git, or a
 # source checkout.
 #
 # Options:
@@ -28,6 +28,8 @@
 
 set -eu
 
+DAEMON_PUBLISHER='U0wxZK2PGchBKZAykV/bUxBLsUK8+F6qUrBSY6DhmQlHDNf8V4i1C+t1'
+DESKTOP_PUBLISHER='U0wfwqV4xgY3QqdL/RJSYzPBpYdSYhvomXUtg/r5JAqfsz71tsePq1TA'
 BASE_URL="${ORQELLA_BASE_URL:-https://orqella.io}"
 REPO="${ORQELLA_GITHUB_REPO:-orqella/orqella}"
 INSTALL_DIR="${ORQELLA_INSTALL_DIR:-$HOME/.local/bin}"
@@ -315,7 +317,7 @@ resolve_versions
 
 daemon_asset="orqella-${DAEMON_VERSION}-${DAEMON_PLATFORM}.tar.gz"
 daemon_url="https://github.com/${REPO}/releases/download/v${DAEMON_VERSION}/${daemon_asset}"
-daemon_checksum_url="${daemon_url}.sha256"
+manifest_url="${daemon_url%/*}/ORQELLA_UPDATE.json"
 
 if [ "$INSTALL_DESKTOP" = yes ]; then
   if [ "$os" = Darwin ]; then
@@ -325,7 +327,6 @@ if [ "$INSTALL_DESKTOP" = yes ]; then
   fi
   desktop_base="https://github.com/${REPO}/releases/download/desktop-v${DESKTOP_VERSION}"
   desktop_url="${desktop_base}/${desktop_asset}"
-  desktop_checksums_url="${desktop_base}/SHA256SUMS.txt"
 fi
 
 print_plan() {
@@ -381,17 +382,69 @@ verify_sha256() {
   fi
 }
 
-say "Downloading Orqella $DAEMON_VERSION for $DAEMON_PLATFORM"
+# Bootstrap only from bytes pinned in this installer. The two release keys
+# are independent of the verifier's distribution and of each other.
+prepare_verifier() {
+  if [ "$(minisign -v 2>/dev/null || true)" = "minisign 2.0.1" ]; then
+    verifier=minisign
+    return
+  fi
+  tool_url=https://github.com/jedisct1/minisign/releases/download/2.0.1/minisign-2.0.1
+  verifier="$TMP_DIR/minisign"
+  if [ "$os" = Darwin ]; then
+    fetch "$tool_url-macos.zip" "$TMP_DIR/tool.zip"
+    verify_sha256 "$TMP_DIR/tool.zip" ee31659a00637be255009ebfe056a3cd99d7fce08bc4e48dfdabf7e89c95aea6
+    unzip -p "$TMP_DIR/tool.zip" minisign > "$verifier"
+  else
+    fetch "$tool_url-linux.tar.gz" "$TMP_DIR/tool.tar.gz"
+    verify_sha256 "$TMP_DIR/tool.tar.gz" a6e6f0eb5affcd13b730fcd04acc0537c9260ef03eee0b510af2c35255c4273d
+    tar -xOzf "$TMP_DIR/tool.tar.gz" minisign-linux/x86_64/minisign > "$verifier"
+  fi
+  chmod 700 "$verifier"
+}
+
+prepare_verifier
+say "Authenticating Orqella $DAEMON_VERSION for $DAEMON_PLATFORM"
+manifest="$TMP_DIR/ORQELLA_UPDATE.json"
+fetch "$manifest_url" "$manifest"
+fetch "$manifest_url.minisig" "$manifest.minisig"
+comment=$("$verifier" -VHQ -P "$DAEMON_PUBLISHER" -m "$manifest" -x "$manifest.minisig") ||
+  die "untrusted daemon manifest"
+# Read only the exact, sorted, indented inventory produced by update-manifest.py.
+# Reject missing or duplicate bindings and any change to the wire format.
+daemon_digest=$(awk -F '"' -v asset="$daemon_asset" -v version="$DAEMON_VERSION" -v proof="$comment" '
+  $0 == "  \"schema\": 2," { schema++ }
+  $0 == "  \"channel\": \"stable\"," { channel++ }
+  $0 == "  \"version\": \"" version "\"" { versions++ }
+  $2 == "commit" && length($4) == 40 && $4 ~ /^[0-9a-f]+$/ { commit=$4; commits++ }
+  $0 == "      \"name\": \"" asset "\"," {
+    if (getline != 1 || $2 != "sha256" || length($4) != 64 || $4 !~ /^[0-9a-f]+$/) exit 1
+    digest=$4; matches++
+  }
+  END {
+    if (schema != 1 || channel != 1 || versions != 1 || commits != 1 || matches != 1 ||
+        proof != "version:" version " commit:" commit " channel:stable") exit 1
+    print digest
+  }
+' "$manifest") || die "daemon signature or inventory does not match the requested release"
 fetch "$daemon_url" "$TMP_DIR/$daemon_asset"
-fetch "$daemon_checksum_url" "$TMP_DIR/daemon.sha256"
-verify_sha256 "$TMP_DIR/$daemon_asset" "$(awk '{print $1; exit}' "$TMP_DIR/daemon.sha256")"
+verify_sha256 "$TMP_DIR/$daemon_asset" "$daemon_digest"
 
 if [ "$INSTALL_DESKTOP" = yes ]; then
   say "Downloading Orqella Desktop $DESKTOP_VERSION"
   fetch "$desktop_url" "$TMP_DIR/$desktop_asset"
-  fetch "$desktop_checksums_url" "$TMP_DIR/desktop-sums.txt"
-  expected=$(awk -v name="$desktop_asset" '{n=$NF; sub(/^\*/, "", n); if (n == name) { print $1; exit }}' "$TMP_DIR/desktop-sums.txt")
-  verify_sha256 "$TMP_DIR/$desktop_asset" "$expected"
+  fetch "$desktop_url.sig" "$TMP_DIR/desktop.sig"
+  if [ "$os" = Darwin ]; then
+    base64 -D < "$TMP_DIR/desktop.sig" > "$TMP_DIR/desktop.minisig"
+  else
+    base64 -d < "$TMP_DIR/desktop.sig" > "$TMP_DIR/desktop.minisig"
+  fi
+  comment=$("$verifier" -VHQ -P "$DESKTOP_PUBLISHER" -m "$TMP_DIR/$desktop_asset" -x "$TMP_DIR/desktop.minisig") ||
+    die "untrusted Desktop archive"
+  printf '%s\n' "$comment" | awk -F '\t' -v name="$desktop_asset" -v version="$DESKTOP_VERSION" '
+    NR == 1 && NF == 3 && $1 ~ /^timestamp:[0-9]+$/ && $2 == "file:" name && $3 == "version:" version { ok=1 }
+    END { exit !(NR == 1 && ok) }
+  ' || die "Desktop signature does not match the requested installer and version"
 fi
 
 say "Installing the daemon to $INSTALL_DIR"

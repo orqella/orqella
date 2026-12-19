@@ -495,6 +495,13 @@ and kits require Minisign 2 SLH-DSA. See [publisher migration](RELEASE.md#publis
 
 ## Updates
 
+The Linux/macOS bootstrap script pins both SLH-DSA public keys. It verifies
+the daemon's signed inventory and matching archive digest, and the Desktop
+archive's signature, filename and version, before extraction. If Minisign
+2.0.1 is unavailable it downloads a temporary verifier by pinned SHA-256.
+The initial script itself is a trust anchor: obtain it independently when
+changing publishers. Windows setup uses platform signing.
+
 The updater checks the configured GitHub repository for the newest stable daemon release. A review ID binds the destination machine, running version, repository, tag, trusted key, signed manifest and platform archive. The separate updater verifies this binding and the downloaded bytes before replacing the executable. A high-water mark in `<data>/update-state.json` and the running version reject rollbacks. Dashboard mutations require the shell CSRF header. Authenticated peers resolve their own configuration and verify their own review IDs.
 
 The dashboard shell is served from the daemon's own origin whether it comes

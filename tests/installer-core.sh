@@ -14,7 +14,19 @@ unset ORQELLA_INSTALL_DIR ORQELLA_NO_DESKTOP ORQELLA_NO_SERVICE ORQELLA_INSTALLE
   ORQELLA_NO_AGENT_HARNESS ORQELLA_OPENCODE
 export ORQELLA_VERSION=1.2.3 ORQELLA_DESKTOP_VERSION=4.5.6
 mkdir -p "$root/bin" "$CARGO_HOME/bin" "$root/assets"
-for tool in awk bash cat chmod cp diff dirname grep gzip id ln mkdir mktemp mv rm sed sh sha256sum tar; do
+grep -Fxq "DAEMON_PUBLISHER='$(sed -n '2p' release/orqella-update.pub)'" install.sh
+desktop_pin=$(jq -r .plugins.updater.pubkey client/desktop/src-tauri/tauri.conf.json | base64 -d | sed -n '2p')
+grep -Fxq "DESKTOP_PUBLISHER='$desktop_pin'" install.sh
+for product in daemon desktop; do
+  minisign -G -W -s "$root/$product.key" -p "$root/$product.pub" >/dev/null
+done
+# Substitute only the public pins in a disposable installer, never via an
+# environment override in the real installer.
+sed -e "s|^DAEMON_PUBLISHER=.*|DAEMON_PUBLISHER='$(sed -n '2p' "$root/daemon.pub")'|" \
+    -e "s|^DESKTOP_PUBLISHER=.*|DESKTOP_PUBLISHER='$(sed -n '2p' "$root/desktop.pub")'|" \
+    install.sh > "$root/install.sh"
+python=$(command -v python3)
+for tool in awk base64 bash basename cat chmod cp diff dirname grep gzip id ln minisign mkdir mktemp mv rm sed sh sha256sum tar; do
   ln -s "$(command -v "$tool")" "$root/bin/$tool"
 done
 export PATH="$root/bin"
@@ -62,12 +74,27 @@ ln -s systemctl "$root/bin/cargo"
 asset=orqella-1.2.3-linux-x86_64.tar.gz
 desktop=Orqella.Desktop_4.5.6_amd64.AppImage
 tar -czf "$root/assets/$asset" -C "$root" ./orqella
-sha256sum "$root/assets/$asset" > "$root/assets/$asset.sha256"
 echo desktop > "$root/assets/$desktop"
-(cd "$root/assets" && sha256sum "$desktop" > SHA256SUMS.txt)
+for suffix in macos-arm64.tar.gz macos-x86_64.tar.gz windows-x86_64.zip; do
+  echo fixture > "$root/assets/orqella-1.2.3-$suffix"
+done
+commit=0123456789abcdef0123456789abcdef01234567
+"$python" scripts/update-manifest.py create "$root/assets" 1.2.3 "$commit" stable
+manifest="$root/assets/ORQELLA_UPDATE.json"
+minisign -S -s "$root/daemon.key" -m "$manifest" -x "$manifest.minisig" \
+  -t "version:1.2.3 commit:$commit channel:stable"
+sign_desktop() {
+  minisign -S -s "$root/desktop.key" -m "$root/assets/$desktop" -x "$root/proof" \
+    -t "timestamp:100"$'\t'"file:$desktop"$'\t'"version:$1"
+  base64 -w0 "$root/proof" > "$root/assets/$desktop.sig"
+}
 
 run() {
   : > "$CALLS"
+  if [[ $1 == sh && $2 == install.sh ]]; then
+    shift 2
+    set -- sh "$root/install.sh" "$@"
+  fi
   "$@" > "$root/output" </dev/null
 }
 first_start() {
@@ -83,6 +110,17 @@ if grep -E 'Harness|Agent|OpenCode|Tailscale|tailnet' "$root/output"; then exit 
 run sh install.sh --dry-run --opencode
 grep -q 'OpenCode:.*--install-opencode' "$root/output"
 
+sign_desktop 4.5.5
+if run sh install.sh 2>"$root/err"; then exit 1; fi
+grep -q 'Desktop signature does not match' "$root/err"
+[[ ! -s "$CALLS" && ! -e "$HOME/.local/bin/orqella" ]]
+sign_desktop 4.5.6
+cp "$root/assets/$asset" "$root/good"
+echo changed >> "$root/assets/$asset"
+if run sh install.sh 2>"$root/err"; then exit 1; fi
+grep -q 'checksum mismatch' "$root/err"
+[[ ! -s "$CALLS" && ! -e "$HOME/.local/bin/orqella" ]]
+mv "$root/good" "$root/assets/$asset"
 run sh install.sh
 [[ -x "$HOME/.local/bin/orqella-desktop" && -f "$XDG_DATA_HOME/applications/orqella-desktop.desktop" ]]
 first_start
