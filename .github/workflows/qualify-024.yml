@@ -1,0 +1,161 @@
+name: Windows pair 0.24.0
+on:
+  push:
+    branches: [qualification/windows-pair-024]
+permissions:
+  contents: read
+jobs:
+  pair:
+    runs-on: windows-2022
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          ref: 79c28f6f12859cec961ac2219d55db35e200e228
+          submodules: recursive
+          persist-credentials: false
+      - name: Verify Desktop setup, timestamp and dashboard inputs
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          ./scripts/windows-desktop.ps1 -Version 0.24.0
+          function Package($repo, $version, $hash) {
+            $archive = "orqella-shell-$version.tar.gz"
+            gh release download "shell-v$version" --repo "orqella/$repo" -p $archive
+            if ($LASTEXITCODE -or (Get-FileHash $archive).Hash -ne $hash) { throw "Unexpected $archive" }
+          }
+          Package orqella-atlas 0.1.1 1119db01aac2e3be88b93e8ad32a90e02e2e926fba20c01a09dc7e4059b45a24
+          Package orqella-shell 0.7.0 b5cc98dffb97e82c83bb1dbf4a7ad4a49a17774311129cd572b6ea3595706a49
+      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec
+      - uses: Swatinem/rust-cache@e9d7b9f1e587218970671bac74e5511ed9506e6a
+        with:
+          cache-on-failure: true
+      - run: cargo build --release --locked --target x86_64-pc-windows-msvc
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with:
+          node-version: "22"
+      - run: npm install --ignore-scripts --save-exact playwright@1.64.1
+      - name: Install signed Desktop and check gateway RPC in Edge across offline reset
+        run: |
+          $ErrorActionPreference = "Stop"
+          $PSNativeCommandUseErrorActionPreference = $true
+          $env:ORQELLA_HOME = "$env:RUNNER_TEMP\pair"
+          $daemon = (Resolve-Path target/x86_64-pc-windows-msvc/release/orqella.exe).Path
+          $desktop = "$env:LOCALAPPDATA\Orqella Desktop\orqella-desktop.exe"
+          $setup = (Get-Item dist/desktop/*.exe).FullName
+          if ((Start-Process $setup -ArgumentList /S -PassThru -Wait).ExitCode) { throw "Setup failed" }
+          if ((Get-AuthenticodeSignature $desktop).Status -ne "Valid") { throw "Desktop signature" }
+          New-Item -Type Directory "$env:ORQELLA_HOME/config", sample | Out-Null
+          @'
+          config_version = 3
+          machine_id = "desktop-test"
+          [tailnet]
+          enabled = false
+          auto_serve = false
+          fleet = false
+          [shell]
+          auto_check = false
+          auto_apply = false
+          [onboarding]
+          completed = true
+          '@ | Set-Content "$env:ORQELLA_HOME/config/config.toml"
+          @'
+          schema=1
+          id="sample"
+          name="Sample"
+          api_version="1"
+          version="1.0.0"
+          entry="index.html"
+          overview="index.html"
+          overview_default=true
+          permissions=["storage"]
+          '@ | Set-Content sample/module.toml
+          @'
+          <!doctype html><p>Desktop test</p><script>
+          window.orqella.ready(async c => {
+            document.body.dataset.stage = "ready";
+            try {
+              await window.orqella.call("storage.set", {key:"result", value:c.client + ":" + c.surface});
+              document.body.dataset.stage = "saved";
+            } catch { document.body.dataset.stage = "failed"; }
+          });
+          </script>
+          '@ | Set-Content sample/index.html
+          @'
+          import { chromium } from "playwright";
+          import { readFile } from "node:fs/promises";
+          import { join } from "node:path";
+          const browser = await chromium.launch({channel:"msedge"});
+          try {
+            const page = await browser.newPage();
+            const proof = (await readFile(join(process.env.ORQELLA_HOME,"data/bootstrap.token"),"utf8")).trim();
+            try { await page.goto("http://127.0.0.1:19477/#orqella_bootstrap="+proof,{timeout:10000}); }
+            catch { throw new Error("Desktop gateway navigation failed"); }
+            await page.waitForFunction(()=>window.OrqellaClient?.client==="desktop",null,{timeout:5000});
+            await page.waitForFunction(()=>window.OrqellaShell?.descriptor?.product?.id,null,{timeout:10000});
+            const id = await page.evaluate(()=>window.OrqellaShell.descriptor.product.id);
+            if (id!==process.argv[2]) throw new Error("Unexpected dashboard product");
+            const embedded = await page.evaluate(()=>OrqellaShell.installation==="official" && OrqellaShell.generation===null);
+            if (embedded !== process.argv[3].startsWith("Embedded")) throw new Error("Unexpected installation");
+            console.log("Desktop gateway loaded", id, embedded ? "embedded" : "installed");
+            // The official Home screen lists destinations; cards live on Dashboard.
+            if (id === "io.orqella.shell") await page.click("#moduleNav [data-dashboard]",{timeout:12000});
+            const card = id === "io.orqella.shell" ? "iframe[data-overview-frame]" : "article iframe";
+            await page.frameLocator(card).first().locator('body[data-stage="saved"]').waitFor({timeout:12000});
+          } finally { await browser.close(); }
+          '@ | Set-Content inspect.mjs
+          & $daemon module install (Resolve-Path sample).Path | Out-Null
+          function Activate($version, $id) {
+            $file = "orqella-shell-$version.tar.gz"
+            $review = & $daemon shell install $file --activate | ConvertFrom-Json
+            if ($review.manifest.product.id -ne $id) { throw "Unexpected package" }
+            $proof = @()
+            if ($review.manifest.connect_report) { $proof = @("--reviewed-connect", $review.manifest.connect_report.tree_sha256) }
+            $installed = & $daemon shell install $file --activate --approve $review.digest @proof | ConvertFrom-Json
+            if (!$installed.installed) { throw "Installation failed" }
+          }
+          function Launch($label, $id) {
+            $file = "$env:ORQELLA_HOME/data/module-data/sample.json"
+            if (Test-Path $file) { Remove-Item $file }
+            $hub = Start-Process $daemon -ArgumentList serve -PassThru
+            $app = $null
+            try {
+              Invoke-WebRequest http://127.0.0.1:9477/healthz -MaximumRetryCount 10 -RetryIntervalSec 1 | Out-Null
+              $env:WEBVIEW2_USER_DATA_FOLDER = "$env:RUNNER_TEMP\wv-$label"
+              $env:WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS = "--disable-gpu --disable-backgrounding-occluded-windows --disable-renderer-backgrounding --disable-background-timer-throttling"
+              $app = Start-Process $desktop -PassThru
+              Write-Host "Desktop session" $app.SessionId
+              foreach ($i in 1..90) {
+                if ($i -eq 31) {
+                  Write-Host "WebViews:" @(Get-Process msedgewebview2 -ErrorAction SilentlyContinue).Count
+                  $log = "$env:LOCALAPPDATA\io.orqella.desktop\logs\orqella.log"
+                  if (Test-Path $log) {
+                    Select-String -Path $log -Pattern 'starting local session|no local Orqella daemon|showing onboarding|cannot save|unable to|could not|ERROR|WARN' -AllMatches | ForEach-Object { $_.Matches.Value } | Select-Object -Last 15
+                  }
+                  $owner = (Get-NetTCPConnection -State Listen -LocalPort 19477 -LocalAddress 127.0.0.1).OwningProcess
+                  if ($owner -ne $app.Id) { throw "Gateway not owned by installed Desktop" }
+                  Invoke-WebRequest http://127.0.0.1:19477/healthz -TimeoutSec 5 | Out-Null
+                  Write-Host "No automatic WebView2 receipt; testing installed Desktop gateway in headless Edge"
+                  node inspect.mjs $id $label
+                }
+                if ($app.HasExited -or $hub.HasExited) { throw "Exited: $label" }
+                if (Test-Path $file) {
+                  $result = (Get-Content -Raw $file | ConvertFrom-Json).result
+                  if ($result -ne "desktop:overview") { throw "Wrong module context: $result" }
+                  Write-Host "PASS $label : $result"
+                  return
+                }
+                Start-Sleep -Milliseconds 500
+              }
+              throw "No module receipt: $label"
+            } finally {
+              if ($app -and !$app.HasExited) { $app.Kill($true); $app.WaitForExit() }
+              if (!$hub.HasExited) { $hub.Kill(); $hub.WaitForExit() }
+            }
+          }
+          Activate 0.1.1 io.orqella.examples.atlas
+          Launch Atlas io.orqella.examples.atlas
+          Activate 0.7.0 io.orqella.shell
+          Launch Official io.orqella.shell
+          if ((& $daemon shell reset | ConvertFrom-Json).default -ne "embedded") { throw "Offline reset failed" }
+          Launch Embedded-0.7.0 io.orqella.shell
