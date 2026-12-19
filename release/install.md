@@ -1,3 +1,16 @@
+## Moving to Core 0.26.0 and Desktop 0.6.0
+
+**Install these versions from a trusted source.** Earlier updaters cannot
+authenticate the new SLH-DSA publishers. Make a private `orqella backup create`
+backup first. Compare the new publisher fingerprints with an independently
+trusted copy of the [publisher inventory](https://github.com/orqella/orqella/blob/v0.26.0/docs/RELEASE.md#publisher-migration).
+
+Review dashboard publishers and ML-DSA module keys again. If an older dashboard
+registry cannot load, `orqella shell reset` returns to the embedded dashboard
+and quarantines the old store. Hub HTTPS and WSS require TLS 1.3 with
+X25519MLKEM768. Use a compatible Mobile build and re-enroll Home Screen
+shortcuts without clearing browser storage.
+
 ## Install
 
 Linux and macOS:
@@ -18,7 +31,7 @@ Launch Desktop or run `orqella open`. You can skip AI tools and Tailscale
 on first launch. Manual archives include the README, license, changelog and
 SBOM. Compare manual downloads against `SHA256SUMS.txt`.
 
-## Update
+## Subsequent updates from Core 0.26.0 or later
 
 Review the release first, then use the returned review ID:
 

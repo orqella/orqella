@@ -96,6 +96,7 @@ test("two running dashboards: live upgrades, reconnect, protected restore and la
     const button = name => atlas.getByRole("button", { name, exact: true });
     const spec = join(hub.home, "atlas/shell.json");
     const original = JSON.parse(await readFile(spec));
+    const [major, minor, patch] = original.version.split(".").map(Number);
     const generations = join(hub.home, "data/shell/generations");
     const snapshots = [];
     const cdp = await official.context().newCDPSession(official);
@@ -119,7 +120,7 @@ test("two running dashboards: live upgrades, reconnect, protected restore and la
       assert.equal(started.status(), 200);
       const { job } = await started.json();
       await expectJob(job.id, "running");
-      const version = `0.1.${i}`;
+      const version = `${major}.${minor}.${patch + i}`;
       await writeFile(spec, JSON.stringify({ ...original, version }));
       // Change a real asset so every version requires its own snapshot.
       await writeFile(join(hub.home, "atlas/web/version.txt"), version);
