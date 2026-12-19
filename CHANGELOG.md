@@ -3,6 +3,18 @@
 All notable changes to the open-source Orqella core, dashboard, browser client,
 and desktop client are recorded here.
 
+## 0.24.0 — 2026-12-18
+
+- Install a saved dashboard from Mobile 0.10.0 with **Add to Home Screen**.
+  The embedded Dashboard 0.7.0 lets you draw a custom icon in Settings →
+  Dashboards and review each card's machine and permissions before setup.
+- Interact with cards, tap a title to open its module page, and return to
+  the dashboard. Saved layout changes appear without losing in-progress
+  edits in retained cards.
+- Include explicitly selected cards from verified Tailscale fleet machines.
+  Removing a card cuts off its access. New cards, replacement installations
+  and changed permissions require another review. See [Home Screen setup](docs/HOME_APPS.md).
+
 ## 0.23.0 — 2026-12-18
 
 - Mobile 0.9.0 can use one Home Screen icon for a module or supported

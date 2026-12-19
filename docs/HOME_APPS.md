@@ -6,7 +6,8 @@ and `whois`. Android pins and launcher entries still open the native view.
 
 ## Standalone dashboards
 
-In a supporting Mobile build, open a saved dashboard in the official shell,
+With Orqella 0.24.0, Dashboard 0.7.0 and Mobile 0.10.0 or later,
+open a saved dashboard in the official shell,
 choose **Add to Home Screen**, and review the listed cards and permissions.
 Continue in the setup sheet, install from the browser and compare the
 approval labels. In **Settings → Dashboards**, choose **Set icon** to draw
