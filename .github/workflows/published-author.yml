@@ -18,12 +18,12 @@ jobs:
       - name: Authenticate the minimum supported daemon and kit
         run: |
           set -euo pipefail
-          key=RWRP5+b47V4umgilAlQCjW3X+lteYnVqTvwlZK+XVOSlKbpeCamU8AdG
-          kit=0.1.0
-          daemon=0.21.0
-          commit=5f8b6c2a935a5896473fcb9588df673d914edbb8
-          kit_hash=ea823cf98f5a1776438df106859a20bad711ad45682d1c56c9c7a3b0bd45f455
-          daemon_hash=7bd5aecb42e2943b317efe34e085b94e5f4acca6f1ba543bfdfa86165f04bbc5
+          key=U0wxZK2PGchBKZAykV/bUxBLsUK8+F6qUrBSY6DhmQlHDNf8V4i1C+t1
+          kit=0.1.5
+          daemon=0.26.0
+          commit=b66914acc6e877f4068ae53a7701088c1f30af93
+          kit_hash=53782329a01289fb9b74963b40636729eac72acba5d1180274b7081c7e8e92b8
+          daemon_hash=e7dc9b1ccef33b5a52b248bb102b4f25f062ce91be785da3c035d183082a90af
           archive="orqella-shell-kit-$kit.tar.gz"
           binary="orqella-$daemon-linux-x86_64.tar.gz"
           fetch() {
