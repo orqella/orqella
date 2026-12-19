@@ -207,12 +207,13 @@ pub(crate) struct DaemonClient {
 impl DaemonClient {
     pub(crate) fn new(base: String, token: String) -> Self {
         let client = reqwest::Client::builder()
+            .tls_backend_preconfigured(crate::update::hub_tls().expect("hybrid TLS provider"))
             .no_proxy()
             .redirect(reqwest::redirect::Policy::none())
             .connect_timeout(Duration::from_secs(3))
             .timeout(DEFAULT_READ_TIMEOUT)
             .build()
-            .unwrap_or_else(|_| reqwest::Client::new());
+            .expect("build daemon client");
         Self {
             base: base.trim_end_matches('/').to_string(),
             token,

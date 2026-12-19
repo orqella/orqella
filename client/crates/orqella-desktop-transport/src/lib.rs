@@ -538,8 +538,12 @@ pub fn hub_base_url(url: &str) -> Result<String> {
 }
 
 /// Pairing codes, bootstrap headers and sessions belong to the selected hub.
-fn hub_client() -> Result<reqwest::Client> {
-    Ok(reqwest::Client::builder()
+fn hub_client(base: &str) -> Result<reqwest::Client> {
+    let mut client = reqwest::Client::builder();
+    if base.starts_with("http://") {
+        client = client.tls_certs_only([]);
+    }
+    Ok(client
         .timeout(Duration::from_secs(10))
         .redirect(reqwest::redirect::Policy::none())
         .no_proxy()
@@ -562,7 +566,7 @@ pub async fn pair_tailnet(
     if machine_id.trim().is_empty() || name.trim().is_empty() {
         bail!("a machine id and name are required");
     }
-    let response = hub_client()?
+    let response = hub_client(&base)?
         .post(format!("{base}/api/v1/pairing/claim"))
         .header("X-Orqella", "1")
         .json(&serde_json::json!({
@@ -623,7 +627,7 @@ pub async fn native_unlock_code(hub: &TailnetHub) -> Result<NativeCode> {
     if hub.token.trim().is_empty() {
         bail!("this hub has no paired device token");
     }
-    let response = hub_client()?
+    let response = hub_client(&base)?
         .post(format!("{base}/api/v1/pairing/native/start"))
         .header("X-Orqella", "1")
         .bearer_auth(hub.token.trim())
@@ -646,7 +650,7 @@ pub async fn native_unlock_code(hub: &TailnetHub) -> Result<NativeCode> {
 /// daemon endpoint is session-authenticated.
 pub async fn tailnet_status(base_url: &str, session_cookie: Option<&str>) -> Result<TailnetStatus> {
     let base = hub_base_url(base_url)?;
-    let mut request = hub_client()?.get(format!("{base}/api/v1/tailnet"));
+    let mut request = hub_client(&base)?.get(format!("{base}/api/v1/tailnet"));
     if let Some(cookie) = session_cookie.filter(|value| !value.trim().is_empty()) {
         request = request.header(reqwest::header::COOKIE, cookie);
     }
@@ -674,7 +678,7 @@ pub async fn local_tailnet_status(base_url: &str, bootstrap_token: &str) -> Resu
     if token.is_empty() {
         bail!("a local bootstrap token is required");
     }
-    let response = hub_client()?
+    let response = hub_client(&base)?
         .get(format!("{base}/api/v1/tailnet"))
         .header("x-orqella-bootstrap", token)
         .send()

@@ -1090,6 +1090,7 @@ impl FeedClients {
                 .redirect(reqwest::redirect::Policy::limited(5))
                 .build()?,
             direct: client()
+                .tls_backend_preconfigured(crate::update::hub_tls()?)
                 .redirect(reqwest::redirect::Policy::none())
                 .build()?,
         })

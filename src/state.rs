@@ -182,7 +182,9 @@ impl AppState {
             config.agent.clone(),
             Arc::clone(&sidecars),
         ));
+        let hub_tls = crate::update::hub_tls()?;
         let client = reqwest::Client::builder()
+            .tls_backend_preconfigured(hub_tls.clone())
             .redirect(reqwest::redirect::Policy::none())
             .no_proxy()
             .connect_timeout(std::time::Duration::from_secs(10))
@@ -197,6 +199,7 @@ impl AppState {
             .connect_timeout(std::time::Duration::from_secs(10))
             .build()?;
         let index_client = reqwest::Client::builder()
+            .tls_backend_preconfigured(hub_tls)
             .redirect(reqwest::redirect::Policy::limited(5))
             .no_proxy()
             .connect_timeout(std::time::Duration::from_secs(10))

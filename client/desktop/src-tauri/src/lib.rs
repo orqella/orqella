@@ -2721,6 +2721,7 @@ async fn hub_version(state: &AppState) -> Option<String> {
         .as_ref()
         .map(|gateway| gateway.base_url.clone())?;
     let client = reqwest::Client::builder()
+        .tls_certs_only([])
         .timeout(Duration::from_secs(2))
         .no_proxy()
         .build()
@@ -2812,6 +2813,7 @@ async fn probe_local_hub() -> Result<(HubInfo, String)> {
 
 async fn probe_hub_with_bootstrap(base: &str, token: &str) -> Result<HubInfo> {
     let client = reqwest::Client::builder()
+        .tls_certs_only([])
         .timeout(Duration::from_secs(4))
         .redirect(reqwest::redirect::Policy::none())
         .no_proxy()

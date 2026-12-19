@@ -105,15 +105,32 @@ enum RestartMode {
     Manual,
 }
 
+fn client_tls(provider: rustls::crypto::CryptoProvider) -> Result<rustls::ClientConfig> {
+    use rustls_platform_verifier::BuilderVerifierExt;
+    let builder = rustls::ClientConfig::builder_with_provider(provider.into())
+        .with_protocol_versions(&[&rustls::version::TLS13])?;
+    let verified = builder
+        .clone()
+        .with_platform_verifier()
+        .unwrap_or_else(|error| {
+            // A minimal or offline machine may have no CA bundle. Keep HTTP usable
+            // for loopback, but trust no HTTPS server until the store is repaired.
+            tracing::warn!(%error, "platform CA store unavailable; HTTPS disabled for this client");
+            builder.with_root_certificates(rustls::RootCertStore::empty())
+        });
+    Ok(verified.with_no_client_auth())
+}
+
+pub(crate) fn hub_tls() -> Result<rustls::ClientConfig> {
+    let mut provider = rustls::crypto::aws_lc_rs::default_provider();
+    provider.kx_groups = vec![rustls::crypto::aws_lc_rs::kx_group::X25519MLKEM768];
+    client_tls(provider)
+}
+
 /// GitHub's release API and asset redirects do not all support ML-KEM.
 /// Keep this exception on distribution clients, never hub or peer sessions.
 pub(crate) fn distribution_tls() -> Result<rustls::ClientConfig> {
-    use rustls_platform_verifier::BuilderVerifierExt;
-    let provider = rustls::crypto::aws_lc_rs::default_provider();
-    Ok(rustls::ClientConfig::builder_with_provider(provider.into())
-        .with_protocol_versions(&[&rustls::version::TLS13])?
-        .with_platform_verifier()?
-        .with_no_client_auth())
+    client_tls(rustls::crypto::aws_lc_rs::default_provider())
 }
 
 fn github_client() -> Result<reqwest::blocking::Client> {
@@ -870,6 +887,7 @@ fn stop_process(pid: u32) {
 
 fn health_client() -> Result<reqwest::blocking::Client> {
     reqwest::blocking::Client::builder()
+        .tls_certs_only([])
         .no_proxy()
         .redirect(reqwest::redirect::Policy::none())
         .timeout(Duration::from_secs(2))

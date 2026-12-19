@@ -232,18 +232,21 @@ impl SidecarManager {
             processes: Mutex::new(HashMap::new()),
             failures: Mutex::new(HashMap::new()),
             client: reqwest::Client::builder()
+                .tls_certs_only([])
+                .no_proxy()
                 .redirect(reqwest::redirect::Policy::none())
                 .pool_idle_timeout(Duration::from_secs(30))
                 .pool_max_idle_per_host(4)
                 .build()
-                .unwrap_or_default(),
+                .expect("build loopback sidecar client"),
             artifact_client: reqwest::Client::builder()
+                .tls_backend_preconfigured(crate::update::hub_tls().expect("hybrid TLS provider"))
                 .redirect(reqwest::redirect::Policy::limited(5))
                 .connect_timeout(Duration::from_secs(10))
                 .pool_idle_timeout(Duration::from_secs(30))
                 .pool_max_idle_per_host(2)
                 .build()
-                .unwrap_or_default(),
+                .expect("build artifact client"),
             start_locks: Mutex::new(HashMap::new()),
             published: Mutex::default(),
             policy,

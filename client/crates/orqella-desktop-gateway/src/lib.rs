@@ -901,6 +901,12 @@ impl Gateway {
         let client = reqwest::Client::builder()
             .redirect(reqwest::redirect::Policy::none())
             .no_proxy();
+        let client = if config.upstream.tls {
+            client
+        } else {
+            // A local daemon is usable even without a platform CA store.
+            client.tls_certs_only([])
+        };
         #[cfg(all(test, target_os = "linux"))]
         let client = match &config.upstream.test_trust {
             Some(trust) => client.tls_certs_only([trust.http.clone()]),

@@ -744,9 +744,11 @@ fn hosts_command(command: HostsCommand, config: &Config) -> Result<()> {
 
 fn local_client() -> reqwest::Client {
     reqwest::Client::builder()
+        .tls_certs_only([])
         .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
         .build()
-        .unwrap_or_else(|_| reqwest::Client::new())
+        .expect("build loopback daemon client")
 }
 
 fn admin_header(paths: &Paths) -> String {
