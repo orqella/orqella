@@ -36,10 +36,12 @@ jobs:
       tag: ${{ steps.version.outputs.tag }}
       commit: ${{ steps.version.outputs.commit }}
     steps:
+      - name: Require the workflow to run from the release tag
+        run: test "$GITHUB_REF" = "refs/tags/$RELEASE_TAG"
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           submodules: recursive
-          ref: refs/tags/${{ env.RELEASE_TAG }}
+          ref: ${{ github.sha }}
           persist-credentials: false
       - id: version
         name: Read and validate version
@@ -439,6 +441,7 @@ jobs:
 
   stage:
     name: Verify draft against builds and prepare signing
+    environment: core-signing
     needs: [prepare, draft, build, windows-installer]
     permissions:
       contents: write

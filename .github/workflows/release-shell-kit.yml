@@ -48,6 +48,7 @@ jobs:
     uses: ./.github/workflows/kit-author.yml
   publish:
     needs: [archive, independent-author, platform-checks]
+    environment: core-signing
     runs-on: ubuntu-24.04
     permissions:
       contents: write

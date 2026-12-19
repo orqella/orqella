@@ -42,7 +42,14 @@ Release tags are independent:
 | Shell | `shell-v<version>` | `orqella-shell` `.github/workflows/release.yml` | Signed shell bundle, checksum, `ORQELLA_SHELL_V2.json` |
 | Shell Kit and runner | `shell-kit-v<version>` | `.github/workflows/release-shell-kit.yml` | Versioned tarball, `.sha256` and `.sha256.minisig` |
 
-Daemon and Desktop workflows can also be dispatched manually with an existing tag. The version
+The protected `core-signing` environment holds the Core/Kit secrets for `v*`
+and `shell-kit-v*` tags. `desktop-signing` holds only the Desktop publisher
+for `desktop-v*`. Use required review and tag-only rules. The native `release`
+environment is separate. Dashboard and Atlas use `dashboard-signing` and
+`atlas-signing` in their own repositories, restricted to `shell-v*`.
+
+For a manual rerun select the existing tag as the workflow ref and supply
+that same tag as the input. The version
 in `Cargo.toml` (daemon) or `client/Cargo.toml` (desktop) must match the tag.
 The daemon workflow publishes `SHA256SUMS.txt`; the desktop workflow adds
 `SHA256SUMS.txt` after all matrix jobs finish. All daemon downloads stay in
