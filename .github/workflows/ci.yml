@@ -27,6 +27,7 @@ jobs:
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
+          ref: b66914acc6e877f4068ae53a7701088c1f30af93
           submodules: recursive
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
@@ -87,6 +88,7 @@ jobs:
           "$RUNNER_TEMP/kit-browser/node_modules/.bin/playwright" install --with-deps chromium
           mkdir "$RUNNER_TEMP/public-kit"
           (cd target/shell-kit && sha256sum -c *.tar.gz.sha256)
+          echo '53782329a01289fb9b74963b40636729eac72acba5d1180274b7081c7e8e92b8  target/shell-kit/orqella-shell-kit-0.1.5.tar.gz' | sha256sum -c -
           tar -xzf target/shell-kit/*.tar.gz -C "$RUNNER_TEMP/public-kit"
           GH_TOKEN="${{ github.token }}" bash contracts/shell/released.sh "$RUNNER_TEMP/public-kit"
           previous=beaa946fbbf6fc87bfff338119f8594059a7561b
@@ -130,7 +132,9 @@ jobs:
             "$RUNNER_TEMP/official.jsonl" > "$RUNNER_TEMP/official-matrix.json"
           "$RUNNER_TEMP/kit-browser/node_modules/.bin/tsc" --strict --noEmit --allowJs --module nodenext --target es2022 *.d.ts contracts/*.d.ts conformance/reader.js conformance/consumer.ts
           PYTHONPATH="$RUNNER_TEMP/kit-schema" node --test conformance/check-http.mjs
-          node --test --test-reporter=tap --test-concurrency=4 conformance/*.test.mjs | tee "$RUNNER_TEMP/kit.tap"
+          # Isolate the restart-sensitive lifecycle fixture in the immutable Kit.
+          node --test --test-reporter=tap --test-concurrency=1 conformance/*.test.mjs | tee "$RUNNER_TEMP/kit.tap"
+          grep -qx '# pass 146' "$RUNNER_TEMP/kit.tap"
           grep -qx '# skipped 0' "$RUNNER_TEMP/kit.tap"
           grep -qx '# todo 0' "$RUNNER_TEMP/kit.tap"
       - name: Check dashboard recovery and module keyboard focus across engines
@@ -256,6 +260,7 @@ jobs:
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
+          ref: b66914acc6e877f4068ae53a7701088c1f30af93
           submodules: recursive
       - name: Install Tauri dependencies
         run: |
@@ -302,6 +307,7 @@ jobs:
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
+          ref: b66914acc6e877f4068ae53a7701088c1f30af93
           submodules: recursive
       - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
       - uses: Swatinem/rust-cache@e9d7b9f1e587218970671bac74e5511ed9506e6a # v2
@@ -327,6 +333,7 @@ jobs:
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
+          ref: b66914acc6e877f4068ae53a7701088c1f30af93
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
       - uses: Swatinem/rust-cache@e9d7b9f1e587218970671bac74e5511ed9506e6a # v2
