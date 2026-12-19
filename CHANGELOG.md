@@ -5,6 +5,8 @@ and desktop client are recorded here.
 
 ## Unreleased
 
+## 0.26.0 — 2026-12-19
+
 - Install Core 0.26.0 and Desktop 0.6.0 from independently verified
   downloads. Their update feeds, Dashboard 0.8.1 and Shell Kit 0.1.5
   require new Minisign 2 SLH-DSA publishers. Review dashboard publishers
