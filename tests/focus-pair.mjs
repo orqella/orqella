@@ -138,8 +138,8 @@ try {
   console.log("Embedded official UI recovered from loopback");
   page.once("dialog", d => d.accept());
   spawn(desktop, ["orqella://module/sample?hub=desktop-test"], {stdio:"ignore", env});
+  await page.waitForFunction(() => window.OrqellaShell?.descriptor?.product?.id === "io.orqella.focus");
   await page.frameLocator("main iframe").locator('body[data-stage="saved"]').waitFor();
-  assert.equal(await page.evaluate(() => window.OrqellaShell.descriptor.product.id), "io.orqella.focus");
   assert.equal(new URL(page.url()).search, "");
   assert.equal(JSON.parse(readFileSync(join(home, "data/module-data/sample.json"), "utf8")).receipt, "desktop:page");
   console.log("Desktop Focus deep link and module storage passed");
