@@ -1,18 +1,19 @@
-## Core 0.27.2: OpenCode sign-in and Home Screen machine status
+## Core 0.27.3: open a module directly in Focus
 
-Finish any running Terminal jobs before updating. Keep your existing icons
-and site data. Reconnecting the same Mobile client now preserves a live
-OpenCode editor on the default local mount.
+Finish running Terminal jobs before updating. On the serving hub, install
+and approve [Orqella Focus](https://github.com/orqella/orqella-focus#install-focus-on-a-hub)
+to use direct page shortcuts. Try `orqella open --focus files` or print
+a bookmark with `orqella open --focus terminal --node studio --no-open`
+using your machine ID instead of `studio`.
 
-To recover the same sign-in after a hub restart or session expiry, use a
-Mobile build that supports OpenCode login recovery. Open OpenCode in Mobile,
-choose **Home Screen → Refresh icon login**, open your existing icon and
-approve the matching label in Mobile. After a restart, unlock Mobile on
-the same hub and reopen the icon.
+Each shortcut opens Focus for one visit. Save edits before switching.
+For a permanent choice, open **Shells and recovery → Use on this client**,
+then choose **Open at startup** on the page you want.
 
-If Terminal or Files shows **Review changes**, open that module in Mobile
-and choose **Add to Home Screen → Manage**. Review the changed installations
-and approve the existing icon. Unreachable machines still show **Unavailable**.
+Install [Dashboard 0.8.5](https://github.com/orqella/orqella-shell/releases/tag/shell-v0.8.5)
+for **Open in Focus** on module pages. Desktop 0.6.1 handles `orqella://module/`
+links for the selected hub. The bundled recovery dashboard remains available
+at `/__orqella/ui/embedded`.
 
 ## Upgrading from before Core 0.26.0 and Desktop 0.6.0
 

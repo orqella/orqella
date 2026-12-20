@@ -5,6 +5,18 @@ and desktop client are recorded here.
 
 ## Unreleased
 
+## 0.27.3 — 2026-12-20
+
+- Open one module on a specific machine with `orqella open --focus files`
+  or `orqella open --focus terminal --node studio`. Add `--no-open` to
+  print a bookmark. Install and approve [Orqella Focus](https://github.com/orqella/orqella-focus)
+  on the serving hub first.
+- A Focus shortcut applies to one visit. An unavailable or changed target
+  needs your attention before opening. Focus can distinguish a tab reload
+  from a new visit and recognize the same local installation after a restart.
+- [Dashboard 0.8.5](https://github.com/orqella/orqella-shell/releases/tag/shell-v0.8.5)
+  adds **Open in Focus** to compatible module pages.
+
 ## Desktop 0.6.1 and Shell Kit 0.1.9 — 2026-12-20
 
 - Desktop opens `orqella://module/files?hub=desk` in an approved Focus
