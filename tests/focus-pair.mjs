@@ -33,6 +33,12 @@ for (const [id, version] of [["io.orqella.shell", "0.8.5"], ["io.orqella.focus",
 }
 const hub = spawn(cli, ["serve"], { env, stdio: "ignore" });
 let app, browser;
+setTimeout(() => {
+  console.error("Native test exceeded 150 seconds");
+  app?.kill();
+  hub.kill();
+  process.exit(1);
+}, 150000).unref();
 async function ready(url) {
   const until = Date.now() + 45000;
   while (Date.now() < until) {
@@ -43,28 +49,30 @@ async function ready(url) {
 }
 try {
   await ready("http://127.0.0.1:9477/healthz");
+  console.log("Hub ready");
   const desktop = join(env.LOCALAPPDATA, "Orqella Desktop/orqella-desktop.exe");
-  app = spawn(desktop, [], { env: { ...env,
+  app = spawn(desktop, [], { stdio: "ignore", env: { ...env,
     WEBVIEW2_USER_DATA_FOLDER: join(home, "webview"),
-    WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS: "--remote-debugging-port=19222"
+    WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS: "--remote-debugging-port=19222 --disable-gpu --disable-renderer-backgrounding --disable-background-timer-throttling --disable-backgrounding-occluded-windows"
   } });
   const endpoint = "http://127.0.0.1:19222";
   await ready(endpoint + "/json/version");
-  browser = await chromium.connectOverCDP(endpoint);
-  // The settings document may precede the gateway or have a separate target.
-  const pages = () => browser.contexts().flatMap(context => context.pages());
-  let page;
+  console.log("WebView2 ready");
+  // Wait until the native launch navigation completes before attaching.
   const deadline = Date.now() + 45000;
-  while (!page && Date.now() < deadline) {
-    for (const candidate of pages()) {
-      if (await candidate.evaluate(() => window.OrqellaClient?.client === "desktop" &&
-        document.querySelector("h1")?.textContent === "Atlas").catch(() => false)) {
-        page = candidate;
-        break;
-      }
-    }
-    if (!page) await delay(250);
+  let previous;
+  while (Date.now() < deadline) {
+    const targets = await fetch(endpoint + "/json/list", {signal: AbortSignal.timeout(4000)}).then(r => r.json());
+    const labels = targets.filter(t => t.type === "page").map(t => [new URL(t.url).origin, t.title.split(/[?#]/)[0].slice(0,50)]);
+    if (JSON.stringify(labels) !== previous) console.log("Page targets", labels);
+    previous = JSON.stringify(labels);
+    if (labels.some(([origin, name]) => origin.startsWith("http://127.0.0.1:") && name === "Atlas")) break;
+    await delay(500);
   }
+  browser = await chromium.connectOverCDP(endpoint, {timeout: 15000});
+  const pages = browser.contexts().flatMap(context => context.pages());
+  console.log("Connected", pages.map(p => new URL(p.url()).origin));
+  const page = pages.find(p => p.url().startsWith("http://127.0.0.1:"));
   assert.ok(page, "Atlas did not reach the Desktop gateway");
   page.setDefaultTimeout(30000);
   await page.getByRole("button", { name: "Cards", exact: true }).first().waitFor();
@@ -99,9 +107,9 @@ try {
   }
   throw error;
 } finally {
-  await browser?.close();
   app?.kill();
   hub.kill();
+  await browser?.close().catch(() => {});
 }
 assert.equal(JSON.parse(run("shell", "reset")).default, "embedded");
 console.log("Offline reset passed with daemon stopped");
