@@ -8,25 +8,13 @@ jobs:
   pair:
     runs-on: windows-2022
     timeout-minutes: 30
-    env:
-      AWS_LC_SYS_PREBUILT_NASM: "1"
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
           persist-credentials: false
-          submodules: recursive
-      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec
-      - uses: Swatinem/rust-cache@e9d7b9f1e587218970671bac74e5511ed9506e6a
-        with:
-          workspaces: |
-            . -> target
-            client -> target
-          cache-on-failure: true
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
         with:
           node-version: "22"
-      - name: Build the candidate daemon
-        run: cargo build --locked --release
       - name: Verify the published setup and timestamp
         id: desktop
         env:
@@ -34,6 +22,35 @@ jobs:
         run: |
           New-Item -Type Directory dist
           ./scripts/windows-desktop.ps1 -Version 0.27.3
+      - name: Inspect combined setup against both independently verified downloads
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          $PSNativeCommandUseErrorActionPreference = $true
+          $installer = "Orqella-Setup-0.27.3-windows-x86_64.exe"
+          $archive = "orqella-0.27.3-windows-x86_64.zip"
+          gh release download v0.27.3 -p $installer -p $archive
+          if ((Get-FileHash $installer).Hash -ne '244b91de1b68779898807fcfccc5c88db1c86549d47578343e34ae9490c63098') { throw "Unexpected installer" }
+          if ((Get-FileHash $archive).Hash -ne '27d2bdfe0ff2cb33382c965224c86393cc6c5878a88dfa91617d1cc5db7a1302') { throw "Unexpected archive" }
+          function Signed($file) {
+            $signature = Get-AuthenticodeSignature -FilePath $file
+            if ($signature.Status -ne 'Valid' -or !$signature.TimeStamperCertificate) { throw "Invalid signature for $file" }
+            Write-Host "Valid timestamped Authenticode:" (Split-Path $file -Leaf)
+          }
+          Signed $installer
+          Expand-Archive $archive -DestinationPath target/release
+          Signed target/release/orqella.exe
+          7z x $installer -oextracted -y
+          function ComparePayload($name, $original) {
+            $found = @(Get-ChildItem extracted -Recurse -File -Filter $name)
+            if ($found.Count -ne 1 -or (Get-FileHash $found[0].FullName).Hash -ne (Get-FileHash $original).Hash) {
+              throw "Combined setup payload mismatch: $name"
+            }
+            Write-Host "Exact embedded payload:" $name
+          }
+          ComparePayload "orqella.exe" "target/release/orqella.exe"
+          ComparePayload "Orqella.Desktop.Setup.exe" '${{ steps.desktop.outputs.desktop_setup }}'
       - name: Install the signed Desktop on a clean profile
         run: |
           $setup = '${{ steps.desktop.outputs.desktop_setup }}'
