@@ -100,6 +100,7 @@ jobs:
           export ORQELLA_SDK="$PWD/src/assets/sdk.js"
           git -C web fetch --no-tags --depth=1 origin 530ecc08a1558c0684dd64605031712f9f661ee4
           bash tests/legacy-shell.sh
+          node --test tests/dashboard-instances.mjs
           (cd web && node --test --test-reporter=tap tests/*.test.mjs) | tee "$RUNNER_TEMP/official.tap"
           grep -qx '# skipped 0' "$RUNNER_TEMP/official.tap"
           grep -qx '# todo 0' "$RUNNER_TEMP/official.tap"

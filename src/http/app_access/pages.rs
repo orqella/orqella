@@ -435,7 +435,16 @@ async fn authorized(
             );
         }
         scoped = view;
-        if !scoped.current(state) {
+        // A local grant change is definitive. Let this view's watcher read
+        // the new cursor and an empty inventory, so it retires the document
+        // instead of treating a conflict as a transient network error.
+        let local_watch = scoped.peer.is_none()
+            && request.method() == Method::GET
+            && matches!(
+                request.uri().path(),
+                "/api/v1/nodes/local/module-access" | "/api/v1/nodes/local/modules"
+            );
+        if !scoped.current(state) && !local_watch {
             return StatusCode::CONFLICT.into_response();
         }
         &scoped
@@ -632,6 +641,9 @@ async fn dispatch(
         return match selected(state.clone(), &page.launch, false).await {
             Some(entry) if page.matches_entry(&entry) && page.current(state) => {
                 Json(json!([entry])).into_response()
+            }
+            _ if page.peer.is_none() && matches!(page.scope, Scope::View { .. }) => {
+                Json(json!([])).into_response()
             }
             _ => *denied(),
         };
