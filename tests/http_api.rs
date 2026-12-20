@@ -422,6 +422,7 @@ async fn node_only_mode_bypasses_the_chooser_and_dev_override_but_keeps_platform
             "session_revision":null, "reconnect_required":false, "tailnet":false})
     );
     let health = public("/healthz").await;
+    assert_eq!(health["focus_entry"], 1);
     assert_eq!(health["dashboard"], false);
     assert_eq!(health["shell_source"], "embedded");
     assert!(health.as_object().unwrap().keys().all(|key| matches!(
@@ -432,6 +433,7 @@ async fn node_only_mode_bypasses_the_chooser_and_dev_override_but_keeps_platform
             | "uptime_secs"
             | "dashboard"
             | "api_version"
+            | "focus_entry"
             | "shell_version"
             | "shell_source"
     )));

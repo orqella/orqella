@@ -201,7 +201,13 @@ addresses per hub and refuses to give another app an address already in use.
 - Native notifications can come from the dashboard via
   `window.OrqellaClient.notify(title, body)`; registered app frames use
   `parent.postMessage({ type: "orqella:notify", title, body }, "*")`.
-- Deep links: `orqella://settings`.
+- Deep links: `orqella://settings` or, with Focus installed and approved,
+  `orqella://module/terminal?hub=desk&node=studio`. Use the configured hub
+  machine ID; omit `node` for its local installation. Desktop uses the
+  normal connection, never switches hubs from a link and asks before
+  replacing an open dashboard. A cold shortcut is consumed once. A running
+  client must be showing its main dashboard, not Settings or recovery.
+  Save edits first: switching can close app windows owned by that dashboard.
 - **Settings → Updates** checks the signed release channel and can download,
   install, and relaunch when a release is published.
 

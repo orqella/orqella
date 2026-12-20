@@ -503,6 +503,9 @@ struct AppState {
     /// Exact origin of the running desktop gateway, used by the sync
     /// permission and navigation callbacks.
     gateway_origin: std::sync::Mutex<Option<String>>,
+    // A cold-start shortcut is consumed by the initial navigation only.
+    focus_entry: std::sync::Mutex<Option<String>>,
+    focus_supported: AtomicBool,
     /// Exact app origins registered with the running gateway.
     navigation_origins: std::sync::Mutex<orqella_desktop_gateway::AppOrigins>,
     /// Explicit Settings stays open. The same page shown automatically
@@ -521,6 +524,7 @@ struct AppState {
 
 impl AppState {
     fn select(&self, stay_in_settings: bool) -> u64 {
+        self.focus_entry.lock().expect("focus entry lock").take();
         let session = self.session.fetch_add(1, Ordering::SeqCst) + 1;
         self.settings_requested
             .store(stay_in_settings, Ordering::SeqCst);
@@ -1010,6 +1014,15 @@ pub fn run() {
             install_tray(app.handle())?;
             let startup_args = std::env::args().collect::<Vec<_>>();
             handle_deep_links(app.handle(), &startup_args);
+            #[cfg(target_os = "macos")]
+            {
+                use tauri_plugin_deep_link::DeepLinkExt;
+                let handle = app.handle().clone();
+                app.deep_link().on_open_url(move |event| {
+                    let urls = event.urls().into_iter().map(String::from).collect::<Vec<_>>();
+                    handle_deep_links(&handle, &urls);
+                });
+            }
             let state = app.state::<Arc<AppState>>().inner().clone();
             let session = state.session.load(Ordering::SeqCst);
             let handle = app.handle().clone();
@@ -1505,6 +1518,88 @@ fn install_menu(app: &tauri::AppHandle) -> Result<()> {
     Ok(())
 }
 
+// Accept identifiers only. Never pass a raw OS URL, path, origin, transport
+// parameters or command to the webview. The chooser checks the actual hub.
+fn focus_query(url: &url::Url) -> Option<String> {
+    if url.scheme() != "orqella"
+        || url.host_str() != Some("module")
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || url.port().is_some()
+        || url.fragment().is_some()
+    {
+        return None;
+    }
+    let valid = |s: &str| {
+        !s.is_empty()
+            && s.len() <= 96
+            && s.as_bytes()[0].is_ascii_alphanumeric()
+            && s.bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+    };
+    let module = url.path().strip_prefix('/')?;
+    if !valid(module) {
+        return None;
+    }
+    let (mut hub, mut node) = (None, None);
+    for (key, value) in url.query_pairs() {
+        if !valid(&value) {
+            return None;
+        }
+        match key.as_ref() {
+            "hub" if hub.is_none() => hub = Some(value),
+            "node" if node.is_none() => node = Some(value),
+            _ => return None,
+        }
+    }
+    Some(format!(
+        "?focus={module}&focusNode={}&focusHub={}",
+        node.as_deref().unwrap_or("local"),
+        hub?
+    ))
+}
+
+fn open_focus(app: &tauri::AppHandle, query: String) {
+    let state = app.state::<Arc<AppState>>();
+    if state.settings_requested.load(Ordering::SeqCst) {
+        return;
+    }
+    let origin = state
+        .gateway_origin
+        .lock()
+        .expect("gateway origin lock")
+        .clone();
+    let Some(origin) = origin else {
+        if state.session.load(Ordering::SeqCst) == 0 {
+            *state.focus_entry.lock().expect("focus entry lock") = Some(query);
+        }
+        return;
+    };
+    let Some(window) = app.get_webview_window("main") else {
+        return;
+    };
+    if !window
+        .url()
+        .is_ok_and(|url| same_http_origin(&url, &origin) && url.path() == "/")
+    {
+        return;
+    }
+    let origin = serde_json::json!(origin);
+    if !state.focus_supported.load(Ordering::SeqCst) {
+        let _ = window.eval("alert('Update this hub to open pages in Orqella Focus.')");
+        return;
+    }
+    let query = serde_json::json!(query);
+    // Recheck in the main document to close the navigation race. A running
+    // desktop may have editors or app windows owned by this very document.
+    let _ = window.eval(format!(r#"
+        if (window === top && location.origin === {origin} && location.pathname === "/" &&
+            window.OrqellaClient?.client === "desktop" && window.OrqellaShell &&
+            confirm("Open this page in Focus? Unsaved work and application windows may be lost.")) {{
+            location.assign("/" + {query});
+        }}"#));
+}
+
 fn handle_deep_links(app: &tauri::AppHandle, args: &[String]) {
     for arg in args {
         if arg == "--settings" {
@@ -1523,10 +1618,11 @@ fn handle_deep_links(app: &tauri::AppHandle, args: &[String]) {
         }
         match url.host_str() {
             Some("settings") => show_settings(app),
-            Some("app") | Some("module") => {
-                // The shell owns app/module routing. Deep links focus the
-                // dashboard until the shell exposes a route event.
-                tracing::info!("deep link received");
+            Some("module") => {
+                if let Some(query) = focus_query(&url) {
+                    open_focus(app, query);
+                    return;
+                }
             }
             _ => {}
         }
@@ -3390,6 +3486,10 @@ async fn start_gateway(
                     }
                 });
                 gateway.set_fullscreen_setter(fullscreen_setter);
+                state.focus_supported.store(
+                    hub.platform.features.iter().any(|f| f == "shell.focus"),
+                    Ordering::SeqCst,
+                );
                 *state.gateway_origin.lock().expect("gateway origin lock") =
                     Some(gateway.base_url.trim_end_matches('/').to_string());
                 *state.gateway.lock().await = Some(gateway);
@@ -3457,6 +3557,16 @@ async fn navigate_gateway(
         .map(|gateway| gateway.base_url.clone())
         .context("gateway is not running")?;
     url.push_str(path);
+    if path.is_empty()
+        && session == 0
+        && let Some(query) = state.focus_entry.lock().expect("focus entry lock").take()
+    {
+        if state.focus_supported.load(Ordering::SeqCst) {
+            url.push_str(&query);
+        } else {
+            url.push_str("__orqella/recovery");
+        }
+    }
     let mode = state.mode.lock().await.clone();
     // Recovery and closing Settings are not permission to sign back in.
     if let Some(token) = local_proof {
@@ -3687,7 +3797,15 @@ fn begin_health_monitor(app: tauri::AppHandle, state: Arc<AppState>, target: Str
 struct HubInfo {
     api_version: String,
     #[serde(default)]
+    platform: HubPlatform,
+    #[serde(default)]
     config: HubConfig,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+struct HubPlatform {
+    #[serde(default)]
+    features: Vec<String>,
 }
 
 impl HubInfo {
@@ -3913,6 +4031,30 @@ fn load_tailnet_token(machine_id: &str) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn shortcuts_are_hub_bound_and_never_copy_paths_or_credentials() {
+        let query = |value: &str| super::focus_query(&url::Url::parse(value).unwrap());
+        assert_eq!(
+            query("orqella://module/files?hub=desk&node=lab").as_deref(),
+            Some("?focus=files&focusNode=lab&focusHub=desk")
+        );
+        assert_eq!(
+            query("orqella://module/files?hub=desk").as_deref(),
+            Some("?focus=files&focusNode=local&focusHub=desk")
+        );
+        for invalid in [
+            "orqella://module/files",
+            "orqella://module/files?hub=a&hub=b",
+            "orqella://module/files/path?hub=a",
+            "orqella://module/files?hub=a&path=private",
+            "orqella://module/files?hub=a#login",
+            "orqella://module/files?hub=a&node=x%26y",
+            "orqella://app/files?hub=a",
+            "orqella://user@module/files?hub=a",
+        ] {
+            assert!(query(invalid).is_none());
+        }
+    }
     use super::*;
 
     #[test]
@@ -4187,6 +4329,7 @@ mod tests {
         let check = |version: &str| {
             HubInfo {
                 api_version: version.into(),
+                platform: HubPlatform::default(),
                 config: HubConfig::default(),
             }
             .validate_api()

@@ -51,6 +51,9 @@ export interface Adapter {
   openConnectionSettings?(): void;
   /** Read, or compare and replace the current hub's dashboard selection. */
   dashboardChoice?(hub: string, change?: { expected: string | null; value: string | null }, signal?: AbortSignal): Promise<string | null>;
+  /** Read or compare and replace a page locator for this hub and dashboard installation. */
+  pagePreference?(hub: string, installation: string, change?: { expected: string | null; value: string | null },
+    signal?: AbortSignal): Promise<string | null>;
   setPullToRefresh?(state: { refreshable: boolean; atTop: boolean }): void;
   readonly keepScreenOn?: boolean;
   readonly backgroundKeepAlive?: boolean;

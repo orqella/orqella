@@ -423,8 +423,8 @@ impl InstalledModule {
         {
             return None;
         }
-        // A peer inventory runs off the executor. Hash once per installation
-        // per process, never on a local startup, poll or configuration save.
+        // Peer inventory and a requested local detail run off the executor.
+        // Hash once per installation per process, never on an inventory poll.
         let digest = self
             .state
             .code_digest

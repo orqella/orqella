@@ -659,23 +659,34 @@ pub(super) async fn module_detail(
     Path(id): Path<String>,
 ) -> Response {
     match state.modules.get(&id) {
-        Some(module) => Json(json!({
-            "manifest": module.manifest.summary(),
-            "enabled": module.state.enabled,
-            "granted_permissions": module.state.granted_permissions,
-            "grant_ids": module.grant_ids(),
-            "instance_id": module.grant_id(""),
-            "pending_permissions": module.state.pending_permissions,
-            "config_schema": module.manifest.config,
-            "config_revision": module.state.config_revision,
-            "config_changes": module.state.config_changes,
-            "config": module.state.config,
-            "sidecar_running": state.sidecars.is_running(&id),
-            "sidecar": state.sidecars.status(&id),
-            "signature": signature_report(&state, &module),
-            "ws_token": state.ws_token_for(&id, module.grant_id("backend")),
-        }))
-        .into_response(),
+        Some(module) => {
+            // Derive the local startup comparison from the same installation
+            // snapshot as the live instance. Never hash a whole inventory on boot.
+            let machine = state.config().machine_id.clone();
+            let snapshot = module.clone();
+            let continuity = tokio::task::spawn_blocking(move || snapshot.resume_id(&machine))
+                .await
+                .ok()
+                .flatten();
+            Json(json!({
+                "manifest": module.manifest.summary(),
+                "page_continuity": continuity,
+                "enabled": module.state.enabled,
+                "granted_permissions": module.state.granted_permissions,
+                "grant_ids": module.grant_ids(),
+                "instance_id": module.grant_id(""),
+                "pending_permissions": module.state.pending_permissions,
+                "config_schema": module.manifest.config,
+                "config_revision": module.state.config_revision,
+                "config_changes": module.state.config_changes,
+                "config": module.state.config,
+                "sidecar_running": state.sidecars.is_running(&id),
+                "sidecar": state.sidecars.status(&id),
+                "signature": signature_report(&state, &module),
+                "ws_token": state.ws_token_for(&id, module.grant_id("backend")),
+            }))
+            .into_response()
+        }
         None => (StatusCode::NOT_FOUND, "module not found").into_response(),
     }
 }

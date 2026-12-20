@@ -5,6 +5,42 @@ origin. The [official UI](https://github.com/orqella/orqella-shell) is one
 product. Use `/__orqella/recovery` or Ctrl/⌘ Shift Period to review, install
 and select products. The recovery page does not load the selected shell.
 
+## Opening one module in Focus
+
+Install and approve [Orqella Focus](https://github.com/orqella/orqella-focus)
+on the dashboard-serving hub. Its parent has full dashboard privileges; a
+module still runs with its own permissions. A machine providing the module
+can run `orqella serve --no-dashboard`. Keep the entry hub dashboard enabled.
+
+```sh
+orqella open --focus files
+orqella open --focus terminal --node studio
+orqella open --focus terminal --node studio --no-open
+```
+
+The last command prints a bookmarkable URL without the local sign-in proof.
+`/?focus=files` opens the hub's own page once. A route must include the
+serving identity: `/?focus=terminal&focusNode=studio&focusHub=desk`. Use
+IDs, not display names. `/?module=files` continues to use the selected
+dashboard. No shortcut changes a preference or chooses a publisher.
+
+Check `platform.features` for `shell.focus` before offering the action.
+`/healthz` exposes `focus_entry: 1` for pre-login discovery only. After
+authentication the chooser matches the hub ID and requires exactly one
+allowed, approved, compatible `io.orqella.focus` installation, including
+Connect evidence where required. Invalid or ambiguous links go to recovery.
+No paths, handoffs or commands are accepted. The chooser carries a transient
+`__orqella_reload=1` hint to Focus on reload so a new visit can still use
+the client's chosen startup page.
+
+With `modules.page-continuity`, local module detail includes nullable
+`page_continuity`, an opaque comparison for the enabled installation.
+Check `instance_id` against the current local inventory. On peers use the
+inventory's `resume_id`. Neither value grants access or replaces session
+checks, live permissions, socket credentials or configuration revisions.
+
+## Serving a dashboard
+
 There are three ways the daemon can serve it:
 
 | Source | When | Signed |

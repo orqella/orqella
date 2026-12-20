@@ -28,6 +28,12 @@ enum Command {
     Open {
         #[arg(long)]
         no_open: bool,
+        /// Open a module entry once in the approved Focus shell.
+        #[arg(long)]
+        focus: Option<String>,
+        /// Hub-relative target for --focus (defaults to local).
+        #[arg(long, requires = "focus")]
+        node: Option<String>,
     },
     /// Install and connect the default agent workspace, then check Tailscale.
     Setup {
@@ -601,7 +607,11 @@ async fn main() -> Result<()> {
         Command::Serve { port, no_dashboard } => {
             http::serve(config, paths, port, no_dashboard).await?;
         }
-        Command::Open { no_open } => {
+        Command::Open {
+            no_open,
+            focus,
+            node,
+        } => {
             let origin = config.origin();
             #[cfg(target_os = "macos")]
             let origin = if orqella::hosts::missing(&config).is_empty() {
@@ -613,6 +623,19 @@ async fn main() -> Result<()> {
                     "      run `orqella hosts install` for the canonical origin and full app surfaces"
                 );
                 loopback
+            };
+            let origin = if let Some(module) = focus {
+                let node = node.as_deref().unwrap_or("local");
+                util::validate_module_id(&module)?;
+                util::validate_module_id(node)?;
+                util::validate_module_id(&config.machine_id)?;
+                format!(
+                    "{}/?focus={module}&focusNode={node}&focusHub={}",
+                    origin.trim_end_matches('/'),
+                    config.machine_id
+                )
+            } else {
+                origin
             };
             println!("{origin}");
             if !no_open {

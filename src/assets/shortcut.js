@@ -4,7 +4,9 @@
   const script = document.currentScript;
   const generation = script.dataset.generation;
   const descriptor = JSON.parse(script.dataset.descriptor || "null");
-  const destination = location.search;
+  const recoveryQuery = new URLSearchParams(location.search);
+  for (const key of ["focus", "focusNode", "focusHub", "__orqella_reload"]) recoveryQuery.delete(key);
+  const destination = recoveryQuery.size ? `?${recoveryQuery}` : "";
   const adapter = window.OrqellaClient ?? { version: 1, client: "browser" };
   // Never ask an incompatible bridge to rewrite a recovery URL. Its routing
   // rules may have changed, and even documentUrl() can throw before stop().

@@ -140,10 +140,17 @@ function mutate(parent, label, change, subject) {
   });
 }
 
-function launch(key, knownGood) {
+function launch(key, knownGood, reload = false) {
   if (session.state.phase !== "authorized") return;
   const selection = key === "embedded" ? key : `${key}~${registry.revision}${knownGood ? "~" + knownGood : ""}`;
-  const url = ui + encodeURIComponent(selection) + location.search + location.hash;
+  // location.replace() makes the selected document a new navigation. Carry
+  // just the reload distinction, never a stored target or application URL.
+  const query = new URLSearchParams(location.search);
+  query.delete("__orqella_reload");
+  if (reload && registry.products.some(p => p.key === key && p.releases[0].product.id === "io.orqella.focus")) {
+    query.set("__orqella_reload", "1");
+  }
+  const url = ui + encodeURIComponent(selection) + (query.size ? `?${query}` : "") + location.hash;
   location.replace(adapter.documentUrl?.(url) ?? url);
 }
 
@@ -543,6 +550,25 @@ async function reviewArchive(picker, output, generation) {
   } catch (error) { if (file === picker.files[0] && revision === registry?.revision) report(error); }
 }
 
+// A one-document choice, never an installation, approval or preference
+// change. The server still validates the generation at document delivery.
+function resolveFocusShortcut(selection, params) {
+  const identifier = /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,95}$/;
+  if (!params.has("focus") || [...params.keys()].some(key =>
+      !["focus", "focusNode", "focusHub", "direct", "__orqella_transport"].includes(key)) ||
+      ["focus", "focusNode", "focusHub"].some(key => params.has(key) &&
+        (params.getAll(key).length !== 1 || !identifier.test(params.get(key)))) ||
+      (params.has("focusNode") && !params.has("focusHub")) ||
+      (params.has("focusHub") && params.get("focusHub") !== registry.hub)) return null;
+  const matches = registry.products.filter(item => {
+    const release = item.releases[0];
+    return !item.revoked && (registry.overrides || item.key === registry.default) &&
+      release?.approved && release.compatible && release.product.id === "io.orqella.focus" &&
+      selection.supports(release.product, release.connect_attested);
+  });
+  return matches.length === 1 ? matches[0].key : null;
+}
+
 async function boot() {
   adapter = discoverAdapter();
   for (const link of document.querySelectorAll("a[href]")) {
@@ -557,8 +583,24 @@ async function boot() {
   const selection = await shellChoice(registry, adapter);
   preference = selection.preference;
   if (document.body.dataset.mode === "boot") {
-    if (selection.allowed) return launch(selection.key);
-    report(new Error(`The selected shell is unavailable on this client (${adapter.client}). Open the official UI once or choose another shell.`));
+    const params = new URLSearchParams(location.search);
+    if (["focus", "focusNode", "focusHub"].some(key => params.has(key))) {
+      const key = resolveFocusShortcut(selection, params);
+      if (key) return launch(key);
+      // A failed shortcut cannot carry its destination into recovery.
+      for (const key of [...params.keys()]) if (key !== "__orqella_transport") params.delete(key);
+      const path = "/__orqella/recovery" + (params.size ? `?${params}` : "");
+      history.replaceState(null, "", adapter.documentUrl?.(path) ?? path);
+      for (const link of document.querySelectorAll("a[href]")) {
+        const url = new URL(link.href);
+        url.search = location.search;
+        link.href = url;
+      }
+      report(new Error("Could not open Focus. Check the page link and hub identity, then review the installed, approved dashboards for this client."));
+    } else {
+      if (selection.allowed) return launch(selection.key, undefined, performance.getEntriesByType("navigation")[0]?.type === "reload");
+      report(new Error(`The selected shell is unavailable on this client (${adapter.client}). Open the official UI once or choose another shell.`));
+    }
   }
   watchSession();
   const failed = location.pathname.match(/\/__orqella\/ui\/([a-f0-9]{64})(?:~([a-f0-9-]+)(?:~([a-f0-9-]+))?)?$/);

@@ -57,6 +57,14 @@ pub(super) async fn shell(
     let Ok(registry) = crate::shells::store::Registry::read(&state.paths) else {
         return shell_control::controller(true);
     };
+    // A page shortcut must not silently fall through to another product
+    // or a live development directory.
+    if uri.query().is_some_and(|q| {
+        url::form_urlencoded::parse(q.as_bytes())
+            .any(|(key, _)| matches!(key.as_ref(), "focus" | "focusNode" | "focusHub"))
+    }) {
+        return shell_control::controller(false);
+    }
     if let Some(index) = crate::shells::development_index(&state.paths, &state.config(), &registry)
     {
         if headers
@@ -792,6 +800,7 @@ pub(super) async fn health(State(state): State<Arc<AppState>>, headers: HeaderMa
         "uptime_secs": state.started.elapsed().as_secs(),
         "dashboard": state.config().server.dashboard,
         "api_version": crate::shells::API_VERSION,
+        "focus_entry": 1,
         "shell_version": shell.as_ref().map_or(crate::shells::embedded_version(), |s| s.version.as_str()),
         "shell_source": shell.as_ref().map_or(crate::shells::ShellSource::Embedded, |s| s.source),
     })))

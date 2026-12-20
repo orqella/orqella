@@ -6,8 +6,14 @@
   const start = location.pathname === "/";
   const serve = location.protocol === "https:";
   const target = new URL("/", location.origin);
-  const module = new URLSearchParams(location.search).get("module");
-  if (/^[a-zA-Z0-9][a-zA-Z0-9._-]{0,95}$/.test(module || "")) target.searchParams.set("module", module);
+  function forward(query, destination) {
+    const params = new URLSearchParams(query);
+    for (const key of ["module", "focus", "focusNode", "focusHub"]) {
+      const value = params.get(key);
+      if (value && /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,95}$/.test(value)) destination.searchParams.set(key, value);
+    }
+  }
+  forward(location.search, target);
   const direct = new URL(target);
   direct.searchParams.set("direct", "1");
   if (start && (!serve || window.OrqellaClient || location.hash)) {
@@ -35,11 +41,11 @@
       if (next.protocol !== "http:" || next.hostname !== "orqella.localhost" || next.origin !== entry.origin ||
           ![entry.code, entry.probe, entry.answer].every(valid)) throw new Error();
       if (start) {
-        sessionStorage.setItem(key, JSON.stringify({ ...entry, module, until: Date.now() + 15000 }));
+        sessionStorage.setItem(key, JSON.stringify({ ...entry, query: target.search, until: Date.now() + 15000 }));
         next.hash = `probe=${entry.probe}`;
       } else {
         if (token !== entry.answer || !(Date.now() < entry.until)) throw new Error();
-        if (entry.module) next.searchParams.set("module", entry.module);
+        forward(entry.query, next);
         next.hash = entry.code;
       }
       location.replace(next);

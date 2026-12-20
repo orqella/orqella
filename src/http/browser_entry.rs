@@ -49,15 +49,44 @@ fn local_source(state: &AppState, headers: &HeaderMap) -> Option<String> {
     .then_some(serve)
 }
 
+fn local_query(query: &str) -> bool {
+    if let Some(id) = query.strip_prefix("module=") {
+        return util::validate_module_id(id).is_ok();
+    }
+    let mut fields = std::collections::HashSet::new();
+    query.split('&').all(|pair| {
+        pair.split_once('=').is_some_and(|(key, id)| {
+            matches!(key, "focus" | "focusNode" | "focusHub")
+                && fields.insert(key)
+                && util::validate_module_id(id).is_ok()
+        })
+    }) && fields.contains("focus")
+        && (!fields.contains("focusNode") || fields.contains("focusHub"))
+}
+
 pub(super) fn prefer_local(state: &AppState, headers: &HeaderMap, uri: &Uri) -> bool {
     headers
         .get("sec-fetch-dest")
         .is_some_and(|v| v == "document")
-        && uri.query().is_none_or(|q| {
-            q.strip_prefix("module=")
-                .is_some_and(|id| util::validate_module_id(id).is_ok())
-        })
+        && uri.query().is_none_or(local_query)
         && local_source(state, headers).is_some()
+}
+
+#[test]
+fn local_entry_only_for_unambiguous_page_targets() {
+    assert!(local_query("module=files"));
+    assert!(local_query("focus=terminal&focusNode=peer&focusHub=desk"));
+    for query in [
+        "focus=files&focus=terminal",
+        "focus=files&focusNode=peer",
+        "focus=files&path=folder",
+        "focus=files&module=terminal",
+        "focus=files%2fadmin",
+        "focus=files&direct=1",
+        "focusHub=desk",
+    ] {
+        assert!(!local_query(query));
+    }
 }
 
 pub(super) fn issue(state: &AppState, headers: &HeaderMap, identity: &TailnetIdentity) -> Response {
