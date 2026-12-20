@@ -8,7 +8,8 @@ and desktop client are recorded here.
 ## 0.27.0 — 2026-12-19
 
 - Switch between independent copies of Files from Dashboard 0.8.2 or
-  Atlas 0.1.6. Each machine keeps its own folder, storage and grants.
+  [Atlas 0.1.7](https://github.com/orqella/orqella-atlas/releases/tag/shell-v0.1.7).
+  Each machine keeps its own folder, storage and grants.
 - With a compatible Mobile build, choose **Add to Home Screen → Choose
   machines** to review installations for one icon. Existing single-machine
   icons keep their original scope. An offline machine stays in the chooser.
