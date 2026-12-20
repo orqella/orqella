@@ -1,4 +1,16 @@
-## Moving to Core 0.26.0 and Desktop 0.6.0
+## Core 0.27.0: one module on multiple machines
+
+Update the serving hub and each participating machine. Install Files 0.2.8
+on each to switch machines without sharing folder paths or selections. For
+System 0.3.10, review storage comparison and sharing permissions separately.
+Dashboard 0.8.2 is included. Desktop 0.6.0 remains compatible.
+
+With a compatible Mobile build, use **Add to Home Screen → Choose machines**
+to approve one icon for multiple installations. Existing single-machine
+icons stay scoped to one installation. This release also fixes OpenCode
+sign-in from signed Home Screen apps.
+
+## Upgrading from before Core 0.26.0 and Desktop 0.6.0
 
 **Install these versions from a trusted source.** Earlier updaters cannot
 authenticate the new SLH-DSA publishers. Make a private `orqella backup create`

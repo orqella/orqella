@@ -5,6 +5,18 @@ and desktop client are recorded here.
 
 ## Unreleased
 
+## 0.27.0 — 2026-12-19
+
+- Switch between independent copies of Files from Dashboard 0.8.2 or
+  Atlas 0.1.6. Each machine keeps its own folder, storage and grants.
+- With a compatible Mobile build, choose **Add to Home Screen → Choose
+  machines** to review installations for one icon. Existing single-machine
+  icons keep their original scope. An offline machine stays in the chooser.
+- Compare storage in System with separately reviewed query and export
+  permissions. Shell Kit 0.1.6 adds opt-in navigation, custom selectors,
+  typed reads and user-confirmed actions for module authors.
+- Fix OpenCode sign-in when opening a signed Home Screen app.
+
 ## 0.26.0 — 2026-12-19
 
 - Install Core 0.26.0 and Desktop 0.6.0 from independently verified
