@@ -51,8 +51,21 @@ try {
   const endpoint = "http://127.0.0.1:19222";
   await ready(endpoint + "/json/version");
   browser = await chromium.connectOverCDP(endpoint);
-  const context = browser.contexts()[0];
-  const page = context.pages()[0] ?? await context.waitForEvent("page", { timeout: 30000 });
+  // The settings document may precede the gateway or have a separate target.
+  const pages = () => browser.contexts().flatMap(context => context.pages());
+  let page;
+  const deadline = Date.now() + 45000;
+  while (!page && Date.now() < deadline) {
+    for (const candidate of pages()) {
+      if (await candidate.evaluate(() => window.OrqellaClient?.client === "desktop" &&
+        document.querySelector("h1")?.textContent === "Atlas").catch(() => false)) {
+        page = candidate;
+        break;
+      }
+    }
+    if (!page) await delay(250);
+  }
+  assert.ok(page, "Atlas did not reach the Desktop gateway");
   page.setDefaultTimeout(30000);
   await page.getByRole("button", { name: "Cards", exact: true }).first().waitFor();
   assert.equal(await page.evaluate(() => window.OrqellaClient.client), "desktop");
@@ -68,10 +81,23 @@ try {
   await once("io.orqella.focus");
   await page.locator("#switcher[open]").waitFor();
   console.log("Focus picker loaded");
-  await page.goto(new URL("/__orqella/recovery", page.url()).href);
+  page.once("dialog", d => d.accept());
+  await page.locator("#switcher a[href*='/__orqella/recovery']").click();
+  await page.locator("#products article").first().waitFor();
   await page.getByRole("link", { name: "Open official UI once" }).click();
   await page.locator("[data-view=settings]:visible").first().waitFor();
   console.log("Embedded official UI recovered from loopback");
+} catch (error) {
+  console.log("Process exits", app?.exitCode, hub.exitCode);
+  for (const p of browser?.contexts().flatMap(c => c.pages()) ?? []) {
+    console.log("WebView state", await p.evaluate(() => ({
+      origin: location.origin, title: document.title, adapter: window.OrqellaClient?.client,
+      state: document.readyState, heading: document.querySelector("h1")?.textContent,
+      buttons: [...document.querySelectorAll("button")].slice(0,12).map(b => b.id || b.textContent.slice(0,32)),
+      status: document.querySelector("[role=status],#status")?.textContent.slice(0,160)
+    })).catch(() => "closed"));
+  }
+  throw error;
 } finally {
   await browser?.close();
   app?.kill();
