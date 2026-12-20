@@ -5,6 +5,14 @@ and desktop client are recorded here.
 
 ## Unreleased
 
+## Desktop 0.6.1 and Shell Kit 0.1.9 — 2026-12-20
+
+- Desktop opens `orqella://module/files?hub=desk` in an approved Focus
+  installation on a matching hub. Add `&node=studio` for a peer. A running
+  dashboard asks before leaving your work.
+- Shell Kit adds optional machine tabs and per-installation Mobile startup
+  preferences. See the [migration guide](docs/shell/migrations/0.1.7-to-0.1.9.md).
+
 ## 0.27.2 — 2026-12-20
 
 - Keep an active OpenCode Home Screen editor connected when the same
