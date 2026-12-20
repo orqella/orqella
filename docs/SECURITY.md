@@ -282,6 +282,11 @@ permission-checked RPC. `moduleOrigins=0` is the fail-closed kill switch.
   submission). Requests reach such an app only through the authenticated proxy,
   so the substitution does not widen access; leave it off for apps that rely on
   the browser origin for their own CSRF policy.
+  A verified Home Screen operation for the exact setup-created loopback
+  OpenCode surface presents the service origin even on older default mounts.
+  This is local to signed dispatch, after browser origin, generation, proof,
+  session and destination checks. Browser requests to the ordinary app
+  host still use the configured policy.
 - Tailscale peers are reached through a pair token or a verified fleet Serve
   identity over the peer API. Stored Tailnet routes require Direct and a
   unique current node ID to DNS mapping. Bind that ID at pairing, before

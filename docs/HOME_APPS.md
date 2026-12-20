@@ -126,6 +126,10 @@ Use **Upgrade existing icon** to review and renew a previous bridge approval.
   ComfyUI user selector travel inside the signed HTTP envelope; ambient
   transport credentials are discarded. An in-memory cookie store belongs to
   one link; neither the browser nor a sibling receives the upstream cookies.
+  For the exact loopback OpenCode mount created by setup, the hub presents
+  OpenCode's own origin after verifying the icon's signed request, just as
+  the native preview does. This keeps the existing icon binding and storage.
+  Custom mounts retain their configured `rewrite_origin` policy.
   The original parent session limits access to at most 24 hours. Disconnect,
   expiry and daemon restart invalidate live access. A new grant cannot
   recreate a previous upstream session after the jar has been discarded.

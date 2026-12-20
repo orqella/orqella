@@ -775,6 +775,28 @@ fn seed_module_config(
     Ok(())
 }
 
+fn opencode_surface(port: u16) -> ProxyConfig {
+    ProxyConfig {
+        id: "opencode".into(),
+        title: "OpenCode".into(),
+        base_url: format!("http://127.0.0.1:{port}"),
+        host: Some(OPENCODE_PROXY_HOST.into()),
+        websocket: true,
+        frame: false,
+        rewrite_origin: false,
+    }
+}
+
+/// Only the exact loopback surface provisioned by setup, on any service port.
+pub(crate) fn is_opencode_surface(app: &ProxyConfig) -> bool {
+    app.id == "opencode"
+        && app
+            .base_url
+            .strip_prefix("http://127.0.0.1:")
+            .and_then(|port| port.parse::<u16>().ok())
+            .is_some_and(|port| port != 0 && *app == opencode_surface(port))
+}
+
 fn ensure_opencode_proxy(
     config: &mut Config,
     opencode_port: Option<u16>,
@@ -783,16 +805,9 @@ fn ensure_opencode_proxy(
     if config.proxy.iter().any(|mount| mount.id == "opencode") {
         return;
     }
-    let port = opencode_port.unwrap_or(49374);
-    config.proxy.push(ProxyConfig {
-        id: "opencode".into(),
-        title: "OpenCode".into(),
-        base_url: format!("http://127.0.0.1:{port}"),
-        host: Some(OPENCODE_PROXY_HOST.into()),
-        websocket: true,
-        frame: false,
-        rewrite_origin: false,
-    });
+    config
+        .proxy
+        .push(opencode_surface(opencode_port.unwrap_or(49374)));
     actions.push(format!(
         "Added the OpenCode app surface ({OPENCODE_PROXY_HOST})"
     ));
@@ -1692,7 +1707,21 @@ mod tests {
         assert_eq!(config.agent.command, "codex");
         assert_eq!(config.agent.args, ["exec"]);
         assert_eq!(config.proxy.len(), 1);
+        assert!(is_opencode_surface(&config.proxy[0]));
         assert!(!config.tailnet.enabled);
+    }
+
+    #[test]
+    fn custom_proxies_do_not_inherit_opencode_icon_origin_handling() {
+        let mut app = opencode_surface(54321);
+        assert!(is_opencode_surface(&app));
+        for url in ["http://127.0.0.1:54321/app", "http://127.0.0.1:54321@other"] {
+            app.base_url = url.into();
+            assert!(!is_opencode_surface(&app));
+        }
+        app = opencode_surface(54321);
+        app.host = Some("other.orqella.localhost".into());
+        assert!(!is_opencode_surface(&app));
     }
 
     #[test]

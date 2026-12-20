@@ -81,7 +81,6 @@ pub(super) async fn send(
     *req.method_mut() = method;
     *req.uri_mut() = uri;
     // The outer Origin has already been matched against the signed icon.
-    // Preserve it for upstream CSRF checks unless the mount rewrites it.
     let origin = req.headers().get(header::ORIGIN)?.clone();
     clear(&mut req, socket);
     for (name, value) in op.headers {
@@ -121,8 +120,14 @@ pub(super) async fn send(
             }
             page(router, req, &p, route.lease).await?
         }
-        TargetKind::App(config, jar) => {
+        TargetKind::App(mut config, jar) => {
             let lease = route.lease;
+            // The setup-provisioned OpenCode server rejects session cookies
+            // from an icon Origin. Match the native app proxy only after
+            // admission. Never mutate the stored mount or its icon binding.
+            if crate::setup::is_opencode_surface(&config) {
+                config.rewrite_origin = true;
+            }
             req.headers_mut().insert(header::ORIGIN, origin);
             req.headers_mut()
                 .insert(header::HOST, config.host.as_ref()?.parse().ok()?);
