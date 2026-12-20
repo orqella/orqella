@@ -10,7 +10,11 @@ if [[ ${GITHUB_REF:-} == refs/tags/shell-kit-v* && $GITHUB_REF != "refs/tags/she
   exit 1
 fi
 tags=$(git ls-remote --refs --tags origin 'refs/tags/shell-kit-v*')
-previous=$(awk -v current="${GITHUB_REF:-}" '$2 != current && $2 ~ /^refs\/tags\/shell-kit-v[0-9]+\.[0-9]+\.[0-9]+$/ {sub(/^refs\/tags\/shell-kit-v/, "", $2); print $2}' <<<"$tags" | sort -V | tail -1)
+# Run 50571019595 failed the author walkthrough before signing. Its immutable
+# tag has no release. Exclude only that exact pair, never arbitrary fetch errors.
+previous=$(awk -v current="${GITHUB_REF:-}" '
+  $1 == "3fcba85d35003bd1184901b7b6e0c0b582529d8a" && $2 == "refs/tags/shell-kit-v0.1.6" { next }
+  $2 != current && $2 ~ /^refs\/tags\/shell-kit-v[0-9]+\.[0-9]+\.[0-9]+$/ {sub(/^refs\/tags\/shell-kit-v/, "", $2); print $2}' <<<"$tags" | sort -V | tail -1)
 if [[ -z "$previous" ]]; then
   echo "No previous stable kit tag. Checking the cutover guide."
   test -s "$candidate/shell/migrations/cutover.md"

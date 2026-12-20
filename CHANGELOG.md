@@ -13,7 +13,7 @@ and desktop client are recorded here.
   machines** to review installations for one icon. Existing single-machine
   icons keep their original scope. An offline machine stays in the chooser.
 - Compare storage in System with separately reviewed query and export
-  permissions. Shell Kit 0.1.6 adds opt-in navigation, custom selectors,
+  permissions. Shell Kit 0.1.7 adds opt-in navigation, custom selectors,
   typed reads and user-confirmed actions for module authors.
 - Fix OpenCode sign-in when opening a signed Home Screen app.
 

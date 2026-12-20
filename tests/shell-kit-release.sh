@@ -47,6 +47,10 @@ printf 'a %s\nb refs/tags/shell-kit-v0.3.0-beta\n' "$GITHUB_REF" > "$temp/tags"
 reject "missing cutover guide"
 printf 'Cutover\n' > "$temp/candidate/shell/migrations/cutover.md"
 gate
+printf '3fcba85d35003bd1184901b7b6e0c0b582529d8a refs/tags/shell-kit-v0.1.6\n' >> "$temp/tags"
+gate
+printf 'other refs/tags/shell-kit-v0.1.6\n' >> "$temp/tags"
+reject "unknown revision of unpublished tag"
 GITHUB_REF=refs/tags/shell-kit-v0.2.1 reject "candidate tag mismatch"
 grep -q 'Candidate does not match' "$temp/output"
 printf 'c refs/tags/shell-kit-v0.1.10\nd refs/tags/shell-kit-v0.1.9\n' >> "$temp/tags"
