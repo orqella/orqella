@@ -27,13 +27,24 @@ fitPage();
 const adapter = { version: 1, client: /Android/.test(navigator.userAgent) ? "android" : "ios" };
 const { assets, hub: direct } = document.documentElement.dataset;
 let { endpoint } = document.documentElement.dataset;
-let instanceView, sessionRevision;
+// A group can have several mounted machines, but only one document per
+// machine. Select the lease by request target, never by the visible tab.
+const views = new Map();
+let sessionRevision;
 const linked = endpoint && /^[a-f0-9]{32}$/.test(assets);
-adapter.documentUrl = path => (linked ? endpoint : "") + path.replace(/^(\/(?:n\/[\w.-]+\/)?m\/[\w.-]+\/)/,
-  `$1${linked ? `~oq-link-${assets}/` : ""}${instanceView ? `~oq-view-${instanceView}/` : ""}`);
+adapter.documentUrl = path => (linked ? endpoint : "") + path.replace(/^\/(?:n\/([\w.-]+)\/)?m\/[\w.-]+\//,
+  (root, node = "local") => {
+    const token = views.get(node);
+    return root + (linked ? `~oq-link-${assets}/` : "") + (token ? `~oq-view-${token}/` : "");
+  });
 const hub = createSession({ adapter, async transport(path, options) {
-  if (instanceView && path.startsWith("/api/")) {
-    options.headers["X-Orqella-View"] = instanceView;
+  if (path.startsWith("/api/")) {
+    // createInstanceHost puts the trusted source node (not the chosen
+    // destination) in its request body. All other member calls use the URL.
+    const node = path === "/api/v1/instances" ? JSON.parse(options.body).node :
+      path.startsWith("/api/v1/modules/") ? "local" : /^\/api\/v1\/nodes\/([\w.-]+)\//.exec(path)?.[1];
+    const token = views.get(node);
+    if (token) options.headers["X-Orqella-View"] = token;
     sessionRevision = options.headers["X-Orqella-Session-Revision"];
   }
   const response = await fetch(path, options);
@@ -45,6 +56,18 @@ const hub = createSession({ adapter, async transport(path, options) {
   }
   return response;
 } });
+function bind(node, token) {
+  views.set(node, token);
+  return () => {
+    if (views.get(node) !== token) return;
+    views.delete(node);
+    if (sessionRevision) {
+      void fetch("/api/v1/home-instances", { method: "DELETE", keepalive: true, redirect: "error",
+        headers: { "X-Orqella": "1", "X-Orqella-View": token, "X-Orqella-Session-Revision": sessionRevision },
+      }).catch(() => {});
+    }
+  };
+}
 let view;
 const dialog = document.querySelector("dialog");
 function external({ url }, { signal }, frame = view.frame) {
@@ -78,7 +101,7 @@ async function start() {
   const info = await hub.describe();
   if (info.group) {
     const { openGroup } = await import("./group.js");
-    view = await openGroup(hub, info, message, external, token => { instanceView = token; });
+    view = await openGroup(hub, info, message, external, bind);
     return;
   }
   if (info.board) {
@@ -111,11 +134,7 @@ async function start() {
   });
 }
 window.addEventListener("pagehide", () => {
-  if (instanceView && sessionRevision) {
-    void fetch("/api/v1/home-instances", { method: "DELETE", keepalive: true, redirect: "error",
-      headers: { "X-Orqella": "1", "X-Orqella-View": instanceView, "X-Orqella-Session-Revision": sessionRevision },
-    }).catch(() => {});
-  }
+  view?.dispose?.();
   hub.close();
 });
 window.addEventListener("pageshow", e => { if (e.persisted) closed(); });

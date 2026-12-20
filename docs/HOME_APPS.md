@@ -78,9 +78,14 @@ Deleting the group retires its identity.
 members and saved groups. `save` takes a node-to-receipt map `members`;
 edits, `delete` and `restore` require the exact `group` and `revision`.
 The stable icon scope excludes the revision, but renewal requires it.
-Each window activates one verified member through `/api/v1/home-instances`
-and sends its own `X-Orqella-View` on subsequent module requests. A change
-retires the previous frame resources, sockets and pending replies.
+The host activates each verified member through `/api/v1/home-instances`
+and sends that member's `X-Orqella-View` on subsequent module requests.
+A switch replaces the previous view, retiring its resources, sockets and
+pending replies. A tabbed page can instead keep one sandbox per approved
+machine. **＋** opens the host's chooser, including the current machine.
+Each additional machine gets a separate view without replacing another.
+Closing its last tab detaches the unused view. Single-machine icons do
+not inherit the dashboard's machine list or acquire group access.
 
 ## Standalone module pages
 

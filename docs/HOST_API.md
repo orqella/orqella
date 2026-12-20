@@ -504,6 +504,16 @@ failures independently. Only the host can access raw inventory and grant IDs.
 On Home Screen pages `context.standalone` is true: hide download, full app
 and directory picker actions.
 
+`context.instances.tabs === 1` advertises optional host-managed tabs, including
+on reviewed Home Screen groups. A page can send `orqella:instance-tabs` with
+the frame nonce and a fresh message port to its parent at `context.origin`.
+The host checks the sending frame, origin and nonce. After `join`/`joined`,
+the page reports `tabs` (local IDs, titles and selected ID) and may request
+`choose`. Only the host chooses machines. `new`, `select`, `close` and `menu`
+are local UI actions. A secondary pane (`?__orqella_pane=1`) must not start
+work until `new`. Never forward credentials, shell input or output over
+the presentation channel.
+
 ## `modules.open`
 
 No permission. Asks the shell to open any installed module page on a machine:

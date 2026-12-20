@@ -45,10 +45,10 @@ export interface View {
   theme?: Theme;
 }
 export function moduleContext(view: View & {
-  surface: Surface; client: Adapter["client"]; isolated?: boolean; instances?: boolean; standalone?: boolean;
+  surface: Surface; client: Adapter["client"]; isolated?: boolean; instances?: boolean; instanceTabs?: boolean; standalone?: boolean;
 }): ModuleContext;
 export interface ModuleContext {
-  instances?: { navigation: 1 };
+  instances?: { navigation: 1; tabs?: 1 };
   standalone?: true;
   node: Machine & { id: "local"; remote?: true };
   nodes: [ModuleContext["node"]];
@@ -156,7 +156,7 @@ export type SurfaceEvent = StartupEvent | { type: "closed" | "paused" | "resumed
   ({ type: "replaced" } & Replacement) |
   { type: "scroll"; atTop: boolean } | { type: "height"; height: number };
 export function mount(container: Element, options: View & {
-  hub: Session; surface?: Surface; path?: string; timeout?: number; standalone?: boolean;
+  hub: Session; surface?: Surface; path?: string; timeout?: number; standalone?: boolean; instanceTabs?: boolean;
   microphone?: Microphone;
   handlers?: HostHandlers; onEvent?: (event: SurfaceEvent) => void;
 }): Handle;

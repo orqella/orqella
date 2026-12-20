@@ -398,6 +398,12 @@ as the `signal` for `dispatchModuleRequest`. A withdrawn or replaced grant
 aborts its own work, including a running recording. Other permissions and
 the document stay live. The second argument stays private to the channel.
 
+Set `instanceTabs: true` on `mount()` only if the host handles the optional
+`orqella:instance-tabs` presentation channel. A page also needs an `instances`
+handler and `[instances] navigation = 1` to receive `context.instances.tabs`.
+Keep each machine's module in its own mounted document, including in a
+standalone group. Tab presentation never grants access to another machine.
+
 A temporary peer outage pauses only its views. When the hub confirms loss
 of access, `unavailable` includes `withdrawal: "denied" | "removed"`.
 The corresponding `observeModule` callback receives that reason directly.

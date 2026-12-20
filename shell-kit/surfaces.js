@@ -311,7 +311,7 @@ export function moduleFrameUrl(policy, module, surface, path, nonce, adapter = d
   return adapter.documentUrl?.(href) ?? href;
 }
 
-export function moduleContext({ module, node, surface, theme, client, isolated = false, instances = false, standalone = false }) {
+export function moduleContext({ module, node, surface, theme, client, isolated = false, instances = false, instanceTabs = false, standalone = false }) {
   const { id, name, version, api_version, description, node_scope } = module;
   const remote = node.id !== "local";
   const current = { id: "local", name: node.name, online: node.online, ...(remote && { remote: true }) };
@@ -324,7 +324,8 @@ export function moduleContext({ module, node, surface, theme, client, isolated =
       // own remote_node or copy the hub's other machines into this view.
       ...(remote && { remote_node: node.id }) },
     node: current, nodes: [current], config: module.config || {}, surface,
-    ...(instances && surface === "page" && module.instances?.navigation === 1 && { instances: { navigation: 1 } }),
+    ...(instances && surface === "page" && module.instances?.navigation === 1 &&
+      { instances: { navigation: 1, ...(instanceTabs && { tabs: 1 }) } }),
     ...(standalone && { standalone: true }),
     client: ["ios", "android"].includes(client) ? "mobile" : client === "desktop" ? "desktop" : "browser",
     theme: theme?.color_scheme === "light" ? "light" : "dark", theme_id: theme?.id || "nocturne",
@@ -1077,7 +1078,7 @@ export function surfaceStartup(notify, timeout = 15000) {
 
 /** One handle per document container, including duplicate cards on different targets. */
 export function mount(container, { hub, module, node, surface = "page", theme, path = "/", standalone = false,
-  handlers = {}, microphone, onEvent: listener = () => {}, timeout = 15000 }) {
+  instanceTabs = false, handlers = {}, microphone, onEvent: listener = () => {}, timeout = 15000 }) {
   const failed = () => console.error("Module surface listener failed");
   function onEvent(event) {
     try { Promise.resolve(listener(event)).catch(failed); } catch { failed(); }
@@ -1111,7 +1112,7 @@ export function mount(container, { hub, module, node, surface = "page", theme, p
   }
   function sendContext() {
     channel?.update(moduleContext({ module, node, surface, theme, client: hub.adapter.client, isolated: !!origin,
-      instances: !!handlers.instances, standalone }), module.grant_ids);
+      instances: !!handlers.instances, instanceTabs, standalone }), module.grant_ids);
   }
   function receive(event) {
     if (disposed || disconnected || paused || !frame.isConnected || event.source !== frame.contentWindow || event.origin !== messageOrigin ||
