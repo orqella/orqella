@@ -87,6 +87,7 @@ pub struct AppState {
     sessions: RwLock<HashMap<String, Session>>,
     shell_session_revision: Mutex<Option<uuid::Uuid>>,
     reconnects: Mutex<HashMap<[u8; 32], Reconnect>>,
+    pub(crate) browser_entries: Mutex<crate::http::browser_entry::Entries>,
     pub(crate) app_access: Mutex<crate::http::app_access::Access>,
     ws_tokens: RwLock<HashMap<String, Vec<SocketGrant>>>,
     pub(crate) pairing_lock: Mutex<()>,
@@ -242,6 +243,7 @@ impl AppState {
             sessions: RwLock::new(HashMap::new()),
             shell_session_revision: Mutex::new(None),
             reconnects: Mutex::default(),
+            browser_entries: Mutex::default(),
             app_access: Mutex::default(),
             ws_tokens: RwLock::new(HashMap::new()),
             pairing_lock: Mutex::new(()),
@@ -305,6 +307,10 @@ impl AppState {
         };
         *self.tailnet_origins.write().expect("tailnet origins lock") = origins;
         if changed {
+            self.browser_entries
+                .lock()
+                .expect("browser entries")
+                .clear();
             let mut access = self.app_access.lock().expect("app grants");
             access.homes.clear();
             access.links.clear();

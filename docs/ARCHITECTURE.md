@@ -32,6 +32,19 @@ browser / native WebView
   one-time app handoff.
 - Remote full app: `http://<mount>.<node>.orqella.localhost:<port>`.
 
+**Choose the browser origin once, before boot.** On the hub, opening its
+Tailscale Serve bookmark (including `?module=<id>`) lands on the same
+dashboard as `orqella open`. Local app sign-ins, storage and deep links
+then use the same dedicated origins regardless of the entry point.
+Never copy the HTTPS scheme or Serve port onto a loopback app hostname.
+An existing tab stays on its original origin. `?direct=1` explicitly
+keeps the Serve dashboard, including its separate browser storage.
+
+On another device, Serve hosts the dashboard and modules. For full apps,
+use Desktop, Mobile or [Connect](https://orqella.io/connect/); those clients
+own the route to the app. A plain remote browser offers Connect before
+requesting an app grant. No app path or one-time sign-in follows that link.
+
 `GET /` delivers the shell or daemon chooser; it never mints credentials. The shell
 checks `GET /__orqella/session` before booting. Local users run `orqella open`
 to exchange a fragment at `POST /__orqella/bootstrap`. Paired native clients

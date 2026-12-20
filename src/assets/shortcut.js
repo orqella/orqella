@@ -75,6 +75,35 @@
     return dialog;
   }
   let prompt;
+  // A raw Serve page has no native/Connect gateway. Refuse before the Kit
+  // mints an app grant or sends a handoff to this browser's own localhost.
+  if (script.hasAttribute("data-serve") && location.protocol === "https:" &&
+      !window.OrqellaClient && window === window.top) {
+    Object.defineProperty(window, "OrqellaClient", { value: Object.freeze({
+      version: 1, client: "browser",
+      resolveApp() {
+        if (!prompt) {
+          const dialog = prompt = recoveryDialog("Open this app through Orqella",
+            "This dashboard is connected over Tailscale. To open a full web app, choose this hub in Orqella Connect or Desktop, then open the app there.");
+          const connect = document.createElement("a");
+          connect.textContent = "Open Connect";
+          connect.href = "https://orqella.io/connect/";
+          connect.target = "_blank";
+          connect.rel = "noopener noreferrer";
+          const close = document.createElement("button");
+          close.textContent = "Stay here";
+          close.onclick = () => dialog.close();
+          dialog.onclose = () => {
+            prompt = null;
+            dialog.getRootNode().host.remove();
+          };
+          dialog.append(connect, " ", close);
+          dialog.showModal();
+        }
+        throw new Error("This browser needs an app gateway.");
+      },
+    }) });
+  }
   // A module can imitate the signal. Only a user action in this document
   // can leave the dashboard. Never accept a URL or text from the frame.
   function offerRecovery(frame, signal, cancelled) {

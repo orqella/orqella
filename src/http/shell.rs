@@ -36,7 +36,11 @@ fn request_port(headers: &HeaderMap, fallback: u16) -> u16 {
         .unwrap_or(fallback)
 }
 
-pub(super) async fn shell(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
+pub(super) async fn shell(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    uri: Uri,
+) -> Response {
     if !state.config().server.dashboard {
         return Json(json!({
             "name": "Orqella",
@@ -46,6 +50,9 @@ pub(super) async fn shell(State(state): State<Arc<AppState>>, headers: HeaderMap
             "api": "/api/v1/info",
         }))
         .into_response();
+    }
+    if browser_entry::prefer_local(&state, &headers, &uri) {
+        return browser_entry::page();
     }
     let Ok(registry) = crate::shells::store::Registry::read(&state.paths) else {
         return shell_control::controller(true);
@@ -100,6 +107,11 @@ pub(super) fn document(
         None if page.source == crate::shells::ShellSource::Directory => " data-development".into(),
         None => String::new(),
     };
+    let serve = if serve_host(state, headers) {
+        " data-serve"
+    } else {
+        ""
+    };
     let descriptor = page
         .descriptor
         .to_string()
@@ -109,7 +121,7 @@ pub(super) fn document(
         .replace('>', "&gt;");
     index.insert_str(
         offset,
-        &format!(r#"<script src='/__orqella/shortcut.js'{marker} data-installation='{}' data-version='{}' data-descriptor='{descriptor}'></script>"#, page.installation, page.version),
+        &format!(r#"<script src='/__orqella/shortcut.js'{marker}{serve} data-installation='{}' data-version='{}' data-descriptor='{descriptor}'></script>"#, page.installation, page.version),
     );
     let mut response = Html(index).into_response();
     let shell_port = request_port(headers, state.config().server.port);
@@ -209,7 +221,7 @@ pub(super) async fn bootstrap(State(state): State<Arc<AppState>>, headers: Heade
     )
 }
 
-fn session_response(session: String, headers: &HeaderMap, body: Value) -> Response {
+pub(super) fn session_response(session: String, headers: &HeaderMap, body: Value) -> Response {
     let secure = request_is_https(headers);
     let cookie = format!(
         "orqella_session={session}; Path=/; HttpOnly; SameSite=Strict; Max-Age=86400{}",
@@ -482,6 +494,9 @@ pub(super) async fn tailnet_session(
     state.refresh_shell_sessions();
     if !state.confirm_serve(cookie, challenge) {
         return reconnect_required();
+    }
+    if headers.contains_key("x-orqella-local-entry") {
+        return browser_entry::issue(&state, &headers, &identity);
     }
     state.audit(
         "session.tailnet_unlock",

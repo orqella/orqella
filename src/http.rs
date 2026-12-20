@@ -32,6 +32,7 @@ use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tower::{ServiceExt, make::Shared};
 
 pub(crate) mod app_access;
+pub(crate) mod browser_entry;
 mod build;
 mod capabilities;
 pub(crate) mod dashboards;
@@ -220,6 +221,11 @@ pub fn router(state: Arc<AppState>) -> Router {
         .merge(dashboards::product_routes())
         .merge(history::routes())
         .route("/", get(shell::shell))
+        .route(
+            "/__orqella/local",
+            get(browser_entry::landing).post(browser_entry::redeem),
+        )
+        .route("/__orqella/local.js", get(browser_entry::script))
         .route("/__orqella/recovery", get(shell_control::recovery))
         .route("/__orqella/control.js", get(shell_control::script))
         .route(

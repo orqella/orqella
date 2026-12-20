@@ -23,7 +23,7 @@
 
 ## Browser protections
 
-- Opening `/` returns the shell without granting access or setting a cookie.
+- Opening `/` returns the shell or entry page without granting access or setting a cookie.
   A browser has either full shell access or none. Run `orqella open` on the
   hub to exchange the local bootstrap capability, use a native client with
   local proof or a paired activation code, or verify a Tailscale Serve login
@@ -199,6 +199,18 @@ restrict the ACL or set `[tailnet] browser_users = ["name@example.com"]` to
 limit access to those exact logins (case-insensitive, including the owner).
 Set `browser_control = false` to disable browser login through Serve.
 These options do not restrict separately authorized peer requests.
+
+When a top-level Serve navigation appears to come from this hub's own
+Tailscale IP, a daemon page requests local entry. The address alone is
+not proof. The marked Serve session POST also checks the exact published
+origin and a fresh authorized `whois` node ID against Self. Only then may
+the daemon return a single-use, 15-second code instead of a Serve cookie.
+The canonical `orqella.localhost` landing page strips the fragment before
+redeeming it with a same-origin POST. Forwarded requests cannot redeem it.
+Redemption rechecks the route, node and login policy, preserves a live local
+session, and cannot silently replace a withdrawn session. A new session
+retains the verified Serve principal. No dashboard cookie, local bootstrap
+token, module data or app handoff is transferred between origins.
 
 The browser gateway (served from the website at <https://orqella.io/connect/>,
 WASM built from `gateway-wasm/`) joins the tailnet as an ephemeral WASM node. It
