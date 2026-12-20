@@ -5,6 +5,15 @@ and desktop client are recorded here.
 
 ## Unreleased
 
+## 0.27.1 — 2026-12-20
+
+- On a multi-machine Home Screen icon, Terminal 0.3.9 can open a new tab
+  on a reviewed machine without disconnecting shells on other machines.
+  Each installation keeps its own document, permissions and sockets.
+- Open same-device Tailscale dashboard bookmarks on the verified local
+  dashboard when available. Use `?direct=1` to stay on the Serve origin.
+- Confirm OpenCode pairing independently of the cached app landing page.
+
 ## 0.27.0 — 2026-12-19
 
 - Switch between independent copies of Files from Dashboard 0.8.2 or

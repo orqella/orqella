@@ -1,14 +1,14 @@
-## Core 0.27.0: one module on multiple machines
+## Core 0.27.1: machine tabs on the Home Screen
 
-Update the serving hub and each participating machine. Install Files 0.2.8
-on each to switch machines without sharing folder paths or selections. For
-System 0.3.10, review storage comparison and sharing permissions separately.
-Dashboard 0.8.2 is included. Desktop 0.6.0 remains compatible.
+Finish any running Terminal jobs before updating. Update the hub and
+install Terminal 0.3.9 on each participating machine. In Mobile, select
+**Add to Home Screen → Choose machines** and review the installations.
+On that icon, **＋** opens a shell on the machine you choose.
 
-With a compatible Mobile build, use **Add to Home Screen → Choose machines**
-to approve one icon for multiple installations. Existing single-machine
-icons stay scoped to one installation. This release also fixes OpenCode
-sign-in from signed Home Screen apps.
+For an existing group, use **Manage** to review changed installations.
+Single-machine icons keep their original scope. Keep existing icons and
+site data. Dashboard 0.8.3 provides shared tabs in the full dashboard.
+This update also improves same-device Tailscale bookmarks and OpenCode pairing.
 
 ## Upgrading from before Core 0.26.0 and Desktop 0.6.0
 
