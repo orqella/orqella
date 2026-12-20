@@ -36,7 +36,7 @@ let app, browser;
 function diagnose() {
   try {
     const log = readFileSync(join(env.LOCALAPPDATA, "io.orqella.desktop/logs/orqella.log"), "utf8");
-    console.log("Desktop startup", log.split("\n").filter(l => /session|gateway|daemon|settings|origins|onboarding|ERROR|WARN/.test(l))
+    console.log("Desktop startup", log.split("\n").filter(l => /navigation|session|gateway|daemon|settings|origins|onboarding|ERROR|WARN/.test(l))
       .map(l => l.split(/[?#]/)[0].slice(0,180)).slice(-10));
   } catch { console.log("No Desktop log"); }
   console.log(execFileSync("powershell.exe", ["-NoProfile","-Command",
@@ -60,7 +60,8 @@ async function ready(url) {
 try {
   await ready("http://127.0.0.1:9477/healthz");
   console.log("Hub ready");
-  const desktop = join(env.LOCALAPPDATA, "Orqella Desktop/orqella-desktop.exe");
+  const desktop = process.env.DIAGNOSTIC_DESKTOP ?? join(env.LOCALAPPDATA, "Orqella Desktop/orqella-desktop.exe");
+  console.log("Running", process.env.DIAGNOSTIC_DESKTOP ? "unsigned diagnostic" : "installed signed Desktop");
   app = spawn(desktop, [], { stdio: "ignore", env: { ...env,
     RUST_LOG: "orqella_desktop_lib=info,orqella_desktop_gateway=info",
     WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS: "--remote-debugging-port=19222"
@@ -90,6 +91,7 @@ try {
   await page.getByRole("button", { name: "Cards", exact: true }).first().waitFor();
   assert.equal(await page.evaluate(() => window.OrqellaClient.client), "desktop");
   console.log("Atlas dashboard loaded on Windows Desktop");
+  diagnose();
   await page.getByRole("link", { name: "Shells and recovery" }).click();
   const once = version => page.locator("article").filter({ hasText: version })
     .getByRole("button", { name: "Use once", exact: true }).click();
