@@ -1,14 +1,18 @@
-## Core 0.27.1: machine tabs on the Home Screen
+## Core 0.27.2: OpenCode sign-in and Home Screen machine status
 
-Finish any running Terminal jobs before updating. Update the hub and
-install Terminal 0.3.9 on each participating machine. In Mobile, select
-**Add to Home Screen → Choose machines** and review the installations.
-On that icon, **＋** opens a shell on the machine you choose.
+Finish any running Terminal jobs before updating. Keep your existing icons
+and site data. Reconnecting the same Mobile client now preserves a live
+OpenCode editor on the default local mount.
 
-For an existing group, use **Manage** to review changed installations.
-Single-machine icons keep their original scope. Keep existing icons and
-site data. Dashboard 0.8.3 provides shared tabs in the full dashboard.
-This update also improves same-device Tailscale bookmarks and OpenCode pairing.
+To recover the same sign-in after a hub restart or session expiry, use a
+Mobile build that supports OpenCode login recovery. Open OpenCode in Mobile,
+choose **Home Screen → Refresh icon login**, open your existing icon and
+approve the matching label in Mobile. After a restart, unlock Mobile on
+the same hub and reopen the icon.
+
+If Terminal or Files shows **Review changes**, open that module in Mobile
+and choose **Add to Home Screen → Manage**. Review the changed installations
+and approve the existing icon. Unreachable machines still show **Unavailable**.
 
 ## Upgrading from before Core 0.26.0 and Desktop 0.6.0
 

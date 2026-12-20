@@ -5,6 +5,15 @@ and desktop client are recorded here.
 
 ## Unreleased
 
+## 0.27.2 — 2026-12-20
+
+- Keep an active OpenCode Home Screen editor connected when the same
+  Mobile client unlocks a new dashboard session. With a compatible Mobile
+  build, a fresh grant can restore the same approved OpenCode sign-in after
+  expiry or a hub restart. Use **Refresh icon login** once to enable it.
+- Home Screen machine pickers now distinguish **Review changes** from
+  **Unavailable**. Renew changed installations through **Manage** in Mobile.
+
 ## 0.27.1 — 2026-12-20
 
 - On a multi-machine Home Screen icon, Terminal 0.3.9 can open a new tab
