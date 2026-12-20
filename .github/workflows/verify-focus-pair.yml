@@ -56,5 +56,10 @@ jobs:
           fetch orqella-atlas 0.1.7 a50280b71f63f83170c5dd52ba709c7d4346472f69a754b2ce6d1ddef6e191de
           fetch orqella-shell 0.8.5 4f467fffe00aff8895682f5b41474b25e8534bed5e4fa132704fb3076a537646
           fetch orqella-focus 0.1.0 8e3c13be4b4347655059ce9c099bd21911f9f4df11bd6978e0f19bb82a974b75
-      - name: Signed startup receipt and independent Edge test of installed gateway
+      - name: Build unsigned Windows navigation diagnostic
+        working-directory: client
+        run: cargo build --locked -p orqella-desktop --bin orqella-desktop --features tauri/custom-protocol
+      - name: Native WebView2 on loopback with disposable hub
+        env:
+          DIAGNOSTIC_DESKTOP: client/target/debug/orqella-desktop.exe
         run: node tests/focus-pair.mjs
