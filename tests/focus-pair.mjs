@@ -31,6 +31,23 @@ for (const [id, version] of [["io.orqella.shell", "0.8.5"], ["io.orqella.focus",
   assert.equal(manifest.product.id, id);
   assert.equal(JSON.parse(run(...args, "--approve", digest, "--reviewed-connect", manifest.connect_report.tree_sha256)).installed, true);
 }
+const sample = join(home, "sample");
+mkdirSync(sample);
+writeFileSync(join(sample, "module.toml"), `schema=1
+id="sample"
+name="Sample"
+api_version="1"
+version="1.0.0"
+entry="index.html"
+permissions=["storage"]
+`);
+writeFileSync(join(sample, "index.html"), `<!doctype html><p>Signed Desktop test</p><script>
+window.orqella.ready(async context => {
+  await window.orqella.call("storage.set", {key:"receipt", value:context.client + ":" + context.surface});
+  document.body.dataset.stage = "saved";
+});
+</script>`);
+run("module", "install", sample);
 const hub = spawn(cli, ["serve"], { env, stdio: "ignore" });
 let app, browser;
 function diagnose() {
@@ -60,8 +77,8 @@ async function ready(url) {
 try {
   await ready("http://127.0.0.1:9477/healthz");
   console.log("Hub ready");
-  const desktop = process.env.DIAGNOSTIC_DESKTOP ?? join(env.LOCALAPPDATA, "Orqella Desktop/orqella-desktop.exe");
-  console.log("Running", process.env.DIAGNOSTIC_DESKTOP ? "unsigned diagnostic" : "installed signed Desktop");
+  const desktop = join(env.LOCALAPPDATA, "Orqella Desktop/orqella-desktop.exe");
+  console.log("Running installed signed Desktop");
   app = spawn(desktop, [], { stdio: "ignore", env: { ...env,
     RUST_LOG: "orqella_desktop_lib=info,orqella_desktop_gateway=info",
     WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS: "--remote-debugging-port=19222"
@@ -114,12 +131,18 @@ try {
   await once("io.orqella.focus");
   await page.locator("#switcher[open]").waitFor();
   console.log("Focus picker loaded");
-  page.once("dialog", d => d.accept());
   await page.locator("#switcher a[href*='/__orqella/recovery']").click();
   await page.locator("#products article").first().waitFor();
   await page.getByRole("link", { name: "Open official UI once" }).click();
   await page.locator("[data-view=settings]:visible").first().waitFor();
   console.log("Embedded official UI recovered from loopback");
+  page.once("dialog", d => d.accept());
+  spawn(desktop, ["orqella://module/sample?hub=desktop-test"], {stdio:"ignore", env});
+  await page.frameLocator("main iframe").locator('body[data-stage="saved"]').waitFor();
+  assert.equal(await page.evaluate(() => window.OrqellaShell.descriptor.product.id), "io.orqella.focus");
+  assert.equal(new URL(page.url()).search, "");
+  assert.equal(JSON.parse(readFileSync(join(home, "data/module-data/sample.json"), "utf8")).receipt, "desktop:page");
+  console.log("Desktop Focus deep link and module storage passed");
 } catch (error) {
   console.error("Check failed", error.name, error.message.split(/[?#]/)[0].slice(0,175));
   diagnose();
