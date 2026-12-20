@@ -4,9 +4,13 @@
   const script = document.currentScript;
   const generation = script.dataset.generation;
   const descriptor = JSON.parse(script.dataset.descriptor || "null");
-  const recoveryQuery = new URLSearchParams(location.search);
-  for (const key of ["focus", "focusNode", "focusHub", "__orqella_reload"]) recoveryQuery.delete(key);
-  const destination = recoveryQuery.size ? `?${recoveryQuery}` : "";
+  // Decode names for matching, but preserve other dashboards' query bytes
+  // (including bare flags like ?start) when leaving a one-time launch.
+  const launchKeys = new Set(["focus", "focusNode", "focusHub", "__orqella_reload"]);
+  const recoveryQuery = location.search.slice(1).split("&").filter(field =>
+    !launchKeys.has(new URLSearchParams("?" + field).keys().next().value)
+  ).join("&");
+  const destination = recoveryQuery ? `?${recoveryQuery}` : "";
   const adapter = window.OrqellaClient ?? { version: 1, client: "browser" };
   // Never ask an incompatible bridge to rewrite a recovery URL. Its routing
   // rules may have changed, and even documentUrl() can throw before stop().

@@ -145,12 +145,13 @@ function launch(key, knownGood, reload = false) {
   const selection = key === "embedded" ? key : `${key}~${registry.revision}${knownGood ? "~" + knownGood : ""}`;
   // location.replace() makes the selected document a new navigation. Carry
   // just the reload distinction, never a stored target or application URL.
-  const query = new URLSearchParams(location.search);
-  query.delete("__orqella_reload");
+  const query = location.search ? location.search.slice(1).split("&").filter(field =>
+    !new URLSearchParams("?" + field).has("__orqella_reload")
+  ) : [];
   if (reload && registry.products.some(p => p.key === key && p.releases[0].product.id === "io.orqella.focus")) {
-    query.set("__orqella_reload", "1");
+    query.push("__orqella_reload=1");
   }
-  const url = ui + encodeURIComponent(selection) + (query.size ? `?${query}` : "") + location.hash;
+  const url = ui + encodeURIComponent(selection) + (query.length ? `?${query.join("&")}` : "") + location.hash;
   location.replace(adapter.documentUrl?.(url) ?? url);
 }
 
