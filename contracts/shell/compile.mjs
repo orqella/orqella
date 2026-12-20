@@ -23,6 +23,7 @@ const types = {
 };
 const auth = {
   shell: "session", admin: "local-admin-token", public: "none", bootstrap: "local-proof", native: "native-code",
+  entry: "single-use-local-entry",
   serve: "verified-serve", paired: "paired-client", pairing: "pair-code",
   chooser: "session-for-installed", document: "session", transport: "module-transport",
   socket: "scoped-ws-token", media: "media-capability", resource: "session-for-html",
@@ -43,6 +44,7 @@ for (const line of text.trim().split("\n")) {
   const mutate = writes.has(method);
   const headers = {};
   if (audience === "bootstrap") headers["X-Orqella-Bootstrap"] = "<private>";
+  if (audience === "entry") headers["X-Orqella-Local-Entry"] = "<private>";
   if (policy.endsWith("+") || (mutate && path.startsWith("/api/") && audience !== "peer") ||
       ["native", "serve"].includes(audience)) headers["X-Orqella"] = "1";
   const scope = audience === "peer" ? "peer" : path.includes("{node}") || id === "peers.sync" ? "target" :
@@ -51,7 +53,7 @@ for (const line of text.trim().split("\n")) {
     ["stream", "ws"].includes(representation) ? "stream" : id === "dashboards.list" ? "seed-if-missing" : "read";
   routes.set(key, { id, method, path, owner: "daemon", audience, auth: auth[audience], headers,
     profile, scope, effect, response: path.startsWith("/__orqella/") && representation === "js" ? "text/javascript" : types[representation],
-    request: !mutate || method === "DELETE" || ["bootstrap", "serve"].includes(audience) ? null :
+    request: !mutate || method === "DELETE" || ["bootstrap", "serve", "entry"].includes(audience) ? null :
       id === "products.package" ? "application/gzip" : id.endsWith(".import") ? "application/zip" : types.json,
     retry: effect === "read" ? "explicit" : "never-automatically",
     cancellation: mutate ? "outcome-unknown-reconcile" : "discard-response",

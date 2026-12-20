@@ -66,6 +66,8 @@ export function describeBehavior(operations) {
       op.statuses = ["401", "403", "428", "default"];
       op.cancellation = "discard-response";
     }
+    if (op.id === "session.localRedeem") op.statuses = ["200", "204", "401", "403", "default"];
+    if (op.id === "session.localProbe") op.statuses = ["200", "403", "404", "default"];
     op.statuses ??= ["200", "default"];
     if (op.audience === "peer") op.fleetHeaders = { "X-Orqella": "1" };
     if (op.audience === "bootstrap") op.headers["X-Orqella-Bootstrap"] = "<local proof>";

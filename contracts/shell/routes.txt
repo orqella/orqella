@@ -3,6 +3,10 @@
 GET / launch public core html
 GET /healthz health public core json
 GET /__orqella/session session.status public core json
+GET /__orqella/local session.localLanding public core html
+GET /__orqella/local.js session.localScript public core js
+POST /__orqella/probe session.localProbe entry+ core json
+POST /__orqella/local session.localRedeem entry+ core json
 GET /__orqella/open-app apps.bookmark public apps html
 GET /__orqella/open-app.js apps.bookmarkScript public apps js
 POST /__orqella/bootstrap session.bootstrap bootstrap core json

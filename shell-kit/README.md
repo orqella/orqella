@@ -13,7 +13,7 @@ from the download being checked. In a fresh directory, with `set -e` enabled:
 
 ```sh
 set -e
-archive=orqella-shell-kit-0.1.7.tar.gz
+archive=orqella-shell-kit-0.1.8.tar.gz
 minisign -VHm "$archive.sha256" -x "$archive.sha256.minisig" -p /trusted/orqella/release/orqella-update.pub
 sha256sum "$archive" | cmp - "$archive.sha256"
 mkdir kit
