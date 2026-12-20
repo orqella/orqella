@@ -305,12 +305,19 @@ impl AppState {
             *previous = hosts;
             changed
         };
-        *self.tailnet_origins.write().expect("tailnet origins lock") = origins;
-        if changed {
+        let origin_changed = {
+            let mut previous = self.tailnet_origins.write().expect("tailnet origins lock");
+            let changed = *previous != origins;
+            *previous = origins;
+            changed
+        };
+        if changed || origin_changed {
             self.browser_entries
                 .lock()
                 .expect("browser entries")
                 .clear();
+        }
+        if changed {
             let mut access = self.app_access.lock().expect("app grants");
             access.homes.clear();
             access.links.clear();

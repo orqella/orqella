@@ -60,6 +60,14 @@ their independent authentication paths. `/healthz` remains public.
 
 The top-level host rewrite maps an app host to `/p/<mount>/...` or `/n/<node>/p/<mount>/...` before Axum routing. This gives full apps a distinct browser origin instead of sharing the shell origin.
 
+For setup-managed OpenCode, the pairing endpoint sets a cookie and redirects
+to `/`. An installed service worker can serve that page without contacting
+the proxy. Only for the expected handoff request, the serving daemon turns
+that exact redirect into an inert receipt after reading the full upstream
+response. It preserves the filtered app cookies. The usual load and hub
+confirmation checks still precede opening the workspace. Other redirects
+and ordinary app navigation follow their original routes.
+
 ## Shell bundles
 
 Dashboard shells are privileged static applications. The daemon embeds the

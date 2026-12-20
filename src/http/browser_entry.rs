@@ -12,6 +12,9 @@ pub(crate) struct Entry {
     login: String,
     node: String,
     serve: String,
+    probe: Option<String>,
+    answer: String,
+    source: Option<AccessLease>,
 }
 
 fn available(state: &AppState) -> bool {
@@ -68,13 +71,15 @@ pub(super) fn issue(state: &AppState, headers: &HeaderMap, identity: &TailnetIde
     {
         return StatusCode::FORBIDDEN.into_response();
     }
+    let source = cookie_value(headers, "orqella_session").and_then(|s| state.session_grant(s));
     let mut entries = state.browser_entries.lock().expect("browser entries");
     let now = Instant::now();
     entries.retain(|_, entry| entry.until > now);
     if entries.len() >= 128 {
         return StatusCode::TOO_MANY_REQUESTS.into_response();
     }
-    let code = uuid::Uuid::new_v4().simple().to_string();
+    let random = || uuid::Uuid::new_v4().simple().to_string();
+    let (code, probe, answer) = (random(), random(), random());
     entries.insert(
         code.clone(),
         Entry {
@@ -82,13 +87,37 @@ pub(super) fn issue(state: &AppState, headers: &HeaderMap, identity: &TailnetIde
             login: identity.login_name.clone(),
             node: identity.node_id.clone(),
             serve,
+            probe: Some(probe.clone()),
+            answer: answer.clone(),
+            source,
         },
     );
     (
         [(header::CACHE_CONTROL, "no-store")],
         Json(json!({
-            "origin": state.config().origin(), "code": code
+            "origin": state.config().origin(), "code": code, "probe": probe, "answer": answer
         })),
+    )
+        .into_response()
+}
+
+// Only the public challenge crosses to loopback before the browser has
+// verified the listener. Neither the challenge nor its answer can sign in.
+pub(super) async fn probe(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
+    let Some(id) = local_post(&state, &headers) else {
+        return StatusCode::FORBIDDEN.into_response();
+    };
+    let mut entries = state.browser_entries.lock().expect("browser entries");
+    let Some(entry) = entries
+        .values_mut()
+        .find(|e| e.probe.as_deref() == Some(id) && e.until > Instant::now())
+    else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    entry.probe = None;
+    (
+        [(header::CACHE_CONTROL, "no-store")],
+        Json(json!({"origin": entry.serve, "answer": std::mem::take(&mut entry.answer)})),
     )
         .into_response()
 }
@@ -107,20 +136,24 @@ fn canonical(state: &AppState, headers: &HeaderMap) -> bool {
         .any(|name| headers.contains_key(*name))
 }
 
-pub(super) async fn redeem(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
-    if !canonical(&state, &headers)
+fn local_post<'a>(state: &AppState, headers: &'a HeaderMap) -> Option<&'a str> {
+    if !canonical(state, headers)
         || headers
             .get(header::ORIGIN)
             .is_none_or(|v| v != state.config().origin().as_str())
         || headers.get("x-orqella").is_none_or(|v| v != "1")
     {
-        return StatusCode::FORBIDDEN.into_response();
+        return None;
     }
-    let code = headers
-        .get("x-orqella-local-entry")
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or("");
+    headers.get("x-orqella-local-entry")?.to_str().ok()
+}
+
+pub(super) async fn redeem(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
+    let Some(code) = local_post(&state, &headers) else {
+        return StatusCode::FORBIDDEN.into_response();
+    };
     let _direct = state.tailnet_lock.lock().await;
+    state.refresh_shell_sessions();
     let entry = state
         .browser_entries
         .lock()
@@ -128,6 +161,8 @@ pub(super) async fn redeem(State(state): State<Arc<AppState>>, headers: HeaderMa
         .remove(code);
     let Some(entry) = entry.filter(|e| {
         e.until > Instant::now()
+            && e.probe.is_none()
+            && e.source.as_ref().is_none_or(AccessLease::valid)
             && state.tailnet_origin_allowed(&e.serve)
             && state.tailnet_status().node_id == e.node
             && crate::tailnet::browser_identity_allowed(&state.config().tailnet, &e.login)
@@ -136,7 +171,6 @@ pub(super) async fn redeem(State(state): State<Arc<AppState>>, headers: HeaderMa
     };
     // Never replace a live local session (including its shell approvals),
     // or silently unlock a browser signed out by approval withdrawal.
-    state.refresh_shell_sessions();
     let cookie = cookie_value(&headers, "orqella_session");
     if cookie.is_some_and(|s| state.session_valid(s)) {
         return StatusCode::NO_CONTENT.into_response();
@@ -153,7 +187,7 @@ pub(super) async fn redeem(State(state): State<Arc<AppState>>, headers: HeaderMa
 }
 
 pub(super) async fn landing(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
-    if !canonical(&state, &headers) {
+    if !canonical(&state, &headers) && local_source(&state, &headers).is_none() {
         return StatusCode::NOT_FOUND.into_response();
     }
     page()
@@ -240,6 +274,11 @@ mod tests {
             StatusCode::FORBIDDEN
         );
         identity.node_id = "desk".into();
+        let source = state.issue_session(None);
+        headers.insert(
+            header::COOKIE,
+            format!("orqella_session={source}").parse().unwrap(),
+        );
         let mint = || async {
             let response = issue(&state, &headers, &identity);
             assert!(!response.headers().contains_key(header::SET_COOKIE));
@@ -248,7 +287,7 @@ mod tests {
                 .unwrap();
             let value: Value = serde_json::from_slice(&body).unwrap();
             assert_eq!(value["origin"], "http://orqella.localhost:19477");
-            HeaderValue::from_str(value["code"].as_str().unwrap()).unwrap()
+            value
         };
         let mut local = HeaderMap::new();
         local.insert(header::HOST, "orqella.localhost:19477".parse().unwrap());
@@ -257,8 +296,32 @@ mod tests {
             "http://orqella.localhost:19477".parse().unwrap(),
         );
         local.insert("x-orqella", "1".parse().unwrap());
-        local.insert("x-orqella-local-entry", mint().await);
         let claim = |h| redeem(State(state.clone()), h);
+        let key = |v: &Value| HeaderValue::from_str(v["code"].as_str().unwrap()).unwrap();
+        local.insert("x-orqella-local-entry", key(&mint().await));
+        assert_eq!(
+            claim(local.clone()).await.status(),
+            StatusCode::UNAUTHORIZED
+        );
+        let base = local.clone();
+        let verified = || async {
+            let entry = mint().await;
+            let mut h = base.clone();
+            h.insert(
+                "x-orqella-local-entry",
+                entry["probe"].as_str().unwrap().parse().unwrap(),
+            );
+            let check = |h| probe(State(state.clone()), h);
+            assert_eq!(check(headers.clone()).await.status(), StatusCode::FORBIDDEN);
+            let res = check(h.clone()).await;
+            let body = axum::body::to_bytes(res.into_body(), 1024).await.unwrap();
+            let reply: Value = serde_json::from_slice(&body).unwrap();
+            assert_eq!(reply["answer"], entry["answer"]);
+            assert_eq!(reply["origin"], "https://desk.example.ts.net:9443");
+            assert_eq!(check(h).await.status(), StatusCode::NOT_FOUND);
+            key(&entry)
+        };
+        local.insert("x-orqella-local-entry", verified().await);
         for (key, value) in [
             ("host", "127.0.0.1:19477"),
             ("origin", "http://demo.orqella.localhost:19477"),
@@ -282,9 +345,15 @@ mod tests {
             .next()
             .unwrap();
         local.insert(header::COOKIE, cookie.parse().unwrap());
-        local.insert("x-orqella-local-entry", mint().await);
+        local.insert("x-orqella-local-entry", verified().await);
         assert_eq!(claim(local.clone()).await.status(), StatusCode::NO_CONTENT);
-        local.insert("x-orqella-local-entry", mint().await);
+        local.insert("x-orqella-local-entry", verified().await);
+        state.end_session(state.session_grant(&source).unwrap().id());
+        assert_eq!(
+            claim(local.clone()).await.status(),
+            StatusCode::UNAUTHORIZED
+        );
+        local.insert("x-orqella-local-entry", verified().await);
         state.set_tailnet_endpoints(None, None);
         state.set_tailnet_endpoints(
             Some("desk.example.ts.net"),

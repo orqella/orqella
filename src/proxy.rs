@@ -256,6 +256,10 @@ pub(crate) async fn handle_config(
     .await
 }
 
+/// Only the grant's expected navigation or its authenticated peer relay.
+#[derive(Clone)]
+pub(crate) struct AppHandoff;
+
 async fn proxy_http(
     state: Arc<AppState>,
     config: ProxyConfig,
@@ -368,6 +372,40 @@ async fn proxy_http(
             value.clone()
         };
         out_headers.append(name.clone(), value);
+    }
+    // OpenCode completes pairing with a cookie and a 302 to its home page.
+    // Its worker can serve "/" offline, outside the delivery observer. End
+    // just this handoff with an inert document after a clean upstream EOF;
+    // the client opens the actual workspace only after confirming delivery.
+    if parts.extensions.get::<AppHandoff>().is_some()
+        && parts.method == axum::http::Method::GET
+        && crate::setup::is_opencode_surface(&config)
+        && rest
+            .strip_prefix("auth/connect/")
+            .is_some_and(|code| !code.is_empty() && !code.contains('/'))
+        && parts.uri.query().is_none()
+        && status == StatusCode::FOUND
+        && headers.get(header::LOCATION).is_some_and(|v| v == "/")
+        && out_headers.contains_key(header::SET_COOKIE)
+    {
+        let body = axum::body::to_bytes(Body::from_stream(stream), 16384);
+        if !matches!(
+            tokio::time::timeout(Duration::from_secs(15), body).await,
+            Ok(Ok(_))
+        ) {
+            return StatusCode::BAD_GATEWAY.into_response();
+        }
+        let mut receipt =
+            axum::response::Html("<!doctype html><title>Signed in</title>").into_response();
+        for value in out_headers.get_all(header::SET_COOKIE) {
+            receipt
+                .headers_mut()
+                .append(header::SET_COOKIE, value.clone());
+        }
+        receipt
+            .headers_mut()
+            .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+        return receipt;
     }
     if config.frame
         && !out_headers.contains_key(header::CONTENT_SECURITY_POLICY)
@@ -631,6 +669,7 @@ fn skip_request_header(name: &str) -> bool {
             | "x-orqella-bridge-token"
             | "x-orqella-peer-token"
             | "x-orqella-app-mode"
+            | "x-orqella-app-handoff"
             | "x-orqella-home"
             | "forwarded"
             | "x-forwarded-for"

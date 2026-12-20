@@ -205,6 +205,11 @@ Tailscale IP, a daemon page requests local entry. The address alone is
 not proof. The marked Serve session POST also checks the exact published
 origin and a fresh authorized `whois` node ID against Self. Only then may
 the daemon return a single-use, 15-second code instead of a Serve cookie.
+The entry page holds the code in tab-scoped Serve storage while a top-level
+round trip asks the canonical listener to answer an independent challenge.
+Both requests are same-origin. The returning Serve page consumes the saved
+state and releases the code only for the expected answer within the deadline.
+Neither the challenge nor answer grants access.
 The canonical `orqella.localhost` landing page strips the fragment before
 redeeming it with a same-origin POST. Forwarded requests cannot redeem it.
 Redemption rechecks the route, node and login policy, preserves a live local

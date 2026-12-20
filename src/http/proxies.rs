@@ -50,6 +50,13 @@ pub(super) async fn peer_proxy_path(
     }
     let mut request = request;
     request.headers_mut().remove("x-orqella-peer-token");
+    if request
+        .headers_mut()
+        .remove("x-orqella-app-handoff")
+        .is_some_and(|v| v == "1")
+    {
+        request.extensions_mut().insert(proxy::AppHandoff);
+    }
     proxy::handle(State(state), Path((mount, path)), request).await
 }
 
@@ -231,6 +238,7 @@ pub(super) async fn remote_proxy(
                 | "x-orqella-bridge-token"
                 | "x-orqella-peer-token"
                 | "x-orqella-app-mode"
+                | "x-orqella-app-handoff"
         ) {
             continue;
         }
@@ -239,6 +247,9 @@ pub(super) async fn remote_proxy(
     builder = builder
         .header("X-Orqella-Peer-Token", &peer.token)
         .header("X-Orqella-App-Mode", "1");
+    if parts.extensions.get::<proxy::AppHandoff>().is_some() {
+        builder = builder.header("X-Orqella-App-Handoff", "1");
+    }
     let upstream = match builder
         .body(reqwest::Body::wrap_stream(proxy::limited_body(body)))
         .send()

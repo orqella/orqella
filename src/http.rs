@@ -226,6 +226,7 @@ pub fn router(state: Arc<AppState>) -> Router {
             get(browser_entry::landing).post(browser_entry::redeem),
         )
         .route("/__orqella/local.js", get(browser_entry::script))
+        .route("/__orqella/probe", post(browser_entry::probe))
         .route("/__orqella/recovery", get(shell_control::recovery))
         .route("/__orqella/control.js", get(shell_control::script))
         .route(
@@ -866,7 +867,7 @@ async fn discard_stale_package(request: Request<Body>) {
 
 async fn host_and_csrf(
     State(state): State<Arc<AppState>>,
-    request: Request<Body>,
+    mut request: Request<Body>,
     next: Next,
 ) -> Response {
     if request
@@ -1004,6 +1005,9 @@ async fn host_and_csrf(
         path,
         "/api/v1/pairing/revoke" | "/api/v1/pairing/revoke-all" | "/api/v1/tailnet/disable"
     );
+    if handoff.is_some() {
+        request.extensions_mut().insert(proxy::AppHandoff);
+    }
     let mut response = crate::pairing::REQUEST_ACCESS
         .scope(
             access.clone(),
