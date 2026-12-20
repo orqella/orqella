@@ -107,7 +107,9 @@ pub(in crate::http) async fn issue(
         return StatusCode::BAD_REQUEST.into_response();
     }
     let candidates = if matches!(req.action.as_str(), "review" | "save") {
-        instances::directory(&state, &req.module, None, true).await
+        instances::directory(&state, &req.module, None, true)
+            .await
+            .members
     } else {
         Vec::new()
     };
@@ -356,19 +358,18 @@ impl Group {
                     Json(nodes).into_response()
                 }
                 "/api/v1/home-instances" => {
-                    let members =
+                    let directory =
                         instances::directory(state, &r.module, Some(&r.members), true).await;
                     let rows = r
                         .names
                         .iter()
                         .map(|(node, name)| {
-                            members
+                            directory
+                                .members
                                 .iter()
                                 .find(|m| &m.node == node)
                                 .map(instances::Member::review)
-                                .unwrap_or_else(
-                                    || json!({"node":node,"name":name,"state":"unavailable"}),
-                                )
+                                .unwrap_or_else(|| directory.unavailable(node, name))
                         })
                         .collect::<Vec<_>>();
                     Json(json!({"members":rows})).into_response()

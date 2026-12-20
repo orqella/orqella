@@ -547,11 +547,15 @@ function machineLabel(row, rows) {
 export function pickInstance(rows, current, signal) {
   return sheet("Choose machine", signal, ({ add, button, finish }) => {
     if (!rows.length) add("p", "No approved machines are available.");
+    if (rows.some(row => row.review_required)) {
+      add("p", "Some installations changed. In Orqella, open this module → Add to Home Screen → Manage. Recheck those machines and approve the existing icon.");
+    }
     const source = rows.find(row => row.node === current);
     for (const row of rows) {
       const active = row.node === current;
       const unavailable = row.state !== "online";
-      const b = button(`${active ? "✓ " : ""}${machineLabel(row, rows)}${unavailable ? " · Unavailable" : ""}`,
+      const status = row.review_required ? " · Review changes" : unavailable ? " · Unavailable" : "";
+      const b = button(`${active ? "✓ " : ""}${machineLabel(row, rows)}${status}`,
         () => finish(row));
       b.disabled = active || unavailable;
       if (active) b.setAttribute("aria-current", "true");

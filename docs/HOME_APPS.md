@@ -70,7 +70,11 @@ existing icon again. New installations, code or permission changes require
 review. Return with the same verified Tailscale login, local bootstrap
 identity or native pairing that created the group. Other dashboard users
 can create their own groups but cannot list, restore or edit yours.
-Deleting the group retires its identity.
+Deleting the group retires its identity. **Review changes** means a live
+installation no longer matches this icon's approval. Recheck those machines
+in **Manage**, tap **Continue**, and approve the existing icon. Keep the
+icon and site data. **Unavailable** means the hub could not verify a live
+installation; reconnect the machine and open the picker again.
 
 **Wire contract.** `instances.home` needs `OrqellaPageBridge/1` and
 `OrqellaInstancesBridge/1`. The authenticated dashboard posts `machine`,
@@ -80,6 +84,9 @@ edits, `delete` and `restore` require the exact `group` and `revision`.
 The stable icon scope excludes the revision, but renewal requires it.
 The host activates each verified member through `/api/v1/home-instances`
 and sends that member's `X-Orqella-View` on subsequent module requests.
+An unavailable row may carry `review_required: true` for the trusted picker.
+It contains only the saved node and name, state and reason, never the new
+installation's metadata or a selectable revision.
 A switch replaces the previous view, retiring its resources, sockets and
 pending replies. A tabbed page can instead keep one sandbox per approved
 machine. **＋** opens the host's chooser, including the current machine.

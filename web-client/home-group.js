@@ -292,6 +292,10 @@ export async function openGroup(hub, { group, theme }, message, external, bind) 
     try { saved = localStorage.getItem(preference); } catch { /* optional hint */ }
     if (rows) {
       const target = saved ? rows.find(m => m.node === saved) : rows.find(m => m.state === "online");
+      if (target?.review_required || (!target && rows.some(row => row.review_required))) {
+        failure("Installation changed. In Orqella, open this module → Add to Home Screen → Manage to review changes, or choose another machine.");
+        return;
+      }
       if (target) target.label = label(target, rows);
       await activate(target, { signal });
     }

@@ -247,6 +247,27 @@ async fn fleet_group_checks_installation_and_isolates_windows() {
         StatusCode::CONFLICT
     );
     entry.lock().unwrap()["resume_id"] = json!("b".repeat(64));
+    entry.lock().unwrap()["version"] = json!("3.0");
+    let roster = value(
+        group
+            .dispatch(
+                &state,
+                &page.owner,
+                Request::builder()
+                    .uri("/api/v1/home-instances")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await,
+    )
+    .await;
+    assert_eq!(roster["members"][0]["state"], "online");
+    assert_eq!(
+        roster["members"][1],
+        json!({
+            "node":"studio","name":"Studio","state":"unavailable","review_required":true
+        })
+    );
     let changed = instances::member(&state, "sample", "studio").await.unwrap();
     assert_eq!(
         select("studio", &json!(changed.revision), Some(b))

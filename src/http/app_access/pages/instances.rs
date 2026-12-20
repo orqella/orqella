@@ -3,7 +3,7 @@
 //! evidence of a selection, never a credential or a substitute for a lease.
 use super::*;
 use crate::modules::manifest::{InstanceExport, Instances};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 pub(super) struct Member {
     pub node: String,
@@ -169,12 +169,30 @@ pub(super) async fn member(state: &Arc<AppState>, module: &str, node: &str) -> O
     })
 }
 
+#[derive(Default)]
+pub(super) struct Directory {
+    pub members: Vec<Member>,
+    changed: BTreeSet<String>,
+}
+
+impl Directory {
+    // Only report the saved label and reason to the icon. A replacement's
+    // identity, permissions and receipt belong in the full dashboard review.
+    pub(super) fn unavailable(&self, node: &str, name: &str) -> Value {
+        let mut row = json!({"node":node,"name":name,"state":"unavailable"});
+        if self.changed.contains(node) {
+            row["review_required"] = json!(true);
+        }
+        row
+    }
+}
+
 pub(super) async fn directory(
     state: &Arc<AppState>,
     module: &str,
     ceiling: Option<&BTreeMap<String, String>>,
     home: bool,
-) -> Vec<Member> {
+) -> Directory {
     let nodes = std::iter::once("local".to_string())
         .chain(
             state
@@ -198,18 +216,21 @@ pub(super) async fn directory(
         })
         .buffer_unordered(6)
         .filter_map(|m| async move {
-            m.filter(|m| {
-                (!home || m.peer.as_ref().is_none_or(|p| p.token.is_empty()))
-                    && ceiling.is_none_or(|set| set.get(&m.node) == Some(&m.receipt))
-            })
+            m.filter(|m| !home || m.peer.as_ref().is_none_or(|p| p.token.is_empty()))
         });
     tokio::pin!(pending);
     let deadline = tokio::time::Instant::now() + Duration::from_secs(8);
-    let mut result = Vec::new();
+    let mut result = Directory::default();
     while let Ok(Some(member)) = tokio::time::timeout_at(deadline, pending.next()).await {
-        result.push(member);
+        if ceiling.is_none_or(|set| set.get(&member.node) == Some(&member.receipt)) {
+            result.members.push(member);
+        } else {
+            result.changed.insert(member.node);
+        }
     }
-    result.sort_by_key(|m| (m.node != "local", m.name.clone(), m.node.clone()));
+    result
+        .members
+        .sort_by_key(|m| (m.node != "local", m.name.clone(), m.node.clone()));
     result
 }
 
@@ -286,7 +307,8 @@ pub(super) async fn run(
         return forbidden();
     };
     if matches!(req.action.as_str(), "pick" | "list") {
-        let members = directory(state, &req.module, ceiling, ceiling.is_some()).await;
+        let directory = directory(state, &req.module, ceiling, ceiling.is_some()).await;
+        let members = &directory.members;
         if !members
             .iter()
             .any(|m| m.node == req.node && m.revision == source.revision)
@@ -297,7 +319,7 @@ pub(super) async fn run(
         if let Some(names) = names {
             for (node, name) in names {
                 if !members.iter().any(|m| &m.node == node) {
-                    rows.push(json!({"node":node,"name":name,"state":"unavailable"}));
+                    rows.push(directory.unavailable(node, name));
                 }
             }
         }
