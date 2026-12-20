@@ -12,12 +12,12 @@ struct Entry {
 pub(super) struct Jar(Arc<Mutex<Vec<Entry>>>);
 
 impl Jar {
-    pub(super) fn seed(&self, cookies: Vec<String>) -> Option<()> {
+    pub(super) fn seed(&self, cookies: &[String]) -> Option<()> {
         for pair in cookies {
             if pair.contains(';') {
                 return None;
             }
-            self.set("/", &pair)?;
+            self.set("/", pair)?;
         }
         Some(())
     }
@@ -101,7 +101,7 @@ impl Jar {
 #[test]
 fn scoped_rotation_and_deletion() {
     let jar = Jar::default();
-    jar.seed(vec!["a=1".into()]).unwrap();
+    jar.seed(&["a=1".into()]).unwrap();
     jar.set("/private/start", "b=2; HttpOnly; Secure").unwrap();
     assert!(jar.set("/", "c=3; Domain=example.org").is_none());
     assert!(jar.set("/", "orqella_session=bad").is_none());

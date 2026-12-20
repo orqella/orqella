@@ -129,10 +129,11 @@ pub(super) async fn send(
             // The setup-provisioned OpenCode server rejects session cookies
             // from an icon Origin. Match the native app proxy only after
             // admission. Never mutate the stored mount or its icon binding.
-            if crate::setup::is_opencode_surface(&config) {
+            let editor = crate::setup::is_opencode_surface(&config);
+            if editor {
                 config.rewrite_origin = true;
             }
-            req.headers_mut().insert(header::ORIGIN, origin);
+            req.headers_mut().insert(header::ORIGIN, origin.clone());
             req.headers_mut()
                 .insert(header::HOST, config.host.as_ref()?.parse().ok()?);
             if socket && !op.protocols.is_empty() {
@@ -147,8 +148,11 @@ pub(super) async fn send(
             let mut res = tokio::select! {
                 biased;
                 _=lease.clone().revoked()=>return None,
-                res=crate::pairing::REQUEST_ACCESS.scope(Some(lease.clone()),proxy::handle_config(state,config,path.clone(),req))=>res
+                res=crate::pairing::REQUEST_ACCESS.scope(Some(lease.clone()),proxy::handle_config(state.clone(),config,path.clone(),req))=>res
             };
+            if editor {
+                login::observe(&state, origin.to_str().ok()?, &lease, &res)?;
+            }
             if socket {
                 if res.status() != StatusCode::SWITCHING_PROTOCOLS {
                     return None;

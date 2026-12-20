@@ -159,8 +159,22 @@ Use **Upgrade existing icon** to review and renew a previous bridge approval.
   transport credentials are discarded. An in-memory cookie store belongs to
   one link; neither the browser nor a sibling receives the upstream cookies.
   The original parent session limits access to at most 24 hours. Disconnect,
-  expiry and daemon restart invalidate live access. A new grant cannot
-  recreate a previous upstream session after the jar has been discarded.
+  expiry and daemon restart invalidate live access. A new grant by itself
+  cannot recreate a discarded upstream session.
+- For the default local OpenCode app, reconnecting the same Mobile node,
+  owner and icon under the same verified dashboard identity preserves the
+  live editor and its original expiry. After expiry or a hub restart, unlock
+  Mobile to get a fresh grant. With Mobile and the hub updated, approve
+  **Refresh icon login** once on the existing icon to enable sign-in recovery.
+  Mobile checks the current OpenCode session in the isolated native profile
+  against the one approved for this icon. A changed or missing login cannot
+  be substituted. The hub checks a separate fingerprint under
+  `data/home-logins/`, bound to the owner, login, native node, dashboard
+  principal, origin, browser key and exact destination. Only comparison
+  digests persist outside the native profile. Neither digest grants access.
+  Disconnect, replacement approval, an upstream 401 or an icon session
+  cookie change retires the previous fingerprint. Sign in and refresh the
+  existing icon again if necessary. No pairing link or prompt is replayed.
 - Page links retain the Kit sandbox, instance checks and RPC grants.
   Only scoped module resources are available to opaque frames. A verified
   fleet peer must also provide a module continuity digest. A different live

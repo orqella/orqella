@@ -105,6 +105,10 @@
   a verified system node, a signed request and a live parent session. It
   can continue while Mobile is locked or closed. Use **Disconnect web app**
   to revoke both routes. Removing the icon does not revoke access.
+  For the setup-created local OpenCode app, a reviewed sign-in fingerprint
+  can survive hub restarts. It is not a bearer credential. Restoring the
+  login requires a fresh app grant, the matching native login and the same
+  approved installation. The hub never saves the upstream cookie to disk.
   A dashboard target is bound to one dashboard lifetime and the reviewed
   card identities. Its page host has no shell session. Saved edits can
   withdraw cards and cancel their streams, but cannot add authority to

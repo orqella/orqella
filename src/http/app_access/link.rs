@@ -9,6 +9,7 @@ use base64::engine::general_purpose::URL_SAFE_NO_PAD as B64;
 
 mod dispatch;
 mod jar;
+mod login;
 #[cfg(test)]
 mod tests;
 
@@ -80,6 +81,11 @@ fn device(id: &TailnetIdentity) -> String {
 }
 
 impl Link {
+    fn principal(&self, state: &AppState, access: &Access) -> Option<[u8; 32]> {
+        let grant = access.cookies.get(&self.grant)?;
+        state.session_principal(state.session_grant(&grant.session)?.id())
+    }
+
     pub(super) fn grant(&self) -> &str {
         &self.grant
     }
@@ -202,6 +208,7 @@ fn manage(
     }
     if op == "stop" {
         access.links.remove(&origin);
+        login::forget(state, &origin, &owner, &id.login_name)?;
         return Some(StatusCode::NO_CONTENT.into_response());
     }
     if !is_hex(&key, 64)
@@ -239,6 +246,8 @@ fn manage(
         used: HashMap::new(),
     };
     let route = link.resolve(state, &access)?;
+    let editor =
+        matches!(&route.target, TargetKind::App(app, _) if crate::setup::is_opencode_surface(app));
     if let Some(old) = access.links.get(&origin) {
         if old.binding != link.binding
             || !replace
@@ -261,12 +270,20 @@ fn manage(
                 (TargetKind::App(..), TargetKind::App(..)) => true,
                 _ => false,
             };
+            // A native reconnect may have unlocked a second dashboard session.
+            // Leave the existing editor (including its streams, rotated login
+            // and original expiry/revocation) on its still-valid parent.
+            let same_editor = editor
+                && old.native == link.native
+                && old
+                    .principal(state, &access)
+                    .is_some_and(|p| Some(p) == link.principal(state, &access));
             if let (
                 AccessLease::Session { live: before, .. },
                 AccessLease::Session { live: after, .. },
             ) = (&previous.lease, &route.lease)
                 && same_target
-                && before.same_channel(after)
+                && (before.same_channel(after) || same_editor)
             {
                 let old = access.links.get_mut(&origin)?;
                 old.native = link.native;
@@ -279,14 +296,31 @@ fn manage(
             }
         }
     }
-    if replace && matches!(route.target, TargetKind::App(..)) {
-        link.jar.seed(cookies)?;
-    }
     if access.links.len() >= 512 && !access.links.contains_key(&origin) {
         return None;
     }
-    let response =
-        Json(json!({"assets":link.assets,"direct":!link.device.is_empty()})).into_response();
+    let mut response = json!({"assets":link.assets,"direct":!link.device.is_empty()});
+    if replace && matches!(route.target, TargetKind::App(..)) {
+        link.jar.seed(&cookies)?;
+    }
+    if editor {
+        let resume = req
+            .headers()
+            .get("x-orqella-login")
+            .is_some_and(|v| v == "opencode-v1");
+        if replace {
+            login::forget(state, &origin, &owner, &id.login_name)?;
+        }
+        if resume && let Some(pair) = login::session(&cookies) {
+            let principal = link.principal(state, &access)?;
+            if login::reviewed(state, &origin, &link, principal, pair, replace) {
+                if !replace {
+                    link.jar.seed(std::slice::from_ref(pair))?;
+                }
+                response["resume_login"] = json!(true);
+            }
+        }
+    }
     let generation = link.generation;
     access.links.insert(origin.clone(), link);
     let weak = Arc::downgrade(state);
@@ -303,7 +337,7 @@ fn manage(
             }
         }
     });
-    Some(response)
+    Some(Json(response).into_response())
 }
 
 pub(in crate::http) fn reserved(path: &str) -> bool {
