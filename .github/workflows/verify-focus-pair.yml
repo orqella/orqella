@@ -1,0 +1,55 @@
+name: Verify Focus Windows pair
+on:
+  push:
+    branches: [verify/focus-windows-pair]
+permissions:
+  contents: read
+jobs:
+  pair:
+    runs-on: windows-2022
+    timeout-minutes: 30
+    env:
+      AWS_LC_SYS_PREBUILT_NASM: "1"
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+          submodules: recursive
+      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec
+      - uses: Swatinem/rust-cache@e9d7b9f1e587218970671bac74e5511ed9506e6a
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with:
+          node-version: "22"
+      - name: Build the candidate daemon
+        run: cargo build --locked --release
+      - name: Verify the published setup and timestamp
+        id: desktop
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          New-Item -Type Directory dist
+          ./scripts/windows-desktop.ps1 -Version 0.27.3
+      - name: Install the signed Desktop on a clean profile
+        run: |
+          $setup = '${{ steps.desktop.outputs.desktop_setup }}'
+          (Get-AuthenticodeSignature $setup).SignerCertificate.Subject
+          Get-FileHash $setup
+          $p = Start-Process $setup -ArgumentList '/S' -Wait -PassThru
+          if ($p.ExitCode -ne 0) { throw "Desktop setup failed" }
+          $app = "$env:LOCALAPPDATA\Orqella Desktop\orqella-desktop.exe"
+          if ((Get-AuthenticodeSignature $app).Status -ne 'Valid') { throw "Invalid installed app" }
+          npm install --ignore-scripts --save-exact playwright@1.64.1
+      - name: Check pinned dashboard bundles
+        shell: bash
+        run: |
+          set -euo pipefail
+          fetch() {
+            local file="orqella-shell-$2.tar.gz"
+            curl -qfsSL --proto '=https' "https://github.com/orqella/$1/releases/download/shell-v$2/$file" -o "$file"
+            printf '%s  %s\n' "$3" "$file" | sha256sum -c -
+          }
+          fetch orqella-atlas 0.1.7 a50280b71f63f83170c5dd52ba709c7d4346472f69a754b2ce6d1ddef6e191de
+          fetch orqella-shell 0.8.5 4f467fffe00aff8895682f5b41474b25e8534bed5e4fa132704fb3076a537646
+          fetch orqella-focus 0.1.0 8e3c13be4b4347655059ce9c099bd21911f9f4df11bd6978e0f19bb82a974b75
+      - name: Native WebView2 on loopback with disposable hub
+        run: node tests/focus-pair.mjs
