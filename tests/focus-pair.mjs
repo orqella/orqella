@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { spawn, execFileSync } from "node:child_process";
-import { mkdirSync, writeFileSync } from "node:fs";
+import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { chromium } from "playwright";
@@ -33,8 +33,18 @@ for (const [id, version] of [["io.orqella.shell", "0.8.5"], ["io.orqella.focus",
 }
 const hub = spawn(cli, ["serve"], { env, stdio: "ignore" });
 let app, browser;
+function diagnose() {
+  try {
+    const log = readFileSync(join(env.LOCALAPPDATA, "io.orqella.desktop/logs/orqella.log"), "utf8");
+    console.log("Desktop startup", log.split("\n").filter(l => /session|gateway|daemon|settings|origins|onboarding|ERROR|WARN/.test(l))
+      .map(l => l.split(/[?#]/)[0].slice(0,180)).slice(-10));
+  } catch { console.log("No Desktop log"); }
+  console.log(execFileSync("powershell.exe", ["-NoProfile","-Command",
+    "Get-Process orqella-desktop,msedge,msedgewebview2 -ErrorAction SilentlyContinue | Group-Object ProcessName | Select-Object Name,Count; Get-Process orqella-desktop | Select-Object Responding,MainWindowTitle | Format-List"], { encoding: "utf8" }));
+}
 setTimeout(() => {
   console.error("Native test exceeded 150 seconds");
+  diagnose();
   app?.kill();
   hub.kill();
   process.exit(1);
@@ -42,7 +52,7 @@ setTimeout(() => {
 async function ready(url) {
   const until = Date.now() + 45000;
   while (Date.now() < until) {
-    if (await fetch(url).then(r => r.ok, () => false)) return;
+    if (await fetch(url, {signal: AbortSignal.timeout(2000)}).then(r => r.ok, () => false)) return;
     await delay(300);
   }
   throw Error(`No response from ${url}`);
@@ -52,9 +62,11 @@ try {
   console.log("Hub ready");
   const desktop = join(env.LOCALAPPDATA, "Orqella Desktop/orqella-desktop.exe");
   app = spawn(desktop, [], { stdio: "ignore", env: { ...env,
-    WEBVIEW2_USER_DATA_FOLDER: join(home, "webview"),
-    WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS: "--remote-debugging-port=19222 --disable-gpu --disable-renderer-backgrounding --disable-background-timer-throttling --disable-backgrounding-occluded-windows"
+    RUST_LOG: "orqella_desktop_lib=info,orqella_desktop_gateway=info",
+    WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS: "--remote-debugging-port=19222"
   } });
+  await ready("http://127.0.0.1:19477/healthz");
+  console.log("Native gateway ready");
   const endpoint = "http://127.0.0.1:19222";
   await ready(endpoint + "/json/version");
   console.log("WebView2 ready");
@@ -62,12 +74,12 @@ try {
   const deadline = Date.now() + 45000;
   let previous;
   while (Date.now() < deadline) {
-    const targets = await fetch(endpoint + "/json/list", {signal: AbortSignal.timeout(4000)}).then(r => r.json());
+    const targets = await fetch(endpoint + "/json/list", {signal: AbortSignal.timeout(8000)}).then(r => r.json()).catch(() => []);
     const labels = targets.filter(t => t.type === "page").map(t => [new URL(t.url).origin, t.title.split(/[?#]/)[0].slice(0,50)]);
     if (JSON.stringify(labels) !== previous) console.log("Page targets", labels);
     previous = JSON.stringify(labels);
     if (labels.some(([origin, name]) => origin.startsWith("http://127.0.0.1:") && name === "Atlas")) break;
-    await delay(500);
+    await delay(1000);
   }
   browser = await chromium.connectOverCDP(endpoint, {timeout: 15000});
   const pages = browser.contexts().flatMap(context => context.pages());
@@ -96,6 +108,8 @@ try {
   await page.locator("[data-view=settings]:visible").first().waitFor();
   console.log("Embedded official UI recovered from loopback");
 } catch (error) {
+  console.error("Check failed", error.name, error.message.split(/[?#]/)[0].slice(0,175));
+  diagnose();
   console.log("Process exits", app?.exitCode, hub.exitCode);
   for (const p of browser?.contexts().flatMap(c => c.pages()) ?? []) {
     console.log("WebView state", await p.evaluate(() => ({
