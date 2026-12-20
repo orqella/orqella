@@ -313,6 +313,7 @@ fn peer_inventory(bytes: &[u8]) -> Option<Vec<Value>> {
                     | "description"
                     | "icon"
                     | "node_scope"
+                    | "instances"
                     | "surface"
                     | "has_page"
                     | "has_overview"
@@ -334,6 +335,7 @@ fn peer_inventory(bytes: &[u8]) -> Option<Vec<Value>> {
                     | "backend_read_paths"
                     | "mcp"
                     | "git_signer"
+                    | "instance_signer"
                     | "enabled"
                     | "granted_permissions"
                     | "pending_permissions"
@@ -438,7 +440,7 @@ fn project_peer_inventory(state: &AppState, node: &str, modules: &mut [Value]) {
 
 #[derive(Deserialize)]
 pub(super) struct AccessQuery {
-    after: uuid::Uuid,
+    pub(super) after: uuid::Uuid,
 }
 
 fn revision_response(revision: uuid::Uuid) -> Response {

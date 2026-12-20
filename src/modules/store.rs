@@ -35,6 +35,8 @@ pub struct ModuleState {
     document_epoch: uuid::Uuid,
     #[serde(skip)]
     code_digest: Arc<std::sync::OnceLock<Option<String>>>,
+    #[serde(skip)]
+    instance_signer: Arc<std::sync::OnceLock<Option<String>>>,
     #[serde(default)]
     pub config_changes: ConfigChanges,
     #[serde(default)]
@@ -116,6 +118,7 @@ impl Default for ModuleState {
             agent_lineage: uuid::Uuid::new_v4(),
             document_epoch: uuid::Uuid::new_v4(),
             code_digest: Default::default(),
+            instance_signer: Default::default(),
             config_changes: ConfigChanges::default(),
             source: "local".into(),
             git_signer: None,
@@ -324,7 +327,7 @@ impl LiveGrants {
 }
 
 fn needs_sidecar(permission: &str) -> bool {
-    matches!(permission, "backend" | "mcp")
+    matches!(permission, "backend" | "mcp") || permission.starts_with("instances.export:")
 }
 
 impl ModuleState {
@@ -391,6 +394,26 @@ pub(crate) fn reconcile_restored_grants(state_file: &Path, modules: &Path) -> Re
 }
 
 impl InstalledModule {
+    // git_signer describes a distribution, which might have been edited
+    // locally. Only treat a matching, verified installation as that family.
+    pub(crate) fn instance_signer(&self) -> Option<String> {
+        let expected = self
+            .state
+            .git_signer
+            .as_ref()
+            .filter(|s| s.starts_with("ml-dsa-65:"))?;
+        self.manifest.instances.as_ref()?;
+        self.state
+            .instance_signer
+            .get_or_init(|| {
+                super::signing::verify_tree(&self.root, &[], false, true)
+                    .ok()?
+                    .fingerprint
+                    .filter(|s| s == expected)
+            })
+            .clone()
+    }
+
     pub(crate) fn resume_id(&self, machine: &str) -> Option<String> {
         use sha2::{Digest, Sha256};
         if !self.state.enabled
@@ -487,6 +510,8 @@ impl InstalledModule {
 #[derive(Debug, Clone, Serialize)]
 pub struct ModuleView {
     pub git_signer: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub instance_signer: Option<String>,
     #[serde(flatten)]
     pub manifest: ManifestSummary,
     /// Stable host label for the browser module origin. It contains no module
@@ -568,6 +593,7 @@ impl ModuleView {
         Self {
             browser_origin_id: browser_origin_id(&module.manifest.id),
             git_signer: module.state.git_signer.clone(),
+            instance_signer: None,
             manifest: module.manifest.summary(),
             enabled: module.state.enabled,
             granted_permissions: module.state.granted_permissions.clone(),
@@ -753,6 +779,7 @@ impl ModuleStore {
             state.config_revision = uuid::Uuid::new_v4();
             state.review = uuid::Uuid::new_v4();
             state.code_digest = Default::default();
+            state.instance_signer = Default::default();
             let missing_epoch = state.document_epoch.is_nil();
             if missing_epoch {
                 state.document_epoch = uuid::Uuid::new_v4();
@@ -935,6 +962,9 @@ impl ModuleStore {
             .map(|(module, slot)| {
                 let mut view = self.cached_view(&module, slot);
                 view.resume_id = peer_machine.and_then(|machine| module.resume_id(machine));
+                if view.resume_id.is_some() {
+                    view.instance_signer = module.instance_signer();
+                }
                 view
             })
             .collect()
@@ -983,6 +1013,7 @@ impl ModuleStore {
         if module.state.enabled != enabled {
             module.state.document_epoch = uuid::Uuid::new_v4();
             module.state.code_digest = Default::default();
+            module.state.instance_signer = Default::default();
             module.state.enabled = enabled;
         }
         self.save_module(&mut module)
@@ -1202,7 +1233,13 @@ impl ModuleStore {
                 (Vec::new(), installed.permissions.clone())
             } else {
                 let mut granted = previous.state.granted_permissions.clone();
-                granted.retain(|permission| installed.permissions.contains(permission));
+                // A query becoming an action, or a schema widening under
+                // the same name, must not inherit a prior sharing decision.
+                let changed = instance_exports(&previous.manifest) != instance_exports(installed);
+                granted.retain(|permission| {
+                    installed.permissions.contains(permission)
+                        && !(changed && permission.starts_with("instances."))
+                });
                 let pending = installed
                     .permissions
                     .iter()
@@ -1274,6 +1311,7 @@ impl ModuleStore {
                 .unwrap_or_else(uuid::Uuid::new_v4),
             document_epoch: uuid::Uuid::new_v4(),
             code_digest: Default::default(),
+            instance_signer: Default::default(),
             config_changes,
             source: change.source.clone(),
             git_signer,
@@ -1864,6 +1902,13 @@ impl ModuleStore {
     }
 }
 
+fn instance_exports(manifest: &Manifest) -> &[crate::modules::manifest::InstanceExport] {
+    manifest
+        .instances
+        .as_ref()
+        .map_or(&[], |i| i.exports.as_slice())
+}
+
 fn backend_policy_fingerprint(manifest: &Manifest) -> String {
     use sha2::Digest;
     let mut read_paths = manifest.backend.read_paths.clone();
@@ -1887,6 +1932,9 @@ fn backend_policy_fingerprint(manifest: &Manifest) -> String {
     // revoked on the first daemon restart with this feature.
     if manifest.mcp.enabled || !manifest.mcp.tools.is_empty() {
         value["mcp"] = serde_json::to_value(&manifest.mcp).unwrap_or(serde_json::Value::Null);
+    }
+    if !instance_exports(manifest).is_empty() {
+        value["instance_exports"] = serde_json::json!(instance_exports(manifest));
     }
     hex::encode(sha2::Sha256::digest(value.to_string().as_bytes()))
 }
@@ -2209,7 +2257,8 @@ fn is_sensitive_permission(permission: &str) -> bool {
     matches!(
         permission,
         "agent" | "backend" | "downloads" | "media.record" | "app.open" | "mcp"
-    ) || permission.starts_with("fs.read:")
+    ) || permission.starts_with("instances.")
+        || permission.starts_with("fs.read:")
         || permission.starts_with("fs.write:")
         || permission.starts_with("net.fetch:")
         || permission.starts_with("secrets:")
@@ -2792,6 +2841,53 @@ overview = "ui/overview.html"
         assert!(git::status(&root).dirty);
         store.checkpoint("test.checkpoint", "edit").unwrap();
         assert!(!git::status(&root).dirty);
+    }
+
+    #[tokio::test]
+    async fn changing_an_export_requires_fresh_instance_grants() {
+        let paths = temp_paths();
+        paths.ensure().unwrap();
+        let source = tempfile::tempdir().unwrap();
+        std::fs::write(source.path().join("index.html"), "page").unwrap();
+        let write = |kind: &str| {
+            std::fs::write(
+                source.path().join("module.toml"),
+                format!(
+                    r#"
+schema=1
+id="demo"
+name="Demo"
+version="1.0.0"
+entry="index.html"
+permissions=["backend","instances.read","instances.export:test.v1"]
+[instances]
+navigation=1
+[[instances.exports]]
+name="test.v1"
+kind="{kind}"
+output={{ok="boolean"}}
+[backend]
+kind="sidecar"
+command=["test"]
+"#
+                ),
+            )
+            .unwrap()
+        };
+        let store = ModuleStore::load(paths).await.unwrap();
+        write("query");
+        let first = store.install_from_path(source.path()).unwrap();
+        assert!(first.granted_permissions.is_empty());
+        store
+            .set_permissions("demo", first.pending_permissions)
+            .unwrap();
+        write("action");
+        let changed = store.install_from_path(source.path()).unwrap();
+        assert_eq!(changed.granted_permissions, ["backend"]);
+        assert_eq!(
+            changed.pending_permissions,
+            ["instances.read", "instances.export:test.v1"]
+        );
     }
 
     #[tokio::test]

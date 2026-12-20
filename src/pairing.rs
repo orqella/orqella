@@ -78,6 +78,7 @@ impl Default for Generation {
 #[derive(Debug, Clone)]
 pub(crate) struct PairLease {
     pub machine_id: String,
+    pub principal: [u8; 32],
     pub tailnet_node_id: Option<String>,
     pub id: uuid::Uuid,
     live: tokio::sync::watch::Receiver<()>,
@@ -104,6 +105,7 @@ impl PairedDevice {
     fn lease(&self) -> PairLease {
         PairLease {
             machine_id: self.machine_id.clone(),
+            principal: Sha256::digest(format!("pair-owner-v1\0{}", self.token_hash)).into(),
             tailnet_node_id: (self.transport == "tailnet").then(|| self.tailnet_node_id.clone()),
             id: self.generation.id,
             live: self.generation.live.subscribe(),

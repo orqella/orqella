@@ -89,7 +89,11 @@ pub(super) async fn send(
         let app_header = matches!(route.target, TargetKind::App(..))
             && !socket
             && (name == "comfy-user" || (name == "authorization" && value.starts_with("Bearer ")));
+        let view = name == "x-orqella-view"
+            && matches!(route.target, TargetKind::Module(..))
+            && is_hex(&value, 32);
         if !app_header
+            && !view
             && !matches!(
                 name.as_str(),
                 "accept"
@@ -238,6 +242,19 @@ pub(super) async fn resource_response(
     } else {
         p.resource_root(&inner)?
     };
+    let mut inner = inner;
+    let mut view = None;
+    if let Some(rest) = inner
+        .strip_prefix(&root)
+        .and_then(|p| p.strip_prefix("~oq-view-"))
+    {
+        let (token, suffix) = rest.split_once('/')?;
+        if !is_hex(token, 32) {
+            return None;
+        }
+        view = Some(token.to_string());
+        inner = format!("{root}{suffix}");
+    }
     let socket = req.headers().contains_key(header::UPGRADE);
     if !matches!(*req.method(), Method::GET | Method::HEAD)
         || socket != module_websocket_path(&inner)
@@ -259,6 +276,10 @@ pub(super) async fn resource_response(
     let range = req.headers().get(header::RANGE).cloned();
     let protocols = req.headers().get(header::SEC_WEBSOCKET_PROTOCOL).cloned();
     clear(&mut req, socket);
+    if let Some(token) = &view {
+        req.headers_mut()
+            .insert("x-orqella-view", token.parse().ok()?);
+    }
     if let Some(range) = range {
         req.headers_mut().insert(header::RANGE, range);
     }
@@ -297,7 +318,15 @@ pub(super) async fn resource_response(
             for q in ["\"", "'"] {
                 for prefix in [root.as_str(), "/assets/"] {
                     let search = format!("{attr}={q}{prefix}");
-                    html = html.replace(&search, &format!("{search}~oq-link-{}/", route.assets));
+                    let suffix = view
+                        .as_ref()
+                        .filter(|_| prefix == root)
+                        .map(|token| format!("~oq-view-{token}/"))
+                        .unwrap_or_default();
+                    html = html.replace(
+                        &search,
+                        &format!("{search}~oq-link-{}/{suffix}", route.assets),
+                    );
                 }
             }
         }

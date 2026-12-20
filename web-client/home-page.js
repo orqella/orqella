@@ -27,12 +27,17 @@ fitPage();
 const adapter = { version: 1, client: /Android/.test(navigator.userAgent) ? "android" : "ios" };
 const { assets, hub: direct } = document.documentElement.dataset;
 let { endpoint } = document.documentElement.dataset;
-if (endpoint && /^[a-f0-9]{32}$/.test(assets)) {
-  adapter.documentUrl = path => endpoint + path.replace(/^(\/(?:n\/[\w.-]+\/)?m\/[\w.-]+\/)/, `$1~oq-link-${assets}/`);
-}
+let instanceView, sessionRevision;
+const linked = endpoint && /^[a-f0-9]{32}$/.test(assets);
+adapter.documentUrl = path => (linked ? endpoint : "") + path.replace(/^(\/(?:n\/[\w.-]+\/)?m\/[\w.-]+\/)/,
+  `$1${linked ? `~oq-link-${assets}/` : ""}${instanceView ? `~oq-view-${instanceView}/` : ""}`);
 const hub = createSession({ adapter, async transport(path, options) {
+  if (instanceView && path.startsWith("/api/")) {
+    options.headers["X-Orqella-View"] = instanceView;
+    sessionRevision = options.headers["X-Orqella-Session-Revision"];
+  }
   const response = await fetch(path, options);
-  if (endpoint && response.ok && path === "/api/v1/home-dashboard") {
+  if (endpoint && response.ok && ["/api/v1/home-dashboard", "/api/v1/home-instances"].includes(path)) {
     const selected = response.headers.get("X-Orqella-Frame-Endpoint");
     // The worker supplies only the original hub or the local bridge. CSP
     // restricts frames to these same two origins.
@@ -71,6 +76,11 @@ const closed = () => message("Page unavailable. Check the machine, unlock Orqell
 async function start() {
   if ((await hub.connect()).phase !== "authorized") return closed();
   const info = await hub.describe();
+  if (info.group) {
+    const { openGroup } = await import("./group.js");
+    view = await openGroup(hub, info, message, external, token => { instanceView = token; });
+    return;
+  }
   if (info.board) {
     const { openBoard } = await import("./board.js");
     view = await openBoard(hub, info.theme, message, external);
@@ -84,7 +94,7 @@ async function start() {
   document.title = module.name;
   const fullscreen = createFullscreen();
   view = mount(document.querySelector("main"), {
-    hub, module, node, theme: info.theme, microphone: createMicrophone(),
+    hub, module, node, theme: info.theme, microphone: createMicrophone(), standalone: true,
     handlers: {
       "external.open": external,
       "shell.fullscreen": fullscreen.request,
@@ -100,7 +110,14 @@ async function start() {
     },
   });
 }
-window.addEventListener("pagehide", () => hub.close());
+window.addEventListener("pagehide", () => {
+  if (instanceView && sessionRevision) {
+    void fetch("/api/v1/home-instances", { method: "DELETE", keepalive: true, redirect: "error",
+      headers: { "X-Orqella": "1", "X-Orqella-View": instanceView, "X-Orqella-Session-Revision": sessionRevision },
+    }).catch(() => {});
+  }
+  hub.close();
+});
 window.addEventListener("pageshow", e => { if (e.persisted) closed(); });
 document.addEventListener("visibilitychange", () => { if (!document.hidden && view) void hub.check(); });
 start().catch(closed);

@@ -10,7 +10,7 @@ use tokio_tungstenite::tungstenite::handshake::server::{Request, Response};
 use tokio_tungstenite::tungstenite::{Error, Message};
 use tokio_tungstenite::{accept_hdr_async, connect_async};
 
-fn tls(root: &std::path::Path) -> (TlsAcceptor, ClientConfig) {
+pub(in crate::http) fn tls(root: &std::path::Path) -> (TlsAcceptor, ClientConfig) {
     let result = std::process::Command::new("openssl")
         .current_dir(root)
         .args([

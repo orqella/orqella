@@ -106,6 +106,63 @@ expires the displaced values. Restoring code does not undo data migrations.
 - `aggregate` — the page compares multiple machines.
 - `hub` — the page only makes sense on the dashboard-serving machine.
 
+### Module instances
+
+Add `[instances]` with `navigation = 1` to a module with a page. This is
+independent of `node_scope`. No new permission is needed to call the trusted
+`instances.pick` chooser. Navigation loads the other copy's UI and permissions
+without granting cross-machine reads. Check host support before showing it.
+
+For optional data exchange, the two installations must declare identical
+versioned exports. Example (permissions at the manifest root):
+
+```toml
+permissions = ["backend", "instances.read", "instances.query", "instances.export:disk.summary.v1"]
+
+[instances]
+navigation = 1
+
+[[instances.exports]]
+name = "disk.summary.v1"
+kind = "query"
+input = {}
+output = { free = "number", total = "number" }
+```
+
+The destination needs `backend` and `instances.export:<name>` granted. Its
+sidecar receives a token-authenticated POST to `/api/instances/<name>` with
+the exact input object and must return the exact output object. No arbitrary
+routes, headers or filesystem paths are supplied by the host. Declare a new
+version for a different schema or meaning. Use `kind = "action"` for work
+with side effects, never `query`. The caller needs `instances.read` plus
+`instances.query` or `instances.act` respectively. All these grants require
+explicit review. A module may request `instances.read` alone for a custom
+machine menu. Hosts that predate these permissions reject them.
+
+For example, a counter module can also declare the following export and add
+`instances.act` and `instances.export:increment.v1` to its root permissions:
+
+```toml
+[[instances.exports]]
+name = "increment.v1"
+kind = "action"
+output = { count = "number" }
+```
+
+After an explicit button press, call
+`orqella.call("instances.act", {ref, operation: "increment.v1"})` using the
+selected `instances.list` reference. The trusted host confirms the destination
+and input. The destination increments once per accepted POST and returns
+`{"count":1}`. Check the counter after an interrupted request; do not retry
+automatically. Changing the export contract resets instance permissions.
+
+At most 16 exports; names are lowercase dot-separated alphanumeric or
+underscore components ending in `.v` and a positive 16-bit version (64 bytes
+total). Each object has up to 32 required alphanumeric/underscore fields of
+type `number`, `boolean` or `string` (1,024 UTF-8 bytes). No extra fields.
+The sidecar response is limited to 64 KiB and 10 seconds. See [host
+actions](HOST_API.md#module-instances).
+
 ### Permissions
 
 | Permission | Grants |

@@ -1024,6 +1024,13 @@ impl SidecarManager {
             .await
             .context("sidecar request failed")?;
         let status = response.status();
+        if path.starts_with("/api/instances/") {
+            if !status.is_success() {
+                bail!("instance operation declined");
+            }
+            let bytes = crate::peers::read_reply(response, 64 * 1024).await?;
+            return serde_json::from_slice(&bytes).context("invalid instance response");
+        }
         let text = response.text().await.unwrap_or_default();
         let body: serde_json::Value =
             serde_json::from_str(&text).unwrap_or_else(|_| serde_json::json!({ "text": text }));

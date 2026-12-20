@@ -363,7 +363,9 @@ assert.ok(start >= 0 && end > start, "Could not identify the daemon RPC dispatch
 const dispatch = rpc.slice(start, end);
 const branches = [...dispatch.matchAll(/^        ((?:"[\w.]+?"(?: \| )?)+) =>/gm)]
   .flatMap(([, names]) => names.split(" | ").map(name => JSON.parse(name)));
-assert.deepEqual(branches.sort(), Object.keys(hostMethods).filter(name => hostMethods[name].route === "rpc").sort(),
+// The checked destination export is an internal hub-to-daemon operation;
+// the frame can only request it through the instances host actions.
+assert.deepEqual(branches.sort(), [...Object.keys(hostMethods).filter(name => hostMethods[name].route === "rpc"), "instances.export"].sort(),
   "Daemon and kit RPC methods differ");
 for (const method of Object.keys(hostMethods)) {
   assert.ok(hostDocs.includes("`" + method + "`"), `Missing HOST_API.md reference: ${method}`);

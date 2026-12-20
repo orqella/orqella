@@ -1,0 +1,78 @@
+import assert from "node:assert/strict";
+import { test } from "node:test";
+import { machine, atlasArchive } from "./fleet.mjs";
+
+test("instance exports: typed reads, one confirmed action, stale destination and withdrawal", {timeout:45000}, async t => {
+  const { chromium } = await import(process.env.PLAYWRIGHT_MODULE || "playwright");
+  const source = ["instances.read","instances.query","instances.act"];
+  const destination = ["backend","instances.export:count.v1","instances.export:increment.v1"];
+  const options = {instances:"operations",permissions:[...source,...destination]};
+  const peer = await machine(t,{...options,machineId:"studio"});
+  const hub = await machine(t,{...options,routes:[peer.routeAs("studio")]});
+  const browser = await chromium.launch({executablePath:process.env.CHROMIUM_PATH});
+  t.after(()=>browser.close());
+  const page = await browser.newPage();
+  page.setDefaultTimeout(8000);
+  const archive = atlasArchive(hub);
+  await hub.unlock(page,"/__orqella/recovery");
+  await page.locator("#install summary").first().click();
+  await page.locator('#install input[type="file"]').setInputFiles(archive);
+  page.once("dialog", dialog => dialog.accept());
+  await page.getByText("Approve and install").click();
+  await page.locator("article",{hasText:"Atlas"}).getByText("Use on this client").click();
+  await page.frameLocator("iframe").getByText("local:overview:sample:1.0.0").waitFor();
+  const headers = {"X-Orqella":"1"};
+  const grant = async (node, permissions) => {
+    const url = `${hub.origin}/api/v1/nodes/${node}/modules`;
+    const [module] = await (await page.request.get(url,{headers})).json();
+    const response = await page.request.post(`${url}/sample/permissions/reviewed`,{headers,
+      data:{permissions,permission_revision:module.permission_revision,sandbox_acknowledged:true}});
+    assert.equal(response.status(),200);
+    assert.ok(!(await response.json()).sidecar_error);
+  };
+  await grant("local",source);
+  await grant("studio",destination);
+  await page.getByRole("button",{name:"Modules",exact:true}).click();
+  await page.getByRole("button",{name:"page",exact:true}).click();
+  const frame = page.frameLocator("iframe").getByText("local:page:sample:1.0.0");
+  const call = (method,params={}) => frame.evaluate((_,[method,params]) =>
+    orqella.call(`instances.${method}`,params).catch(()=>"denied"),[method,params]);
+  const list = async () => {
+    const pending = call("list");
+    await page.getByText("Include these machines").click();
+    const rows = await pending;
+    assert.equal(rows.length,2);
+    assert.deepEqual(Object.keys(rows[1]).sort(),["current","name","ref","state"]);
+    return rows.find(row=>!row.current).ref;
+  };
+  const ref = await list();
+  const read = {ref,operation:"count.v1"};
+  const act = {ref,operation:"increment.v1"};
+  assert.deepEqual(await call("query",read),{count:0});
+  assert.equal(await call("query",act),"denied");
+  assert.equal(await call("query",{...read,input:{path:"/"}}),"denied");
+  const cancelled = call("act",act);
+  await page.getByRole("dialog").getByText("Cancel").click();
+  assert.equal(await cancelled,"denied");
+  const accepted = call("act",act);
+  await page.getByText("Run once").click();
+  assert.deepEqual(await accepted,{count:1});
+  assert.deepEqual(await call("query",read),{count:1});
+  const stale = call("open",{ref});
+  await page.getByRole("dialog").getByText("Peer").waitFor();
+  await grant("studio",["backend"]);
+  await page.getByRole("dialog").getByText("Peer").click();
+  assert.equal(await stale,"denied");
+  await frame.waitFor();
+  await grant("studio",destination);
+  assert.equal(await call("query",read),"denied");
+  const fresh = { ...read, ref: await list() };
+  assert.deepEqual(await call("query",fresh),{count:1});
+  const relist = call("list");
+  await page.getByRole("dialog").getByText("Cancel").click();
+  assert.deepEqual(await relist,[]);
+  assert.equal(await call("query",fresh),"denied");
+  const active = { ...read, ref: await list() };
+  await grant("local",["instances.read"]);
+  assert.equal(await call("query",active),"denied");
+});

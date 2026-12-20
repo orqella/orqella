@@ -109,6 +109,7 @@ const context = {
   nodes: "[node]", surface: "page|overview|settings", config: "ConfigValues",
   client: "browser|desktop|mobile", theme: "light|dark", theme_id: "string", theme_stamp: "sha256?",
   origin: "hub-origin", ws_token: "string", paused: "boolean?",
+  standalone: "boolean?", instances: "{navigation:1}?",
 };
 const transitions = {
   session: {
@@ -185,6 +186,10 @@ methods("media.record.stop", "document", "audio, mime, size after grant recheck"
 methods("system.pick_directory", "hub-selected-or-peer-self", "path or cancelled", "trusted folder picker");
 methods("module.open", "caller", "navigation receipt", "open own page");
 methods("modules.open", "owner-relative-node", "navigation receipt including woke", "verified navigation; cancel wake");
+methods("instances.pick instances.open", "same-module", "ok or cancelled", "trusted machine selection");
+methods("instances.list", "same-module", "document references and names", "review private copies");
+methods("instances.query", "same-module", "bounded named summary");
+methods("instances.act", "same-module", "bounded action result", "confirm target and input");
 methods("shell.fullscreen", "document", "ok boolean", "request native fullscreen");
 methods("external.open", "document", "ok or pending", "open directly or offer destination host");
 
@@ -245,7 +250,7 @@ export async function verifyProtocols(hostMethods, rpc) {
     if (policy.route === "rpc") assert.deepEqual(grants[method]?.sort(), [...policy.grants].sort(), `RPC grant drift: ${method}`);
   }
   return Object.fromEntries(Object.entries(hostMethods).map(([method, policy]) => [method, {
-    ...policy, ...policies[method], surfaces: ["page", "overview", "settings"],
+    ...policy, ...policies[method], surfaces: method.startsWith("instances.") ? ["page"] : ["page", "overview", "settings"],
     caller: "active module document", failure: "reject with error; withhold late results after disposal",
   }]));
 }

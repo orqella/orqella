@@ -1048,7 +1048,9 @@ ready_timeout_ms=4000
       const tokens = async () => {
         const { ws_token } = await inventory();
         const ticket = await (await post("rpc", { method: "download.prepare", params: { path: "/file" } })).json();
+        assert.ok(ticket.result?.url, "download.prepare did not issue a ticket");
         const media = await (await post("rpc", { method: "media.capability" })).json();
+        assert.ok(media.result?.prefix, "media.capability did not issue a prefix");
         const root = node === "local" ? "" : `/n/${node}`;
         return { download: ticket.result.url, media: media.result.prefix + "file",
           socket: `${hub.origin.replace("http:", "ws:")}${root}/m/streamer/ws/live?__orqella_ws=${ws_token}` };
@@ -1157,6 +1159,17 @@ ready_timeout_ms=4000
         await peer.restart();
         assert.equal((await range(beforeRestart.media))[0], 403);
         assert.equal((await range(beforeRestart.download))[0], 404);
+        // The peer can serve inventory before the restarted sidecar listens.
+        // Probe only the read-only counter, never retry a capability request.
+        const deadline = Date.now() + 4000;
+        for (;;) {
+          const probe = await (await post("rpc", {
+            method: "backend.request", params: { method: "GET", path: "/count" },
+          })).json();
+          if (probe.result === 0) break;
+          assert.ok(Date.now() < deadline, "restarted streamer did not serve its counter");
+          await delay(50);
+        }
       }
       const reconnected = await tokens();
       assert.deepEqual(await range(reconnected.media), segment);

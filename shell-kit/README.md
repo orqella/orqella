@@ -13,7 +13,7 @@ from the download being checked. In a fresh directory, with `set -e` enabled:
 
 ```sh
 set -e
-archive=orqella-shell-kit-0.1.5.tar.gz
+archive=orqella-shell-kit-0.1.6.tar.gz
 minisign -VHm "$archive.sha256" -x "$archive.sha256.minisig" -p /trusted/orqella/release/orqella-update.pub
 sha256sum "$archive" | cmp - "$archive.sha256"
 mkdir kit
@@ -863,7 +863,7 @@ export ORQELLA_TEST_DAEMON=/absolute/path/to/orqella
 node conformance/run.mjs "$ORQELLA_TEST_DAEMON" demo core
 ORQELLA="$ORQELLA_TEST_DAEMON" sh examples/atlas/build.sh . atlas
 node conformance/run.mjs "$ORQELLA_TEST_DAEMON" \
-  atlas/dist/orqella-shell-0.1.5.tar.gz core,modules,overview,settings,remote,apps,workspace,build,administration \
+  atlas/dist/orqella-shell-0.1.6.tar.gz core,modules,overview,settings,remote,apps,workspace,build,administration \
   examples/atlas/navigation.json
 ```
 

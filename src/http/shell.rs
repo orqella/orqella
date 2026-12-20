@@ -203,20 +203,13 @@ pub(super) async fn bootstrap(State(state): State<Arc<AppState>>, headers: Heade
             .into_response();
     }
     session_response(
-        &state,
+        state.issue_session(None),
         &headers,
-        None,
         json!({ "ok": true, "privileged": true }),
     )
 }
 
-fn session_response(
-    state: &AppState,
-    headers: &HeaderMap,
-    pair: Option<crate::pairing::PairLease>,
-    body: Value,
-) -> Response {
-    let session = state.issue_session(pair);
+fn session_response(session: String, headers: &HeaderMap, body: Value) -> Response {
     let secure = request_is_https(headers);
     let cookie = format!(
         "orqella_session={session}; Path=/; HttpOnly; SameSite=Strict; Max-Age=86400{}",
@@ -294,9 +287,8 @@ pub(super) async fn native_session(
     let machine_id = lease.machine_id.clone();
     state.audit("session.native_unlock", json!({ "machine_id": machine_id }));
     session_response(
-        &state,
+        state.issue_session(Some(lease)),
         &headers,
-        Some(lease),
         json!({ "ok": true, "machine_id": machine_id, "privileged": true }),
     )
 }
@@ -500,9 +492,8 @@ pub(super) async fn tailnet_session(
         }),
     );
     session_response(
-        &state,
+        state.issue_serve_session(&identity.login_name),
         &headers,
-        None,
         json!({
             "ok": true,
             "privileged": true,
@@ -804,6 +795,9 @@ pub(super) async fn info(State(state): State<Arc<AppState>>, headers: HeaderMap)
     if supports("OrqellaPageBridge/1") {
         let features = platform["features"].as_array_mut().expect("features");
         features.push(json!("modules.home"));
+        if supports("OrqellaInstancesBridge/1") {
+            features.push(json!("instances.home"));
+        }
         if supports("OrqellaDashboardBridge/1") {
             features.push(json!("dashboards.home"));
         }

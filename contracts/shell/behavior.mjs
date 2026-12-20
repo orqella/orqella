@@ -26,6 +26,8 @@ const limits = {
 };
 const preconditions = {
   "pages.access": "dashboard session revision, serving machine, verified destination and enabled page; one-use code expires after 30 seconds",
+  "instances.resolve": "checked source installation and grants, verified compatible same-module target revision; never retry actions",
+  "instances.access": "dashboard session revision, serving machine and reviewed member receipts; edits require current group revision",
   "dashboards.access": "dashboard session revision and serving machine; review saved cards before submitting approved digests; one-use code expires after 30 seconds",
   "products.package": "preview or archive digest + registry revision; unsigned Connect reports require reviewed tree SHA-256; exact repair adds generation",
   "products.publisher": "preview or publisher review digest",

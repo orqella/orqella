@@ -475,6 +475,35 @@ installed on a peer, switches the machine selector first. This is the supported
 way for an overview card to hand off to its full page; it does not grant access
 to any other module or to shell settings.
 
+## Module instances
+
+On an opted-in page, check `context.instances?.navigation === 1`. A missing
+capability means the host cannot offer this action. `context.node` remains
+the current installation; `local` is still relative to that installation.
+The trusted host resolves the following calls against its own hub:
+
+* `instances.pick` opens a machine chooser without exposing inventory to the
+  module. Cancel returns `{cancelled:true}`. A switch opens the destination's
+  entry page, disposing the caller. Save work before offering to switch;
+  don't rely on receiving a successful reply.
+* `instances.list` (`instances.read`) returns an array of
+  `{ref,name,current,state}` for this module. References are opaque and
+  expire on another list, document replacement or a grant change. Private
+  installations may need owner review. Never route by name.
+* `instances.open` (`instances.read`) takes `{ref}` and asks the host to
+  confirm navigation. No paths, module IDs or node arguments are accepted.
+* `instances.query` (`instances.read` + `instances.query`) and `instances.act`
+  (`instances.read` + `instances.act`) take `{ref, operation, input?}`. The
+  result is the declared output object of the destination export. See
+  [the instance manifest](MODULE_SPEC.md#module-instances). The host asks for
+  confirmation of each action with its input and target. A timeout, abort or
+  lost reply can mean the action already happened. Never resubmit on reconnect.
+
+Each call targets one installation. Limit parallel queries and display partial
+failures independently. Only the host can access raw inventory and grant IDs.
+On Home Screen pages `context.standalone` is true: hide download, full app
+and directory picker actions.
+
 ## `modules.open`
 
 No permission. Asks the shell to open any installed module page on a machine:

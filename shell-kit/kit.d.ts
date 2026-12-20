@@ -75,13 +75,15 @@ export interface ConfigField {
 }
 export type ConfigValues = Record<string, boolean | number | string>;
 export interface Module {
-  source: string; installed_at: string; git_signer: string | null;
+  source: string; installed_at: string; git_signer: string | null; instance_signer?: string;
   git: { is_repo: boolean; repository: string | null; repository_name: string | null; branch: string | null;
     commit: string | null; commit_short: string | null; dirty: boolean; upstream: string | null; ahead: number; behind: number };
   browser_origin_id?: string; remote_node?: string;
   icon?: string | null;
   id: string; name: string; version: string; enabled: boolean;
   api_version: string; description: string; node_scope: "hub" | "aggregate" | "node";
+  instances?: { navigation: 1; exports: Array<{ name: string; kind: "query" | "action";
+    input: Record<string, string>; output: Record<string, string> }> };
   has_page: boolean; has_overview: boolean; has_settings: boolean;
   frame_origins: string[]; permissions: string[]; granted_permissions: string[];
   pending_permissions: string[]; config: Record<string, unknown>; ws_token?: string;

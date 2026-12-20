@@ -38,6 +38,7 @@ export async function openBoard(hub, theme, message, external) {
   function surface(card, container, kind, path) {
     let view;
     view = mount(container, {
+      standalone: true,
       hub, node: card.node, module: card.module, surface: kind, path, theme, microphone,
       handlers: {
         "external.open": (request, context) => external(request, context, view.frame),

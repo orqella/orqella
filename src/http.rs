@@ -485,6 +485,14 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/api/v1/apps/access", post(app_access::issue))
         .route("/api/v1/pages/access", post(app_access::pages::issue))
         .route(
+            "/api/v1/instances",
+            post(app_access::pages::instances::handle),
+        )
+        .route(
+            "/api/v1/instances/access",
+            post(app_access::pages::group::issue),
+        )
+        .route(
             "/api/v1/dashboards/access",
             post(app_access::pages::board::issue),
         )

@@ -51,7 +51,7 @@ test("OpenAPI: validate emitted examples and live local/peer exchanges", async t
   old.listen(0, "127.0.0.1");
   await once(old, "listening");
   t.after(() => { old.close(); old.closeAllConnections(); });
-  const hub = await machine(t, { peer, apps: true, routes: [`[[peers]]
+  const hub = await machine(t, { peer, apps: true, instances: true, machineId: "hub", routes: [`[[peers]]
 id = "legacy"
 name = "Legacy"
 transport = "direct"
@@ -91,6 +91,19 @@ token = "fixture"`] });
     await sample(id);
   }
   await sample("nodes.capabilities", { params: { node: "unknown" }, status: 404 });
+  const [source] = await sample("nodes.modules", { params: { node: "local" } });
+  const { members } = await sample("instances.resolve", { body: {
+    action: "pick", node: "local", module: source.id, instance: source.instance_id, grants: source.grant_ids,
+  } });
+  const groupTarget = { machine: "hub", module: source.id };
+  const review = await sample("instances.access", { body: { ...groupTarget, action: "review" } });
+  assert.deepEqual(review.members, members);
+  const { group, revision: groupRevision } = await sample("instances.access", { body: {
+    ...groupTarget, action: "save", members: { local: members[0].receipt },
+  } });
+  for (const action of ["restore", "delete"]) {
+    await sample("instances.access", { body: { ...groupTarget, action, group, revision: groupRevision } });
+  }
   const legacy = { params: { node: "legacy" } };
   assert.equal((await sample("nodes.capabilities", legacy)).state, "unknown");
   const entry = { id: "sample", name: "Legacy", version: "1", surface: "new-surface", enabled: true,

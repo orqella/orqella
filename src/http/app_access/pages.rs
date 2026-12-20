@@ -2,17 +2,22 @@
 //! grants out of the proxy grant tables and away from dashboard handlers.
 use super::*;
 pub(in crate::http) mod board;
+pub(in crate::http) mod group;
+pub(in crate::http) mod instances;
 
 #[derive(Clone)]
 enum Scope {
     Module,
     Board(Arc<board::Board>),
+    Group(Arc<group::Group>),
+    View { grants: Value },
     Card { grants: Value, default: bool },
 }
 
 #[derive(Default)]
 pub(super) struct Pages {
     boards: Vec<std::sync::Weak<board::Board>>,
+    groups: Vec<std::sync::Weak<group::Group>>,
     codes: HashMap<String, (Instant, Arc<Page>)>,
     pub(super) live: HashMap<String, Arc<Page>>,
 }
@@ -54,6 +59,9 @@ impl Page {
     }
 
     pub(super) fn resource_root(&self, path: &str) -> Option<(String, bool)> {
+        if let Scope::Group(group) = &self.scope {
+            return group.resource_root(path).map(|root| (root, false));
+        }
         if let Scope::Board(board) = &self.scope {
             return board.cards.values().find_map(|card| {
                 let root = card.root();
@@ -68,6 +76,7 @@ impl Page {
             && self.instance == other.instance
             && match &self.scope {
                 Scope::Board(board) => board.cards.values().all(|card| card.owner.valid()),
+                Scope::Group(group) => group.active(),
                 _ => true,
             }
     }
@@ -101,6 +110,7 @@ impl Page {
                 Scope::Card { grants, .. } => {
                     m["has_overview"] == true && m["grant_ids"] == *grants
                 }
+                Scope::View { grants } => m["has_page"] == true && m["grant_ids"] == *grants,
                 _ => true,
             }
     }
@@ -113,12 +123,16 @@ impl Page {
             && self.destination.as_ref().is_none_or(PairLease::valid)
             && match (&self.scope, &self.peer) {
                 (Scope::Board(board), _) => board.active(),
+                (Scope::Group(group), _) => group.active(),
                 (_, Some(peer)) => launches::same_route(state, &self.launch.node, peer),
                 (_, None) => state.modules.get(&self.launch.module).is_some_and(|m| {
                     m.state.enabled
                         && match &self.scope {
                             Scope::Card { grants, .. } => {
                                 m.manifest.overview.is_some() && json!(m.grant_ids()) == *grants
+                            }
+                            Scope::View { grants } => {
+                                m.manifest.entry.is_some() && json!(m.grant_ids()) == *grants
                             }
                             _ => m.manifest.entry.is_some(),
                         }
@@ -282,6 +296,10 @@ fn offer(state: &AppState, mut page: Page, mut response: Value) -> Response {
         pages.boards.retain(|b| b.strong_count() > 0);
         pages.boards.push(Arc::downgrade(board));
     }
+    if let Scope::Group(group) = &page.scope {
+        pages.groups.retain(|g| g.strong_count() > 0);
+        pages.groups.push(Arc::downgrade(group));
+    }
     response["origin"] = json!(format!("http://{}", page.host));
     response["code"] = json!(code);
     pages.codes.insert(code, (now + TTL, Arc::new(page)));
@@ -346,6 +364,12 @@ pub(in crate::http) async fn serve(
         if let Some((binding, _)) = page.link_target(&state) {
             link::advertise(&state, request.headers(), &mut res, &binding);
         }
+        if let Scope::Group(group) = &page.scope {
+            res.headers_mut().insert(
+                "x-orqella-instance-group",
+                group.mount().parse().expect("validated scope"),
+            );
+        }
         if let Scope::Board(board) = &page.scope
             && let Some(icon) = &board.icon
         {
@@ -387,11 +411,35 @@ pub(in crate::http) async fn serve(
 async fn authorized(
     state: &Arc<AppState>,
     page: &Page,
-    request: Request<Body>,
+    mut request: Request<Body>,
     next: Next,
 ) -> Response {
     let scoped;
-    let page = if let Scope::Board(board) = &page.scope
+    let page = if let Scope::Group(group) = &page.scope
+        && let Some(view) = group.route(&mut request, &page.owner)
+    {
+        if request.uri().path().starts_with("/api/") {
+            let revision = shell::session_revision(state, &page.owner);
+            if !request
+                .headers()
+                .get("x-orqella-session-revision")
+                .is_some_and(|v| v == revision.as_str())
+            {
+                return *denied();
+            }
+            request.headers_mut().insert(
+                "x-orqella-session-revision",
+                shell::session_revision(state, &view.owner)
+                    .parse()
+                    .expect("revision"),
+            );
+        }
+        scoped = view;
+        if !scoped.current(state) {
+            return StatusCode::CONFLICT.into_response();
+        }
+        &scoped
+    } else if let Scope::Board(board) = &page.scope
         && let Some(card) = board.route(state, request.uri().path(), &page.owner)
     {
         scoped = card;
@@ -406,19 +454,31 @@ async fn authorized(
     let work = crate::pairing::REQUEST_ACCESS.scope(
         Some(owner.clone()),
         crate::state::AUDIT_INITIATOR.scope(
-            Some(if matches!(page.scope, Scope::Module) {
-                "Home Screen module"
-            } else {
-                "Home Screen dashboard"
+            Some(match page.scope {
+                Scope::Module => "Home Screen module",
+                Scope::View { .. } | Scope::Group(_) => "Home Screen module group",
+                _ => "Home Screen dashboard",
             }),
             dispatch(state, page, request, next),
         ),
     );
     let mut result = tokio::select! {
         biased;
-        _ = owner.clone().revoked() => return *denied(),
+        _ = owner.clone().revoked() => {
+            if matches!(page.scope, Scope::View { .. }) {
+                return StatusCode::CONFLICT.into_response();
+            }
+            return *denied();
+        },
         response = work => response,
     };
+    // A retired view or lost member is not loss of the icon's session.
+    // In particular, don't sign out a sibling window or the recovery picker.
+    if matches!(page.scope, Scope::View { .. } | Scope::Group(_))
+        && result.status() == StatusCode::UNAUTHORIZED
+    {
+        return StatusCode::CONFLICT.into_response();
+    }
     result.headers_mut().insert(
         header::CACHE_CONTROL,
         HeaderValue::from_static("private, no-store"),
@@ -454,6 +514,14 @@ async fn dispatch(
     {
         return *denied();
     }
+    if let Scope::Group(group) = &page.scope
+        && !matches!(
+            path,
+            "/" | "/__orqella/session" | "/assets/theme.css" | "/assets/module.css"
+        )
+    {
+        return group.dispatch(state, &page.owner, request).await;
+    }
     if let Scope::Board(board) = &page.scope {
         if !matches!(*request.method(), Method::GET | Method::HEAD) {
             return *denied();
@@ -473,7 +541,7 @@ async fn dispatch(
             return StatusCode::BAD_REQUEST.into_response();
         };
         if !body.for_page(&page.instance)
-            || matches!(&page.scope, Scope::Card { grants, .. } if !body.within(grants))
+            || matches!(&page.scope, Scope::Card { grants, .. } | Scope::View { grants } if !body.within(grants))
         {
             return StatusCode::FORBIDDEN.into_response();
         }
@@ -481,10 +549,14 @@ async fn dispatch(
         // reading the body, before sending even a single mutation.
         if (page.peer.is_some()
             && (launches::verified_machine(state, node).await.is_err()
-                || matches!(page.scope, Scope::Card { .. })
-                    && !selected(state.clone(), &page.launch, true)
-                        .await
-                        .is_some_and(|m| page.matches_entry(&m))))
+                || matches!(page.scope, Scope::Card { .. } | Scope::View { .. })
+                    && !selected(
+                        state.clone(),
+                        &page.launch,
+                        matches!(page.scope, Scope::Card { .. }),
+                    )
+                    .await
+                    .is_some_and(|m| page.matches_entry(&m))))
             || !page.current(state)
         {
             return *denied();
@@ -558,7 +630,7 @@ async fn dispatch(
             return *denied();
         }
         return match selected(state.clone(), &page.launch, false).await {
-            Some(entry) if entry["instance_id"] == page.instance && page.current(state) => {
+            Some(entry) if page.matches_entry(&entry) && page.current(state) => {
                 Json(json!([entry])).into_response()
             }
             _ => *denied(),
@@ -599,6 +671,7 @@ fn script(path: &str) -> Response {
     let js = match path {
         "/page.js" => include_str!("../../../web-client/home-page.js"),
         "/board.js" => include_str!("../../../web-client/home-board.js"),
+        "/group.js" => include_str!("../../../web-client/home-group.js"),
         "/kit.js" => include_str!("../../../shell-kit/kit.js"),
         "/surfaces.js" => include_str!("../../../shell-kit/surfaces.js"),
         "/origins.js" => include_str!("../../../shell-kit/origins.js"),

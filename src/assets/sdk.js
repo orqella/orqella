@@ -33,7 +33,9 @@
   // same-host module WebSocket URLs so the daemon can distinguish this frame
   // from a different module (or a navigated third-party page). Isolated module
   // origins use module-bridge.js instead; Worker sockets are not brokered yet.
-  const link = location.pathname.match(/^(\/(?:n\/[\w.-]+\/)?m\/[\w.-]+\/)(~oq-link-[0-9a-f]{32}\/)/);
+  const resourcePattern = /^(\/(?:n\/[\w.-]+\/)?m\/[\w.-]+\/)(~oq-link-[0-9a-f]{32}\/(?:~oq-view-[0-9a-f]{32}\/)?|~oq-[0-9a-f]{64}\/~oq-view-[0-9a-f]{32}\/)/;
+  const link = location.pathname.match(resourcePattern) || (location.pathname.includes("/~oq-view-") &&
+    new URL(document.baseURI).pathname.match(resourcePattern));
   function linkedResource(path) {
     return link && path.startsWith(link[1]) && !path.startsWith(link[0]) ? link[0] + path.slice(link[1].length) : path;
   }
@@ -224,7 +226,7 @@
     let inner;
     try { inner = decodeURIComponent(url.pathname.slice(prefix.length)); } catch { return ""; }
     if (/^(media|ws)\//i.test(inner) || /[%\\\x00-\x1f]/.test(inner) || /%2f/i.test(url.pathname)) return "";
-    return url.pathname + url.search;
+    return linkedResource(url.pathname) + url.search;
   }
 
   async function loadFrame(frame, value, { signal } = {}) {

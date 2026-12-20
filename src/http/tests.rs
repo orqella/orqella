@@ -6,7 +6,7 @@ use super::*;
 use axum::http::HeaderValue;
 
 #[cfg(target_os = "linux")]
-mod peer_wss;
+pub(super) mod peer_wss;
 
 #[test]
 fn documented_api_audiences_and_headers_match_the_router_guard() {

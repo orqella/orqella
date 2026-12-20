@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { discoverAdapter } from "../kit.js";
-import { createDownload, createOriginPolicy, dispatchModuleRequest, hostMethods, moduleFrameUrl, moduleIconUrl,
+import { createDownload, createOriginPolicy, createInstanceHost, dispatchModuleRequest, hostMethods, moduleFrameUrl, moduleIconUrl,
   observeModule, openModuleChannel, sameModuleDocument } from "../surfaces.js";
 
 test("frame and icon URLs preserve target, query and adapter binding without leaving module scope", () => {
@@ -84,6 +84,10 @@ const calls = [
   ["module.info"], ["system.info", "node.info"], ["system.metrics", "node.metrics"],
   ["services.list", "node.services"], ["proxy.list", "node.services"],
   ["modules.list", "modules.read"], ["nodes.list", "nodes.read"],
+  ["instances.pick", "", {}, "instances"], ["instances.list", "instances.read", {}, "instances"],
+  ["instances.open", "instances.read", { ref: "chosen" }, "instances"],
+  ["instances.query", "instances.read instances.query", { ref: "chosen", operation: "usage.v1" }, "instances"],
+  ["instances.act", "instances.read instances.act", { ref: "chosen", operation: "start.v1" }, "instances"],
   ["storage.get", "storage"], ["storage.set", "storage", { value: 42 }],
   ["proxy.status", "node.proxy:demo", { mount: "demo" }],
   ["proxy.configure", "node.proxy:demo node.proxy.manage:demo", { mount: "demo", base_url: "http://localhost" }],
@@ -170,7 +174,7 @@ for (const [method, names, params = {}, action] of calls) {
     const permissions = names ? names.split(" ") : [];
     const grant_ids = Object.fromEntries(permissions.map(p => [p, p + "-original"]));
     const module = { id: "example", version: "1", remote_node: "peer", enabled: true,
-      has_page: true, permissions, granted_permissions: permissions, grant_ids, instance_id: "first" };
+      has_page: true, instances: { navigation: 1 }, permissions, granted_permissions: permissions, grant_ids, instance_id: "first" };
     const request = { method, params };
     const owner = new AbortController();
     const events = [];
@@ -208,6 +212,7 @@ for (const [method, names, params = {}, action] of calls) {
       assert.equal(caller.documentSignal, owner.signal);
       assert.equal(caller.signal.aborted, false);
       if (action === "download") return true;
+      if (action === "instances") return result({ ok: true });
       if (action === "system.pick_directory") return result({ path: "/work" });
       if (action === "hook.open") return true;
       return result({ ok: true, private: ticket });
@@ -245,7 +250,9 @@ for (const [method, names, params = {}, action] of calls) {
     if (action) assert.equal(accepted.filter(event => event === action).length, 1);
     if (action && action !== "download" && action !== "hook.open") {
       await assert.rejects(run({ handlers: { [action]() { throw new Error(`private ${ticket}`); } } }),
-        { code: "action", message: `Could not complete ${action}.` });
+        { code: "action", message: method === "instances.act"
+          ? "Action cancelled or outcome unknown. Check the destination before retrying."
+          : `Could not complete ${action}.` });
       events.length = 0;
     }
     suspended = true;
@@ -265,6 +272,34 @@ for (const [method, names, params = {}, action] of calls) {
     else assert.equal(events.filter(event => event !== "detail").length, 1);
   });
 }
+
+test("instances: peer-relative local stays put, only a host choice can navigate, references expire", async () => {
+  const module = { id: "demo", remote_node: "studio", instance_id: "original", grant_ids: {}, instances: {
+    navigation: 1, exports: [{ name: "usage.v1", kind: "query" }] } };
+  const members = ["studio", "local"].map(node => ({ node, name: node.toUpperCase(), state: "online", revision: "private" }));
+  const calls = [], opens = [];
+  const host = createInstanceHost(async (path, {body}) => {
+    assert.equal(path, "/api/v1/instances");
+    assert.equal(body.node, "studio");
+    calls.push(body.action);
+    if (body.action === "query") return { result: { free: 42 } };
+    if (body.action === "open") return { ok:true, instance:"live", grants:{} };
+    return { members };
+  }, link => opens.push(link), { approved: true, choose: async rows => rows.at(-1) });
+  const run = (op, params = {}, nonce = "document") => host({ module, nonce, op, params },
+    { signal: new AbortController().signal, target: "studio" });
+  const rows = await run("list");
+  assert.deepEqual(rows.map(m => m.current), [true,false]);
+  assert.ok(!JSON.stringify(rows).includes("private"));
+  await assert.rejects(run("open", {ref:"local"}));
+  const ref = rows[1].ref;
+  assert.deepEqual(await run("query",{ref,operation:"usage.v1"}), {free:42});
+  await run("open",{ref});
+  assert.equal(opens[0].path,"/");
+  assert.equal(opens[0].node,"local");
+  await assert.rejects(run("open",{ref},"replacement"));
+  assert.deepEqual(calls,["list","query","open"]);
+});
 
 test("downloads: validate before delivery; unsupported, refused and malformed replies never disclose a ticket", async () => {
   const permissions = ["backend", "downloads"];

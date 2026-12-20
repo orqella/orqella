@@ -1,5 +1,6 @@
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::path::Path;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -26,6 +27,8 @@ pub struct Manifest {
     pub icon: Option<String>,
     #[serde(default)]
     pub node_scope: NodeScope,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub instances: Option<Instances>,
     #[serde(default)]
     pub permissions: Vec<String>,
     /// Optional or required module dependencies. This is metadata for install,
@@ -88,6 +91,99 @@ pub enum NodeScope {
     Node,
     Aggregate,
     Hub,
+}
+
+/// Instance navigation never implies inventory or data access. Export names
+/// are versioned and map to a fixed sidecar route, never to a caller URL.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Instances {
+    pub navigation: u8,
+    #[serde(default)]
+    pub exports: Vec<InstanceExport>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct InstanceExport {
+    pub name: String,
+    pub kind: String,
+    #[serde(default)]
+    pub input: BTreeMap<String, String>,
+    pub output: BTreeMap<String, String>,
+}
+
+fn operation_name(name: &str) -> bool {
+    name.len() <= 64
+        && name.rsplit_once(".v").is_some_and(|(stem, version)| {
+            !version.starts_with('0')
+                && version
+                    .parse::<u16>()
+                    .is_ok_and(|v| v.to_string() == version)
+                && stem.split('.').all(|s| {
+                    !s.is_empty()
+                        && s.bytes()
+                            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'_')
+                })
+        })
+}
+
+impl InstanceExport {
+    pub fn accepts(schema: &BTreeMap<String, String>, value: &serde_json::Value) -> bool {
+        value.as_object().is_some_and(|fields| {
+            fields.len() == schema.len()
+                && schema.iter().all(|(key, kind)| {
+                    fields.get(key).is_some_and(|v| match kind.as_str() {
+                        "string" => v.as_str().is_some_and(|s| s.len() <= 1024),
+                        "boolean" => v.is_boolean(),
+                        "number" => v.is_number(),
+                        _ => false,
+                    })
+                })
+        })
+    }
+}
+
+impl Instances {
+    pub fn validate(&self, permissions: &[String], sidecar: bool) -> Result<()> {
+        if self.navigation != 1 || self.exports.len() > 16 {
+            bail!("unsupported instances contract or too many exports");
+        }
+        let mut names = std::collections::HashSet::new();
+        for op in &self.exports {
+            if !operation_name(&op.name)
+                || !names.insert(op.name.as_str())
+                || !matches!(op.kind.as_str(), "query" | "action")
+                || !sidecar
+                || !permissions.iter().any(|p| p == "backend")
+                || !permissions.contains(&format!("instances.export:{}", op.name))
+            {
+                bail!(
+                    "instance exports need a unique versioned name, query/action kind, sidecar, backend and matching export grant"
+                );
+            }
+            for fields in [&op.input, &op.output] {
+                if fields.len() > 32
+                    || fields.iter().any(|(key, ty)| {
+                        key.is_empty()
+                            || key.len() > 48
+                            || !key.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+                            || !matches!(ty.as_str(), "string" | "number" | "boolean")
+                    })
+                {
+                    bail!("invalid instance export fields");
+                }
+            }
+        }
+        if permissions
+            .iter()
+            .filter_map(|p| p.strip_prefix("instances.export:"))
+            .any(|name| !names.contains(name))
+        {
+            bail!("undeclared instance export");
+        }
+        Ok(())
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
@@ -381,6 +477,15 @@ impl Manifest {
         }
         for permission in &self.permissions {
             validate_permission(permission)?;
+            if permission.starts_with("instances.") && self.instances.is_none() {
+                bail!("instance permissions require [instances]");
+            }
+        }
+        if let Some(instances) = &self.instances {
+            instances.validate(
+                &self.permissions,
+                matches!(self.backend.kind, BackendKind::Sidecar),
+            )?;
         }
         let mut dependency_ids = std::collections::HashSet::new();
         for dependency in &self.dependencies {
@@ -657,6 +762,7 @@ impl Manifest {
             description: self.description.clone(),
             icon: self.icon.clone(),
             node_scope: self.node_scope.clone(),
+            instances: self.instances.clone(),
             surface: self.ui.surface.clone(),
             has_page: self.entry.is_some(),
             has_overview: self.overview.is_some(),
@@ -768,6 +874,8 @@ pub struct ManifestSummary {
     pub description: String,
     pub icon: Option<String>,
     pub node_scope: NodeScope,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub instances: Option<Instances>,
     pub surface: Surface,
     pub has_page: bool,
     pub has_overview: bool,
@@ -998,6 +1106,9 @@ pub const IMPLEMENTED_PERMISSIONS: &[&str] = &[
     "node.services",
     "nodes.read",
     "modules.read",
+    "instances.read",
+    "instances.query",
+    "instances.act",
     "storage",
     "backend",
     "downloads",
@@ -1020,7 +1131,11 @@ pub const RESERVED_PERMISSION_PREFIXES: &[&str] = &[
 ];
 
 pub fn validate_permission(permission: &str) -> Result<()> {
-    if IMPLEMENTED_PERMISSIONS.contains(&permission) {
+    if IMPLEMENTED_PERMISSIONS.contains(&permission)
+        || permission
+            .strip_prefix("instances.export:")
+            .is_some_and(operation_name)
+    {
         return Ok(());
     }
     if let Some(mount) = permission.strip_prefix("node.proxy.manage:") {

@@ -36,6 +36,11 @@ export const hostMethods = Object.freeze({
   "system.pick_directory": policy("ui", ["fs.pick"], "system.pick_directory"),
   "module.open": policy("ui", [], "module.open"),
   "modules.open": policy("ui", [], "modules.open"),
+  "instances.pick": policy("ui", [], "instances"),
+  "instances.list": policy("ui", ["instances.read"], "instances"),
+  "instances.open": policy("ui", ["instances.read"], "instances"),
+  "instances.query": policy("ui", ["instances.read", "instances.query"], "instances"),
+  "instances.act": policy("ui", ["instances.read", "instances.act"], "instances"),
   "shell.fullscreen": policy("ui", [], "shell.fullscreen"),
   "external.open": policy("ui", [], "external.open"),
 });
@@ -200,6 +205,9 @@ const permissionDescriptions = new Map(Object.entries({
   "node.services": "Lists configured services and application mounts",
   "nodes.read": "Lists this computer and other connected machines",
   "modules.read": "Lists installed modules on this computer and connected machines",
+  "instances.read": "Lists approved machines with this module for its custom interface",
+  "instances.query": "Requests named summaries from other copies of this module",
+  "instances.act": "Requests confirmed actions on other copies of this module",
   storage: "Stores this module’s data on its machine",
   agent: "Runs your chosen coding agent, which can read and change files as you",
   backend: "Runs the module’s background program on the selected machine",
@@ -222,7 +230,7 @@ export function permissionReview(target, module) {
   const declared = new Set(module.permissions);
   const sidecar = module.backend === "sidecar";
   const unsupported = module.backend_supported === false;
-  const unavailable = name => unsupported && (name === "backend" || name === "mcp");
+  const unavailable = name => unsupported && (name === "backend" || name === "mcp" || name.startsWith("instances.export:"));
   const backendNotice = unsupported && (sidecar || declared.has("backend") || declared.has("mcp"))
     ? `No compatible backend on ${module.backend_platform || "this platform"}. Backend and MCP access require a supported version and fresh approval.`
     : "";
@@ -231,6 +239,7 @@ export function permissionReview(target, module) {
   const rows = Array.from(declared, name => {
     const proxy = /^node\.proxy(\.manage)?:(.+)$/.exec(name);
     const description = proxy ? `${proxy[1] ? "Changes the upstream URL for" : "Uses"} the ${proxy[2]} app proxy`
+      : name.startsWith("instances.export:") ? `Allows other copies to request ${name.slice(17)} (${module.instances?.exports?.find(op => op.name === name.slice(17))?.kind || "operation"})`
       : permissionDescriptions.get(name) || "";
     return Object.freeze({
       name, description, unavailable: unavailable(name), granted: module.granted_permissions?.includes(name) === true,
@@ -302,7 +311,7 @@ export function moduleFrameUrl(policy, module, surface, path, nonce, adapter = d
   return adapter.documentUrl?.(href) ?? href;
 }
 
-export function moduleContext({ module, node, surface, theme, client, isolated = false }) {
+export function moduleContext({ module, node, surface, theme, client, isolated = false, instances = false, standalone = false }) {
   const { id, name, version, api_version, description, node_scope } = module;
   const remote = node.id !== "local";
   const current = { id: "local", name: node.name, online: node.online, ...(remote && { remote: true }) };
@@ -315,6 +324,8 @@ export function moduleContext({ module, node, surface, theme, client, isolated =
       // own remote_node or copy the hub's other machines into this view.
       ...(remote && { remote_node: node.id }) },
     node: current, nodes: [current], config: module.config || {}, surface,
+    ...(instances && surface === "page" && module.instances?.navigation === 1 && { instances: { navigation: 1 } }),
+    ...(standalone && { standalone: true }),
     client: ["ios", "android"].includes(client) ? "mobile" : client === "desktop" ? "desktop" : "browser",
     theme: theme?.color_scheme === "light" ? "light" : "dark", theme_id: theme?.id || "nocturne",
     ...(/^[0-9a-f]{64}$/.test(theme?.stamp) && { theme_stamp: theme.stamp }),
@@ -480,6 +491,215 @@ function requireGrant(module, permission) {
   if (!module.permissions?.includes(permission) || !module.granted_permissions?.includes(permission)) {
     throw new HubError("permission", `Missing ${permission} permission`);
   }
+}
+
+// The sheet belongs to the host, never to an opaque frame. Machine names,
+// permission labels and versions are peer data, not HTML or route keys.
+let instanceSheet;
+function sheet(title, signal, render) {
+  signal.throwIfAborted();
+  if (instanceSheet?.isConnected) throw new Error("Machine selection already open");
+  const dialog = instanceSheet = document.createElement("dialog");
+  dialog.setAttribute("aria-label", title);
+  dialog.style.cssText = "width:min(25rem,86vw);max-height:78dvh;overflow:auto;background:var(--panel);color:var(--ink);border:1px solid var(--line);border-radius:var(--radius);padding:1rem;overflow-wrap:anywhere";
+  const add = (tag, text, parent = dialog) => {
+    const element = document.createElement(tag);
+    element.textContent = text;
+    parent.append(element);
+    return element;
+  };
+  add("strong", title);
+  return new Promise((resolve, reject) => {
+    const finish = value => {
+      signal.removeEventListener("abort", cancel);
+      dialog.close();
+      dialog.remove();
+      resolve(value);
+    };
+    const cancel = () => finish(null);
+    const button = (label, action) => {
+      const b = add("button", label);
+      b.className = "button";
+      b.style.cssText = "display:block;width:100%;min-height:44px;height:auto;white-space:normal;text-align:start;margin-top:.6rem;overflow-wrap:anywhere";
+      b.onclick = event => { if (event.isTrusted && !signal.aborted) action(); };
+      return b;
+    };
+    try {
+      render({ add, button, finish });
+      button("Cancel", cancel).autofocus = true;
+      dialog.oncancel = event => { event.preventDefault(); cancel(); };
+      signal.addEventListener("abort", cancel, { once: true });
+      document.body.append(dialog);
+      dialog.showModal();
+    } catch (error) {
+      signal.removeEventListener("abort", cancel);
+      dialog.remove();
+      reject(error);
+    }
+  });
+}
+
+function machineLabel(row, rows) {
+  return rows.some(other => other !== row && other.name === row.name) ? `${row.name} · ${row.node}` : row.name;
+}
+
+export function pickInstance(rows, current, signal) {
+  return sheet("Choose machine", signal, ({ add, button, finish }) => {
+    if (!rows.length) add("p", "No approved machines are available.");
+    const source = rows.find(row => row.node === current);
+    for (const row of rows) {
+      const active = row.node === current;
+      const unavailable = row.state !== "online";
+      const b = button(`${active ? "✓ " : ""}${machineLabel(row, rows)}${unavailable ? " · Unavailable" : ""}`,
+        () => finish(row));
+      b.disabled = active || unavailable;
+      if (active) b.setAttribute("aria-current", "true");
+      if (!active && !unavailable && source && !samePublisher(source, row)) {
+        add("small", row.signer ? `Different publisher · ${row.signer}` : "Private installation");
+      }
+    }
+  });
+}
+
+function samePublisher(source, row) {
+  return /^ml-dsa-65:[a-f0-9]{64}$/.test(source.signer) && row.signer === source.signer;
+}
+
+export function matchesInstance(module, expected) {
+  return !expected || (module?.instances?.navigation === 1 && module.instance_id === expected.instance &&
+    Object.keys(module.grant_ids || {}).length === Object.keys(expected.grants).length &&
+    Object.entries(expected.grants).every(([key, id]) => module.grant_ids?.[key] === id));
+}
+
+/** Create once per mounted surface. References never survive a new document
+ * or a grant change, and are never interpreted as a URL or a peer route. */
+export function createInstanceHost(request, open, { choose = pickInstance, approved = false } = {}) {
+  let refs = new Map(), generation, selecting = false;
+  return async ({ op, params, module, nonce }, { signal, target: node }) => {
+    const source = { node, module: module.id, instance: module.instance_id, grants: module.grant_ids };
+    const stamp = JSON.stringify([nonce, source]);
+    if (generation !== stamp) { generation = stamp; refs.clear(); }
+    async function call(action, extra = {}) {
+      const reply = await request("/api/v1/instances", { method: "POST", signal, timeoutMs: 35000,
+        body: { ...source, action, ...extra } });
+      signal.throwIfAborted();
+      if (generation !== stamp) throw new Error("Stale instance");
+      return reply;
+    }
+    const roster = async action => {
+      const { members } = await call(action);
+      if (!members.some(m => m.node === node) || new Set(members.map(m => m.node)).size !== members.length) throw new Error();
+      return members;
+    };
+    if (op === "list") {
+      // Clear before awaiting discovery, even when the new review is
+      // cancelled. An older response cannot replace a newer selection.
+      const listing = refs = new Map();
+      const members = await roster(op);
+      if (listing !== refs) throw new Error("Superseded list");
+      const current = members.find(m => m.node === node);
+      const privateCopies = members.filter(m => m.node !== node && !samePublisher(current, m));
+      if (!approved && privateCopies.length && !await sheet("Share machine names?", signal, ({ add, button, finish }) => {
+        add("p", `These copies of ${module.id} do not share a verified publisher. Include them for this document?`);
+        for (const m of privateCopies) add("p", `${m.name} · ${m.node} · ${m.version}`);
+        button("Include these machines", () => finish(true));
+      })) return [];
+      signal.throwIfAborted();
+      if (generation !== stamp || listing !== refs) throw new Error("Stale document");
+      return members.map(m => {
+        const ref = crypto.randomUUID();
+        refs.set(ref, m);
+        const matches = members.filter(other => other.name === m.name);
+        const name = matches.length > 1 ? `${m.name} (${matches.indexOf(m) + 1})` : m.name;
+        return { ref, name, current: m.node === node, state: m.state };
+      });
+    }
+    let row = refs.get(params.ref);
+    if (op !== "pick" && !row) throw new Error("Stale selection");
+    if (op === "query" || op === "act") {
+      const action = op === "act" ? "action" : "query";
+      const operation = module.instances.exports?.find(item => item.name === params.operation && item.kind === action);
+      if (!operation || row.node === node) throw new Error("Unsupported export");
+      if (op === "act" && !await sheet("Confirm remote action", signal, ({ add, button, finish }) => {
+        add("p", `${module.id} · ${row.name} (${row.node})`);
+        add("p", `${operation.name} · ${JSON.stringify(params.input ?? {})}`);
+        button("Run once", () => finish(true));
+      })) throw new Error("Cancelled");
+      if (refs.get(params.ref) !== row) throw new Error("Stale selection");
+      const result = await call(action, { target: row.node, revision: row.revision,
+        operation: operation.name, input: params.input ?? {} });
+      return result.result;
+    }
+    if (selecting) throw new Error("Selection in progress");
+    selecting = true;
+    try {
+      const members = op === "pick" ? await roster(op) : [row];
+      row = await choose(members, node, signal);
+      signal.throwIfAborted();
+      if (!row) return { cancelled: true };
+      if (!members.includes(row) || row.node === node || generation !== stamp ||
+          (op === "open" && refs.get(params.ref) !== row)) throw new Error("Invalid selection");
+      const expected = await call("open", { target: row.node, revision: row.revision });
+      if (!expected.ok || !expected.instance || !expected.grants) throw new Error();
+      await open({ module: module.id, node: row.node, path: "/", expected, revision: row.revision }, { signal });
+      return { ok: true };
+    } finally { selecting = false; }
+  };
+}
+
+/** Native setup only. A saved group can be edited from any member's page,
+ * including when another reviewed machine is temporarily unavailable. */
+export async function reviewInstances(request, target, signal) {
+  const { machine, module, node } = target;
+  const access = (action, fields = {}) => request("/api/v1/instances/access",
+    { method: "POST", body: { machine, module, action, ...fields }, signal });
+  const { members, groups } = await access("review");
+  const group = await sheet("Add to Home Screen", signal, ({ button, finish }) => {
+    button("This machine only", () => finish("single"));
+    button("Choose machines", () => finish("new"));
+    for (const saved of groups) button(`Manage · ${Object.values(saved.names).join(", ")} · ${saved.id.slice(0, 6)}`, () => finish(saved));
+  });
+  if (!group || group === "single") return group;
+  const saved = group === "new" ? null : group;
+  const selection = await sheet("Choose machines", signal, ({ add, button, finish }) => {
+    add("p", "Each installation uses its own permissions. Check the publisher before including private copies.");
+    const rows = [...members];
+    for (const [id, receipt] of Object.entries(saved?.members || {})) {
+      if (!rows.some(m => m.node === id)) rows.push({ node: id, name: saved.names[id], receipt, state: "unavailable" });
+    }
+    const boxes = rows.map(m => {
+      const label = add("label", "");
+      label.style.cssText = "display:block;margin:.8rem 0;cursor:pointer";
+      const box = add("input", "", label);
+      box.type = "checkbox";
+      box.checked = saved ? saved.members[m.node] === m.receipt : m.node === node;
+      const changed = saved?.members[m.node] && !box.checked;
+      add("strong", ` ${m.name} · ${m.node}${changed ? " · Review changes" : ""}`, label);
+      const details = m.state === "online" ? `${m.version} · ${m.signer || "Private installation"} · ${m.permissions.join(", ") || "No permissions"}` : "Unavailable · keep previous approval";
+      add("small", details, label).style.display = "block";
+      return { box, m };
+    });
+    const error = add("p", "");
+    error.setAttribute("role", "alert");
+    button("Continue", () => {
+      const chosen = boxes.filter(b => b.box.checked);
+      if (!chosen.length || chosen.length > 17) { error.textContent = "Choose 1–17 machines."; return; }
+      finish(Object.fromEntries(chosen.map(({m}) => [m.node, m.receipt])));
+    });
+    if (saved) button("Disconnect this group", () => {
+      if (confirm("Disconnect this group from all its icons?")) finish("delete");
+    });
+  });
+  if (!selection) return null;
+  const previous = saved ? { group: saved.id, revision: saved.revision } : {};
+  if (selection === "delete") { await access("delete", previous); return null; }
+  const same = saved && Object.keys(selection).length === Object.keys(saved.members).length &&
+    Object.entries(selection).every(([k, v]) => saved.members[k] === v);
+  const grant = same ? await access("restore", previous) : await access("save", { ...previous, members: selection });
+  if (![grant.group, grant.revision].every(v => /^[a-f0-9]{32}$/.test(v)) ||
+      (saved && saved.id !== grant.group) || Object.keys(selection).length !== Object.keys(grant.members).length ||
+      !Object.entries(selection).every(([k, v]) => grant.members[k] === v)) throw new Error("Group changed");
+  return { grant, mount: `instances:${module}:${grant.group}:${grant.revision}` };
 }
 
 // Existing settings pages send a layout hint without a nonce. The caller
@@ -651,10 +871,22 @@ async function dispatch({ target, module, request, handlers = {}, signal, docume
       return result;
     } catch {
       signal.throwIfAborted();
+      if (method === "instances.act") throw new HubError("action", "Action cancelled or outcome unknown. Check the destination before retrying.");
       throw new HubError("action", `Could not complete ${name}.`);
     }
   };
   if (route === "ui") {
+    if (action === "instances") {
+      if (module.instances?.navigation !== 1 || !module.instance_id || !module.has_page) {
+        throw new HubError("unsupported", "Instance navigation is unavailable.");
+      }
+      const op = method.slice("instances.".length);
+      const fields = ["act", "query"].includes(op) ? ["ref", "operation", "input"] : op === "open" ? ["ref"] : [];
+      if (Object.keys(params).some(key => !fields.includes(key)) ||
+          (fields.length && typeof params.ref !== "string") ||
+          (fields.length > 1 && typeof params.operation !== "string")) throw new HubError("arguments", "Invalid instance selection.");
+      return invoke("instances", { op, params, module, nonce: request.nonce });
+    }
     const [permission] = grants;
     async function checkGrant(checkSignal = signal) {
       signal.throwIfAborted();
@@ -844,7 +1076,7 @@ export function surfaceStartup(notify, timeout = 15000) {
 }
 
 /** One handle per document container, including duplicate cards on different targets. */
-export function mount(container, { hub, module, node, surface = "page", theme, path = "/",
+export function mount(container, { hub, module, node, surface = "page", theme, path = "/", standalone = false,
   handlers = {}, microphone, onEvent: listener = () => {}, timeout = 15000 }) {
   const failed = () => console.error("Module surface listener failed");
   function onEvent(event) {
@@ -878,7 +1110,8 @@ export function mount(container, { hub, module, node, surface = "page", theme, p
     documentId = null;
   }
   function sendContext() {
-    channel?.update(moduleContext({ module, node, surface, theme, client: hub.adapter.client, isolated: !!origin }), module.grant_ids);
+    channel?.update(moduleContext({ module, node, surface, theme, client: hub.adapter.client, isolated: !!origin,
+      instances: !!handlers.instances, standalone }), module.grant_ids);
   }
   function receive(event) {
     if (disposed || disconnected || paused || !frame.isConnected || event.source !== frame.contentWindow || event.origin !== messageOrigin ||

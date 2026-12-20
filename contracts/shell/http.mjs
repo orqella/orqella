@@ -40,7 +40,11 @@ const agent = {
 };
 const viewer = { kind: string, module: string, mount: string, path: string, url: string, title: string };
 const moduleFields = { id: moduleId, name: string, version: id, permissions: strings };
+const operationFields = map(choice("string","boolean","number"), { maxProperties: 32 });
 const manifestFields = {
+  instances: row({ navigation: literal(1), exports: distinct(row({
+    name: id, kind: choice("query","action"), input: operationFields, output: operationFields,
+  }), "name", { maxItems: 16 }) }),
   api_version: string, description: string, icon: nullable(string), node_scope: string, surface: string,
   has_page: bool, has_overview: bool, has_settings: bool, overview_default: bool, page_default: bool,
   overview_width: integer(1, 12), overview_height: integer(1, 24), frame_origins: strings,
@@ -123,7 +127,7 @@ export const schemas = {
   Module: row({ ...moduleFields, ...installed }, {
     ...manifestFields, ...revisions, permission_revision: id, access_revision: uuid, resume_id: digest, remote_node: id,
     ws_token: nullable(string), browser_origin_id: id, sidecar, source: string, installed_at: instant,
-    backend_sandbox_effective: bool, git_signer: nullable(string), config_changes: configChanges,
+    backend_sandbox_effective: bool, git_signer: nullable(string), instance_signer: id, config_changes: configChanges,
     permission_changes: row({ added: strings, removed: strings, backend_policy_changed: bool }),
     git: row({ is_repo: bool, repository: nullable(string), repository_name: nullable(string), branch: nullable(string),
       commit: nullable(string), commit_short: nullable(string), dirty: bool, upstream: nullable(string), ahead: count, behind: count }),
@@ -331,6 +335,19 @@ bind("apps.access", ref("AppAccess"), ref("AppLaunch"), "apps.access");
 const preview = { origin: { ...id, pattern: "^http://[a-f0-9]{48}\\.pages\\.orqella\\.invalid$" },
   code: { ...id, pattern: "^[a-f0-9]{32}$" } };
 bind("pages.access", row({ title: string, ...preview }), input({ machine: id, node: moduleId, module: moduleId }), "modules.home");
+const instanceSource = { node: moduleId, module: moduleId, instance: uuid, grants: map(uuid) };
+const instanceTarget = { ...instanceSource, target: moduleId, revision: digest };
+const members = distinct(row({ node: moduleId, name: string, state: string, receipt: digest, revision: digest, permissions, version: id }), "node");
+const receipts = map(digest, { minProperties: 1, maxProperties: 17, propertyNames: moduleId });
+const groupTarget = { machine: id, module: moduleId };
+const groupId = { group: preview.code, revision: preview.code };
+bind("instances.resolve", union(row({ members }), row({ ok, instance: uuid, grants: map(uuid) }), row({ result: record })),
+  union(input({ ...instanceSource, action: choice("list","pick") }), input({ ...instanceTarget, action: literal("open") }),
+    input({ ...instanceTarget, action: choice("query","action"), operation: id }, { input: record })), "modules.instances");
+bind("instances.access", union(row({ members, groups: array(record) }), row({ ...preview, ...groupId, members: receipts, title: id }), success),
+  union(input({ ...groupTarget, action: literal("review") }), input({ ...groupTarget, action: literal("save"), members: receipts }),
+    input({ ...groupTarget, ...groupId, action: literal("save"), members: receipts }),
+    input({ ...groupTarget, ...groupId, action: choice("restore","delete") })), "instances.home");
 const board = { machine: id, dashboard: dashboard.id };
 const approved = array(digest, { minItems: 1, maxItems: 64 });
 bind("dashboards.access", row({ title: string, limited: bool, approved,

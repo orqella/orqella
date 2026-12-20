@@ -109,7 +109,7 @@ async function freePort() {
 // Only synthetic credentials, inside a fresh portable home. Never log argv
 // containing proof, a configuration file, or browser requests.
 export async function machine(t, { peer, web, version = "1.0.0", permissions = [], providers = [], secondCard = false, serve = false,
-  machineId = randomUUID().replaceAll("-", ""), apps = false, routes = [], fresh = false, buildAgent,
+  machineId = randomUUID().replaceAll("-", ""), apps = false, routes = [], fresh = false, buildAgent, instances = false, loopbackFleet,
   indexUrl = "http://127.0.0.1:1/index.json" } = {}) {
   const owner = fork(new URL("./fixture-owner.mjs", import.meta.url), [daemon], {
     env: { TMPDIR: tmpdir(), TEMP: tmpdir(), SystemRoot: process.env.SystemRoot },
@@ -135,13 +135,22 @@ export async function machine(t, { peer, web, version = "1.0.0", permissions = [
     GIT_CONFIG_GLOBAL: join(home, "gitconfig"), GIT_TERMINAL_PROMPT: "0" };
   await mkdir(env.HOME);
   if (web) env.ORQELLA_WEB_DIR = web;
-  if (serve) {
+  if (serve || loopbackFleet) {
     // Simulate Serve identity on the fixture listener only. Never call a
     // real Tailscale CLI, change Serve configuration or discover peers.
+    const status = { BackendState: "Running", Self: { DNSName: "127.0.0.1." } };
+    if (loopbackFleet) {
+      if (!Number.isInteger(loopbackFleet.port) || loopbackFleet.port < 1 || loopbackFleet.port > 65535) {
+        throw new Error("Invalid loopback fixture port");
+      }
+      env.SSL_CERT_FILE = loopbackFleet.cert;
+      status.Self = { ID: "hub-1", DNSName: "hub.example.ts.net." };
+      status.Peer = { studio: { ID: "peer-1", DNSName: "127.0.0.1.", HostName: "Peer", Online: true } };
+    }
     env.ORQELLA_TAILSCALE_BIN = join(home, "test-tailnet");
     await writeFile(env.ORQELLA_TAILSCALE_BIN, `#!/bin/sh
 case "$1" in
-  status) echo '{"BackendState":"Running","Self":{"DNSName":"127.0.0.1."}}' ;;
+  status) echo '${JSON.stringify(status)}' ;;
   serve) [ "$2" = status ] && echo '{}' ;;
   whois) [ "$3" = 100.64.0.9 ] && echo '{"Node":{"StableID":"test","MachineAuthorized":true},"UserProfile":{"LoginName":"fixture@example.test"}}' ;;
   *) exit 1 ;;
@@ -175,9 +184,10 @@ ${fresh ? '[agent]\npreset = ""\ncommand = ""\nargs = []' : ""}
 [server]
 port = ${port}
 [tailnet]
-enabled = ${serve}
+enabled = ${serve || !!loopbackFleet}
 auto_serve = false
-fleet = false
+fleet = ${!!loopbackFleet}
+${loopbackFleet ? `serve_port = ${loopbackFleet.port}` : ""}
 [shell]
 auto_check = false
 auto_apply = false
@@ -190,6 +200,19 @@ ${routes.join("\n")}`);
   await writeFile(join(config, "theme.css"), ":root { --private-override: present; }");
   const sample = join(home, "sample");
   await mkdir(sample);
+  if (instances === "operations") {
+    await writeFile(join(sample, "counter.cjs"), `
+      let count = 0;
+      require("node:http").createServer((req,res) => {
+        if (req.headers["x-orqella-module-token"] !== process.env.ORQELLA_MODULE_TOKEN)
+          return res.writeHead(401).end();
+        if (req.url === "/health") return res.end("ok");
+        if (req.method !== "POST") return res.writeHead(405).end();
+        if (req.url === "/api/instances/increment.v1") count++;
+        else if (req.url !== "/api/instances/count.v1") return res.writeHead(404).end();
+        res.end(JSON.stringify({count}));
+      }).listen(Number(process.env.ORQELLA_MODULE_PORT),"127.0.0.1");`);
+  }
   await mkdir(join(home, "folders", `only-${version}`), { recursive: true });
   await writeFile(join(sample, "module.toml"), `schema = 1
 id = "sample"
@@ -200,6 +223,21 @@ entry = "index.html"
 overview = "index.html"
 settings = "index.html"
 permissions = ${JSON.stringify(permissions)}
+${instances ? "[instances]\nnavigation = 1" : ""}
+${instances === "operations" ? `
+[[instances.exports]]
+name="count.v1"
+kind="query"
+output={count="number"}
+[[instances.exports]]
+name="increment.v1"
+kind="action"
+output={count="number"}
+[backend]
+kind="sidecar"
+command=${JSON.stringify([process.execPath, "counter.cjs"])}
+sandbox=false
+ready_timeout_ms=4000` : ""}
 [ui]
 frame_origins = ${JSON.stringify(providers)}
 [[config.fields]]
@@ -242,6 +280,12 @@ window.orqella.ready(async context => {
     throw error;
   }
   document.querySelector("p").textContent = [context.node.id, context.surface, info.id, info.version].join(":");
+  if (context.instances?.navigation === 1) {
+    const pick = document.createElement("button");
+    pick.textContent = "Switch machine";
+    pick.onclick = () => window.orqella.call("instances.pick");
+    document.body.append(pick);
+  }
 });
 </script></body>`);
   if (!fresh) {

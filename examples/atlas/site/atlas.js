@@ -1,7 +1,8 @@
 import { createInventory, createPreferences, createSession, machineLabels, shellReady, watchShell } from "./runtime/kit.js";
 import { buildWorkshop, moduleAdmin, settingsFields, saveModuleSettings, themeCatalog, themeAdmin, reloadTheme } from "./runtime/admin.js";
 import { presentApp } from "./runtime/apps.js";
-import { createDownload, createFullscreen, createMicrophone, mount, openExternal, permissionReview } from "./runtime/surfaces.js";
+import { createDownload, createFullscreen, createMicrophone, mount, openExternal, permissionReview,
+  createInstanceHost, matchesInstance, reviewInstances } from "./runtime/surfaces.js";
 import { cardKey, dashboardCards, downloadDraft, draftShelf, prepareEdit, readWorkspace, retryDashboardSync, saveEdit, syncDashboard, syncFleetDashboard, visibleCard } from "./runtime/workspace.js";
 
 const machine = document.querySelector("select");
@@ -238,7 +239,7 @@ async function openPage(link, caller, dashboardId) {
   const { modules: inventory } = await selection.select(destination.id, signal);
   signal.throwIfAborted();
   const viewer = inventory.find(item => item.id === link.module && item.has_page && item.enabled);
-  if (!viewer) throw new Error("Module page unavailable on this machine.");
+  if (!viewer || !matchesInstance(viewer, link.expected)) throw new Error("Module page unavailable on this machine.");
   machine.value = destination.id;
   node = destination;
   modules = inventory;
@@ -258,14 +259,17 @@ function draw(module, surface, expanded = false, path = "/", dashboardId, replac
         hub.adapter.resolveApp && hub.adapter.openApp) {
       const target = { machine: info.config.machine_id, node: owner.id, module: module.id };
       button(root, "Add to Home Screen", async () => {
+        const choice = module.instances?.navigation === 1 && info.platform.features.includes("instances.home")
+          ? await reviewInstances(hub.request, target, pending.signal) : "single";
+        if (!choice || !root.isConnected) return;
         const signal = AbortSignal.timeout(15000);
-        const grant = await hub.request("/api/v1/pages/access", { method: "POST", body: target, signal });
+        const grant = choice.grant || await hub.request("/api/v1/pages/access", { method: "POST", body: target, signal });
         const host = new URL(grant.origin).hostname;
         if (grant.origin !== `http://${host}` || !/^[a-f0-9]{48}\.pages\.orqella\.invalid$/.test(host) ||
             !/^[a-f0-9]{32}$/.test(grant.code)) throw new Error("Invalid page grant");
-        const base = await hub.adapter.resolveApp({ host, node: target.node, mount: module.id }, signal);
+        const base = await hub.adapter.resolveApp({ host, node: choice.grant ? "local" : target.node, mount: choice.mount || module.id }, signal);
         if (!root.isConnected || node.id !== target.node) return;
-        if (!await hub.adapter.openApp({ title: `${grant.title} · ${target.node}`,
+        if (!await hub.adapter.openApp({ title: choice.grant ? module.name : `${grant.title} · ${target.node}`,
           url: `${base}/?__orqella_access=${grant.code}` })) throw new Error("Could not open the module");
       });
     }
@@ -353,6 +357,8 @@ function draw(module, surface, expanded = false, path = "/", dashboardId, replac
       },
       handlers: {
         download: createDownload(),
+        instances: surface === "page" && info.platform.features.includes("modules.instances") ?
+          createInstanceHost(hub.request, (link, caller) => openPage(link, caller, dashboardId)) : undefined,
         "module.open": ({ path }, caller) => {
           if (dashboardId) return openPage({ node: owner.id, module: module.id, path }, caller, dashboardId);
           draw(module, "page", true, path);

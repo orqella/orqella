@@ -55,6 +55,33 @@ as standalone modules. It cannot edit dashboards, install modules, review
 permissions or launch forwarded apps. Each card uses an opaque frame and
 the hub checks its own instance and permission generations on dispatch.
 
+## One module on multiple machines
+
+For modules declaring `[instances] navigation = 1`, choose **Add to Home
+Screen → Choose machines**. Check the publisher and grants of each installation.
+An icon uses the issuing hub even for remote pages. The hub can serve a
+peer-only group. Remote members require live verified Tailscale fleet identity
+and installation continuity. A paired LAN route alone is insufficient.
+
+Use the module's machine button to switch, or **Choose machine** when the
+last machine is unavailable. Storage and permissions stay with each copy.
+To edit a group choose **Add to Home Screen → Manage** and approve the
+existing icon again. New installations, code or permission changes require
+review. Return with the same verified Tailscale login, local bootstrap
+identity or native pairing that created the group. Other dashboard users
+can create their own groups but cannot list, restore or edit yours.
+Deleting the group retires its identity.
+
+**Wire contract.** `instances.home` needs `OrqellaPageBridge/1` and
+`OrqellaInstancesBridge/1`. The authenticated dashboard posts `machine`,
+`module` and `action: "review"` to `/api/v1/instances/access` for eligible
+members and saved groups. `save` takes a node-to-receipt map `members`;
+edits, `delete` and `restore` require the exact `group` and `revision`.
+The stable icon scope excludes the revision, but renewal requires it.
+Each window activates one verified member through `/api/v1/home-instances`
+and sends its own `X-Orqella-View` on subsequent module requests. A change
+retires the previous frame resources, sockets and pending replies.
+
 ## Standalone module pages
 
 Open an enabled module page on the selected machine. In the official

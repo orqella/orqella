@@ -27,7 +27,10 @@ impl RpcRequest {
         self.instance_id
             .is_some_and(|id| id.to_string() == instance)
             && self.grant_ids.is_some()
-            && !matches!(self.method.as_str(), "app.open" | "download.prepare")
+            && !matches!(
+                self.method.as_str(),
+                "app.open" | "download.prepare" | "instances.export"
+            )
     }
 }
 
@@ -101,6 +104,25 @@ fn rpc_lease(
         "services.list" | "proxy.list" => &["node.services"],
         "nodes.list" => &["nodes.read"],
         "modules.list" => &["modules.read"],
+        "instances.export" => {
+            let op = module
+                .manifest
+                .instances
+                .as_ref()
+                .and_then(|i| {
+                    i.exports.iter().find(|op| {
+                        request.params["name"] == op.name && request.params["kind"] == op.kind
+                    })
+                })
+                .ok_or(("unsupported", "Unknown instance export".into()))?;
+            if request.instance_id.is_none() || request.grant_ids.is_none() {
+                return Err((
+                    "grant_required",
+                    "Instance export requires checked grants".into(),
+                ));
+            }
+            return checked(&["backend", &format!("instances.export:{}", op.name)]);
+        }
         "storage.get" | "storage.set" => &["storage"],
         "backend.request" | "media.capability" => &["backend"],
         "download.prepare" => &["downloads", "backend"],
@@ -229,6 +251,40 @@ async fn rpc(
                 Ok(value)
             })
             .await?
+        }
+        "instances.export" => {
+            use crate::modules::manifest::InstanceExport;
+            let op = module
+                .manifest
+                .instances
+                .as_ref()
+                .and_then(|i| {
+                    i.exports
+                        .iter()
+                        .find(|op| params["name"] == op.name && params["kind"] == op.kind)
+                })
+                .context("unknown instance export")?;
+            if !InstanceExport::accepts(&op.input, &params["input"]) {
+                bail!("invalid instance input");
+            }
+            state.audit(
+                "instances.export",
+                json!({"module":module.manifest.id, "operation":op.name,"kind":op.kind}),
+            );
+            let result = tokio::time::timeout(
+                Duration::from_secs(10),
+                state.sidecars.request(
+                    &module.manifest.id,
+                    "POST",
+                    &format!("/api/instances/{}", op.name),
+                    Some(params["input"].clone()),
+                ),
+            )
+            .await??;
+            if !InstanceExport::accepts(&op.output, &result) {
+                bail!("invalid instance output");
+            }
+            Ok(result)
         }
         "backend.request" => {
             let method = params
@@ -1061,7 +1117,14 @@ mod tests {
             .iter()
             .map(String::as_str)
             .filter(|name| !name.contains(':'))
-            .chain(["fs.pick", "media.record", "mcp"])
+            .chain([
+                "fs.pick",
+                "media.record",
+                "mcp",
+                "instances.read",
+                "instances.query",
+                "instances.act",
+            ])
             .collect::<std::collections::BTreeSet<_>>();
         assert_eq!(
             exercised,

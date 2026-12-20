@@ -24,6 +24,7 @@ tokio::task_local! {
 
 struct Session {
     id: uuid::Uuid,
+    principal: [u8; 32],
     live: tokio::sync::watch::Sender<()>,
     shells: HashMap<String, uuid::Uuid>,
     expires: Instant,
@@ -921,6 +922,32 @@ impl AppState {
 impl AppState {
     /// Called only after local bootstrap, paired native or Serve verification.
     pub(crate) fn issue_session(&self, pair: Option<PairLease>) -> String {
+        let principal = pair
+            .as_ref()
+            .map_or_else(|| Sha256::digest(b"local-owner-v1").into(), |p| p.principal);
+        self.new_session(pair, principal)
+    }
+
+    // Bind durable reviews to the verified login, not a forwarded header,
+    // transient browser node ID, cookie or route.
+    pub(crate) fn issue_serve_session(&self, login: &str) -> String {
+        let login = login.trim().to_ascii_lowercase();
+        self.new_session(
+            None,
+            Sha256::digest(format!("serve-owner-v1\0{login}")).into(),
+        )
+    }
+
+    pub(crate) fn session_principal(&self, id: uuid::Uuid) -> Option<[u8; 32]> {
+        self.sessions
+            .read()
+            .expect("session lock")
+            .values()
+            .find(|s| s.id == id && s.valid(Instant::now()))
+            .map(|s| s.principal)
+    }
+
+    fn new_session(&self, pair: Option<PairLease>, principal: [u8; 32]) -> String {
         let token = uuid::Uuid::new_v4().simple().to_string();
         let now = Instant::now();
         let mut sessions = self.sessions.write().expect("session lock");
@@ -936,6 +963,7 @@ impl AppState {
             token.clone(),
             Session {
                 id: uuid::Uuid::new_v4(),
+                principal,
                 live: tokio::sync::watch::channel(()).0,
                 shells: HashMap::new(),
                 expires: now + Duration::from_secs(24 * 60 * 60),

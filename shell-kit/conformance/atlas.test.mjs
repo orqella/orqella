@@ -10,9 +10,9 @@ import { checkTraffic } from "./traffic.mjs";
 
 test("atlas 01: packaged independent UI, target isolation, shared data and recovery", { timeout: 60000 }, async t => {
   const { chromium } = await import(process.env.PLAYWRIGHT_MODULE || "playwright");
-  const studio = await machine(t, { version: "3.0.0", machineId: "studio" });
+  const studio = await machine(t, { version: "3.0.0", machineId: "studio", instances: true });
   const peer = await machine(t, { version: "2.0.0", routes: [studio.routeAs("their-route")] });
-  const hub = await machine(t, { peer, permissions: ["fs.pick"], routes: [studio.routeAs("our-route")] });
+  const hub = await machine(t, { peer, permissions: ["fs.pick"], routes: [studio.routeAs("our-route")], instances: true });
   let kit = fileURLToPath(new URL("../", import.meta.url));
   if (!existsSync(join(kit, "examples/atlas"))) {
     const out = join(hub.home, "artifacts");
@@ -164,8 +164,13 @@ test("atlas 01: packaged independent UI, target isolation, shared data and recov
   await select.selectOption("peer");
   await ready("page", "2.0.0");
   assert.equal(new URLSearchParams(await pageQuery()).has("from"), false);
-  await select.selectOption("local");
+  await select.selectOption("studio");
+  await ready("page", "3.0.0");
+  await page.frameLocator("iframe").getByText("Switch machine").click();
+  const picker = page.getByRole("dialog", { name: "Choose machine" });
+  await picker.getByRole("button").first().click();
   await ready("page", "1.0.0");
+  assert.equal(await select.inputValue(), "local");
   await page.route("**/nodes/peer/modules", async route => {
     const response = await route.fetch();
     const [module] = await response.json();

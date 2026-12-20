@@ -80,6 +80,10 @@ fn device(id: &TailnetIdentity) -> String {
 }
 
 impl Link {
+    pub(super) fn grant(&self) -> &str {
+        &self.grant
+    }
+
     fn resolve(&self, state: &AppState, access: &Access) -> Option<Route> {
         let (mut lease, target) = if let Some(page) = access.pages.live.get(&self.grant) {
             let (binding, lease) = page.link_target(state)?;

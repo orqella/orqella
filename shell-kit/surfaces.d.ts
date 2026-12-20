@@ -45,9 +45,11 @@ export interface View {
   theme?: Theme;
 }
 export function moduleContext(view: View & {
-  surface: Surface; client: Adapter["client"]; isolated?: boolean;
+  surface: Surface; client: Adapter["client"]; isolated?: boolean; instances?: boolean; standalone?: boolean;
 }): ModuleContext;
 export interface ModuleContext {
+  instances?: { navigation: 1 };
+  standalone?: true;
   node: Machine & { id: "local"; remote?: true };
   nodes: [ModuleContext["node"]];
   module: Pick<Module, "id" | "name" | "version" | "api_version" | "description" | "node_scope" |
@@ -94,7 +96,21 @@ export type ViewerLink = { module: string; path: string; node: string; title: st
 export interface ModuleLink {
   module: string; node: string; path: string; wake: boolean; woke?: boolean;
 }
+export interface InstanceRow {
+  node: string; name: string; state: string; revision?: string; receipt?: string; signer?: string | null;
+}
+export interface InstanceLink {
+  module: string; node: string; path: "/"; revision: string;
+  expected: { instance: string; grants: Record<string,string> };
+}
+export function matchesInstance(module: Module, expected?: InstanceLink["expected"]): boolean;
+export function pickInstance(rows: InstanceRow[], current: string | null, signal: AbortSignal): Promise<InstanceRow | null>;
+export function createInstanceHost(request: Session["request"], open: HostAction<InstanceLink, unknown>,
+  options?: { choose?: typeof pickInstance; approved?: boolean }): NonNullable<HostHandlers["instances"]>;
+export function reviewInstances(request: Session["request"], target: {machine:string; node:string; module:string}, signal: AbortSignal):
+  Promise<null | "single" | { grant: {title:string; group:string; revision:string; origin:string; code:string}; mount:string }>;
 export interface HostHandlers {
+  instances?: HostAction<{ op:string; params:Record<string,unknown>; module:Module; nonce:string }, unknown>;
   "system.pick_directory"?: HostAction<{
     node: string; title: string; start: string; verify(signal?: AbortSignal): Promise<void>;
   }, { path: string } | { cancelled: true }>;
@@ -140,7 +156,7 @@ export type SurfaceEvent = StartupEvent | { type: "closed" | "paused" | "resumed
   ({ type: "replaced" } & Replacement) |
   { type: "scroll"; atTop: boolean } | { type: "height"; height: number };
 export function mount(container: Element, options: View & {
-  hub: Session; surface?: Surface; path?: string; timeout?: number;
+  hub: Session; surface?: Surface; path?: string; timeout?: number; standalone?: boolean;
   microphone?: Microphone;
   handlers?: HostHandlers; onEvent?: (event: SurfaceEvent) => void;
 }): Handle;

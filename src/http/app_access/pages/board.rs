@@ -47,7 +47,7 @@ pub(in crate::http) fn changed(state: &AppState, dashboards: &[SharedDashboard])
     });
 }
 
-async fn source(
+pub(super) async fn source(
     state: &Arc<AppState>,
     node: &str,
 ) -> Option<(Option<crate::config::PeerConfig>, Vec<Value>)> {
@@ -75,7 +75,7 @@ async fn source(
 
 // A partial or legacy peer listing must never understate the permissions
 // shown at review time. The live generation is checked again on dispatch.
-fn checked_permissions(entry: &Value) -> Option<BTreeSet<&str>> {
+pub(super) fn checked_permissions(entry: &Value) -> Option<BTreeSet<&str>> {
     let grants = entry["grant_ids"].as_object()?;
     let permissions = entry["granted_permissions"]
         .as_array()?
