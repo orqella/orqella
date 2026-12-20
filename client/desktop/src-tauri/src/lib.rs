@@ -1108,9 +1108,26 @@ pub fn run() {
         .expect("error while running Orqella desktop");
 }
 
+// WebView2 presents bundled documents as HTTP. Keep these main-window
+// navigations out of ShellExecute without treating them as gateway origins.
+#[cfg(any(windows, test))]
+fn windows_bundled_page(label: &str, url: &url::Url) -> bool {
+    label == "main"
+        && matches!(
+            url.as_str(),
+            "http://tauri.localhost/"
+                | "http://tauri.localhost/index.html"
+                | "http://tauri.localhost/settings.html"
+        )
+}
+
 fn navigation_plugin<R: tauri::Runtime>(state: Arc<AppState>) -> tauri::plugin::TauriPlugin<R> {
     tauri::plugin::Builder::new("orqella-navigation")
         .on_navigation(move |_webview, url| {
+            #[cfg(windows)]
+            if windows_bundled_page(_webview.label(), url) {
+                return true;
+            }
             #[cfg(target_os = "linux")]
             if _webview.label() == "main"
                 && state
@@ -4968,6 +4985,31 @@ mod tests {
             "http://127.0.0.1.example.com:19477/",
         ] {
             assert!(!covered(url), "{url} must not reach the zoom command");
+        }
+    }
+
+    #[test]
+    fn windows_keeps_only_bundled_main_pages_inside_the_webview() {
+        let state = AppState::new();
+        for path in ["", "index.html", "settings.html"] {
+            let url = url::Url::parse(&format!("http://tauri.localhost/{path}")).unwrap();
+            assert!(windows_bundled_page("main", &url));
+            assert!(!windows_bundled_page("app", &url));
+            assert!(!desktop_navigation_allowed(&state, &url));
+        }
+        for value in [
+            "http://tauri.localhost:9477/",
+            "http://tauri.localhost.example/index.html",
+            "http://user@tauri.localhost/",
+            "http://tauri.localhost/settings.html?next=other",
+            "http://tauri.localhost/#fragment",
+            "http://tauri.localhost/another.html",
+            "https://tauri.localhost/",
+        ] {
+            assert!(!windows_bundled_page(
+                "main",
+                &url::Url::parse(value).unwrap()
+            ));
         }
     }
 

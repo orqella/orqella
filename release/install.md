@@ -11,8 +11,9 @@ For a permanent choice, open **Shells and recovery → Use on this client**,
 then choose **Open at startup** on the page you want.
 
 Install [Dashboard 0.8.5](https://github.com/orqella/orqella-shell/releases/tag/shell-v0.8.5)
-for **Open in Focus** on module pages. Desktop 0.6.1 handles `orqella://module/`
-links for the selected hub. The bundled recovery dashboard remains available
+for **Open in Focus** on module pages. Desktop handles `orqella://module/`
+links for the selected hub starting with 0.6.1. On Windows, use 0.6.2 or
+later for the startup and Settings fix. The bundled recovery dashboard remains available
 at `/__orqella/ui/embedded`.
 
 ## Upgrading from before Core 0.26.0 and Desktop 0.6.0

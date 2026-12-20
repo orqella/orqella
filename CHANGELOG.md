@@ -17,6 +17,11 @@ and desktop client are recorded here.
 - [Dashboard 0.8.5](https://github.com/orqella/orqella-shell/releases/tag/shell-v0.8.5)
   adds **Open in Focus** to compatible module pages.
 
+## Desktop 0.6.2 — 2026-12-20
+
+- On Windows, keep the startup and Settings pages inside Desktop. Opening
+  them in the default browser could leave the main window unresponsive.
+
 ## Desktop 0.6.1 and Shell Kit 0.1.9 — 2026-12-20
 
 - Desktop opens `orqella://module/files?hub=desk` in an approved Focus

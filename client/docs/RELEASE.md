@@ -27,9 +27,9 @@ cargo tauri build --bundles deb,rpm,appimage -- --locked
 Expected Linux artifacts:
 
 ```text
-target/release/bundle/deb/Orqella Desktop_0.6.1_amd64.deb
-target/release/bundle/rpm/Orqella Desktop-0.6.1-1.x86_64.rpm
-target/release/bundle/appimage/Orqella Desktop_0.6.1_amd64.AppImage
+target/release/bundle/deb/Orqella Desktop_0.6.2_amd64.deb
+target/release/bundle/rpm/Orqella Desktop-0.6.2-1.x86_64.rpm
+target/release/bundle/appimage/Orqella Desktop_0.6.2_amd64.AppImage
 ```
 
 ## Signing
@@ -56,7 +56,8 @@ and [Windows installer pairing](../../docs/WINDOWS_SIGNING.md#review-the-desktop
 4. App-origin isolation: cookie/storage leak test.
 5. Sleep/wake and network change.
 6. Disconnect, quit cleanup.
-7. Deep link `orqella://settings`.
+7. Deep link `orqella://settings`. On Windows verify that startup and
+   Settings load in the main WebView2 window without opening the browser.
 8. Notification permission and test.
 9. Microphone/Voice Assistant.
 10. Update check and signed update install.
