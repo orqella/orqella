@@ -31,6 +31,25 @@ for (const [id, version] of [["io.orqella.shell", "0.8.5"], ["io.orqella.focus",
   assert.equal(manifest.product.id, id);
   assert.equal(JSON.parse(run(...args, "--approve", digest, "--reviewed-connect", manifest.connect_report.tree_sha256)).installed, true);
 }
+const sample = join(home, "sample");
+mkdirSync(sample);
+writeFileSync(join(sample, "module.toml"), `schema=1
+id="sample"
+name="Sample"
+api_version="1"
+version="1.0.0"
+entry="index.html"
+overview="index.html"
+overview_default=true
+permissions=["storage"]
+`);
+writeFileSync(join(sample, "index.html"), `<!doctype html><p>Windows test</p><script>
+window.orqella.ready(async context => {
+  await window.orqella.call("storage.set", {key:"receipt", value:context.client + ":" + context.surface});
+  document.body.dataset.stage = "saved";
+});
+</script>`);
+run("module", "install", sample);
 const hub = spawn(cli, ["serve"], { env, stdio: "ignore" });
 let app, browser;
 function diagnose() {
@@ -60,38 +79,36 @@ async function ready(url) {
 try {
   await ready("http://127.0.0.1:9477/healthz");
   console.log("Hub ready");
-  const desktop = process.env.DIAGNOSTIC_DESKTOP ?? join(env.LOCALAPPDATA, "Orqella Desktop/orqella-desktop.exe");
-  console.log("Running", process.env.DIAGNOSTIC_DESKTOP ? "unsigned diagnostic" : "installed signed Desktop");
+  const desktop = join(env.LOCALAPPDATA, "Orqella Desktop/orqella-desktop.exe");
   app = spawn(desktop, [], { stdio: "ignore", env: { ...env,
     RUST_LOG: "orqella_desktop_lib=info,orqella_desktop_gateway=info",
-    WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS: "--remote-debugging-port=19222"
+    WEBVIEW2_USER_DATA_FOLDER: join(home, "webview")
   } });
   await ready("http://127.0.0.1:19477/healthz");
   console.log("Native gateway ready");
-  const endpoint = "http://127.0.0.1:19222";
-  await ready(endpoint + "/json/version");
-  console.log("WebView2 ready");
-  // Wait until the native launch navigation completes before attaching.
-  const deadline = Date.now() + 45000;
-  let previous;
-  while (Date.now() < deadline) {
-    const targets = await fetch(endpoint + "/json/list", {signal: AbortSignal.timeout(8000)}).then(r => r.json()).catch(() => []);
-    const labels = targets.filter(t => t.type === "page").map(t => [new URL(t.url).origin, t.title.split(/[?#]/)[0].slice(0,50)]);
-    if (JSON.stringify(labels) !== previous) console.log("Page targets", labels);
-    previous = JSON.stringify(labels);
-    if (labels.some(([origin, name]) => origin.startsWith("http://127.0.0.1:") && name === "Atlas")) break;
-    await delay(1000);
-  }
-  browser = await chromium.connectOverCDP(endpoint, {timeout: 15000});
-  const pages = browser.contexts().flatMap(context => context.pages());
-  console.log("Connected", pages.map(p => new URL(p.url()).origin));
-  const page = pages.find(p => p.url().startsWith("http://127.0.0.1:"));
-  assert.ok(page, "Atlas did not reach the Desktop gateway");
+  const receipt = () => {
+    try { return JSON.parse(readFileSync(join(home, "data/module-data/sample.json"), "utf8")).receipt; }
+    catch { return null; }
+  };
+  for (let i = 0; i < 40 && !receipt(); i++) await delay(500);
+  console.log("Native startup receipt:", receipt() === "desktop:overview" ? "desktop:overview" : "absent");
+  diagnose();
+  const ownership = execFileSync("powershell.exe", ["-NoProfile","-Command",
+    `if ((Get-NetTCPConnection -State Listen -LocalPort 19477 -LocalAddress 127.0.0.1).OwningProcess -ne ${app.pid}) { throw "Unexpected gateway owner" }
+     [bool](Get-CimInstance Win32_Process -Filter "Name='msedge.exe'" | Where-Object { $_.CommandLine -match 'http://tauri\\.localhost/' })`
+  ], {encoding:"utf8"});
+  console.log("External browser received bundled page:", ownership.trim());
+  browser = await chromium.launch({channel:"msedge"});
+  const page = await browser.newPage();
+  const proof = readFileSync(join(home,"data/bootstrap.token"), "utf8").trim();
+  try { await page.goto("http://127.0.0.1:19477/#orqella_bootstrap=" + proof); }
+  catch { throw Error("Installed gateway navigation failed"); }
   page.setDefaultTimeout(30000);
   await page.getByRole("button", { name: "Cards", exact: true }).first().waitFor();
   assert.equal(await page.evaluate(() => window.OrqellaClient.client), "desktop");
-  console.log("Atlas dashboard loaded on Windows Desktop");
-  diagnose();
+  await page.frameLocator("article iframe").first().locator('body[data-stage="saved"]').waitFor();
+  assert.equal(receipt(), "desktop:overview");
+  console.log("Atlas dashboard loaded through installed Desktop gateway in Edge");
   await page.getByRole("link", { name: "Shells and recovery" }).click();
   const once = version => page.locator("article").filter({ hasText: version })
     .getByRole("button", { name: "Use once", exact: true }).click();

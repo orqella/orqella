@@ -1111,18 +1111,6 @@ pub fn run() {
 fn navigation_plugin<R: tauri::Runtime>(state: Arc<AppState>) -> tauri::plugin::TauriPlugin<R> {
     tauri::plugin::Builder::new("orqella-navigation")
         .on_navigation(move |_webview, url| {
-            #[cfg(windows)]
-            if _webview.label() == "main"
-                && url.origin().ascii_serialization() == "http://tauri.localhost"
-                && url.username().is_empty()
-                && url.password().is_none()
-                && matches!(url.path(), "/" | "/index.html" | "/settings.html")
-                && url.query().is_none()
-                && url.fragment().is_none()
-            {
-                tracing::info!("bundled navigation allowed");
-                return true;
-            }
             #[cfg(target_os = "linux")]
             if _webview.label() == "main"
                 && state
@@ -3612,9 +3600,7 @@ async fn navigate_gateway(
         .settings_return_url
         .lock()
         .expect("settings return lock") = None;
-    tracing::info!("gateway navigation starting");
     window.navigate(url.parse()?)?;
-    tracing::info!("gateway navigation dispatched");
     Ok(())
 }
 
