@@ -5,6 +5,16 @@ and desktop client are recorded here.
 
 ## Unreleased
 
+## 0.28.0 — 2026-12-21
+
+- With Dashboard 0.9.0, add Git repositories and HTTPS module indexes
+  per machine in **Settings → General → Install module**. Updates follow
+  the installation's source. Switching sources requires a separate review.
+- Browse a machine's installed local builds and edits from another hub.
+  The destination checks the signed code, publisher and reviewed digest.
+  Runtime data, settings and permissions stay on the source.
+- `orqella module guide` explains how to prepare code for sharing.
+
 ## 0.27.3 — 2026-12-20
 
 - Open one module on a specific machine with `orqella open --focus files`

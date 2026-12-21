@@ -1,20 +1,19 @@
-## Core 0.27.3: open a module directly in Focus
+## Core 0.28.0: choose where your modules come from
 
-Finish running Terminal jobs before updating. On the serving hub, install
-and approve [Orqella Focus](https://github.com/orqella/orqella-focus#install-focus-on-a-hub)
-to use direct page shortcuts. Try `orqella open --focus files` or print
-a bookmark with `orqella open --focus terminal --node studio --no-open`
-using your machine ID instead of `studio`.
-
-Each shortcut opens Focus for one visit. Save edits before switching.
-For a permanent choice, open **Shells and recovery → Use on this client**,
-then choose **Open at startup** on the page you want.
-
-Install [Dashboard 0.8.5](https://github.com/orqella/orqella-shell/releases/tag/shell-v0.8.5)
-for **Open in Focus** on module pages. Desktop handles `orqella://module/`
-links for the selected hub starting with 0.6.1. On Windows, use 0.6.2 or
-later for the startup and Settings fix. The bundled recovery dashboard remains available
+Finish Terminal jobs before restarting. Update the serving hub and the
+machines you want to share between, then install
+[Dashboard 0.9.0](https://github.com/orqella/orqella-shell/releases/tag/shell-v0.9.0)
+on the serving hub. The embedded recovery dashboard remains available
 at `/__orqella/ui/embedded`.
+
+Select the destination machine. Under **Settings → General → Install module**,
+choose an index or add a Git repository over HTTPS or an HTTPS JSON endpoint.
+Updates stay with the original source. Removing an index keeps installed code.
+
+**Local modules** automatically includes installed local builds and edits.
+To copy one, choose the development machine's index on the destination,
+verify the signing key and review the exact code. Settings, data and grants
+stay behind. See [sharing instructions](https://github.com/orqella/orqella/blob/v0.28.0/docs/MODULE_REPOS.md#share-a-development-module-between-machines).
 
 ## Upgrading from before Core 0.26.0 and Desktop 0.6.0
 
