@@ -470,7 +470,11 @@ leaves the published code installed.
   future transport-rework item. Unsandboxed sidecars are trusted code.
 - The module index pins exact git commits or release archives plus module-tree
   digests over HTTPS, but the index document itself is not signed yet. Treat the
-  configured index repository as a trust root. Portable imports require
+  selected Git repository or HTTPS endpoint as a trust root. Custom catalogs
+  cannot confer official status. Authenticated peers can list local builds
+  and edits and request signed code exports. Machine-index installs require
+  the destination's trusted ML-DSA-65 key, bind the source machine and signer
+  to the reviewed tree, and never copy runtime data or grants. Portable imports require
   publisher trust. A privileged dashboard can approve one verified unfamiliar
   Git release or explicitly accept one unsigned checkout. Neither grants
   publisher trust. `--allow-unsigned` accepts only absent signatures.

@@ -24,6 +24,7 @@ fn local() -> Support {
             "modules.surfaces",
             "modules.lifecycle",
             "modules.lifecycle.release-review",
+            "modules.index.sources",
             "modules.rpc",
             "modules.permissions",
             "modules.permissions.reviewed",

@@ -315,6 +315,54 @@ pub fn commit_all(root: &Path, message: &str) -> Result<bool> {
     Ok(true)
 }
 
+/// Fetch only the default branch tip. Read the root blob from Git rather
+/// than checking out files, following symlinks or running checkout filters.
+pub(super) async fn index_blob(url: &str, limit: u64) -> Result<Vec<u8>> {
+    let repo = tempfile::tempdir()?;
+    let run = |args: &[&str]| {
+        let mut command = tokio::process::Command::new("git");
+        command
+            .current_dir(repo.path())
+            .args(["-c", "http.followRedirects=false"])
+            .args(safe_git_args(args))
+            .env("GIT_ALLOW_PROTOCOL", "https")
+            .env("GIT_TERMINAL_PROMPT", "0")
+            .env("GIT_HTTP_LOW_SPEED_LIMIT", "1")
+            .env("GIT_HTTP_LOW_SPEED_TIME", "15")
+            .kill_on_drop(true)
+            .stdin(Stdio::null())
+            .stderr(Stdio::null());
+        async move {
+            let result = command
+                .output()
+                .await
+                .context("Git is required for a Git index")?;
+            anyhow::ensure!(
+                result.status.success(),
+                "could not fetch index.json from the Git repository's default branch"
+            );
+            Ok::<_, anyhow::Error>(result.stdout)
+        }
+    };
+    run(&["init", "--bare", "--quiet"]).await?;
+    run(&[
+        "fetch",
+        "--depth=1",
+        "--no-tags",
+        "--no-recurse-submodules",
+        "--",
+        url,
+        "HEAD",
+    ])
+    .await?;
+    let size = run(&["cat-file", "-s", "FETCH_HEAD:index.json"]).await?;
+    anyhow::ensure!(
+        std::str::from_utf8(&size)?.trim().parse::<u64>()? <= limit,
+        "module index too large"
+    );
+    run(&["cat-file", "blob", "FETCH_HEAD:index.json"]).await
+}
+
 pub fn clone(url: &str, branch: Option<&str>, destination: &Path) -> Result<()> {
     if !util::git_available() {
         bail!("git is not installed; cannot install a module from a repository");

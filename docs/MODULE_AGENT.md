@@ -13,6 +13,24 @@ If the Orqella skill is available, load it before starting. It covers the CLI,
 the full manifest and host API contracts, themes, module repositories, and the
 public documentation map. This file is the module-specific build guide.
 
+## Build for the local index
+
+Orqella automatically lists installed local builds and customized code in
+**Settings → General → Install module → Local modules**. The next refresh
+reads the installed copy, including edits; an uninstalled working directory
+is not indexed. A managed job needs no publication step. Do not edit an
+index, publish to Git, change trust, or push code to another machine as
+part of a build.
+
+Keep the ID stable, bump the version for a release, and declare the actual
+supported platforms. Use relative paths and configurable machine-specific
+values. A trusted peer can request a signed copy of the code, including
+uncommitted files. Keep credentials, personal files, prompts and host paths
+out of it; put runtime state under `data/`. Settings, runtime data and grants
+do not travel. To share, the user selects the **destination** machine and
+chooses the development machine's index there, then reviews the code and
+permissions. See `docs/MODULE_REPOS.md`.
+
 ## What you are building
 
 An Orqella module is a self-contained dashboard page. It must work without modifying the Orqella daemon.

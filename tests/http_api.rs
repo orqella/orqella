@@ -1492,6 +1492,145 @@ async fn module_lifecycle_serves_assets_enforces_permissions_and_config() {
 }
 
 #[tokio::test]
+async fn machine_index_tracks_edits_and_installs_only_reviewed_signed_code() {
+    use orqella::config::{PeerConfig, PeerTransport, TrustedKey};
+    use orqella::modules::signing;
+    let source = Harness::new().await;
+    let destination = Harness::new().await;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let router = orqella::http::router(source.state.clone());
+    let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    let machine = source.state.config().machine_id.clone();
+    let choice = format!("machine:{machine}");
+    destination
+        .state
+        .update_config(|config| {
+            config.peers.push(PeerConfig {
+                id: "route".into(),
+                machine_id: machine.clone(),
+                name: "Workshop".into(),
+                transport: PeerTransport::Direct,
+                url: Some(format!("http://{address}")),
+                token: "peer-secret".into(),
+                priority: 100,
+                tailnet_node_id: String::new(),
+            });
+        })
+        .unwrap();
+    let call = |body| destination.json(Method::POST, "/api/v1/nodes/local/modules/lifecycle", body);
+    let read = || call(json!({"action":"index_catalog","index_source":choice}));
+    let json_ok = async |response: Response| {
+        let status = response.status();
+        let text = body_text(response).await;
+        assert_eq!(status, StatusCode::OK, "{text}");
+        serde_json::from_str::<Value>(&text).unwrap()
+    };
+    let choices = json_ok(call(json!({"action":"index_sources"})).await).await;
+    assert!(
+        choices["sources"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|s| s["source"] == choice)
+    );
+    assert_eq!(json_ok(read().await).await["modules"], json!([]));
+    let folder = tempfile::tempdir().unwrap();
+    write_module(folder.path());
+    source
+        .state
+        .modules
+        .install_new_from_path(folder.path())
+        .unwrap();
+    let root = source.paths.module_dir("test.http");
+    std::fs::create_dir_all(root.join("data")).unwrap();
+    std::fs::write(root.join("data/secret.json"), "private").unwrap();
+    let first = json_ok(read().await).await;
+    assert_eq!(first["modules"][0]["change_action"], "unavailable");
+    assert_eq!(first["trusted"], false);
+    assert!(
+        !first
+            .to_string()
+            .contains(&folder.path().display().to_string())
+    );
+    let request = |listing: &Value| {
+        json!({
+            "action":"install", "index_id":"test.http", "index_version":"0.1.0",
+            "index_source":listing["source"], "index_digest":listing["modules"][0]["index_digest"],
+            "preview":true
+        })
+    };
+    assert_eq!(
+        call(request(&first)).await.status(),
+        StatusCode::BAD_REQUEST
+    );
+    let key = signing::load_or_create_key(&source.paths).unwrap();
+    destination
+        .state
+        .update_config(|config| {
+            config.trusted_module_keys.push(TrustedKey {
+                public_key: signing::public_key_hex(&key),
+                label: "Workshop".into(),
+            });
+        })
+        .unwrap();
+    let reviewed = json_ok(call(request(&first)).await).await;
+    let apply = |listing: &Value, reviewed: &Value| {
+        let mut body = request(listing);
+        body["preview"] = json!(false);
+        body["confirmation"] = reviewed["plan"]["confirmation"].clone();
+        call(body)
+    };
+    std::fs::write(root.join("ui/index.html"), "new page").unwrap();
+    assert_eq!(
+        apply(&first, &reviewed).await.status(),
+        StatusCode::BAD_REQUEST
+    );
+    assert!(destination.state.modules.get("test.http").is_none());
+    let latest = json_ok(read().await).await;
+    assert_eq!(latest["modules"][0]["change_action"], "install");
+    let reviewed = json_ok(call(request(&latest)).await).await;
+    assert_eq!(
+        reviewed["plan"]["pending_permissions"],
+        json!(["node.info"])
+    );
+    let installed = json_ok(apply(&latest, &reviewed).await).await;
+    assert_eq!(
+        installed["module"]["source"],
+        format!("index:test.http@{}", latest["source"].as_str().unwrap())
+    );
+    let copy = destination.paths.module_dir("test.http");
+    assert!(!copy.join("data/secret.json").exists());
+    assert_eq!(
+        std::fs::read_to_string(copy.join("ui/index.html")).unwrap(),
+        "new page"
+    );
+    assert_eq!(
+        json_ok(read().await).await["modules"][0]["change_action"],
+        "installed"
+    );
+    let local = json_ok(call(json!({"action":"index_catalog","index_source":"local"})).await).await;
+    assert_eq!(
+        local["modules"],
+        json!([]),
+        "do not re-publish a clean peer install"
+    );
+    std::fs::write(root.join("ui/index.html"), "another edit").unwrap();
+    assert_eq!(
+        json_ok(read().await).await["modules"][0]["change_action"],
+        "update"
+    );
+    std::fs::write(copy.join("ui/index.html"), "custom").unwrap();
+    assert_eq!(
+        json_ok(read().await).await["modules"][0]["change_action"],
+        "customized"
+    );
+    source.state.modules.remove("test.http").unwrap();
+    assert_eq!(json_ok(read().await).await["modules"], json!([]));
+    server.abort();
+}
+
+#[tokio::test]
 async fn module_index_and_install_follow_the_selected_machine() {
     let harness = Harness::new().await;
     let peer = FakePeer::default();

@@ -427,12 +427,16 @@ pub struct ModulesConfig {
     /// Static module index consumed by Settings → Install module.
     #[serde(default = "default_module_index_url")]
     pub index_url: String,
+    /// Additional catalogs, never fallback sources for an existing install.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub indexes: Vec<String>,
 }
 
 impl Default for ModulesConfig {
     fn default() -> Self {
         Self {
             index_url: default_module_index_url(),
+            indexes: Vec::new(),
         }
     }
 }

@@ -159,6 +159,7 @@ pub struct CatalogView {
 #[derive(Debug, Serialize)]
 pub struct CatalogModule {
     pub id: String,
+    pub index_digest: Option<String>,
     pub name: String,
     pub description: String,
     pub category: String,
@@ -186,7 +187,7 @@ pub struct CatalogModule {
     pub source_type: Option<String>,
 }
 
-fn source_label(id: &str, index_url: &str) -> String {
+pub(crate) fn source_label(id: &str, index_url: &str) -> String {
     if index_url.is_empty() || index_url == crate::config::OFFICIAL_MODULE_INDEX_URL {
         format!("index:{id}")
     } else {
@@ -331,12 +332,16 @@ impl ModuleIndex {
                     .and_then(|selected| selected.distribution.backend.clone());
                 CatalogModule {
                     id: module.id.clone(),
+                    index_digest: selected
+                        .as_ref()
+                        .map(|s| s.distribution.tree_sha256.to_ascii_lowercase()),
                     name: module.name.clone(),
                     description: module.description.clone(),
                     category: module.category.clone(),
                     tags: module.tags.clone(),
                     publisher: module.publisher.clone(),
-                    official: module.official,
+                    official: module.official
+                        && index_url == crate::config::OFFICIAL_MODULE_INDEX_URL,
                     homepage: module.homepage.clone(),
                     license: module.license.clone(),
                     node_scope: module.node_scope.clone(),
@@ -537,24 +542,35 @@ fn validate_remote_url(url: &str) -> Result<()> {
     if remote_url_allowed(url) {
         Ok(())
     } else {
-        bail!("module index URLs must use HTTPS (or loopback HTTP for local testing): {url}")
+        bail!(
+            "module index URLs must use HTTPS without credentials (or loopback HTTP for local testing)"
+        )
     }
 }
 
 fn remote_url_allowed(url: &str) -> bool {
-    let value = url.trim();
-    if let Some(rest) = value.strip_prefix("https://") {
-        return !rest.is_empty() && !rest.starts_with('/');
-    }
-    let Some(rest) = value.strip_prefix("http://") else {
+    let Ok(parsed) = url::Url::parse(url) else {
         return false;
     };
-    let host = rest
-        .split(['/', ':'])
-        .next()
-        .unwrap_or_default()
-        .to_ascii_lowercase();
-    host == "127.0.0.1" || host == "localhost"
+    parsed.username().is_empty()
+        && parsed.password().is_none()
+        && !url.contains(['\\', '\r', '\n', '\t'])
+        && ((url.starts_with("https://") && !url.starts_with("https:///"))
+            || (url.starts_with("http://")
+                && matches!(parsed.host_str(), Some("127.0.0.1" | "localhost"))))
+}
+
+pub(crate) fn validate_source(source: &str) -> Result<()> {
+    let address = source.strip_prefix("git+").unwrap_or(source);
+    anyhow::ensure!(
+        address.starts_with("https://")
+            && remote_url_allowed(address)
+            && !address.contains(['?', '#'])
+            && !address.contains(char::is_whitespace)
+            && address.len() <= 2048,
+        "use an HTTPS address without credentials, query parameters or fragments"
+    );
+    Ok(())
 }
 
 pub(super) fn version_cmp(left: &str, right: &str) -> Ordering {
@@ -587,14 +603,24 @@ fn version_parts(value: &str) -> Vec<u64> {
 }
 
 pub async fn fetch(client: &reqwest::Client, index_url: &str) -> Result<ModuleIndex> {
-    let bytes = download_limited(
-        client,
-        index_url,
-        INDEX_MAX_BYTES,
-        INDEX_TIMEOUT_SECS,
-        "module index",
-    )
-    .await?;
+    let bytes = if let Some(repo) = index_url.strip_prefix("git+") {
+        validate_source(index_url)?;
+        tokio::time::timeout(
+            Duration::from_secs(INDEX_TIMEOUT_SECS),
+            git::index_blob(repo, INDEX_MAX_BYTES),
+        )
+        .await
+        .context("Git index timed out")??
+    } else {
+        download_limited(
+            client,
+            index_url,
+            INDEX_MAX_BYTES,
+            INDEX_TIMEOUT_SECS,
+            "module index",
+        )
+        .await?
+    };
     let mut index: ModuleIndex =
         serde_json::from_slice(&bytes).context("module index is not valid JSON")?;
     index.index_url = index_url.to_owned();
@@ -827,7 +853,9 @@ async fn download_limited(
     if !status.is_success() {
         bail!("{label} download returned {status}");
     }
-    if !remote_url_allowed(response.url().as_str()) {
+    if !remote_url_allowed(response.url().as_str())
+        || (url.starts_with("https://") && response.url().scheme() != "https")
+    {
         bail!("{label} redirected outside HTTPS");
     }
     if response

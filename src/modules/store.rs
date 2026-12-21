@@ -204,6 +204,11 @@ enum ChangeMode {
 }
 
 impl PreparedChange {
+    pub(crate) fn restricted(mut self) -> Self {
+        self.restricted = true;
+        self
+    }
+
     pub(crate) fn for_index_update(mut self, installed_at: String) -> Self {
         self.mode = ChangeMode::IndexUpdate(installed_at);
         self
@@ -1367,7 +1372,7 @@ impl ModuleStore {
         status.dirty || status.ahead > 0 || self.distribution_changed(id, digest)
     }
 
-    fn distribution_changed(&self, id: &str, digest: &str) -> bool {
+    pub(crate) fn distribution_changed(&self, id: &str, digest: &str) -> bool {
         self.state
             .read()
             .expect("state lock")

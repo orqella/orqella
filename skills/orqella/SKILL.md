@@ -334,11 +334,21 @@ orqella module sign ./my-page
 orqella module guide
 ```
 
-**Settings → General → Install module** browses the curated static module index
-(`orqella/orqella-module-index`). Index entries pin an exact git commit or release
-archive and the SHA-256 digest of the module tree; the daemon verifies the digest
-before installing. Override the index with `[modules] index_url` in
-`config.toml`.
+**Settings → General → Install module** selects an index for the destination
+machine. The default is `orqella/orqella-module-index`. Add a Git repository
+over HTTPS (root `index.json` on its default branch) or a compatible HTTPS
+JSON endpoint. Entries pin a commit or release archive and the module tree
+digest. Each source is independent; switching sources requires review.
+
+The local index follows installed local builds and code edits automatically.
+No manual listing, Git push or publication is needed. Standalone authors
+must refresh the installed copy after editing an external folder. Managed
+Build/Edit jobs leave installation to the daemon. Keep secrets, prompts and
+host-specific state out of code, including uncommitted files. To share,
+choose the destination, then select the development machine's index. The
+destination must trust the source's verified `orqella module key` before
+installing signed code. Never change trust as part of an agent build.
+Data, settings and grants stay behind. See `docs/MODULE_REPOS.md`.
 
 `module new`, `module dev`, `module check`, and `module guide` are the main
 authoring commands. `module guide` prints the same full module-authoring guide

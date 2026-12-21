@@ -27,13 +27,23 @@ not part of the Git cache.
 
 ## Install from the module index
 
-The dashboard lists curated modules from a static JSON index. The default is:
+Choose the **destination machine** first, then open **Settings → General →
+Install module**. The default index is:
 
 ```text
 https://raw.githubusercontent.com/orqella/orqella-module-index/main/index.json
 ```
 
-Open **Settings → General → Install module** and select a module. The daemon
+Use **Add another index** to save a source on that machine. Choose **Git
+repository** for an HTTPS clone URL with `index.json` at the root of the
+default branch (Git required), or **HTTPS endpoint** for a static file or
+service returning the same schema-1 JSON, up to 2 MiB. Use URLs without
+credentials, query strings or fragments. Orqella validates the document
+before saving. The index publisher controls which code is offered; add only
+sources you trust. Removing a source leaves installed code in place and
+stops updates from it. Matching IDs elsewhere require a source switch.
+
+Select an index and a module. The destination daemon
 resolves the newest version compatible with its platform and module API, then
 verifies one of:
 
@@ -41,19 +51,44 @@ verifies one of:
 - a release archive `sha256`, extracted tree digest, and (implicitly) its
   platform-specific backend files.
 
-Index installs do not require a publisher signature because the index pins the
+Git and HTTPS index installs do not require a publisher signature because the index pins the
 exact tree digest. Permission review is unchanged: sensitive grants still start
 pending in **Settings → Modules**.
 
-Override the index for a private mirror in `config.toml`:
+`config.toml` also supports a default override and additional indexes:
 
 ```toml
 [modules]
 index_url = "https://example.com/orqella/index.json"
+indexes = ["git+https://example.com/team/catalog.git", "https://example.org/api/modules"]
 ```
 
 The index format and first-party entries live in
 [`orqella/orqella-module-index`](https://github.com/orqella/orqella-module-index).
+
+### Share a development module between machines
+
+1. Build or edit a module on the source. For standalone development, run
+   `orqella module check .` and `orqella module dev .` after editing the
+   external source folder. A managed job installs the result itself.
+2. Choose **Local modules** on the source to see the current installed
+   builds and customizations. Refresh reads the live store, including
+   uncommitted code; removing a module drops it from the next listing.
+   Clean copies installed from other indexes are not republished.
+3. On the destination, select the source machine in the **Module index**
+   picker. It must be reachable via the destination's authenticated Orqella
+   fleet or paired route. Compare the fingerprint to `orqella module key`
+   run on the source. To trust that publisher, run
+   `orqella module trust <public-key-hex> --label "Workshop"` on the
+   destination with the full public key, then refresh.
+4. Review and confirm the selected version, source and digest. The
+   destination verifies the signed export again on apply. Runtime data,
+   settings, Git history and grants are excluded. Review permissions in
+   **Settings → Modules**. Keep secrets out of the code tree.
+
+Refresh that machine's index to review later edits, even at the same version.
+There is no background push, public upload or separate listener. An offline
+source does not prevent browsing other indexes.
 
 ## Install from a URL or path
 
@@ -187,6 +222,15 @@ orqella module delete-data weather "$SAVED" --source "$FROM"  # permanent
 The privileged `POST /api/v1/modules/lifecycle` (also under
 `/api/v1/nodes/{node}/modules/lifecycle`) accepts a JSON `action`:
 
+- On targets advertising `modules.index.sources`, `index_sources` lists
+  `sources` with a `source` selector and display `name`. `index_add` and
+  `index_remove` take `index_source` (HTTPS or `git+https://…`) and return
+  the refreshed list. `index_catalog` takes the selector as `index_source`;
+  `local` is read-only. For machine installs use the returned `source`
+  (machine ID and signer) rather than the picker value. Send `index_source`,
+  `index_id`, `index_version` and the item's `index_digest` unchanged for
+  preview and confirmation. `index_local` is the code metadata read used
+  by authenticated peers. Legacy catalog reads still use the default.
 - `install` with the install fields above, `update` with `id` and optional
   `allow_unsigned`, or `restore` with `id` and `snapshot`: first send
   `preview: true`, then repeat without preview with `confirmation` from

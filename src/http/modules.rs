@@ -1,5 +1,6 @@
 use super::*;
 use std::time::Duration;
+mod catalog;
 
 /// Remote module index reads may need to download the peer's index.
 const PEER_MODULE_INDEX_TIMEOUT_SECS: u64 = 30;
@@ -307,6 +308,10 @@ struct Lifecycle {
     allow_unsigned: bool,
     index_id: String,
     index_version: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    index_source: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    index_digest: String,
 }
 
 async fn local_lifecycle(
@@ -387,6 +392,9 @@ async fn run_lifecycle(
     let id = body.id.clone();
     let event = format!("module.{}", body.action);
     let change = match body.action.as_str() {
+        "index_sources" | "index_add" | "index_remove" | "index_catalog" | "index_local" => {
+            return catalog::manage(state, &body).await;
+        }
         "history" => {
             let history = tokio::task::spawn_blocking(move || store.history()).await??;
             return Ok(Json(history).into_response());
@@ -425,10 +433,15 @@ async fn run_lifecycle(
         }
         "install" | "update" => {
             let mut index_id = body.index_id.trim().to_owned();
+            let mut source = body.index_source.clone();
             let mut index_base = None;
             if body.action == "update" {
+                if !source.is_empty() {
+                    bail!("updates use the installed module's index");
+                }
                 let current = store.get(&id).context("module not installed")?;
                 if current.state.source.starts_with("index:") {
+                    source = catalog::update_source(&state.config(), &id, &current.state.source)?;
                     index_id = id.clone();
                     index_base = Some(current.state.installed_at);
                 } else {
@@ -436,17 +449,36 @@ async fn run_lifecycle(
                 }
             }
             if !index_id.is_empty() {
-                let url = state.config().modules.index_url.clone();
-                let index = index::fetch(&state.index_client, &url).await?;
                 let pin = body.index_version.trim();
-                let target = index.resolve(
-                    &index_id,
-                    (!pin.is_empty()).then_some(pin),
-                    &host_platform(),
-                    index::MODULE_API_VERSION,
-                )?;
-                let candidate =
-                    index::prepare(&state.index_client, Arc::clone(&store), target).await?;
+                let candidate = if source.starts_with("machine:") {
+                    if body.action == "install" && (pin.is_empty() || body.index_digest.is_empty())
+                    {
+                        bail!("refresh the machine index before installing");
+                    }
+                    if legacy_update {
+                        bail!("review shared code in Settings before updating");
+                    }
+                    catalog::prepare_shared(state, &source, &index_id, pin, &body.index_digest)
+                        .await?
+                } else {
+                    let url = catalog::index_url(&state.config(), &source)?;
+                    let index = index::fetch(&state.index_client, &url).await?;
+                    let target = index.resolve(
+                        &index_id,
+                        (!pin.is_empty()).then_some(pin),
+                        &host_platform(),
+                        index::MODULE_API_VERSION,
+                    )?;
+                    if !body.index_digest.is_empty()
+                        && !target
+                            .distribution
+                            .tree_sha256
+                            .eq_ignore_ascii_case(&body.index_digest)
+                    {
+                        bail!("module index changed; refresh before installing");
+                    }
+                    index::prepare(&state.index_client, Arc::clone(&store), target).await?
+                };
                 match index_base {
                     Some(base) => candidate.for_index_update(base),
                     None => candidate,
