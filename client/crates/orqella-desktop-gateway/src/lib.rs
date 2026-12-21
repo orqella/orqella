@@ -170,6 +170,18 @@ pub struct AppOriginRequest {
 /// Callback used by the desktop shell to show its settings page.
 pub type SettingsOpener = Arc<dyn Fn() + Send + Sync>;
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FocusShortcut {
+    pub hub: String,
+    pub node: String,
+    pub module: String,
+    pub label: String,
+    pub launcher: bool,
+}
+
+pub type ShortcutCreator = Arc<dyn Fn(FocusShortcut) -> Result<bool> + Send + Sync>;
+
 /// Callback used by the desktop shell to show a native notification.
 pub type NotificationSender = Arc<dyn Fn(String, String) + Send + Sync>;
 
@@ -452,6 +464,7 @@ struct AppOriginManager {
     origin_namespace: u8,
     app_origins: Arc<RwLock<HashMap<String, String>>>,
     csp_app_sources: Arc<RwLock<Vec<String>>>,
+    shortcut_creator: RwLock<Option<ShortcutCreator>>,
     settings_opener: Arc<RwLock<Option<SettingsOpener>>>,
     notification_sender: Arc<RwLock<Option<NotificationSender>>>,
     fullscreen_setter: Arc<RwLock<Option<FullscreenSetter>>>,
@@ -947,6 +960,7 @@ impl Gateway {
             origin_namespace: config.origin_namespace,
             app_origins: app_origins.clone(),
             csp_app_sources: csp_app_sources.clone(),
+            shortcut_creator: RwLock::new(None),
             settings_opener: settings_opener.clone(),
             notification_sender: notification_sender.clone(),
             fullscreen_setter: fullscreen_setter.clone(),
@@ -1043,6 +1057,14 @@ impl Gateway {
         self.manager.views.install(opener);
     }
 
+    pub fn set_shortcut_creator(&self, creator: ShortcutCreator) {
+        *self
+            .manager
+            .shortcut_creator
+            .write()
+            .expect("shortcut lock") = Some(creator);
+    }
+
     pub fn set_notification_sender(&self, sender: NotificationSender) {
         *self
             .manager
@@ -1109,6 +1131,7 @@ async fn spawn_shell_listener(
         .route("/__orqella/native/app-view", post(native_app_view))
         .route("/__orqella/native/notify", post(native_notify))
         .route("/__orqella/native/settings", post(native_settings))
+        .route("/__orqella/native/shortcut", post(native_shortcut))
         .route("/__orqella/native/fullscreen", post(native_fullscreen));
     #[cfg(debug_assertions)]
     {
@@ -1348,6 +1371,30 @@ async fn native_fullscreen(
     StatusCode::ACCEPTED.into_response()
 }
 
+async fn native_shortcut(
+    State(state): State<Arc<ProxyState>>,
+    headers: HeaderMap,
+    axum::Json(request): axum::Json<FocusShortcut>,
+) -> StatusCode {
+    if !native_token_ok(&state, &headers) || !headers.contains_key(ORIGIN) {
+        return StatusCode::FORBIDDEN;
+    }
+    let creator = state
+        .manager
+        .shortcut_creator
+        .read()
+        .expect("shortcut lock")
+        .clone();
+    let Some(creator) = creator else {
+        return StatusCode::SERVICE_UNAVAILABLE;
+    };
+    match tokio::task::spawn_blocking(move || creator(request)).await {
+        Ok(Ok(true)) => StatusCode::CREATED,
+        Ok(Ok(false)) => StatusCode::NO_CONTENT,
+        _ => StatusCode::BAD_REQUEST,
+    }
+}
+
 async fn native_settings(State(state): State<Arc<ProxyState>>, headers: HeaderMap) -> Response {
     if !native_identity_ok(&state, &headers) {
         return StatusCode::FORBIDDEN.into_response();
@@ -1374,6 +1421,24 @@ async fn native_shim(
     }
     let script = include_str!("adapter.js")
         .replace("__NATIVE_TOKEN__", &state.native_token)
+        .replace(
+            "__SHORTCUT__",
+            if state
+                .manager
+                .shortcut_creator
+                .read()
+                .expect("shortcut lock")
+                .is_some()
+            {
+                if cfg!(target_os = "linux") {
+                    "linux"
+                } else {
+                    "desktop"
+                }
+            } else {
+                ""
+            },
+        )
         .replace(
             "__LOCAL_SERVICE__",
             if state.manager.local_desktop() {
@@ -3661,6 +3726,55 @@ mod tests {
 
         gateway.stop().await;
         upstream_task.abort();
+    }
+
+    #[tokio::test]
+    async fn shortcut_creation_requires_the_live_shell_and_a_structured_destination() {
+        let gateway = local_desktop_gateway("127.0.0.1:1".parse().unwrap()).await;
+        gateway.set_shortcut_creator(Arc::new(|request| {
+            assert_eq!(request.module, "files");
+            Ok(request.node == "peer")
+        }));
+        let client = reqwest::Client::new();
+        let post = || {
+            client
+                .post(format!("{}__orqella/native/shortcut", gateway.base_url))
+                .header("x-orqella-native", gateway.manager.native_token.as_str())
+        };
+        let origin = gateway.base_url.trim_end_matches('/');
+        let mut data = serde_json::json!({"module":"files","node":"peer","hub":"desk","label":"Files","launcher":false});
+        for other in ["null", "https://other.example"] {
+            assert_eq!(
+                post()
+                    .header(ORIGIN, other)
+                    .json(&data)
+                    .send()
+                    .await
+                    .unwrap()
+                    .status(),
+                StatusCode::FORBIDDEN
+            );
+        }
+        assert_eq!(
+            post().json(&data).send().await.unwrap().status(),
+            StatusCode::FORBIDDEN
+        );
+        let request = || post().header(ORIGIN, origin);
+        assert_eq!(
+            request().json(&data).send().await.unwrap().status(),
+            StatusCode::CREATED
+        );
+        data["node"] = "local".into();
+        assert_eq!(
+            request().json(&data).send().await.unwrap().status(),
+            StatusCode::NO_CONTENT
+        );
+        data["path"] = "/private".into();
+        assert_eq!(
+            request().json(&data).send().await.unwrap().status(),
+            StatusCode::UNPROCESSABLE_ENTITY
+        );
+        gateway.stop().await;
     }
 
     async fn local_desktop_gateway(address: SocketAddr) -> Gateway {

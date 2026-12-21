@@ -15,6 +15,8 @@ const mobile = ["appUnavailable", "switchHub", "openConnectionSettings", "discon
   "setPullToRefresh", "download", "openExternal", "dashboardChoice", "pagePreference"];
 const cases = {
   desktop: ["resolveApp", "registerFrame", "fullscreen", "notify", "settings", "openExternal"],
+  shortcut: ["createFocusShortcut", "appLauncher"],
+  bookmark: ["setFocusTarget"],
   windowed: ["openApp", "verifiedHandoff", "appWindows"],
   connect: ["sharedOrigin", "transportId", "basePath", "resolveApp", "documentUrl"],
   mobile: [...mobile, "resolveApp", "openApp", "verifiedHandoff"],
@@ -23,13 +25,15 @@ const cases = {
 assert.deepEqual(new Set(Object.values(cases).flat()), new Set([...adapter.operations, ...adapter.flags]),
   "New or removed adapter members require an explicit client case");
 
-export function verifyBridge(source, client, enabled = true, nativeView = false) {
+export function verifyBridge(source, client, enabled = true, nativeView = false, shortcuts = false) {
   const kind = ["android", "ios"].includes(client) ? "mobile" : client;
   checkSource(client, source, "bridge", adapter);
   const window = new EventTarget();
   window.top = window;
   const location = new URL("http://127.0.0.1:41000/");
-  const parent = { __orqellaConnectFrame: () => ({ sharedOrigin: enabled, transportId: "fixture", basePath: "/fixture/" }) };
+  const parent = { __orqellaConnectFrame: () => ({ sharedOrigin: enabled, transportId: "fixture", basePath: "/fixture/",
+    ...(shortcuts && { setFocusTarget() {} }) }) };
+  if (kind === "desktop") source = source.replaceAll("__SHORTCUT__", shortcuts ? "linux" : "");
   const config = { client, origin: location.origin, apps: enabled, keepScreenOn: false, backgroundKeepAlive: false };
   vm.runInNewContext(kind === "mobile" ? `${source}(${JSON.stringify(config)});` : source,
     { window, location, parent, URL, navigator: { serviceWorker: new EventTarget() } }, { timeout: 1000 });
@@ -39,8 +43,9 @@ export function verifyBridge(source, client, enabled = true, nativeView = false)
   assert.ok(Object.isFrozen(bridge));
   const property = Object.getOwnPropertyDescriptor(window, "OrqellaClient");
   assert.ok(property.value === bridge && !property.writable && !property.configurable, `${client}: replaceable adapter`);
-  const expected = kind === "mobile" && !enabled ? mobile :
-    kind === "desktop" && nativeView ? [...cases.desktop, ...cases.windowed] : cases[kind];
+  const expected = [...(kind === "mobile" && !enabled ? mobile : cases[kind])];
+  if (kind === "desktop" && nativeView) expected.push(...cases.windowed);
+  if (shortcuts) expected.push(...(kind === "desktop" ? cases.shortcut : cases.bookmark));
   assert.deepEqual(Reflect.ownKeys(bridge).sort(), [...base, ...expected].sort(), `${client}: adapter drift`);
   for (const key of expected) assert.equal(typeof bridge[key] === "function", adapter.operations.includes(key), key);
   assert.deepEqual(Object.getOwnPropertyNames(window).sort(),
@@ -61,12 +66,13 @@ export async function checkClient(kind, root) {
   const bridge = await source(script);
   if (kind === "desktop") {
     verifyBridge(bridge, kind);
-    verifyBridge(bridge.replace("__APP_VIEW__", "yes"), kind, true, true);
+    verifyBridge(bridge.replace("__APP_VIEW__", "yes"), kind, true, true, true);
     for (const file of ["control", "open-app", "shortcut", "reconnect"]) {
       const name = `src/assets/${file}.js`;
       checkSource(name, await source(name), "controller", adapter);
     }
   } else {
+    if (kind === "connect") verifyBridge(bridge, kind, true, false, true);
     for (const client of kind === "mobile" ? ["android", "ios"] : ["connect"]) {
       for (const enabled of [true, false]) verifyBridge(bridge, client, enabled);
     }

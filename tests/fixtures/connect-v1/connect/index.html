@@ -9,10 +9,10 @@
   <link rel="canonical" href="https://orqella.io/connect/">
   <link rel="icon" href="../assets/favicon.ico" sizes="any">
   <link rel="icon" type="image/png" href="../assets/logo.png">
-  <link rel="stylesheet" href="../assets/themes/foundry.css" id="themeStylesheet">
+  <link rel="stylesheet" href="../assets/themes/night-owl.css" id="themeStylesheet">
   <link rel="stylesheet" href="../assets/styles.css">
   <link rel="stylesheet" href="../assets/home.css">
-  <link rel="stylesheet" href="./connect.css?v=20261213-1">
+  <link rel="stylesheet" href="./connect.css?v=20261220-3">
 </head>
 <body class="connect-body">
   <div class="home-app" id="app">
@@ -35,10 +35,10 @@
           <label class="theme-select home-theme" title="Preview a dashboard theme">
             <span>theme</span>
             <select id="themeSelect" aria-label="Preview a dashboard theme">
-              <option value="night-owl">Night Owl</option>
+              <option value="night-owl" selected>Night Owl</option>
               <option value="signal">Signal</option>
               <option value="daybreak">Daybreak</option>
-              <option value="foundry" selected>Foundry</option>
+              <option value="foundry">Foundry</option>
               <option value="cyber">Cyber</option>
               <option value="opaline">Opaline</option>
               <option value="frutiger-aero">Frutiger Aero</option>
@@ -68,6 +68,7 @@
         <h2>Orqella machines</h2>
         <p id="machinesHint" class="hint" role="status">Looking for Orqella hubs on your tailnet…</p>
         <div id="machines"></div>
+        <button type="button" class="button ghost" id="signOut">Sign out of Connect</button>
       </section>
 
       <details id="advanced" hidden>
@@ -90,7 +91,7 @@
     window.__ORQELLA_PUBLIC_GATEWAY__ = true;
     window.__ORQELLA_GATEWAY_BASE = "/connect";
   </script>
-  <script src="../assets/app.js?v=20261215-1"></script>
-  <script type="module" src="./gateway-controller.js?v=20261216-1"></script>
+  <script src="../assets/app.js?v=20261220-2"></script>
+  <script type="module" src="./gateway-controller.js?v=20261221-1"></script>
 </body>
 </html>

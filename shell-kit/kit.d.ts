@@ -33,6 +33,12 @@ export interface Adapter {
   readonly transportId?: string;
   readonly basePath?: string;
   documentUrl?(path: string, appHost?: string): string;
+  /** Publish a bookmark for the current Connect document, or clear it. */
+  setFocusTarget?(target: { hub: string; node: string; module: string } | null): string | null;
+  /** Optional Linux application-menu destination in addition to the desktop. */
+  readonly appLauncher?: boolean;
+  createFocusShortcut?(target: { hub: string; node: string; module: string; label: string; launcher: boolean },
+    signal?: AbortSignal): Promise<boolean>;
   readonly appUnavailable?: "webview_update" | "transport";
   resolveApp?(app: { mount: string; node: string; host: string }, signal: AbortSignal): string | Promise<string>;
   readonly verifiedHandoff?: boolean;

@@ -100,6 +100,18 @@
   window.addEventListener("pagehide", closeWindows);
   const adapter = Object.freeze({
     version: 1, client: "desktop",
+    ...("__SHORTCUT__" ? {
+      appLauncher: "__SHORTCUT__" === "linux",
+      async createFocusShortcut(target, signal) {
+        if (!navigator.userActivation?.isActive || window.OrqellaShell?.descriptor?.product?.id !== "io.orqella.focus") {
+          throw new Error("Choose Create shortcut in Focus.");
+        }
+        const response = await post("/__orqella/native/shortcut", target, signal);
+        if (response.status === 204) return false;
+        if (response.status !== 201) throw new Error("Could not save shortcut.");
+        return true;
+      },
+    } : {}),
     ...("__APP_VIEW__" === "yes" ? { openApp, verifiedHandoff: true, appWindows: true } : {}),
     async resolveApp({ node, mount, host }, signal) {
       const response = await post("/__orqella/native/app-origin", { node, mount, canonical_host: host }, signal);

@@ -30,16 +30,14 @@
       const query = location.search.slice(1).split("&").slice(1).join("&");
       history.replaceState(history.state, "", location.pathname + (query ? "?" + query : "") + location.hash);
     }
-    // The app is running on the gateway origin. It must not register its own
-    // root-scoped worker or unregister the gateway worker that proxies it.
-    try {
-      if (navigator.serviceWorker) {
-        navigator.serviceWorker.register = () => Promise.reject(
-          new Error("service workers are disabled in forwarded apps"),
-        );
-        navigator.serviceWorker.getRegistrations = () => Promise.resolve([]);
-      }
-    } catch {}
+    // Present this frame as a browser without worker support. Advertising
+    // support and then rejecting register() breaks optional PWA startup.
+    // This changes the app realm only; Connect still controls its requests.
+    if (!Reflect.deleteProperty(Navigator.prototype, "serviceWorker") && navigator.serviceWorker) {
+      navigator.serviceWorker.register = () => Promise.reject(new Error("App workers unavailable"));
+      navigator.serviceWorker.getRegistrations = () => Promise.resolve([]);
+      navigator.serviceWorker.getRegistration = () => Promise.resolve(undefined);
+    }
   }
 
   function post(message) {
@@ -58,13 +56,14 @@
     socket._receive(data);
   });
 
-  class TailnetWebSocket {
+  class TailnetWebSocket extends EventTarget {
     static CONNECTING = 0;
     static OPEN = 1;
     static CLOSING = 2;
     static CLOSED = 3;
 
     constructor(url, protocols = []) {
+      super();
       const target = new URL(url, location.href);
       const scheme = location.protocol === "https:" ? "wss:" : "ws:";
       const proxied = (target.protocol === scheme || target.protocol === location.protocol) &&
@@ -83,7 +82,9 @@
       this.onmessage = null;
       this.onerror = null;
       this.onclose = null;
-      this._listeners = new Map();
+      for (const type of ["open", "message", "error", "close"]) {
+        this.addEventListener(type, event => this[`on${type}`]?.(event));
+      }
       sockets.set(this.id, this);
       let path = `${target.pathname}${target.search}`;
       if (appOrigin && appPrefix && path.startsWith(`${appPrefix}/`)) {
@@ -98,38 +99,20 @@
       });
     }
 
-    addEventListener(type, listener) {
-      if (!this._listeners.has(type)) this._listeners.set(type, new Set());
-      this._listeners.get(type).add(listener);
-    }
-
-    removeEventListener(type, listener) {
-      this._listeners.get(type)?.delete(listener);
-    }
-
-    _dispatch(type, event) {
-      const handler = this[`on${type}`];
-      if (typeof handler === "function") handler.call(this, event);
-      for (const listener of this._listeners.get(type) || []) {
-        listener.call(this, event);
-      }
-    }
-
     _receive(message) {
       if (message.event === "open") {
         if (this.readyState !== TailnetWebSocket.CONNECTING) return;
         this.readyState = TailnetWebSocket.OPEN;
         this.protocol = message.protocol || "";
-        this._dispatch("open", new Event("open"));
+        this.dispatchEvent(new Event("open"));
       } else if (message.event === "message") {
-        this._dispatch("message", new MessageEvent("message", { data: message.data }));
+        this.dispatchEvent(new MessageEvent("message", { data: message.data }));
       } else if (message.event === "error") {
-        this._dispatch("error", new Event("error"));
+        this.dispatchEvent(new Event("error"));
       } else if (message.event === "close") {
         this.readyState = TailnetWebSocket.CLOSED;
         sockets.delete(this.id);
-        this._dispatch(
-          "close",
+        this.dispatchEvent(
           new CloseEvent("close", {
             code: message.code || 1006,
             reason: message.reason || "",
@@ -153,6 +136,13 @@
     }
   }
 
+  // Web IDL exposes the constants on instances as well as the constructor.
+  // Home Assistant checks socket.readyState === socket.OPEN after login.
+  for (const name of ["CONNECTING", "OPEN", "CLOSING", "CLOSED"]) {
+    Object.defineProperty(TailnetWebSocket.prototype, name, {
+      value: TailnetWebSocket[name], enumerable: true,
+    });
+  }
   window.WebSocket = TailnetWebSocket;
   window.addEventListener("pagehide", () => {
     for (const socket of sockets.values()) socket.close();

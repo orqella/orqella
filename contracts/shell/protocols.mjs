@@ -88,9 +88,10 @@ const adapter = {
   version: 1, clients: ["browser", "desktop", "android", "ios", "connect"],
   operations: ["documentUrl", "resolveApp", "openApp", "registerFrame", "fullscreen", "notify", "settings",
     "openExternal", "download", "disconnect", "switchHub", "openConnectionSettings", "setPullToRefresh",
-    "setKeepScreenOn", "setBackgroundKeepAlive", "dashboardChoice", "pagePreference"],
+    "setKeepScreenOn", "setBackgroundKeepAlive", "dashboardChoice", "pagePreference",
+    "setFocusTarget", "createFocusShortcut"],
   flags: ["requireIsolation", "moduleOriginSuffix", "sharedOrigin", "transportId", "basePath", "appUnavailable",
-    "verifiedHandoff", "appWindows", "keepScreenOn", "backgroundKeepAlive"],
+    "verifiedHandoff", "appWindows", "keepScreenOn", "backgroundKeepAlive", "appLauncher"],
 };
 const sequences = {
   sdk: ["frame-ready", "init+port", "context", "queued requests and ready callbacks", "context-ready if documentId", "request/response or context updates", "disconnected"],
@@ -133,7 +134,7 @@ export const protocols = {
     desktop: {
       native: [
         ["GET", "shim/{token}"], ["ANY", "health"], ["POST", "app-origin"], ["POST", "app-view"], ["POST", "notify"],
-        ["POST", "settings"], ["POST", "fullscreen"], ["ANY", "test-download"],
+        ["POST", "settings"], ["POST", "shortcut"], ["POST", "fullscreen"], ["ANY", "test-download"],
       ].map(([method, name]) => ({
         method, path: `/__orqella/native/${name}`, audience: "client-only",
         id: `desktop.${name.split("/")[0]}`, debugOnly: name === "test-download",

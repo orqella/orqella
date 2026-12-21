@@ -13,6 +13,12 @@
   padding: 24px;
 }
 
+/* Grow the list downwards without moving a Connect button under a pointer. */
+.connect-main:has(#machinesSection:not([hidden])) {
+  justify-content: flex-start;
+  padding-top: clamp(24px, 10vh, 96px);
+}
+
 .connect-launch {
   width: min(420px, 100%);
   display: grid;

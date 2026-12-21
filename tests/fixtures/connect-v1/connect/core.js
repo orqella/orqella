@@ -62,6 +62,36 @@ export function stateLabel(state) {
   }
 }
 
+// A page link can only accompany the named, already verified hub. Keep the
+// outer Connect URL and transport credentials out of the inner document.
+export function focusIntent(params) {
+  const fields = ["hub", "focus", "focusNode", "focusHub"];
+  if (!fields.slice(1).some(key => params.has(key))) return null;
+  const id = /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,95}$/;
+  if (fields.some(key => params.getAll(key).length > 1) || !params.has("hub") ||
+      !params.has("focus") || !params.has("focusHub") ||
+      fields.slice(1).some(key => params.has(key) && !id.test(params.get(key)))) return { invalid: true };
+  try {
+    const address = new URL(params.get("hub"));
+    if (address.protocol !== "https:" || address.search || address.hash) return { invalid: true };
+    const hub = normalizeHubUrl(address.href);
+    const query = new URLSearchParams();
+    for (const key of fields.slice(1)) if (params.has(key)) query.set(key, params.get(key));
+    return { hub, query: query.toString() };
+  } catch { return { invalid: true }; }
+}
+
+// Rebuild from the connected Serve address and three identifiers. The shell
+// never supplies a URL or any of the tab's internal navigation parameters.
+export function focusBookmark(origin, connectedHub, target) {
+  if (![target?.hub, target?.module, target?.node].every(id => typeof id === "string")) return null;
+  const url = new URL("/connect/", origin);
+  url.search = new URLSearchParams({ hub: connectedHub, focus: target.module,
+    focusNode: target.node, focusHub: target.hub });
+  const intent = focusIntent(url.searchParams);
+  return intent?.hub === connectedHub ? url.href : null;
+}
+
 export function parseNetMap(value) {
   if (!value) return null;
   if (typeof value === "string") {
@@ -113,7 +143,7 @@ export function hubCandidates(value, port = 9443) {
 
 // Earlier hubs omitted dashboard and api_version. A successful HTTP request
 // alone (or an unrelated service's health JSON) never identifies a hub.
-export async function probeHub(transport, url) {
+export async function probeHub(transport, url, { focus = false } = {}) {
   let response;
   try {
     response = await transport.request(`${url}/healthz`);
@@ -130,6 +160,7 @@ export async function probeHub(transport, url) {
   if (health?.ok !== true || health.name !== "Orqella") return "invalid";
   if (health.dashboard === false) return "api-only";
   if (health.dashboard !== undefined && health.dashboard !== true) return "invalid";
+  if (focus && health.focus_entry !== 1) return "update-required";
   const api = health.api_version;
   if (api !== undefined && api !== 1 && !(typeof api === "string" && /^1(?:\.\d+)*$/.test(api))) {
     return "update-required";
@@ -137,11 +168,12 @@ export async function probeHub(transport, url) {
   return "ready";
 }
 
-export async function discoverHubs(transport, candidates) {
-  const checks = await Promise.all(candidates.map(async (entry) => ({
-    ...entry,
-    status: await probeHub(transport, entry.url),
-  })));
+export async function discoverHubs(transport, candidates, onCheck) {
+  const checks = await Promise.all(candidates.map(async (entry) => {
+    const result = { ...entry, status: await probeHub(transport, entry.url) };
+    onCheck?.(result);
+    return result;
+  }));
   return {
     hubs: checks.filter(({ status }) => status === "ready"),
     incompatible: checks.filter(({ status }) => status === "api-only" || status === "update-required"),

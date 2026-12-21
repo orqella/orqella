@@ -27,9 +27,9 @@ cargo tauri build --bundles deb,rpm,appimage -- --locked
 Expected Linux artifacts:
 
 ```text
-target/release/bundle/deb/Orqella Desktop_0.6.2_amd64.deb
-target/release/bundle/rpm/Orqella Desktop-0.6.2-1.x86_64.rpm
-target/release/bundle/appimage/Orqella Desktop_0.6.2_amd64.AppImage
+target/release/bundle/deb/Orqella Desktop_0.7.0_amd64.deb
+target/release/bundle/rpm/Orqella Desktop-0.7.0-1.x86_64.rpm
+target/release/bundle/appimage/Orqella Desktop_0.7.0_amd64.AppImage
 ```
 
 ## Signing

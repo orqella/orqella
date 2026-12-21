@@ -201,6 +201,9 @@ addresses per hub and refuses to give another app an address already in use.
 - Native notifications can come from the dashboard via
   `window.OrqellaClient.notify(title, body)`; registered app frames use
   `parent.postMessage({ type: "orqella:notify", title, body }, "*")`.
+- In Focus, select the module's machine tab, then **Shortcuts → Create
+  desktop shortcut**. Confirm the destination. Linux also offers **Add to
+  app launcher**. **Copy Desktop link** uses the same destination.
 - Deep links: `orqella://settings` or, with Focus installed and approved,
   `orqella://module/terminal?hub=desk&node=studio`. Use the configured hub
   machine ID; omit `node` for its local installation. Desktop uses the

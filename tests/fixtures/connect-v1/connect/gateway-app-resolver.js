@@ -17,6 +17,7 @@
   }
   const adapter = Object.freeze({
     version: 1, client: "connect", sharedOrigin, transportId, basePath,
+    ...(link.setFocusTarget && { setFocusTarget: link.setFocusTarget }),
     resolveApp({ host }, signal) {
       signal?.throwIfAborted();
       appId(host);

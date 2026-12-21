@@ -1,18 +1,28 @@
 import { createIPN } from "./vendor/pkg.js?v=20261206-8";
-import { discoverHubs, hubCandidates, normalizeHubUrl, probeHub, summarizeNetMap } from "./core.js?v=20261213-1";
-import { appRouteFor, isAppHost, mapToHub, proxyRequest, proxyStream, rewriteModuleCsp } from "./gateway-core.js?v=20261215-1";
-import { TailnetTransport } from "./transport.js?v=20261215-2";
+import { discoverHubs, focusBookmark, focusIntent, hubCandidates, normalizeHubUrl, probeHub, summarizeNetMap } from "./core.js?v=20261221-1";
+import { appRouteFor, isAppHost, mapToHub, proxyRequest, proxyStream, rewriteModuleCsp } from "./gateway-core.js?v=20261221-1";
+import { TailnetTransport } from "./transport.js?v=20261220-1";
 
 const PUBLIC = globalThis.__ORQELLA_PUBLIC_GATEWAY__ === true;
-const SERVICE_WORKER_URL = PUBLIC ? "/connect-sw.js?v=20261215-3" : "./gateway-sw.js";
+const SERVICE_WORKER_URL = PUBLIC ? "/connect-sw.js?v=20261220-2" : "./gateway-sw.js";
 const transportId = crypto.randomUUID();
 const basePath = PUBLIC ? "/__orqella_shell/" : "/";
 const SERVICE_WORKER_SCOPE = PUBLIC ? "/" : "./";
-const LOGIN_WINDOW_NAME = `orqella-tailscale-login-${transportId}`;
+const RETURN_KEY = "orqella.connect.return";
+function takeTabValue(key) {
+  if (window !== window.top) return;
+  try {
+    const value = sessionStorage.getItem(key);
+    sessionStorage.removeItem(key);
+    if (!window.opener && /^[a-f0-9-]{36}$/.test(value)) return value;
+  } catch {}
+}
+const popupId = PUBLIC && takeTabValue("orqella.connect.popup");
+const LOGIN_WINDOW_NAME = `orqella-tailscale-login-${popupId || transportId}`;
+let tailnetNode;
 if (PUBLIC) {
   // Older public-gateway tabs kept the Tailscale node key in sessionStorage.
-  // Public module frames share this origin, so clear those old keys now that
-  // the node state is memory-only.
+  // Public module frames share this origin. Never persist key material.
   try {
     for (let index = sessionStorage.length - 1; index >= 0; index -= 1) {
       const key = sessionStorage.key(index);
@@ -21,9 +31,34 @@ if (PUBLIC) {
   } catch {}
 }
 const $ = (id) => document.getElementById(id);
+const connectTitle = document.title;
+let showingFocus = false;
+function clearBookmark() {
+  if (!showingFocus) return;
+  history.replaceState(history.state, "", "/connect/");
+  document.title = connectTitle;
+  showingFocus = false;
+}
 Object.defineProperty(window, "__orqellaConnectFrame", { value(frame) {
   if (disconnected || !connectedHub || frame !== $("shell").contentWindow) return null;
-  return Object.freeze({ sharedOrigin: PUBLIC, transportId, basePath });
+  // A WindowProxy survives navigation. A callback from a previous document
+  // must not relabel the tab after the user has left Focus for recovery.
+  const owner = frame.document;
+  clearBookmark();
+  function setFocusTarget(target) {
+    if (disconnected || frame !== $("shell").contentWindow || frame.document !== owner ||
+        frame.OrqellaShell?.descriptor?.product?.id !== "io.orqella.focus") return null;
+    const href = target && focusBookmark(location.origin, connectedHub, target);
+    if (!href) {
+      clearBookmark();
+      return null;
+    }
+    if (location.href !== href) history.replaceState(history.state, "", href);
+    document.title = `${owner.title} · Orqella`;
+    showingFocus = true;
+    return href;
+  }
+  return Object.freeze({ sharedOrigin: PUBLIC, transportId, basePath, ...(PUBLIC && { setFocusTarget }) });
 } });
 let ipn = null;
 let transport = null;
@@ -37,6 +72,7 @@ let loginPopupUrl = "";
 let discovering = false;
 let discoveryPending = false;
 let connectedHub = "";
+let selection = 0;
 const sockets = new Map();
 const appSockets = new Map();
 const appTransports = new Map();
@@ -176,6 +212,10 @@ function setState(state) {
     return;
   }
   if (state === "Running") {
+    loginUrl = "";
+    loginRequested = false;
+    connectBlocked = false;
+    showError("");
     $("start").disabled = true;
     $("start").textContent = "Connected";
     setStatus("Loading your dashboard…");
@@ -196,7 +236,7 @@ async function registerServiceWorker() {
   if (!registration.installing && !registration.waiting) await registration.update().catch(() => {});
   if (PUBLIC) {
     await waitForGateway(registration);
-    await workerLease("orqella.controller.ready");
+    tailnetNode = await workerLease("orqella.controller.ready", takeTabValue(RETURN_KEY));
     return;
   }
   await navigator.serviceWorker.ready;
@@ -234,10 +274,10 @@ function waitForGateway(registration) {
   });
 }
 
-async function workerLease(type) {
+async function workerLease(type, ticket) {
   const worker = navigator.serviceWorker.controller;
   if (!worker || disconnected) throw new Error("Reload Connect to activate the gateway.");
-  await new Promise((resolve, reject) => {
+  return new Promise((resolve, reject) => {
     const channel = new MessageChannel();
     const timer = setTimeout(() => {
       channel.port1.close();
@@ -247,10 +287,10 @@ async function workerLease(type) {
       if (data?.transportId !== transportId) return;
       clearTimeout(timer);
       channel.port1.close();
-      if (data.bound === true && worker === navigator.serviceWorker.controller && !disconnected) resolve();
+      if (data.bound === true && worker === navigator.serviceWorker.controller && !disconnected) resolve(data.node);
       else reject(new Error("Gateway changed. Reload Connect to reconnect."));
     };
-    worker.postMessage({ type, transportId }, [channel.port2]);
+    worker.postMessage({ type, transportId, ticket }, [channel.port2]);
   });
 }
 
@@ -268,8 +308,26 @@ function wireServiceWorker() {
   if (serviceWorkerWired) return;
   serviceWorkerWired = true;
   if (PUBLIC) {
+    const worker = navigator.serviceWorker.controller;
+    const post = worker.postMessage.bind(worker);
     navigator.serviceWorker.addEventListener("controllerchange", disconnect);
-    window.addEventListener("pagehide", disconnect);
+    window.addEventListener("pagehide", event => {
+      // Only leave an opaque, single-use ticket in the departing tab. Each
+      // new page still needs a new transport, hub session and app grants.
+      if (event.isTrusted && lastState === "Running" &&
+          tailnetNode?.state.size && worker === navigator.serviceWorker.controller) {
+        try {
+          const ticket = crypto.randomUUID();
+          sessionStorage.setItem(RETURN_KEY, ticket);
+          post({ type: "orqella.controller.park", transportId, ticket, node: tailnetNode });
+        } catch {}
+      }
+      disconnect();
+    }, { once: true });
+    window.addEventListener("pageshow", event => {
+      // Back/Forward cache can restore a torn-down transport and WASM VM.
+      if (event.persisted) location.reload();
+    });
     const resume = () => { if (!document.hidden && !disconnected) void checkLease(); };
     window.addEventListener("focus", resume);
     document.addEventListener("visibilitychange", resume);
@@ -312,24 +370,27 @@ function wireServiceWorker() {
       }
       return;
     }
+    let response;
     try {
-      const response = rewriteModuleCsp(
+      response = rewriteModuleCsp(
         await proxyRequest(scoped, hub, event.data.request, appOptions),
         event.data.request.path,
         location.origin,
         PUBLIC && !appOptions.appOrigin,
       );
-      if (disconnected) port.postMessage({ ok: false, error: "Connection lost" });
-      else port.postMessage({ reached: true, ...response }, [response.body]);
+      if (disconnected) throw new Error("Connection lost");
+      port.postMessage({ reached: true, ...response }, [response.body]);
     } catch (error) {
+      if (response?.body instanceof ReadableStream) await response.body.cancel();
       port.postMessage({ ok: false, error: String(error?.message || error) });
     }
   });
 }
 
 let disconnected = false;
-function disconnect() {
+function disconnect({ signedOut = false } = {}) {
   if (disconnected) return;
+  if (signedOut) clearBookmark();
   disconnected = true;
   connectBlocked = true;
   connectedHub = "";
@@ -349,7 +410,9 @@ function disconnect() {
   $("connectStatus").hidden = true;
   $("connectForm").hidden = $("machinesSection").hidden = $("advanced").hidden = true;
   $("error").hidden = false;
-  $("error").textContent = "Connection lost. Reload Connect to reconnect to your hub.";
+  $("error").textContent = signedOut
+    ? "Signed out of Connect in this tab."
+    : "Connection lost. Reload Connect to reconnect to your hub.";
   const reload = document.createElement("button");
   reload.className = "button";
   reload.textContent = "Reconnect";
@@ -397,13 +460,9 @@ async function start() {
   hub = "";
   netMapSummary = null;
   connectedHub = "";
-  // Open the login window from the click handler, before any await, so the
-  // browser treats it as user-initiated. The Tailscale URL arrives later.
-  loginWindow = openLoginPopup();
-  if (!loginWindow) {
-    showConnectButton("Allow popups for orqella.io, then click Continue with Tailscale.");
-    return;
-  }
+  // Reuse a window prepared by a first-time Connect click. A blocked
+  // popup must never prevent the node from trying its existing login.
+  if (popupId || !PUBLIC) loginWindow = openLoginPopup();
   try {
     await wireServiceWorkerAfterReady();
     // Test hook: exercise the interactive-login state machine without a real
@@ -458,18 +517,18 @@ async function start() {
       await discoverAndConnect();
       return;
     }
-    const { createIPN } = await import("./vendor/pkg.js");
-    const ephemeralState = new Map();
+    tailnetNode ??= { hostname: `orqella-gateway-${crypto.randomUUID().slice(0, 6)}`, state: new Map() };
+    const { hostname, state } = tailnetNode;
     const config = {
       wasmURL: new URL("./vendor/main.wasm", location.href).href,
-      hostname: `orqella-gateway-${Math.random().toString(36).slice(2, 8)}`,
+      hostname,
       stateStorage: {
         getState(id) {
-          if (PUBLIC) return ephemeralState.get(id) || "";
+          if (PUBLIC) return state.get(id) || "";
           return sessionStorage.getItem(`orqella.tailscale.${id}`) || "";
         },
         setState(id, value) {
-          if (PUBLIC) ephemeralState.set(id, value);
+          if (PUBLIC) state.set(id, value);
           else sessionStorage.setItem(`orqella.tailscale.${id}`, value);
         },
       },
@@ -482,6 +541,10 @@ async function start() {
     loginRequested = false;
     ipn.run({
       notifyState(state) {
+        if (disconnected) {
+          if (needsLogin(state) || state === "Stopped") tailnetNode = null;
+          return;
+        }
         setState(state);
         if (needsLogin(state)) {
           // The browser gateway needs an explicit login() to move from
@@ -497,6 +560,7 @@ async function start() {
         if (lastState === "Running") void discoverAndConnect();
       },
       notifyBrowseToURL(url) {
+        if (disconnected) return;
         const safe = safeLoginUrl(url);
         if (!safe) {
           showError("Tailscale returned an unsafe login URL");
@@ -531,40 +595,49 @@ const hubIssues = {
   unavailable: "Hub unavailable. Check the Serve URL and tailnet access.",
 };
 
-function renderMachines(hubs, incompatible = []) {
-  const list = $("machines");
-  const hint = $("machinesHint");
-  if ($("connectStatus")) $("connectStatus").hidden = true;
-  list.replaceChildren();
-  hint.textContent = !hubs.length
-    ? "No hubs on 9443 with a compatible dashboard. Check Direct and your tailnet ACLs, or enter a Serve URL."
-    : hubs.length === 1 ? "Found one Orqella hub. Opening it…" : "Choose a machine to open.";
-  $("advanced").hidden = false;
-  for (const entry of [...hubs, ...incompatible]) {
-    const row = document.createElement("div");
-    row.className = "machine";
-    const copy = document.createElement("div");
-    const name = document.createElement("b");
-    name.textContent = entry.name || new URL(entry.url).hostname;
-    const detail = document.createElement("small");
-    detail.textContent = hubIssues[entry.status] || entry.url;
-    copy.append(name, detail);
-    row.append(copy);
-    list.append(row);
-    if (entry.status !== "ready") continue;
+// Append in completion order. Keep existing buttons (and their focus) in
+// place when another peer responds or Tailscale refreshes the network map.
+const machineRows = new Map();
+function updateMachine(entry) {
+  const previous = machineRows.get(entry.url);
+  if (previous?.status === entry.status) return;
+  if (!["ready", "api-only", "update-required"].includes(entry.status)) {
+    previous?.row.remove();
+    machineRows.delete(entry.url);
+    return;
+  }
+  const row = document.createElement("div");
+  row.className = "machine";
+  const copy = document.createElement("div");
+  const name = document.createElement("b");
+  name.textContent = entry.name || new URL(entry.url).hostname;
+  const detail = document.createElement("small");
+  detail.textContent = hubIssues[entry.status] || entry.url;
+  copy.append(name, detail);
+  row.append(copy);
+  if (entry.status === "ready") {
     const button = document.createElement("button");
     button.type = "button";
     button.className = "button ghost";
     button.textContent = "Connect";
-    button.addEventListener("click", () => {
-      void connectToHub(entry.url);
+    button.addEventListener("click", async () => {
+      button.disabled = true;
+      button.textContent = "Connecting…";
+      await connectToHub(entry.url);
+      button.textContent = "Connect";
+      button.disabled = false;
     });
     row.append(button);
   }
+  if (previous) previous.row.replaceWith(row);
+  else $("machines").append(row);
+  machineRows.set(entry.url, { status: entry.status, row });
 }
 
 async function connectToHub(candidate) {
-  if (disconnected) return false;
+  if (disconnected || connectedHub) return false;
+  // A later explicit choice wins even if an earlier health check finishes last.
+  const attempt = ++selection;
   showError("");
   let url;
   try {
@@ -574,15 +647,15 @@ async function connectToHub(candidate) {
     return false;
   }
   if (!transport) transport = new TailnetTransport({ ipn, allowHttp });
-  const status = await probeHub(transport, url);
-  if (disconnected) return false;
-  if (connectedHub) return true;
+  const status = await probeHub(transport, url, { focus: pageIntent?.hub === url });
+  if (disconnected || attempt !== selection) return false;
   if (status !== "ready") {
-    showError(hubIssues[status]);
+    showError(status === "update-required" && pageIntent?.hub === url
+      ? "Update this hub to open Focus bookmarks." : hubIssues[status]);
     return false;
   }
   if (PUBLIC && !await checkLease()) return false;
-  if (disconnected || connectedHub) return false;
+  if (disconnected || connectedHub || attempt !== selection) return false;
   hub = url;
   connectedHub = url;
   document.body.classList.add("orqella-connected");
@@ -592,7 +665,10 @@ async function connectToHub(candidate) {
   $("start").textContent = "Connected";
   $("start").disabled = true;
   const shell = $("shell");
-  const target = PUBLIC ? `${basePath}?__orqella_transport=${transportId}` : basePath;
+  let target = PUBLIC ? `${basePath}?__orqella_transport=${transportId}` : basePath;
+  if (pageIntent?.hub === url) target += `${PUBLIC ? "&" : "?"}${pageIntent.query}`;
+  if (pageIntent && !pageIntent.invalid) history.replaceState(history.state, "", "/connect/");
+  pageIntent = null;
   if (shell.getAttribute("src") !== target) {
     shell.src = target;
   }
@@ -611,19 +687,53 @@ async function discoverAndConnect() {
   try {
     if (!transport) transport = new TailnetTransport({ ipn, allowHttp });
     const candidates = hubCandidates(netMapSummary);
+    // A manually selected Serve port can differ from the discovery default.
+    // Only auto-open it for a machine present in this tab's own tailnet.
+    if (pageIntent?.hub && !selection && candidates.some(entry =>
+      new URL(entry.url).hostname === new URL(pageIntent.hub).hostname && entry.url !== pageIntent.hub)) {
+      if (await connectToHub(pageIntent.hub)) return;
+    }
     $("machinesSection").hidden = false;
     $("connectStatus").hidden = true;
-    $("machinesHint").textContent = `Checking ${candidates.length} tailnet machine${candidates.length === 1 ? "" : "s"}…`;
-    const { hubs, incompatible } = await discoverHubs(transport, candidates);
+    $("advanced").hidden = false;
+    const active = new Set(candidates.map(entry => entry.url));
+    for (const [url, { row }] of machineRows) {
+      if (active.has(url)) continue;
+      row.remove();
+      machineRows.delete(url);
+    }
+    const hint = $("machinesHint");
+    let checked = 0;
+    hint.textContent = `Checking ${candidates.length} tailnet machine${candidates.length === 1 ? "" : "s"}…`;
+    const { hubs } = await discoverHubs(transport, candidates, entry => {
+      if (connectedHub || disconnected) return;
+      updateMachine(entry);
+      hint.textContent = `Checked ${++checked} of ${candidates.length} machines…`;
+    });
     if (connectedHub || disconnected) return;
-    renderMachines(hubs, incompatible);
-    if (hubs.length === 1 && !$("advanced").open) {
-      const connected = await connectToHub(hubs[0].url);
-      if (!connected) {
-        $("machinesHint").textContent = "Try again or enter a different Serve URL.";
+    // Don't auto-open from a superseded list. Repeated notifications for
+    // the same set of peers shouldn't delay opening a single hub, though.
+    if (discoveryPending) {
+      const latest = hubCandidates(netMapSummary);
+      if (latest.length !== active.size || latest.some(entry => !active.has(entry.url))) return;
+    }
+    if (!hubs.length) {
+      hint.textContent = "No hubs on 9443 with a compatible dashboard. Check Direct and your tailnet ACLs, or enter a Serve URL.";
+    } else if (pageIntent && !selection) {
+      // Never change the intended machine based on who answered first.
+      if (hubs.some(entry => entry.url === pageIntent.hub)) {
+        await connectToHub(pageIntent.hub);
+      } else {
+        hint.textContent = "The requested hub is unavailable. Choose another machine to open its dashboard instead.";
       }
-    } else if (hubs.length === 1) {
-      $("machinesHint").textContent = "Choose a machine or enter a Serve URL.";
+    } else if (hubs.length === 1 && !selection && !$("advanced").open) {
+      hint.textContent = "Found one Orqella hub. Opening it…";
+      const connected = await connectToHub(hubs[0].url);
+      if (!connected && !disconnected && !connectedHub) {
+        hint.textContent = "Try again or enter a different Serve URL.";
+      }
+    } else {
+      hint.textContent = "Choose a machine or enter a Serve URL.";
     }
   } finally {
     discovering = false;
@@ -915,6 +1025,11 @@ $("connectForm").addEventListener("submit", (event) => {
   event.preventDefault();
   void start();
 });
+$("signOut")?.addEventListener("click", () => {
+  tailnetNode = null;
+  disconnect({ signedOut: true });
+  ipn?.logout?.();
+});
 $("manualConnect").addEventListener("click", () => {
   showError("");
   if (!ipn || !transport) {
@@ -925,6 +1040,11 @@ $("manualConnect").addEventListener("click", () => {
 });
 const params = new URLSearchParams(location.search);
 if (params.get("hub")) $("hubUrl").value = params.get("hub");
+let pageIntent = focusIntent(params);
+if (pageIntent?.invalid) {
+  history.replaceState(history.state, "", "/connect/");
+  showError("Invalid page link. Choose a hub manually.");
+}
 // The header Connect action is the only click users should need. Start the
 // Tailscale flow immediately; if the browser blocks the login window, the
 // controller reveals a single fallback button.

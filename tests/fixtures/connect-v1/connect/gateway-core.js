@@ -9,7 +9,7 @@ const decoder = new TextDecoder();
 
 const GATEWAY_BASE = globalThis.__ORQELLA_GATEWAY_BASE || "";
 
-export const GATEWAY_SHIM = `${GATEWAY_BASE}/gateway-ws-shim.js?v=20261215-1`;
+export const GATEWAY_SHIM = `${GATEWAY_BASE}/gateway-ws-shim.js?v=20261220-1`;
 export const APP_RESOLVER = `${GATEWAY_BASE}/gateway-app-resolver.js`;
 
 const CONTROLLER_ASSETS = new Set([
@@ -87,7 +87,7 @@ export function rewriteModuleCsp(result, path, origin, shared = false) {
 
 export function injectGatewayShim(html) {
   const prefix = html.match(/^\s*<!doctype\b[^>]*>/i)?.[0] || "";
-  const tags = `<script src="${APP_RESOLVER}?v=1"></script><script src="${GATEWAY_SHIM}"></script>`;
+  const tags = `<script src="${APP_RESOLVER}?v=2"></script><script src="${GATEWAY_SHIM}"></script>`;
   return html.startsWith(tags, prefix.length) ? html : prefix + tags + html.slice(prefix.length);
 }
 
@@ -258,12 +258,32 @@ export async function proxyRequest(transport, hub, request, options = {}) {
   const init = {
     method,
     headers,
+    streamEvents: options.sameOriginApp === true,
   };
   if (route.hostHeader) init.hostHeader = route.hostHeader;
   if (request.body && request.body.byteLength) {
     init.body = new Uint8Array(request.body);
   }
   const response = await transport.request(url, init);
+  const responseHeaders = headerArray(response.headers);
+  if (response.events) {
+    // A transferable stream fits the worker's existing Response(body) contract.
+    // Keep bytes intact across packet boundaries, including split UTF-8.
+    const body = new ReadableStream({
+      async pull(controller) {
+        try {
+          const { done, value } = await response.events.next();
+          if (!done) return controller.enqueue(value);
+          controller.close();
+        } catch (error) {
+          controller.error(error);
+        }
+        response.close();
+      },
+      cancel: response.close,
+    });
+    return { ok: true, status: response.status, statusText: response.statusText, headers: responseHeaders, body };
+  }
   let bytes = response.body;
   const contentType = response.headers.get("content-type") || "";
   if (contentType.toLowerCase().includes("text/html")) {
@@ -276,7 +296,6 @@ export async function proxyRequest(transport, hub, request, options = {}) {
           : shell ? injectGatewayShim(html) : html,
     );
   }
-  const responseHeaders = headerArray(response.headers);
   return {
     ok: response.status >= 200 && response.status < 300,
     status: response.status,

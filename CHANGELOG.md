@@ -5,6 +5,12 @@ and desktop client are recorded here.
 
 ## Unreleased
 
+- With Focus 0.2.0, use **Shortcuts** on a module page to create a
+  Desktop shortcut for the selected machine. Linux can also add the
+  module to the app launcher. Browser and Connect bookmarks follow the
+  active machine tab.
+- Shell Kit 0.1.10 describes the optional [shortcut operations](docs/shell/migrations/0.1.9-to-0.1.10.md).
+
 ## 0.28.0 — 2026-12-21
 
 - With Dashboard 0.9.0, add Git repositories and HTTPS module indexes

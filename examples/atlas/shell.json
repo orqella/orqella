@@ -9,7 +9,7 @@
     "broker": 1
   },
   "version": "0.1.6",
-  "build": { "builder": "Atlas build.sh", "kit": "0.1.9" },
+  "build": { "builder": "Atlas build.sh", "kit": "0.1.10" },
   "api_min": "1.1",
   "api_max": "1.1"
 }

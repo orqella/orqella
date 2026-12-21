@@ -20,6 +20,38 @@ const bindings = new Map();
 const appClients = new Map();
 const pending = new Map();
 const marker = "__orqella_transport";
+
+// Briefly carry only the WASM node across a document change. No durable
+// store, URL, fetch route or broadcast. A fresh top-level controller must
+// present the one-use return ticket on its initial private reply channel.
+const parkedNodes = new Map();
+const returnWindow = 120_000;
+function parkNode(event) {
+  const { ticket, node } = event.data;
+  if (!/^[a-f0-9-]{36}$/.test(ticket) || parkedNodes.has(ticket) ||
+      !(node?.state instanceof Map) || !node.state.size || node.state.size > 128 ||
+      !/^orqella-gateway-[a-z0-9]{6}$/.test(node.hostname)) return;
+  if (parkedNodes.size >= 16) parkedNodes.values().next().value.finish();
+  // Release the worker as soon as the next page claims the node. Browsers
+  // may evict it sooner; a missing record always means normal sign-in.
+  event.waitUntil(new Promise(resolve => {
+    const timer = setTimeout(finish, returnWindow);
+    function finish() {
+      clearTimeout(timer);
+      parkedNodes.delete(ticket);
+      resolve();
+    }
+    parkedNodes.set(ticket, { node, expires: Date.now() + returnWindow, finish });
+  }));
+}
+
+function takeNode(ticket) {
+  const record = parkedNodes.get(ticket);
+  if (!record) return;
+  record.finish();
+  if (Date.now() < record.expires) return record.node;
+}
+
 function forget(transportId) {
   controllers.delete(transportId);
   const flights = pending.get(transportId);
@@ -70,10 +102,21 @@ self.addEventListener("message", (event) => {
     const { transportId } = event.data;
     if (!isController(event.source) || !/^[a-f0-9-]{36}$/.test(transportId)) return;
     // A resumed tab can verify, never recreate, the original lease.
+    let node;
     if (event.data.type === "orqella.controller.ready" && !controllers.has(transportId)) {
+      if (event.ports[0] && !Array.from(controllers.values()).includes(event.source.id)) {
+        node = takeNode(event.data.ticket);
+      }
       controllers.set(transportId, event.source.id);
     }
-    event.ports[0]?.postMessage({ transportId, bound: controllers.get(transportId) === event.source.id });
+    event.ports[0]?.postMessage({ transportId, bound: controllers.get(transportId) === event.source.id, node });
+    return;
+  }
+  if (event.data?.type === "orqella.controller.park" && isController(event.source)) {
+    // A stopped worker may have forgotten all transports. Accept the
+    // departing controller's own state without recreating any binding.
+    const owner = controllers.get(event.data.transportId);
+    if (!owner || owner === event.source.id) parkNode(event);
     return;
   }
   if (event.data?.type === "orqella.controller.closed" &&

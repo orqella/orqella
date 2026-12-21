@@ -24,6 +24,12 @@ serving identity: `/?focus=terminal&focusNode=studio&focusHub=desk`. Use
 IDs, not display names. `/?module=files` continues to use the selected
 dashboard. No shortcut changes a preference or chooses a publisher.
 
+On the active page, **Shortcuts** copies a bookmark or Desktop link.
+Browser and Connect addresses track the selected machine tab. Updating the
+address replaces the current history entry without navigating the module.
+Desktop can save a native shortcut; Linux can also add it to the app launcher.
+See the optional [client operations](shell/WIRE.md#client-adapter-1).
+
 Check `platform.features` for `shell.focus` before offering the action.
 `/healthz` exposes `focus_entry: 1` for pre-login discovery only. After
 authentication the chooser matches the hub ID and requires exactly one

@@ -2,6 +2,7 @@
 use gtk::prelude::*;
 #[cfg(target_os = "linux")]
 mod app_view;
+mod shortcuts;
 
 use anyhow::{Context, Result};
 use orqella_desktop_gateway::{
@@ -1535,6 +1536,14 @@ fn install_menu(app: &tauri::AppHandle) -> Result<()> {
     Ok(())
 }
 
+fn focus_id(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= 96
+        && s.as_bytes()[0].is_ascii_alphanumeric()
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+}
+
 // Accept identifiers only. Never pass a raw OS URL, path, origin, transport
 // parameters or command to the webview. The chooser checks the actual hub.
 fn focus_query(url: &url::Url) -> Option<String> {
@@ -1547,20 +1556,13 @@ fn focus_query(url: &url::Url) -> Option<String> {
     {
         return None;
     }
-    let valid = |s: &str| {
-        !s.is_empty()
-            && s.len() <= 96
-            && s.as_bytes()[0].is_ascii_alphanumeric()
-            && s.bytes()
-                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
-    };
     let module = url.path().strip_prefix('/')?;
-    if !valid(module) {
+    if !focus_id(module) {
         return None;
     }
     let (mut hub, mut node) = (None, None);
     for (key, value) in url.query_pairs() {
-        if !valid(&value) {
+        if !focus_id(&value) {
             return None;
         }
         match key.as_ref() {
@@ -3503,10 +3505,13 @@ async fn start_gateway(
                     }
                 });
                 gateway.set_fullscreen_setter(fullscreen_setter);
-                state.focus_supported.store(
-                    hub.platform.features.iter().any(|f| f == "shell.focus"),
-                    Ordering::SeqCst,
-                );
+                let focus_supported = hub.platform.features.iter().any(|f| f == "shell.focus");
+                if focus_supported {
+                    gateway.set_shortcut_creator(shortcuts::creator(app, &hub.config.machine_id));
+                }
+                state
+                    .focus_supported
+                    .store(focus_supported, Ordering::SeqCst);
                 *state.gateway_origin.lock().expect("gateway origin lock") =
                     Some(gateway.base_url.trim_end_matches('/').to_string());
                 *state.gateway.lock().await = Some(gateway);
