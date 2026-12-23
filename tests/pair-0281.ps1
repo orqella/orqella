@@ -67,7 +67,7 @@ function Exercise($name) {
       if ($hub.HasExited) { throw "Hub exited" }
       try { $health = Invoke-RestMethod "http://127.0.0.1:9477/healthz"; break } catch { Start-Sleep -Milliseconds 300 }
     }
-    if (!$health.ok -or $health.version -ne "0.28.1" -or $health.commit -ne "fd00db8") { throw "Wrong hub" }
+    if (!$health.ok -or $health.version -ne "0.28.1" -or $health.commit -ne "528ce9a") { throw "Wrong hub" }
     $app = Start-Process $desktop -PassThru
     try {
       for ($i=0; $i -lt 120; $i++) {
