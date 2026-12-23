@@ -12,6 +12,7 @@ if ($IsWindows) {
 }
 if ((Test-Path $cfg) -or (Test-Path $data) -or !(Test-Path $shortcut)) { throw "Wrong initial state" }
 New-Item -ItemType Directory $cfg, sample | Out-Null
+New-Item -ItemType File "$HOME/shortcut-ci-stages" | Out-Null
 @'
 config_version = 3
 machine_id = "shortcut-test"
@@ -54,12 +55,15 @@ if ($IsWindows) {
   $exe = Resolve-Path "$bundle/nsis/*setup.exe"
   $install = Start-Process -FilePath $exe -ArgumentList "/S" -Wait -PassThru
   if ($install.ExitCode) { throw "Installer failed" }
+  (Get-Item 'Registry::HKEY_CURRENT_USER\Software\Classes\orqella\shell\open\command').GetValue('')
 } else {
   $app = "$bundle/macos/Orqella Desktop.app"
   & /System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister -f $app
   if ($LASTEXITCODE) { throw "App registration failed" }
   plutil -lint $shortcut
   if ($LASTEXITCODE) { throw "Invalid shortcut" }
+  plutil -extract CFBundleURLTypes json -o - "$app/Contents/Info.plist"
+  if ($LASTEXITCODE) { throw "Missing scheme registration" }
 }
 $hub = Start-Process $core -ArgumentList "serve" -PassThru -NoNewWindow
 try {
@@ -68,7 +72,10 @@ try {
     try { $health = Invoke-RestMethod "http://127.0.0.1:9477/healthz"; break } catch { Start-Sleep -Milliseconds 300 }
   }
   if (!$health.ok -or $health.version -ne "0.28.0") { throw "Unexpected hub" }
-  if ($IsWindows) { Invoke-Item $shortcut } else { & /usr/bin/open $shortcut }
+  if ($IsWindows) { Invoke-Item $shortcut } else {
+    & /usr/bin/open $shortcut
+    if ($LASTEXITCODE) { throw "Failed to open shortcut" }
+  }
   $receipt = "$data/module-data/sample.json"
   for ($i=0; $i -lt 120; $i++) {
     if (Test-Path $receipt) {
@@ -80,8 +87,15 @@ try {
     }
     Start-Sleep -Milliseconds 500
   }
-  Get-Process -Name 'orqella*' -ErrorAction SilentlyContinue | Select-Object ProcessName,Id
+  Get-Process -Name 'orqella*' -ErrorAction SilentlyContinue | Select-Object ProcessName,Id | Out-Host
+  if ($IsMacOS -and !(Get-Content "$HOME/shortcut-ci-stages")) {
+    Write-Host "No startup from file. Checking scheme registration independently."
+    & /usr/bin/open "orqella://module/sample?hub=shortcut-test&node=local"
+    Start-Sleep -Seconds 10
+    Write-Host "Direct URI receipt: $(Test-Path $receipt)"
+  }
   throw "Target never loaded"
 } finally {
+  Get-Content "$HOME/shortcut-ci-stages"
   if (!$hub.HasExited) { $hub.Kill($true); $hub.WaitForExit() }
 }

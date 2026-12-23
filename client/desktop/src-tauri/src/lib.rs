@@ -935,7 +935,19 @@ fn configure_linux_gstreamer_plugins() {
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
+fn rehearsal(stage: &str) {
+    use std::io::Write;
+    if let Some(home) = std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" })
+        && let Ok(mut out) = std::fs::OpenOptions::new()
+            .append(true)
+            .open(PathBuf::from(home).join("shortcut-ci-stages"))
+    {
+        let _ = writeln!(out, "{stage}");
+    }
+}
+
 pub fn run() {
+    rehearsal("started");
     let mut provider = rustls::crypto::aws_lc_rs::default_provider();
     provider.kx_groups = vec![rustls::crypto::aws_lc_rs::kx_group::X25519MLKEM768];
     provider
@@ -1020,6 +1032,7 @@ pub fn run() {
                 use tauri_plugin_deep_link::DeepLinkExt;
                 let handle = app.handle().clone();
                 app.deep_link().on_open_url(move |event| {
+                    rehearsal("mac open event");
                     let urls = event.urls().into_iter().map(String::from).collect::<Vec<_>>();
                     handle_deep_links(&handle, &urls);
                 });
@@ -1167,6 +1180,7 @@ fn create_main_window(app: &tauri::AppHandle) -> Result<()> {
         .initialization_script_for_all_frames(shell_marker_script(reduce_motion))
         .initialization_script_for_all_frames(zoom_shortcut_script())
         .on_page_load(|window, payload| {
+            rehearsal("page load");
             // Native webviews preserve zoom across navigations, but reapply it
             // so the JS-visible gesture state and the displayed scale stay in
             // step if a platform ever resets the webview.
@@ -1579,6 +1593,7 @@ fn focus_query(url: &url::Url) -> Option<String> {
 }
 
 fn open_focus(app: &tauri::AppHandle, query: String) {
+    rehearsal("valid focus request");
     let state = app.state::<Arc<AppState>>();
     if state.settings_requested.load(Ordering::SeqCst) {
         return;
@@ -1590,6 +1605,7 @@ fn open_focus(app: &tauri::AppHandle, query: String) {
         .clone();
     let Some(origin) = origin else {
         if state.session.load(Ordering::SeqCst) == 0 {
+            rehearsal("queued on cold start");
             *state.focus_entry.lock().expect("focus entry lock") = Some(query);
         }
         return;
@@ -1711,6 +1727,7 @@ fn show_settings(app: &tauri::AppHandle) {
 }
 
 fn show_settings_for(app: &tauri::AppHandle, state: &Arc<AppState>) {
+    rehearsal("settings");
     let Some(window) = app.get_webview_window("main") else {
         return;
     };
@@ -3579,11 +3596,13 @@ async fn navigate_gateway(
         .map(|gateway| gateway.base_url.clone())
         .context("gateway is not running")?;
     url.push_str(path);
+    rehearsal("gateway navigation");
     if path.is_empty()
         && session == 0
         && let Some(query) = state.focus_entry.lock().expect("focus entry lock").take()
     {
         if state.focus_supported.load(Ordering::SeqCst) {
+            rehearsal("gateway routed to Focus");
             url.push_str(&query);
         } else {
             url.push_str("__orqella/recovery");
