@@ -95,17 +95,36 @@ fn save(path: &Path, body: &str) -> Result<()> {
 fn document(label: &str, link: &str) -> Result<(&'static str, String)> {
     // Use the installed executable, not a temporary AppImage mount or a
     // system URL handler that may belong to a different installation.
-    let binary = match std::env::var_os("APPIMAGE") {
-        Some(path) => std::path::PathBuf::from(path),
-        None => std::env::current_exe()?,
-    };
+    match std::env::var_os("APPIMAGE") {
+        Some(path) => linux_document(label, link, Path::new(&path), true),
+        None => linux_document(label, link, &std::env::current_exe()?, false),
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn linux_document(
+    label: &str,
+    link: &str,
+    binary: &Path,
+    appimage: bool,
+) -> Result<(&'static str, String)> {
     ensure!(binary.is_absolute());
     let exe = binary.to_str().context("executable path")?;
     ensure!(!exe.contains(['\r', '\n', '%', '"', '\\', '$', '`']));
+    // install.sh puts the icon next to the AppImage. The deb and rpm
+    // packages install the icon in the system's hicolor theme.
+    let png = binary.with_file_name("orqella-desktop.png");
+    let icon = if !appimage {
+        "orqella-desktop"
+    } else if png.is_file() {
+        png.to_str().context("icon path")?
+    } else {
+        "applications-internet"
+    };
     Ok((
         "desktop",
         format!(
-            "[Desktop Entry]\nType=Application\nName=Orqella - {label}\nExec=\"{exe}\" \"{link}\"\nIcon=io.orqella.desktop\nTerminal=false\nCategories=Utility;\n"
+            "[Desktop Entry]\nType=Application\nName=Orqella - {label}\nExec=\"{exe}\" \"{link}\"\nIcon={icon}\nTerminal=false\nCategories=Utility;\nStartupWMClass=orqella-desktop\n"
         ),
     ))
 }
@@ -163,6 +182,22 @@ fn confirm(_: &tauri::AppHandle, message: String) -> Result<bool> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_shortcuts_use_the_installed_icon() {
+        let dir = std::env::temp_dir().join(format!("Orqella {}", uuid::Uuid::new_v4()));
+        let file = dir.join("orqella-desktop.AppImage");
+        let icon = dir.join("orqella-desktop.png");
+        let link = "orqella://module/system?hub=desk&node=local";
+        let entry = |appimage| linux_document("System", link, &file, appimage).unwrap().1;
+        assert!(entry(true).contains("\nIcon=applications-internet\n"));
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::write(&icon, []).unwrap();
+        assert!(entry(true).contains(&format!("\nIcon={}\n", icon.display())));
+        assert!(entry(false).contains("\nIcon=orqella-desktop\n"));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
     #[test]
     fn launcher_round_trips_without_commands_or_overwrites() {
         let make = |hub: &str, node: &str| {
