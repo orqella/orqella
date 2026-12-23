@@ -386,17 +386,7 @@ pub(super) fn check(
         {
             link::advertise(state, headers, &mut response, &binding);
         }
-        let policy = if headers
-            .get("sec-fetch-site")
-            .is_some_and(|v| v == "cross-site")
-            && headers.get("sec-fetch-dest").is_some_and(|v| v == "iframe")
-        {
-            "SameSite=None; Secure; Partitioned"
-        } else if request_is_https(headers) {
-            "SameSite=Lax; Secure"
-        } else {
-            "SameSite=Lax"
-        };
+        let policy = cookie_policy(headers);
         let cookie = format!("{COOKIE}={token}; Path=/; HttpOnly; {policy}");
         response
             .headers_mut()
@@ -459,6 +449,22 @@ pub(super) fn check(
         ))));
     }
     Err(denied())
+}
+
+/// A cross-site Desktop frame must store both the grant and the app login
+/// under the same embedding site. Top-level and same-site views stay Lax.
+pub(crate) fn cookie_policy(headers: &HeaderMap) -> &'static str {
+    if headers
+        .get("sec-fetch-site")
+        .is_some_and(|v| v == "cross-site")
+        && headers.get("sec-fetch-dest").is_some_and(|v| v == "iframe")
+    {
+        "SameSite=None; Secure; Partitioned"
+    } else if request_is_https(headers) {
+        "SameSite=Lax; Secure"
+    } else {
+        "SameSite=Lax"
+    }
 }
 
 pub(super) async fn bookmark() -> Response {

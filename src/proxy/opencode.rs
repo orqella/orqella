@@ -58,7 +58,7 @@ fn valid(token: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
 }
 
-pub(super) fn pairing_cookie(port: u16, body: &[u8]) -> Option<HeaderValue> {
+pub(super) fn pairing_cookie(port: u16, body: &[u8], headers: &HeaderMap) -> Option<HeaderValue> {
     #[derive(serde::Deserialize)]
     struct PairingSession {
         token: String,
@@ -67,8 +67,9 @@ pub(super) fn pairing_cookie(port: u16, body: &[u8]) -> Option<HeaderValue> {
     if !valid(&token) {
         return None;
     }
+    let policy = crate::http::app_access::cookie_policy(headers);
     let mut cookie = HeaderValue::from_str(&format!(
-        "{PREFIX}{port}={FORMAT}{token}; Path=/; HttpOnly; SameSite=Lax"
+        "{PREFIX}{port}={FORMAT}{token}; Path=/; HttpOnly; {policy}"
     ))
     .ok()?;
     cookie.set_sensitive(true);
@@ -178,8 +179,31 @@ mod tests {
             r#"{"token":""}"#,
             r#"{"token":"a","token":"b"}"#,
         ] {
-            assert!(pairing_cookie(49374, body.as_bytes()).is_none());
+            assert!(pairing_cookie(49374, body.as_bytes(), &parts.headers).is_none());
         }
+    }
+
+    #[test]
+    fn session_matches_the_grants_storage_partition() {
+        let cookie = |headers: &HeaderMap| {
+            pairing_cookie(49374, br#"{"token":"fixture"}"#, headers).unwrap()
+        };
+        let mut headers = HeaderMap::new();
+        headers.insert("sec-fetch-site", HeaderValue::from_static("cross-site"));
+        assert_eq!(
+            cookie(&headers),
+            "opencode_session_49374=oq2.fixture; Path=/; HttpOnly; SameSite=Lax"
+        );
+        headers.insert("sec-fetch-dest", HeaderValue::from_static("iframe"));
+        assert_eq!(
+            cookie(&headers),
+            "opencode_session_49374=oq2.fixture; Path=/; HttpOnly; SameSite=None; Secure; Partitioned"
+        );
+        headers.insert("sec-fetch-site", HeaderValue::from_static("same-site"));
+        assert_eq!(
+            cookie(&headers),
+            "opencode_session_49374=oq2.fixture; Path=/; HttpOnly; SameSite=Lax"
+        );
     }
 
     #[test]
