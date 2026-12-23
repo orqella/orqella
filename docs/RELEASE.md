@@ -42,6 +42,15 @@ Release tags are independent:
 | Shell | `shell-v<version>` | `orqella-shell` `.github/workflows/release.yml` | Signed shell bundle, checksum, `ORQELLA_SHELL_V2.json` |
 | Shell Kit and runner | `shell-kit-v<version>` | `.github/workflows/release-shell-kit.yml` | Versioned tarball, `.sha256` and `.sha256.minisig` |
 
+In `orqella/orqella`, configure GitHub environment deployment rules with
+tag patterns only. Keep the Core and Desktop signing keys separate.
+
+| Environment | Allowed tags | Purpose |
+| --- | --- | --- |
+| `core-signing` | `v*`, `shell-kit-v*` | Core and Shell Kit publisher |
+| `desktop-signing` | `desktop-v*` | Desktop updater publisher |
+| `release` | `v*`, `desktop-v*` | Windows signing via Azure OIDC |
+
 Daemon and Desktop workflows can also be dispatched manually with an existing tag. The version
 in `Cargo.toml` (daemon) or `client/Cargo.toml` (desktop) must match the tag.
 The daemon workflow publishes `SHA256SUMS.txt`; the desktop workflow adds
@@ -122,8 +131,9 @@ Expected secrets:
 Windows signing also uses the `ARTIFACT_SIGNING_ENDPOINT`,
 `ARTIFACT_SIGNING_ACCOUNT`, and `ARTIFACT_SIGNING_PROFILE` environment
 variables. Sign final builds in CI or offline. The offline path never gives
-CI the minisign secret key. Run `windows-signing-check.yml` after changing
-Azure credentials or roles.
+CI the minisign secret key. Run the
+[Windows signing smoke test](WINDOWS_SIGNING.md#signing-smoke-test) from a
+reviewed tag after changing Azure credentials or roles.
 
 ## Local checks
 

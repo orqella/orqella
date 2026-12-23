@@ -68,7 +68,9 @@ inputs block the daemon release on **every** platform.
 
    This produces the subject
    `repo:orqella/orqella:environment:release`. The signing jobs declare
-   `environment: release`, so no tag wildcards are needed.
+   `environment: release`. Entra matches the environment name. In GitHub,
+   restrict that environment to the two tag patterns `v*` and `desktop-v*`
+   and allow no branches.
 5. Assign the app registration the **Artifact Signing Certificate Profile
    Signer** role at the certificate profile scope:
 
@@ -108,6 +110,7 @@ These are the non-secret values currently used by the release workflows:
 | Endpoint | `https://eus.codesigning.azure.net` |
 | Entra app registration | `orqella-windows-signing` |
 | GitHub environment | `release` |
+| Allowed deployment tags | `v*`, `desktop-v*` |
 | Federated credential subject | `repo:orqella/orqella:environment:release` |
 
 ## How CI signs
@@ -131,11 +134,12 @@ Tauri builds remain unsigned and do not need Azure credentials.
 
 `windows-signing-check.yml` is a manual diagnostic workflow. It compiles a
 disposable unsigned executable, signs it, verifies the signature and timestamp,
-and does not publish anything. Run it after changing credentials or workflow
-wiring:
+and does not publish anything. After changing credentials or workflow wiring,
+select a reviewed Core or Desktop tag containing the workflow you want to
+test. A branch dispatch cannot enter the signing environment. For example:
 
 ```bash
-gh workflow run windows-signing-check.yml --repo orqella/orqella
+gh workflow run windows-signing-check.yml --repo orqella/orqella --ref v0.28.1
 gh run list --repo orqella/orqella --workflow windows-signing-check.yml
 ```
 
