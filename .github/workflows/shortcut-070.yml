@@ -1,0 +1,56 @@
+name: Desktop 0.7.0 native shortcut rehearsal
+on:
+  push:
+    branches: [test/native-shortcuts-070]
+permissions:
+  contents: read
+jobs:
+  launch:
+    timeout-minutes: 35
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-2022
+            bundle: nsis
+            archive: orqella-0.28.0-windows-x86_64.zip
+            digest: 4ae355545db100ed0946cea49852cd1b57da66a6c06958d49456c55d27b752fa
+          - os: macos-15
+            bundle: app
+            archive: orqella-0.28.0-macos-arm64.tar.gz
+            digest: 445a77f27b8db45f200d9895b9e1f9333ccf64e9c1ff4f26b7b11bf160601c80
+    runs-on: ${{ matrix.os }}
+    env:
+      AWS_LC_SYS_PREBUILT_NASM: "1"
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec
+        with:
+          toolchain: stable
+      - uses: Swatinem/rust-cache@e9d7b9f1e587218970671bac74e5511ed9506e6a
+        with:
+          workspaces: client -> target
+          save-if: "false"
+      - name: Confirm signed release inputs against previously verified hashes
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release download v0.28.0 -R orqella/orqella -p '${{ matrix.archive }}'
+          gh release download shell-v0.2.0 -R orqella/orqella-focus -p orqella-shell-0.2.0.tar.gz
+          if ((Get-FileHash '${{ matrix.archive }}').Hash -ne '${{ matrix.digest }}') { throw 'Core mismatch' }
+          if ((Get-FileHash orqella-shell-0.2.0.tar.gz).Hash -ne 'fb4eb0826541d7e7a218ce9f1f58d07b4f1a978862efbaea6ccefb0c5b50e42e') { throw 'Focus mismatch' }
+          tar -xf '${{ matrix.archive }}'
+      - name: Emit a shortcut using the native implementation
+        working-directory: client
+        run: cargo test --locked -p orqella-desktop --lib -- --exact shortcuts::tests::emit_test_shortcut
+      - name: Package a local unsigned client
+        working-directory: client/desktop/src-tauri
+        run: |
+          npm install -g @tauri-apps/cli@2.13.0
+          tauri build --ci --debug --bundles ${{ matrix.bundle }} -- --locked
+      - name: Open the file with the OS and wait for the target page
+        shell: pwsh
+        run: ./tests/shortcut-070.ps1

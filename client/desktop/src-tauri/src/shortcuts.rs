@@ -164,6 +164,21 @@ fn confirm(_: &tauri::AppHandle, message: String) -> Result<bool> {
 mod tests {
     use super::*;
     #[test]
+    fn emit_test_shortcut() {
+        let (name, url) = destination(
+            "sample".into(),
+            "local".into(),
+            "shortcut-test".into(),
+            "shortcut-test",
+            "Sample",
+        )
+        .unwrap();
+        let (ext, body) = document(&name, &url).unwrap();
+        let root = std::env::var_os("RUNNER_TEMP").unwrap();
+        save(&Path::new(&root).join(format!("Sample.{ext}")), &body).unwrap();
+    }
+
+    #[test]
     fn launcher_round_trips_without_commands_or_overwrites() {
         let make = |hub: &str, node: &str| {
             destination(
