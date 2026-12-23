@@ -41,7 +41,7 @@ jobs:
           for file in Orqella.Desktop_*; do
             awk -v file="$file" '$2==file {print; found=1} END {exit !found}' tests/published-070.sha256 | "${check[@]}"
           done
-          if [[ "$RUNNER_OS" == Windows ]]; then unzip -q "$archive" orqella.exe; else tar -xf "$archive" ./orqella; fi
+          if [[ "$RUNNER_OS" != Windows ]]; then tar -xf "$archive" ./orqella; fi
       - name: Verify macOS signatures and tickets on both architectures
         if: runner.os == 'macOS'
         shell: bash
@@ -64,6 +64,8 @@ jobs:
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
+          Expand-Archive orqella-0.28.1-windows-x86_64.zip -DestinationPath published-core
+          Move-Item published-core/orqella.exe ./orqella.exe
           foreach ($path in 'orqella.exe','Orqella.Desktop_0.7.0_x64-setup.exe','Orqella.Desktop_0.7.0_x64_en-US.msi') {
             $sig = Get-AuthenticodeSignature $path
             if ($sig.Status -ne 'Valid' -or !$sig.TimeStamperCertificate -or $sig.SignerCertificate.Subject -notmatch 'Griffin ONeill') {
