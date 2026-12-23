@@ -1,0 +1,97 @@
+$ErrorActionPreference = "Stop"
+if ($env:RUNNER_OS -ne "Windows" -or $env:GITHUB_ACTIONS -ne "true") { throw "Disposable Windows runner required" }
+$env:ORQELLA_HOME = Join-Path $env:RUNNER_TEMP "test-hub"
+$core = "$PWD\target\release\orqella.exe"
+$install = Start-Process -FilePath (Resolve-Path "dist\desktop\Orqella.Desktop_0.6.2_x64-setup.exe") -ArgumentList "/S" -Wait -PassThru
+if ($install.ExitCode) { throw "NSIS exit $($install.ExitCode)" }
+$desktop = "$env:LOCALAPPDATA\Orqella Desktop\orqella-desktop.exe"
+if (!(Test-Path $desktop)) { throw "Installed executable missing" }
+if ((Get-AuthenticodeSignature $desktop).Status -ne "Valid") { throw "Invalid installed executable" }
+Get-FileHash $desktop
+New-Item -Type Directory "$env:ORQELLA_HOME\config", sample, atlas, atlas\web, atlas\web\runtime | Out-Null
+@'
+config_version = 3
+machine_id = "windows-test"
+[tailnet]
+enabled = false
+auto_serve = false
+fleet = false
+[shell]
+auto_check = false
+auto_apply = false
+[onboarding]
+completed = true
+'@ | Set-Content "$env:ORQELLA_HOME\config\config.toml"
+@'
+schema=1
+id="sample"
+name="Sample"
+api_version="1"
+version="1.0.0"
+entry="index.html"
+overview="index.html"
+overview_default=true
+permissions=["storage"]
+'@ | Set-Content sample\module.toml
+@'
+<!doctype html><p>Windows WebView test</p>
+<script>
+window.orqella.ready(context => {
+  window.orqella.call("storage.set",{key:"view",value:context.client+":"+context.surface});
+});
+</script>
+'@ | Set-Content sample\index.html
+& $core module install "$PWD\sample"
+if ($LASTEXITCODE) { throw "Sample install failed" }
+Copy-Item examples\atlas\shell.json atlas
+Copy-Item examples\atlas\site\* atlas\web -Recurse
+foreach ($name in "kit","surfaces","broker","origins","recording","apps","workspace","admin") {
+  Copy-Item "shell-kit\$name.js" atlas\web\runtime
+}
+& $core shell pack "$PWD\atlas" | Out-Null
+if ($LASTEXITCODE) { throw "Atlas packaging failed" }
+function Activate($archive,$expected) {
+  $review = & $core shell install $archive --activate | ConvertFrom-Json
+  if ($review.manifest.product.id -ne $expected) { throw "Unexpected dashboard" }
+  $extra = @()
+  if ($review.manifest.connect_report) { $extra = @("--reviewed-connect",$review.manifest.connect_report.tree_sha256) }
+  $result = & $core shell install $archive --activate --approve $review.digest @extra | ConvertFrom-Json
+  if (!$result.installed) { throw "Dashboard activation failed" }
+}
+function Exercise($name) {
+  $receipt = "$env:ORQELLA_HOME\data\module-data\sample.json"
+  if (Test-Path $receipt) { Remove-Item $receipt }
+  $hub = Start-Process $core -ArgumentList "serve" -PassThru -NoNewWindow
+  try {
+    for ($i=0; $i -lt 50; $i++) {
+      if ($hub.HasExited) { throw "Hub exited" }
+      try { $health = Invoke-RestMethod "http://127.0.0.1:9477/healthz"; break } catch { Start-Sleep -Milliseconds 300 }
+    }
+    if (!$health.ok -or $health.version -ne "0.28.1" -or $health.commit -ne "fd00db8") { throw "Wrong hub" }
+    $app = Start-Process $desktop -PassThru
+    try {
+      for ($i=0; $i -lt 120; $i++) {
+        if ($app.HasExited) { throw "Desktop exited" }
+        if (Test-Path $receipt) {
+          $view = (Get-Content $receipt -Raw | ConvertFrom-Json).view
+          if ($view -ne "desktop:overview") { throw "Unexpected view $view" }
+          Write-Host "$name loaded the sample in the installed Desktop WebView: $view"
+          return
+        }
+        Start-Sleep -Milliseconds 500
+      }
+      throw "$name did not mount the sample"
+    } finally {
+      if (!$app.HasExited) { $app.Kill($true); $app.WaitForExit() }
+    }
+  } finally {
+    if (!$hub.HasExited) { $hub.Kill($true); $hub.WaitForExit() }
+  }
+}
+Activate "$PWD\atlas\dist\orqella-shell-0.1.6.tar.gz" "io.orqella.examples.atlas"
+Exercise "Atlas"
+Activate "$PWD\orqella-shell-0.9.0.tar.gz" "io.orqella.shell"
+Exercise "Dashboard 0.9.0"
+& $core shell reset | Out-Null
+if ($LASTEXITCODE) { throw "Offline reset failed" }
+Exercise "Embedded recovery"
