@@ -1,4 +1,4 @@
-name: Test Core 0.28.1 with published Desktop
+name: Verify published Windows Core 0.28.1 with installed Desktop
 on:
   push:
     branches: [test/windows-pair-0281]
@@ -8,8 +8,6 @@ jobs:
   pair:
     runs-on: windows-2022
     timeout-minutes: 30
-    env:
-      AWS_LC_SYS_PREBUILT_NASM: "1"
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
@@ -21,21 +19,25 @@ jobs:
           git fetch --no-tags origin 528ce9a802199efd7cbae70f016abb6835242d77
           git diff --exit-code FETCH_HEAD HEAD -- . ':!.github/workflows/windows-pair-0281.yml' ':!tests/pair-0281.ps1'
           git submodule status
-      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec
-        with:
-          toolchain: stable
-      - uses: Swatinem/rust-cache@e9d7b9f1e587218970671bac74e5511ed9506e6a
-        with:
-          save-if: "false"
-      - name: Build the candidate
-        env:
-          ORQELLA_BUILD_COMMIT: 528ce9a
-        run: cargo build --locked --release -p orqella
       - name: Verify the exact pair, including Authenticode and timestamp
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           ./scripts/windows-desktop.ps1 -Version 0.28.1
+          $zip = "orqella-0.28.1-windows-x86_64.zip"
+          $setup = "Orqella-Setup-0.28.1-windows-x86_64.exe"
+          gh release download v0.28.1 -R orqella/orqella -p $zip -p $setup
+          if ($LASTEXITCODE) { throw "Download failed" }
+          if ((Get-FileHash $zip).Hash -ne "577b5e5f051e74f2c6cf8420f7ebf4c79baf3658d2ad710abf7a70d396c0c587") { throw "Signed ZIP mismatch" }
+          if ((Get-FileHash $setup).Hash -ne "33264787b2fc3fb6db67c7cace84898a08f267523964e8a38e099307d11e8b65") { throw "Combined setup mismatch" }
+          Expand-Archive $zip -DestinationPath target/release
+          $core = "target/release/orqella.exe"
+          if ((Get-FileHash $core).Hash -ne "37b5f14993c6b911668b99f937209bf18d9782ec94e0f4970a958d61b8bd57c8") { throw "Core executable mismatch" }
+          foreach ($path in $core,$setup) {
+            $sig = Get-AuthenticodeSignature $path
+            if ($sig.Status -ne "Valid" -or !$sig.TimeStamperCertificate) { throw "Invalid or untimestamped signature: $path" }
+            Write-Host "Verified timestamped Authenticode: $path"
+          }
           gh release download shell-v0.9.0 -R orqella/orqella-shell --pattern orqella-shell-0.9.0.tar.gz
           if ((Get-FileHash orqella-shell-0.9.0.tar.gz).Hash -ne "0bc91500a15bffcbd91a144d9d101b67e1474370f817b644b3b4a6c90dafdeec") { throw "Dashboard mismatch" }
       - name: Exercise installed Desktop with Atlas, Dashboard and offline reset
