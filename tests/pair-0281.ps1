@@ -58,7 +58,7 @@ function Activate($archive,$expected) {
   $result = & $core shell install $archive --activate --approve $review.digest @extra | ConvertFrom-Json
   if (!$result.installed) { throw "Dashboard activation failed" }
 }
-function Exercise($name) {
+function Exercise($name, $surface) {
   $receipt = "$env:ORQELLA_HOME\data\module-data\sample.json"
   if (Test-Path $receipt) { Remove-Item $receipt }
   $hub = Start-Process $core -ArgumentList "serve" -PassThru -NoNewWindow
@@ -70,11 +70,42 @@ function Exercise($name) {
     if (!$health.ok -or $health.version -ne "0.28.1" -or $health.commit -ne "528ce9a") { throw "Wrong hub" }
     $app = Start-Process $desktop -PassThru
     try {
+      if ($surface -eq "page") {
+        # Both official builds start on Home. Open the sample via the
+        # installed WebView's own controls, scoped to this runner window.
+        $select = {
+          param($appId)
+          $ErrorActionPreference = "Stop"
+          Add-Type -AssemblyName UIAutomationClient,UIAutomationTypes
+          $buttons = [System.Windows.Automation.PropertyCondition]::new(
+            [System.Windows.Automation.AutomationElement]::ControlTypeProperty,
+            [System.Windows.Automation.ControlType]::Button)
+          for ($n=0; $n -lt 60; $n++) {
+            Start-Sleep -Milliseconds 500
+            $handle = (Get-Process -Id $appId).MainWindowHandle
+            if ($handle -eq [IntPtr]::Zero) { continue }
+            $window = [System.Windows.Automation.AutomationElement]::FromHandle($handle)
+            $items = $window.FindAll([System.Windows.Automation.TreeScope]::Descendants,$buttons)
+            foreach ($item in $items) {
+              if ($item.Current.Name -notmatch '^(?:\W\s*)?Sample$|^Open Sample on |Open Sample \W|Sample is installed on ') { continue }
+              $invoke = $null
+              if ($item.TryGetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern,[ref]$invoke)) {
+                $invoke.Invoke()
+                Write-Host "Selected Sample in Desktop via UI Automation"
+                return
+              }
+            }
+          }
+          throw "Sample action missing from WebView ($($items.Count) buttons)"
+        }
+        & powershell.exe -NoProfile -NonInteractive -Command $select -Args $app.Id
+        if ($LASTEXITCODE) { throw "Failed to open Sample in $name" }
+      }
       for ($i=0; $i -lt 120; $i++) {
         if ($app.HasExited) { throw "Desktop exited" }
         if (Test-Path $receipt) {
           $view = (Get-Content $receipt -Raw | ConvertFrom-Json).view
-          if ($view -ne "desktop:overview") { throw "Unexpected view $view" }
+          if ($view -ne "desktop:$surface") { throw "Unexpected view $view" }
           Write-Host "$name loaded the sample in the installed Desktop WebView: $view"
           return
         }
@@ -89,9 +120,9 @@ function Exercise($name) {
   }
 }
 Activate "$PWD\atlas\dist\orqella-shell-0.1.6.tar.gz" "io.orqella.examples.atlas"
-Exercise "Atlas"
+Exercise "Atlas" "overview"
 Activate "$PWD\orqella-shell-0.9.0.tar.gz" "io.orqella.shell"
-Exercise "Dashboard 0.9.0"
+Exercise "Dashboard 0.9.0" "page"
 & $core shell reset | Out-Null
 if ($LASTEXITCODE) { throw "Offline reset failed" }
-Exercise "Embedded recovery"
+Exercise "Embedded recovery" "page"
