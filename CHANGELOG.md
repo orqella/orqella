@@ -11,6 +11,14 @@ and desktop client are recorded here.
   active machine tab.
 - Shell Kit 0.1.10 describes the optional [shortcut operations](docs/shell/migrations/0.1.9-to-0.1.10.md).
 
+## 0.28.1 — 2026-12-23
+
+- Fix **Connect to a server** appearing when Agent Harness opens the
+  OpenCode Rune workspace. The serving machine completes sign-in before
+  opening the workspace. Existing cookie-based launches still work.
+- The same sign-in works with a reviewed OpenCode Home Screen icon. If an
+  icon needs a new login, renew its approval from the signed-in Mobile view.
+
 ## 0.28.0 — 2026-12-21
 
 - With Dashboard 0.9.0, add Git repositories and HTTPS module indexes

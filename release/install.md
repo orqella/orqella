@@ -1,6 +1,17 @@
-## Core 0.28.0: choose where your modules come from
+## Core 0.28.1: OpenCode sign-in
 
-Finish Terminal jobs before restarting. Update the serving hub and the
+Finish Terminal jobs before restarting. Update Core on the machine running
+OpenCode, then open the OpenCode workspace again from Agent Harness.
+This fixes launches that stopped at **Connect to a server** with OpenCode
+2.6.6. You can leave OpenCode running.
+
+If your Home Screen icon still asks for a server, open the workspace in
+Orqella Mobile and approve the existing icon again. Keep the icon and
+its browser data in place.
+
+## Also in Core 0.28: choose where your modules come from
+
+Update the serving hub and the
 machines you want to share between, then install
 [Dashboard 0.9.0](https://github.com/orqella/orqella-shell/releases/tag/shell-v0.9.0)
 on the serving hub. The embedded recovery dashboard remains available
