@@ -11,6 +11,8 @@ use std::time::Duration;
 use tokio_tungstenite::tungstenite::Message as UpstreamMessage;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 
+mod opencode;
+
 pub async fn status(State(state): State<Arc<AppState>>, Path(mount): Path<String>) -> Response {
     let Some(config) = state
         .config
@@ -182,7 +184,7 @@ pub async fn handle(
 
 pub(crate) async fn handle_config(
     state: Arc<AppState>,
-    config: ProxyConfig,
+    mut config: ProxyConfig,
     rest: String,
     request: Request<Body>,
 ) -> Response {
@@ -228,6 +230,12 @@ pub(crate) async fn handle_config(
     // decoded value only for validation.
     let raw_rest = raw_proxy_rest(request.uri().path(), &config.id).unwrap_or_else(|| rest.clone());
     let (mut parts, body) = request.into_parts();
+    // Only the destination proxy interprets reviewed application cookies.
+    // Check the original configuration before applying the icon's origin policy.
+    opencode::prepare(&config, &raw_rest, &mut parts.headers);
+    if parts.extensions.get::<HomeEditor>().is_some() {
+        config.rewrite_origin = true;
+    }
     if parts.headers.contains_key(header::UPGRADE) {
         if !config.websocket {
             return (
@@ -260,6 +268,10 @@ pub(crate) async fn handle_config(
 #[derive(Clone)]
 pub(crate) struct AppHandoff;
 
+/// Signed icon dispatch only. Never inferred from a client-supplied header.
+#[derive(Clone)]
+pub(crate) struct HomeEditor;
+
 async fn proxy_http(
     state: Arc<AppState>,
     config: ProxyConfig,
@@ -270,6 +282,19 @@ async fn proxy_http(
     let (mut parts, body) = request.into_parts();
     strip_session_cookie(&mut parts.headers);
     let rest = upstream_rest(&rest, parts.uri.path());
+    let pairing = opencode::handoff(&parts, &config, &rest);
+    if pairing.is_some() {
+        // The web client now redeems a fragment asynchronously, after the
+        // handoff document has loaded. Negotiate the single-use exchange
+        // on this very request instead. No second fetch or code replay.
+        parts
+            .headers
+            .insert(header::ACCEPT, HeaderValue::from_static("application/json"));
+        parts.headers.insert(
+            header::ACCEPT_ENCODING,
+            HeaderValue::from_static("identity"),
+        );
+    }
     let referer = parts
         .headers
         .get(header::REFERER)
@@ -373,38 +398,40 @@ async fn proxy_http(
         };
         out_headers.append(name.clone(), value);
     }
-    // OpenCode completes pairing with a cookie and a 302 to its home page.
-    // Its worker can serve "/" offline, outside the delivery observer. End
-    // just this handoff with an inert document after a clean upstream EOF;
-    // the client opens the actual workspace only after confirming delivery.
-    if parts.extensions.get::<AppHandoff>().is_some()
-        && parts.method == axum::http::Method::GET
-        && crate::setup::is_opencode_surface(&config)
-        && rest
-            .strip_prefix("auth/connect/")
-            .is_some_and(|code| !code.is_empty() && !code.contains('/'))
-        && parts.uri.query().is_none()
-        && status == StatusCode::FOUND
+    // Preserve the legacy cookie handshake too. Never follow a pairing
+    // redirect into the cached workspace or render the JSON as a document.
+    let legacy = status == StatusCode::FOUND
         && headers.get(header::LOCATION).is_some_and(|v| v == "/")
-        && out_headers.contains_key(header::SET_COOKIE)
-    {
-        let body = axum::body::to_bytes(Body::from_stream(stream), 16384);
-        if !matches!(
-            tokio::time::timeout(Duration::from_secs(15), body).await,
-            Ok(Ok(_))
-        ) {
+        && out_headers.contains_key(header::SET_COOKIE);
+    if let Some(port) = pairing {
+        if !legacy && !opencode::json_session(status, &headers) {
             return StatusCode::BAD_GATEWAY.into_response();
         }
+        let body = axum::body::to_bytes(Body::from_stream(stream), 16384);
+        let Ok(Ok(body)) = tokio::time::timeout(Duration::from_secs(15), body).await else {
+            return StatusCode::BAD_GATEWAY.into_response();
+        };
         let mut receipt =
             axum::response::Html("<!doctype html><title>Signed in</title>").into_response();
-        for value in out_headers.get_all(header::SET_COOKIE) {
-            receipt
-                .headers_mut()
-                .append(header::SET_COOKIE, value.clone());
+        if legacy {
+            for value in out_headers.get_all(header::SET_COOKIE) {
+                receipt
+                    .headers_mut()
+                    .append(header::SET_COOKIE, value.clone());
+            }
+        } else {
+            let Some(cookie) = opencode::pairing_cookie(port, &body) else {
+                return StatusCode::BAD_GATEWAY.into_response();
+            };
+            receipt.headers_mut().insert(header::SET_COOKIE, cookie);
         }
         receipt
             .headers_mut()
             .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+        receipt.headers_mut().insert(
+            header::REFERRER_POLICY,
+            HeaderValue::from_static("no-referrer"),
+        );
         return receipt;
     }
     if config.frame

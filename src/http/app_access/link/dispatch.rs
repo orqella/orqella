@@ -124,14 +124,14 @@ pub(super) async fn send(
             }
             page(router, req, &p, route.lease).await?
         }
-        TargetKind::App(mut config, jar) => {
+        TargetKind::App(config, jar) => {
             let lease = route.lease;
             // The setup-provisioned OpenCode server rejects session cookies
             // from an icon Origin. Match the native app proxy only after
             // admission. Never mutate the stored mount or its icon binding.
             let editor = crate::setup::is_opencode_surface(&config);
             if editor {
-                config.rewrite_origin = true;
+                req.extensions_mut().insert(proxy::HomeEditor);
             }
             req.headers_mut().insert(header::ORIGIN, origin.clone());
             req.headers_mut()

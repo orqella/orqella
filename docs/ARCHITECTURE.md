@@ -60,13 +60,15 @@ their independent authentication paths. `/healthz` remains public.
 
 The top-level host rewrite maps an app host to `/p/<mount>/...` or `/n/<node>/p/<mount>/...` before Axum routing. This gives full apps a distinct browser origin instead of sharing the shell origin.
 
-For setup-managed OpenCode, the pairing endpoint sets a cookie and redirects
-to `/`. An installed service worker can serve that page without contacting
-the proxy. Only for the expected handoff request, the serving daemon turns
-that exact redirect into an inert receipt after reading the full upstream
-response. It preserves the filtered app cookies. The usual load and hub
-confirmation checks still precede opening the workspace. Other redirects
-and ordinary app navigation follow their original routes.
+For setup-managed OpenCode, the destination daemon asks for JSON on the
+expected single-use pairing request. This finishes the exchange before the
+temporary sign-in view closes. The Rune web client's normal browser redirect
+would only start pairing in JavaScript after the page loads. The proxy returns
+an inert receipt and a host-only HttpOnly app session cookie, also used by
+approved Home Screen icons. Older servers can still set a cookie and redirect
+to `/`. Either response requires clean EOF, then the usual load and hub
+confirmation. Unexpected pairing responses fail without retry. Ordinary app
+navigation is unchanged.
 
 ## Shell bundles
 

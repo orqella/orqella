@@ -100,6 +100,13 @@
   before forwarding requests and denies upstream attempts to set either.
   Session loss or daemon restart requires a new launch. Revoking a pairing
   also closes live app connections authorized by that device or paired route.
+- For the setup-created OpenCode mount, the isolated browser's single-use
+  handoff can negotiate a JSON session. Only a bounded, valid response becomes
+  a host-only HttpOnly `opencode_session_<port>` cookie. The destination
+  proxy strips this cookie before forwarding and supplies the session as
+  OpenCode API authentication only on the matching loopback service. Assets,
+  socket upgrades and requests with explicit authorization receive no injected
+  credentials. The shell, module, and workspace URL never receive the token.
 - [Home Screen icons](HOME_APPS.md) require browser approval for a single
   target. Direct access over the existing Serve endpoint additionally needs
   a verified system node, a signed request and a live parent session. It

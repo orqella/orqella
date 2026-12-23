@@ -111,6 +111,17 @@ test("OpenCode pairing finishes once even with an offline worker serving the app
       });`);
     seen.push([req.url, req.headers.cookie]);
     if (req.url.startsWith("/auth/connect/")) {
+      assert.equal(req.headers.accept, "application/json");
+      if (req.url.endsWith("/rune")) {
+        return res.writeHead(200, { "Content-Type": "application/json; charset=utf-8" })
+          .end(JSON.stringify({ token: "fixture-session" }));
+      }
+      if (req.url.endsWith("/missing")) {
+        return res.writeHead(200, { "Content-Type": "application/json" }).end("{}");
+      }
+      if (req.url.endsWith("/fragment")) {
+        return res.writeHead(302, { Location: "/#pair=fixture" }).end();
+      }
       res.setHeader("Set-Cookie", "login=paired; HttpOnly; Path=/; SameSite=Lax");
       if (req.url.endsWith("/truncated")) {
         res.writeHead(302, { Location: "/", "Content-Length": 99, Connection: "close" });
@@ -118,7 +129,12 @@ test("OpenCode pairing finishes once even with an offline worker serving the app
       }
       return res.writeHead(302, { Location: req.url.endsWith("/rejected") ? "/error" : "/" }).end();
     }
-    res.writeHead(req.url === "/error" ? 403 : 200, { "Content-Type": "text/html" }).end("<p>Workspace</p>");
+    if (req.url === "/api/info") {
+      const expected = `Basic ${Buffer.from("opencode:fixture-session").toString("base64")}`;
+      return res.writeHead(req.headers.authorization === expected ? 200 : 401).end();
+    }
+    assert.equal(req.headers.authorization, undefined);
+    res.writeHead(200, { "Content-Type": "text/html" }).end("<p>Workspace</p>");
   });
   app.listen(0, "127.0.0.1");
   await once(app, "listening");
@@ -157,6 +173,17 @@ host = "opencode.orqella.localhost"
     assert.deepEqual(seen.splice(0), [["/panel", undefined], ["/auth/connect/fixture", undefined], ["/panel", "login=paired"]]);
     assert.equal(await open("rejected"), "handoff_failed");
     assert.equal(await open("truncated"), "handoff_failed");
-    assert.deepEqual(seen.splice(0).map(([path]) => path), ["/auth/connect/rejected", "/error", "/auth/connect/truncated"]);
+    assert.equal(await open("missing"), "handoff_failed");
+    assert.equal(await open("fragment"), "handoff_failed");
+    assert.deepEqual(seen.splice(0).map(([path]) => path), [
+      "/auth/connect/rejected", "/auth/connect/truncated", "/auth/connect/missing", "/auth/connect/fragment",
+    ]);
+    assert.equal(await open("rune"), true);
+    const active = page.frames().filter(f => f.url() === new URL("/panel", frame.url()).href).at(-1);
+    assert.equal(await active.evaluate(async () => (await fetch("/api/info")).status), 200);
+    assert.equal(await active.evaluate(() => document.cookie.includes("opencode_session_")), false);
+    assert.deepEqual(seen.splice(0), [
+      ["/auth/connect/rune", "login=paired"], ["/panel", "login=paired"], ["/api/info", "login=paired"],
+    ]);
   }
 });
