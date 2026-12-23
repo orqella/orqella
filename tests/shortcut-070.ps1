@@ -12,7 +12,6 @@ if ($IsWindows) {
 }
 if ((Test-Path $cfg) -or (Test-Path $data) -or !(Test-Path $shortcut)) { throw "Wrong initial state" }
 New-Item -ItemType Directory $cfg, sample | Out-Null
-New-Item -ItemType File "$HOME/shortcut-ci-stages" | Out-Null
 @'
 config_version = 3
 machine_id = "shortcut-test"
@@ -50,7 +49,7 @@ $review = & $core shell install $archive | ConvertFrom-Json
 if ($review.manifest.product.id -ne "io.orqella.focus") { throw "Unexpected product" }
 $result = & $core shell install $archive --approve $review.digest --reviewed-connect $review.manifest.connect_report.tree_sha256 | ConvertFrom-Json
 if (!$result.installed) { throw "Focus installation failed" }
-$bundle = "$PWD/client/target/debug/bundle"
+$bundle = "$PWD/client/target/release/bundle"
 if ($IsWindows) {
   $exe = Resolve-Path "$bundle/nsis/*setup.exe"
   $install = Start-Process -FilePath $exe -ArgumentList "/S" -Wait -PassThru
@@ -88,14 +87,7 @@ try {
     Start-Sleep -Milliseconds 500
   }
   Get-Process -Name 'orqella*' -ErrorAction SilentlyContinue | Select-Object ProcessName,Id | Out-Host
-  if ($IsMacOS -and !(Get-Content "$HOME/shortcut-ci-stages")) {
-    Write-Host "No startup from file. Checking scheme registration independently."
-    & /usr/bin/open "orqella://module/sample?hub=shortcut-test&node=local"
-    Start-Sleep -Seconds 10
-    Write-Host "Direct URI receipt: $(Test-Path $receipt)"
-  }
   throw "Target never loaded"
 } finally {
-  Get-Content "$HOME/shortcut-ci-stages"
   if (!$hub.HasExited) { $hub.Kill($true); $hub.WaitForExit() }
 }

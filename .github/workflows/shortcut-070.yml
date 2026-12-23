@@ -46,12 +46,20 @@ jobs:
       - name: Emit a shortcut using the native implementation
         working-directory: client
         run: cargo test --locked -p orqella-desktop --lib -- --exact shortcuts::tests::emit_test_shortcut
+      - name: Remove test instrumentation and verify exact client source
+        shell: bash
+        run: |
+          set -euo pipefail
+          git fetch --no-tags origin 39e796f1783ccb90b8f1f8b7e77ab6f82d490ca4
+          git restore --source=FETCH_HEAD -- client
+          git diff --exit-code FETCH_HEAD -- client
+          git rev-parse FETCH_HEAD:client
       - name: Package a local unsigned client
         shell: bash
         working-directory: client/desktop/src-tauri
         run: |
           npm install -g @tauri-apps/cli@2.13.0
-          tauri build --ci --debug --bundles ${{ matrix.bundle }} -- --locked
+          tauri build --ci --bundles ${{ matrix.bundle }} -- --locked
       - name: Open the file with the OS and wait for the target page
         shell: pwsh
         run: ./tests/shortcut-070.ps1
