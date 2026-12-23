@@ -1,0 +1,76 @@
+name: Check signed Desktop 0.7.0 shortcuts on Core 0.28.1
+on:
+  push:
+    branches: [test/published-shortcuts-070]
+permissions:
+  contents: read
+jobs:
+  launch:
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-2022, macos-15]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - name: Download exact published packages and compare verified hashes
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          if [[ "$RUNNER_OS" == Windows ]]; then
+            check=(sha256sum -c -)
+            archive=orqella-0.28.1-windows-x86_64.zip
+            digest=577b5e5f051e74f2c6cf8420f7ebf4c79baf3658d2ad710abf7a70d396c0c587
+            formats=( -p '*setup.exe' -p '*.msi' )
+          else
+            check=(shasum -a 256 -c -)
+            archive=orqella-0.28.1-macos-arm64.tar.gz
+            digest=2241a568338b187b09dc1c9bf4426f68df48ad568231f17e39932fdcebd43c5e
+            formats=( -p '*.app.tar.gz' -p '*.dmg' )
+          fi
+          gh release download v0.28.1 -R orqella/orqella -p "$archive"
+          gh release download shell-v0.2.0 -R orqella/orqella-focus -p orqella-shell-0.2.0.tar.gz
+          gh release download desktop-v0.7.0 -R orqella/orqella "${formats[@]}"
+          echo "$digest  $archive" | "${check[@]}"
+          echo "fb4eb0826541d7e7a218ce9f1f58d07b4f1a978862efbaea6ccefb0c5b50e42e  orqella-shell-0.2.0.tar.gz" | "${check[@]}"
+          for file in Orqella.Desktop_*; do
+            awk -v file="$file" '$2==file {print; found=1} END {exit !found}' tests/published-070.sha256 | "${check[@]}"
+          done
+          if [[ "$RUNNER_OS" == Windows ]]; then unzip -q "$archive" orqella.exe; else tar -xf "$archive" ./orqella; fi
+      - name: Verify macOS signatures and tickets on both architectures
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          set -euo pipefail
+          for cpu in x64 aarch64; do
+            dmg="Orqella.Desktop_0.7.0_$cpu.dmg"
+            codesign --verify --verbose=2 "$dmg"
+            xcrun stapler validate "$dmg"
+            spctl --assess --type open --context context:primary-signature --verbose=4 "$dmg"
+            mkdir "$cpu"
+            tar -xzf "Orqella.Desktop_0.7.0_$cpu.app.tar.gz" -C "$cpu"
+            app="$cpu/Orqella Desktop.app"
+            codesign --verify --deep --strict --verbose=2 "$app"
+            xcrun stapler validate "$app"
+            spctl --assess --type execute --verbose=4 "$app"
+            test "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$app/Contents/Info.plist")" = 0.7.0
+          done
+      - name: Verify Windows signatures and timestamps
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          foreach ($path in 'orqella.exe','Orqella.Desktop_0.7.0_x64-setup.exe','Orqella.Desktop_0.7.0_x64_en-US.msi') {
+            $sig = Get-AuthenticodeSignature $path
+            if ($sig.Status -ne 'Valid' -or !$sig.TimeStamperCertificate -or $sig.SignerCertificate.Subject -notmatch 'Griffin ONeill') {
+              throw "Unexpected signature on $path"
+            }
+            Write-Host "Verified timestamped signature on $path"
+          }
+      - name: Open a shortcut through the OS and check the destination and default
+        shell: pwsh
+        run: ./tests/shortcut-070.ps1
