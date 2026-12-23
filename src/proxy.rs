@@ -420,7 +420,7 @@ async fn proxy_http(
                     .append(header::SET_COOKIE, value.clone());
             }
         } else {
-            let Some(cookie) = opencode::pairing_cookie(port, &body) else {
+            let Some(cookie) = opencode::pairing_cookie(port, &body, &parts.headers) else {
                 return StatusCode::BAD_GATEWAY.into_response();
             };
             receipt.headers_mut().insert(header::SET_COOKIE, cookie);

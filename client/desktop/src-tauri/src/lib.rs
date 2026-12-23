@@ -1030,6 +1030,13 @@ pub fn run() {
             #[cfg(target_os = "macos")]
             {
                 use tauri_plugin_deep_link::DeepLinkExt;
+                // Launch Services may deliver the cold-start URL before setup.
+                // Read it once on the event loop, before starting the gateway.
+                // Later opens go through the live window's draft confirmation.
+                if let Ok(Some(urls)) = app.deep_link().get_current() {
+                    let urls = urls.into_iter().map(String::from).collect::<Vec<_>>();
+                    handle_deep_links(app.handle(), &urls);
+                }
                 let handle = app.handle().clone();
                 app.deep_link().on_open_url(move |event| {
                     rehearsal("mac open event");
