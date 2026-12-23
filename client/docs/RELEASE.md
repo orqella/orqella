@@ -58,6 +58,11 @@ and [Windows installer pairing](../../docs/WINDOWS_SIGNING.md#review-the-desktop
 6. Disconnect, quit cleanup.
 7. Deep link `orqella://settings`. On Windows verify that startup and
    Settings load in the main WebView2 window without opening the browser.
+   Create a module shortcut from Focus. Quit Desktop completely, then open
+   the generated `.inetloc`, `.url` or `.desktop` file through the OS.
+   Verify the target module and machine, quit and reopen normally, and
+   check that the original startup choice remains. With a draft open,
+   launch the shortcut again and cancel. Check that the draft survives.
 8. Notification permission and test.
 9. Microphone/Voice Assistant.
 10. Update check and signed update install.
