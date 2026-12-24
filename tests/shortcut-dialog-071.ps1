@@ -1,7 +1,7 @@
 param([Parameter(Mandatory)][int]$AppId)
 $ErrorActionPreference = "Stop"
 if ($env:GITHUB_ACTIONS -ne "true" -or $env:RUNNER_OS -ne "Windows") { throw "Disposable runner required" }
-Add-Type -AssemblyName UIAutomationClient,UIAutomationTypes
+Add-Type -AssemblyName UIAutomationClient,UIAutomationTypes,System.Windows.Forms
 $desktop = [Environment]::GetFolderPath("DesktopDirectory")
 if (!$desktop -or (Get-ChildItem $desktop -Filter 'Orqella - *.url')) { throw "Needs a clean Desktop" }
 $owner = [System.Windows.Automation.PropertyCondition]::new(
@@ -21,6 +21,14 @@ function Select-Action([string]$name, [switch]$Dialog) {
       foreach ($item in $items) {
         $seen += $item.Current.Name
         if ($item.Current.Name.Trim() -ne $name -or !$item.Current.IsEnabled) { continue }
+        if ($name -eq 'Shortcuts') {
+          # WebView2 exposes the popup trigger as an expandable control.
+          $item.SetFocus()
+          if (!$item.Current.HasKeyboardFocus) { throw "Focus did not reach Shortcuts" }
+          [System.Windows.Forms.SendKeys]::SendWait('{ENTER}')
+          Write-Host "Selected Shortcuts with Enter"
+          return
+        }
         $invoke = $null
         if ($item.TryGetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern,[ref]$invoke)) {
           $invoke.Invoke()
