@@ -262,6 +262,20 @@ keys -k Escape
 windows
 expect "keep"
 echo "Stay kept the live module and its draft"
+settings_id() {
+  swaymsg -t get_tree | jq -er '[.. | objects | select(.name == "Desktop settings")] |
+    select(length == 1) | .[0].id'
+}
+keys -M ctrl -k comma -m ctrl
+expect "machine selector" 15 settings
+panel_id=$(settings_id)
+swaymsg -q "[con_id=$main_id] focus"
+keys -M ctrl -k comma -m ctrl
+test "$(settings_id)" = "$panel_id"
+swaymsg -q "[con_id=$panel_id] kill"
+expect "keep"
+windows
+echo "Repeated settings kept one window and native close preserved the draft"
 shortcut
 expect "unsaved work"
 keys -k Return
@@ -529,15 +543,21 @@ wait "$client" || true
 client=$!
 expect "Isolated plain app"
 main_id=$(desktop_id)
+live_id=$(app_id fresh)
 keys -M ctrl -k comma -m ctrl
-expect "machine selector"
-expect "Local daemon"
+expect "machine selector" 15 settings
+expect "Local daemon" 15 settings
 keys -k Tab -s 100 -k Tab -s 100 -k Return
-expect "Leave this dashboard"
+expect "Leave this dashboard" 15 settings
+keys -k Return
+# Verify Stay restored focus to the reconnect control in the narrow tile.
+keys -k Return
+expect "Leave this dashboard" 15 settings
 keys -k Escape
-expect "Local daemon"
 keys -k Escape
-windows
+windows fresh
+test "$(app_id fresh)" = "$live_id"
+echo "Stay preserved the existing app window"
 plain_app
 expect "Socket login verified"
 windows saved

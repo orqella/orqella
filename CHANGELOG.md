@@ -21,6 +21,13 @@ and desktop client are recorded here.
   active machine tab.
 - Shell Kit 0.1.10 describes the optional [shortcut operations](docs/shell/migrations/0.1.9-to-0.1.10.md).
 
+## Desktop 0.7.2
+
+- Desktop keeps the current page and app windows open while you review
+  connection settings. Choose **Stay** and close settings to resume editing.
+  Save drafts before confirming a switch, reconnect, disconnect or update.
+  In older versions, save your work before opening Desktop settings.
+
 ## 0.28.1 — 2026-12-23
 
 - Fix **Connect to a server** appearing when Agent Harness opens the

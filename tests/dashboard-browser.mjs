@@ -32,7 +32,13 @@ test(`${engine}: Desktop offline action and same-name hubs at high zoom`, async 
   // Render the shipped Settings page with only the native commands stubbed.
   await page.addInitScript(() => {
     window.__TAURI__ = { core: { async invoke(command, args) {
-      if (command === "desktop_status") return { mode: "local", shell_url: location.search ? "http://desktop.test" : null };
+      (window.invocations ??= []).push(command);
+      if (command === "desktop_status") return {
+        mode: "local", shell_url: location.search === "?connected" ? "http://desktop.test" : null,
+        has_dashboard: Boolean(location.search),
+      };
+      if (command === "updater_configured") return true;
+      if (command === "check_updates") return { version: "1.0.0" };
       if (command === "connect_local") throw new Error("Unavailable: " + "W".repeat(512));
       if (command === "saved_hubs") return ["first", "second"].map(id => ({
         id, name: "W".repeat(128), tailnet_url: `https://${id}.test:9443`,
@@ -79,6 +85,25 @@ test(`${engine}: Desktop offline action and same-name hubs at high zoom`, async 
   await remote.click();
   await page.getByRole("button", {name:"Leave dashboard"}).click();
   await page.waitForFunction(() => window.selected === "second");
+
+  // A paused page can have unsent work even without a usable shell URL.
+  await page.goto(origin + "/settings?paused");
+  await page.getByRole("heading", { name: "Desktop settings" }).waitFor();
+  await page.locator("#updates").click();
+  for (const control of [retry, page.locator("#disconnect"), page.locator("#installUpdate")]) {
+    await control.press("Enter");
+    const stay = page.getByRole("button", { name: "Stay", exact: true });
+    await stay.waitFor();
+    assert.ok(await stay.evaluate(el => document.activeElement === el));
+    await stay.press("Enter");
+    await stay.waitFor({ state: "hidden" });
+    assert.ok(await control.evaluate(el => document.activeElement === el));
+  }
+  await page.keyboard.press("Escape");
+  await page.waitForFunction(() => window.invocations.includes("close_settings"));
+  assert.deepEqual(await page.evaluate(() => window.invocations.filter(command =>
+    ["connect_local", "disconnect_session", "install_update", "close_settings"].includes(command))),
+    ["close_settings"]);
 });
 
 test(`${engine}: both packaged dashboards, module focus and embedded recovery`, { timeout: 120000 }, async t => {
