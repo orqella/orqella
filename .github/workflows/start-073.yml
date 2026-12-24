@@ -1,0 +1,60 @@
+name: Desktop 0.7.3 unsigned cold launch and draft rehearsal
+on:
+  push:
+    branches: [test/native-start-073]
+permissions:
+  contents: read
+jobs:
+  launch:
+    timeout-minutes: 35
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-2022
+            bundle: nsis
+            archive: orqella-0.29.0-windows-x86_64.zip
+            digest: 80039f7d5d13e897554838aa8d962ebd86196e7151e1765ae8b633d7fe80fe4b
+          - os: macos-15
+            bundle: app
+            archive: orqella-0.29.0-macos-arm64.tar.gz
+            digest: 56e5b7d37d30371f65f6c9138cb5d7b8f97698b7fecfa659a2f2da82a2ed5a55
+    runs-on: ${{ matrix.os }}
+    env:
+      AWS_LC_SYS_PREBUILT_NASM: "1"
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec
+        with:
+          toolchain: stable
+      - uses: Swatinem/rust-cache@e9d7b9f1e587218970671bac74e5511ed9506e6a
+        with:
+          workspaces: client -> target
+          save-if: "false"
+      - name: Confirm signed release inputs against previously verified hashes
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release download v0.29.0 -R orqella/orqella -p '${{ matrix.archive }}'
+          gh release download shell-v0.2.1 -R orqella/orqella-focus -p orqella-shell-0.2.1.tar.gz
+          if ((Get-FileHash '${{ matrix.archive }}').Hash -ne '${{ matrix.digest }}') { throw 'Core mismatch' }
+          if ((Get-FileHash orqella-shell-0.2.1.tar.gz).Hash -ne 'd4189d90a3900cef1ae120a0e137607e54ea47ed8ead83116ca7c8169488602f') { throw 'Focus mismatch' }
+          tar -xf '${{ matrix.archive }}'
+      - name: Verify exact client source
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD:client)" = 911d5ea3ff1259e9b57f52ad537c4602426bca23
+          git diff --exit-code HEAD -- client
+      - name: Package a local unsigned client
+        shell: bash
+        working-directory: client/desktop/src-tauri
+        run: |
+          npm install -g @tauri-apps/cli@2.13.0
+          tauri build --debug --ci --bundles ${{ matrix.bundle }} -- --locked
+      - name: Open the file with the OS and wait for the target page
+        shell: pwsh
+        run: ./tests/shortcut-071.ps1
