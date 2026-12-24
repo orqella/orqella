@@ -45,6 +45,9 @@ permissions=["storage"]
 window.orqella.ready(async context => {
   const draft = document.querySelector("#draft");
   draft.value = "Unsent fixture note";
+  // Start in the editor, as a user composing the note would. Do this
+  // once, never when returning from Settings or activating the window.
+  draft.focus();
   // Report only the comparison. No code restores an input or stores its value.
   const inspect = document.querySelector("#inspect");
   let checks = 0;
