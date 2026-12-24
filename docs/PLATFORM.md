@@ -75,6 +75,6 @@ features, exact target and current grants using reads only. Unknown peer
 support stays unknown. In the Core source tree, set `ORQELLA_TEST_DAEMON`
 to the absolute binary path, unset `ORQELLA_TEST_WEB` and run
 `node --test tests/module-development.mjs`. Core 0.29.0 embeds Dashboard
-0.10.1, where `/?card=sample` locates the card. On the older Dashboard
+0.10.2, where `/?card=sample` locates the card. On the older Dashboard
 0.8.2 use **Edit → Cards** for card placement. Treat these
 versions as test observations. Check capabilities before offering an action.

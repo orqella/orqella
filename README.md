@@ -49,7 +49,7 @@ and builds across devices connected to this hub. Choose a machine when an
 app has multiple installations. Star an app to pin it on a specific machine.
 
 **Missing a control?** The interface updates independently of the service.
-Core 0.29.0 embeds Dashboard 0.10.1 for recovery. Check **Settings → General**
+Core 0.29.0 embeds Dashboard 0.10.2 for recovery. Check **Settings → General**
 for versions and **App versions and missing controls** where available.
 In Settings, **Boards** was previously **Dashboards**, and **Apps** was
 **Modules**. [Choose what to build](docs/PLATFORM.md).

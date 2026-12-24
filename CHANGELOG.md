@@ -5,10 +5,10 @@ and desktop client are recorded here.
 
 ## 0.29.0 — 2026-12-24
 
-- Dashboard 0.10.1 is included for first launch and recovery. Try System
+- Dashboard 0.10.2 is included for first launch and recovery. Try System
   with metrics alone, find cards by name and review the destination and
-  permissions before installing an app.
-
+  permissions before installing an app. Keyboard focus stays on the relevant
+  control after an install review, a board copy or an update check.
 - Review a board copy on each destination, keep the previous layouts when
   replacing a board and preview a theme before applying it to the hub.
   See the [Shell Kit 0.1.11 migration guide](docs/shell/migrations/0.1.10-to-0.1.11.md).
