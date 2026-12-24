@@ -106,6 +106,35 @@ try {
         if ((Get-Content $receipt -Raw | ConvertFrom-Json).target -ne "desktop:page:local") { throw "Wrong destination" }
         if ((& $core shell list | ConvertFrom-Json).default -ne "embedded") { throw "Default changed" }
         Write-Host "Created shortcut passed a cold start with the original default"
+        foreach ($mode in 'Mismatch','Offline') {
+          $client = @(Get-Process -Name orqella-desktop | Where-Object { $_.Path -eq $installed })
+          if ($client.Count -ne 1) { throw "Expected one signed client" }
+          $client[0].Kill($true)
+          $client[0].WaitForExit()
+          if ($mode -eq 'Mismatch') {
+            Remove-Item -LiteralPath $receipt
+            $wrong = "$env:RUNNER_TEMP/Other.url"
+            (Get-Content -Raw $shortcut).Replace('hub=shortcut-test','hub=other-test') | Set-Content -LiteralPath $wrong -Encoding ascii -NoNewline
+            Invoke-Item -LiteralPath $wrong
+          } else {
+            $hub.Kill($true)
+            $hub.WaitForExit()
+            Invoke-Item -LiteralPath $shortcut
+          }
+          for ($n=0; $n -lt 30; $n++) {
+            Start-Sleep -Milliseconds 350
+            $next = @(Get-Process -Name orqella-desktop -ErrorAction SilentlyContinue | Where-Object { $_.Path -eq $installed })
+            if ($next.Count -eq 1) { break }
+          }
+          if ($next.Count -ne 1) { throw "Expected a new installed client" }
+          & powershell.exe -NoProfile -NonInteractive -File tests/shortcut-dialog-071.ps1 -AppId $next[0].Id -Mode $mode
+          if ($LASTEXITCODE -or (Test-Path $receipt)) { throw "Unexpected $mode result" }
+          if ((& $core shell list | ConvertFrom-Json).default -ne "embedded") { throw "Default changed" }
+          Write-Host "$mode did not open the module or change the default"
+        }
+      } else {
+        & swift -e 'import ApplicationServices; print(AXIsProcessTrusted() ? "Runner has accessibility permission" : "No runner accessibility permission; native dialog test unavailable")'
+        if ($LASTEXITCODE) { throw "Unable to read accessibility availability" }
       }
       return
     }

@@ -1,9 +1,9 @@
-param([Parameter(Mandatory)][int]$AppId)
+param([Parameter(Mandatory)][int]$AppId, [ValidateSet('Create','Mismatch','Offline')][string]$Mode='Create')
 $ErrorActionPreference = "Stop"
 if ($env:GITHUB_ACTIONS -ne "true" -or $env:RUNNER_OS -ne "Windows") { throw "Disposable runner required" }
 Add-Type -AssemblyName UIAutomationClient,UIAutomationTypes,System.Windows.Forms
 $desktop = [Environment]::GetFolderPath("DesktopDirectory")
-if (!$desktop -or (Get-ChildItem $desktop -Filter 'Orqella - *.url')) { throw "Needs a clean Desktop" }
+if ($Mode -eq 'Create' -and (!$desktop -or (Get-ChildItem $desktop -Filter 'Orqella - *.url'))) { throw "Needs a clean Desktop" }
 $owner = [System.Windows.Automation.PropertyCondition]::new(
   [System.Windows.Automation.AutomationElement]::ProcessIdProperty, $AppId)
 $buttons = [System.Windows.Automation.PropertyCondition]::new(
@@ -41,6 +41,24 @@ function Select-Action([string]$name, [switch]$Dialog) {
     }
   }
   throw "No $name in the installed Desktop. Fixture controls: $($seen -join ', ')"
+}
+if ($Mode -ne 'Create') {
+  $expected = if ($Mode -eq 'Mismatch') { 'Could not open Focus.*hub identity' } else { 'service is stopped or unreachable' }
+  $all = [System.Windows.Automation.Condition]::TrueCondition
+  for ($n=0; $n -lt 70; $n++) {
+    Start-Sleep -Milliseconds 400
+    $roots = [System.Windows.Automation.AutomationElement]::RootElement.FindAll(
+      [System.Windows.Automation.TreeScope]::Children, $owner)
+    foreach ($window in $roots) {
+      $items = $window.FindAll([System.Windows.Automation.TreeScope]::Descendants,$all)
+      $names = @($items | ForEach-Object { $_.Current.Name })
+      if (($names -join ' ') -match $expected) {
+        Write-Host "Verified recovery message: $Mode"
+        exit 0
+      }
+    }
+  }
+  throw "Missing $Mode guidance. Available fixture controls: $(($names | Where-Object { $_ -match '^[a-zA-Z ]{3,45}$' }) -join ', ')"
 }
 Select-Action 'Shortcuts'
 Select-Action 'Create desktop shortcut'
