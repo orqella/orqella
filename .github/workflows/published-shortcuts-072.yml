@@ -1,7 +1,7 @@
-name: Check signed Desktop 0.7.2 shortcuts and live drafts on Core 0.28.1
+name: Check signed Desktop 0.7.2 shortcuts and live drafts on Core 0.29.0
 on:
   push:
-    branches: [test/published-shortcuts-072]
+    branches: [test/published-shortcuts-0290]
 permissions:
   contents: read
 jobs:
@@ -24,16 +24,21 @@ jobs:
           set -euo pipefail
           if [[ "$RUNNER_OS" == Windows ]]; then
             check=(sha256sum -c -)
-            archive=orqella-0.28.1-windows-x86_64.zip
-            digest=577b5e5f051e74f2c6cf8420f7ebf4c79baf3658d2ad710abf7a70d396c0c587
+            archive=orqella-0.29.0-windows-x86_64.zip
+            digest=80039f7d5d13e897554838aa8d962ebd86196e7151e1765ae8b633d7fe80fe4b
             formats=( -p '*setup.exe' -p '*.msi' )
           else
             check=(shasum -a 256 -c -)
-            archive=orqella-0.28.1-macos-arm64.tar.gz
-            digest=2241a568338b187b09dc1c9bf4426f68df48ad568231f17e39932fdcebd43c5e
+            archive=orqella-0.29.0-macos-arm64.tar.gz
+            digest=56e5b7d37d30371f65f6c9138cb5d7b8f97698b7fecfa659a2f2da82a2ed5a55
+            intel=orqella-0.29.0-macos-x86_64.tar.gz
+            gh release download v0.29.0 -R orqella/orqella -p "$intel"
+            echo "0e8b698dc02c203ff45df566139750adb9d4a994ad5dc31a9c99dca0868aa974  $intel" | "${check[@]}"
+            mkdir intel
+            tar -xf "$intel" -C intel ./orqella
             formats=( -p '*.app.tar.gz' -p '*.dmg' )
           fi
-          gh release download v0.28.1 -R orqella/orqella -p "$archive"
+          gh release download v0.29.0 -R orqella/orqella -p "$archive"
           gh release download shell-v0.2.1 -R orqella/orqella-focus -p orqella-shell-0.2.1.tar.gz
           gh release download desktop-v0.7.2 -R orqella/orqella "${formats[@]}"
           echo "$digest  $archive" | "${check[@]}"
@@ -47,6 +52,11 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
+          for cli in ./orqella intel/orqella; do
+            codesign --verify --strict --verbose=2 "$cli"
+            codesign -dvvv "$cli" 2>&1 | grep '^Timestamp='
+            echo "Verified timestamped Core signature: $cli"
+          done
           for cpu in x64 aarch64; do
             dmg="Orqella.Desktop_0.7.2_$cpu.dmg"
             codesign --verify --verbose=2 "$dmg"
@@ -64,7 +74,7 @@ jobs:
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
-          Expand-Archive orqella-0.28.1-windows-x86_64.zip -DestinationPath published-core
+          Expand-Archive orqella-0.29.0-windows-x86_64.zip -DestinationPath published-core
           Move-Item published-core/orqella.exe ./orqella.exe
           foreach ($path in 'orqella.exe','Orqella.Desktop_0.7.2_x64-setup.exe','Orqella.Desktop_0.7.2_x64_en-US.msi') {
             $sig = Get-AuthenticodeSignature $path

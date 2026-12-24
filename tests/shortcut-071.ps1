@@ -91,7 +91,7 @@ try {
     if ($hub.HasExited) { throw "Daemon exited" }
     try { $health = Invoke-RestMethod "http://127.0.0.1:9477/healthz"; break } catch { Start-Sleep -Milliseconds 300 }
   }
-  if (!$health.ok -or $health.version -ne "0.28.1") { throw "Unexpected hub" }
+  if (!$health.ok -or $health.version -ne "0.29.0" -or $health.commit -ne "b345129") { throw "Unexpected hub" }
   if ($IsWindows) { Invoke-Item $shortcut } else {
     & /usr/bin/open $shortcut
     if ($LASTEXITCODE) { throw "Failed to open shortcut" }
