@@ -22,6 +22,12 @@ and desktop client are recorded here.
 - On Linux, sandboxed Python helpers look for an interpreter in the mounted
   system directories. Install a system Python if you only use a version manager.
 
+## Desktop 0.7.3
+
+- Fixed a startup race that could open Home when launching a Focus
+  shortcut. Desktop keeps the requested destination until the first
+  navigation so the hub can check it, including on macOS.
+
 ## Desktop 0.7.2
 
 - Desktop keeps the current page and app windows open while you review

@@ -27,9 +27,9 @@ cargo tauri build --bundles deb,rpm,appimage -- --locked
 Expected Linux artifacts:
 
 ```text
-target/release/bundle/deb/Orqella Desktop_0.7.2_amd64.deb
-target/release/bundle/rpm/Orqella Desktop-0.7.2-1.x86_64.rpm
-target/release/bundle/appimage/Orqella Desktop_0.7.2_amd64.AppImage
+target/release/bundle/deb/Orqella Desktop_0.7.3_amd64.deb
+target/release/bundle/rpm/Orqella Desktop-0.7.3-1.x86_64.rpm
+target/release/bundle/appimage/Orqella Desktop_0.7.3_amd64.AppImage
 ```
 
 ## Signing
@@ -66,6 +66,10 @@ and [Windows installer pairing](../../docs/WINDOWS_SIGNING.md#review-the-desktop
    Verify the target module and machine, quit and reopen normally, and
    check that the original startup choice remains. With a draft open,
    launch the shortcut again and cancel. Check that the draft survives.
+   On macOS, alternate cold launches of a newly written wrong-hub shortcut
+   and the created shortcut. Require the Focus warning and no module load
+   for each mismatch. Home alone is a failure. The original shortcut must
+   open a fresh copy of the intended page each time.
 8. Notification permission and test.
 9. Microphone/Voice Assistant.
 10. Update check and signed update install.

@@ -493,6 +493,14 @@ fn write_diagnostics_bundle(path: &Path, diagnostics: &Diagnostics, logs: &str) 
 }
 
 #[derive(Default)]
+enum StartupLink {
+    #[default]
+    Waiting,
+    Focus(String),
+    Closed,
+}
+
+#[derive(Default)]
 struct AppState {
     /// Serialize gateway replacement and origin allocation, not network probes.
     switch: Mutex<()>,
@@ -505,7 +513,7 @@ struct AppState {
     /// permission and navigation callbacks.
     gateway_origin: std::sync::Mutex<Option<String>>,
     // A cold-start shortcut is consumed by the initial navigation only.
-    focus_entry: std::sync::Mutex<Option<String>>,
+    focus_entry: std::sync::Mutex<StartupLink>,
     focus_supported: AtomicBool,
     /// Exact app origins registered with the running gateway.
     navigation_origins: std::sync::Mutex<orqella_desktop_gateway::AppOrigins>,
@@ -524,8 +532,37 @@ struct AppState {
 }
 
 impl AppState {
+    // Binding a gateway does not mean a dashboard exists yet. Until the
+    // first navigation takes its destination, the bundled startup page
+    // cannot ask for confirmation or forward a link to the chooser.
+    fn route_focus(&self, query: String) -> Option<(String, String)> {
+        let mut entry = self.focus_entry.lock().expect("focus entry lock");
+        if self.settings_requested.load(Ordering::SeqCst) {
+            return None;
+        }
+        if !matches!(*entry, StartupLink::Closed) {
+            *entry = StartupLink::Focus(query);
+            return None;
+        }
+        drop(entry);
+        let origin = self
+            .gateway_origin
+            .lock()
+            .expect("gateway origin lock")
+            .clone()?;
+        Some((origin, query))
+    }
+
+    fn finish_startup(&self) -> Option<String> {
+        let mut entry = self.focus_entry.lock().expect("focus entry lock");
+        match std::mem::replace(&mut *entry, StartupLink::Closed) {
+            StartupLink::Focus(query) => Some(query),
+            _ => None,
+        }
+    }
+
     fn select(&self, stay_in_settings: bool) -> u64 {
-        self.focus_entry.lock().expect("focus entry lock").take();
+        self.finish_startup();
         let session = self.session.fetch_add(1, Ordering::SeqCst) + 1;
         self.settings_requested
             .store(stay_in_settings, Ordering::SeqCst);
@@ -954,7 +991,9 @@ pub fn run() {
     let state = Arc::new(AppState::new());
     let permission_state = Arc::clone(&state);
     let navigation_state = Arc::clone(&state);
-    tauri::Builder::default()
+    #[cfg(target_os = "macos")]
+    let (launched, launch_events) = tokio::sync::oneshot::channel();
+    let app = tauri::Builder::default()
         .manage(state)
         .plugin(tauri_plugin_single_instance::init(|app, argv, _cwd| {
             handle_deep_links(app, &argv);
@@ -1008,7 +1047,7 @@ pub fn run() {
             zoom_page,
             close_settings,
         ])
-        .setup(|app| {
+        .setup(move |app| {
             #[cfg(target_os = "linux")]
             install_linux_gl_quirk();
             create_main_window(app.handle())?;
@@ -1036,6 +1075,10 @@ pub fn run() {
             let session = state.session.load(Ordering::SeqCst);
             let handle = app.handle().clone();
             tauri::async_runtime::spawn(async move {
+                #[cfg(target_os = "macos")]
+                if launch_events.await.is_err() || ensure_session_current(&state, session).is_err() {
+                    return;
+                }
                 match load_profile(&handle) {
                     Ok(profile) => *state.profile.lock().await = profile,
                     Err(error) => {
@@ -1113,8 +1156,21 @@ pub fn run() {
             });
             Ok(())
         })
-        .run(tauri::generate_context!())
-        .expect("error while running Orqella desktop");
+        .build(tauri::generate_context!())
+        .expect("error while building Orqella desktop");
+    // Drain the initial Launch Services events before a fast local
+    // connection can consume the launch destination. Never re-read a
+    // previously delivered URL on later activations.
+    #[cfg(target_os = "macos")]
+    let mut launched = Some(launched);
+    app.run(move |_, _event| {
+        #[cfg(target_os = "macos")]
+        if matches!(_event, tauri::RunEvent::MainEventsCleared)
+            && let Some(sent) = launched.take()
+        {
+            let _ = sent.send(());
+        }
+    });
 }
 
 // WebView2 presents bundled documents as HTTP. Keep these main-window
@@ -1599,18 +1655,7 @@ fn focus_query(url: &url::Url) -> Option<String> {
 
 fn open_focus(app: &tauri::AppHandle, query: String) {
     let state = app.state::<Arc<AppState>>();
-    if state.settings_requested.load(Ordering::SeqCst) {
-        return;
-    }
-    let origin = state
-        .gateway_origin
-        .lock()
-        .expect("gateway origin lock")
-        .clone();
-    let Some(origin) = origin else {
-        if state.session.load(Ordering::SeqCst) == 0 {
-            *state.focus_entry.lock().expect("focus entry lock") = Some(query);
-        }
+    let Some((origin, query)) = state.route_focus(query) else {
         return;
     };
     let Some(window) = app.get_webview_window("main") else {
@@ -3692,24 +3737,8 @@ async fn navigate_gateway(
         .filter(|gateway| !gateway.retired())
         .map(|gateway| gateway.base_url.clone())
         .context("gateway is not running")?;
-    url.push_str(path);
-    if path.is_empty()
-        && session == 0
-        && let Some(query) = state.focus_entry.lock().expect("focus entry lock").take()
-    {
-        if state.focus_supported.load(Ordering::SeqCst) {
-            url.push_str(&query);
-        } else {
-            url.push_str("__orqella/recovery");
-        }
-    }
     let mode = state.mode.lock().await.clone();
-    // Recovery and closing Settings are not permission to sign back in.
-    if let Some(token) = local_proof {
-        url.push_str("#orqella_bootstrap=");
-        url.push_str(token);
-    }
-    if mode == "tailnet" {
+    let native_code = if mode == "tailnet" {
         let saved = {
             let profile = state.profile.lock().await;
             profile
@@ -3721,17 +3750,37 @@ async fn navigate_gateway(
         };
         // For discovered hubs the shell performs its own Serve exchange.
         saved.verify_current_address().await?;
-        if let Some(code) = saved.native_code(&saved.token()).await? {
-            url.push_str("#orqella_native=");
-            url.push_str(&code);
-        }
-    }
+        saved.native_code(&saved.token()).await?
+    } else {
+        None
+    };
     if !state.should_navigate(session)? {
         return Ok(());
     }
     let window = app
         .get_webview_window("main")
         .context("main webview window is missing")?;
+    let shortcut = state.finish_startup();
+    if path.is_empty()
+        && session == 0
+        && let Some(query) = shortcut
+    {
+        if state.focus_supported.load(Ordering::SeqCst) {
+            url.push_str(&query);
+        } else {
+            url.push_str("__orqella/recovery");
+        }
+    } else {
+        url.push_str(path);
+    }
+    // Recovery and closing Settings are not permission to sign back in.
+    if let Some(token) = local_proof {
+        url.push_str("#orqella_bootstrap=");
+        url.push_str(token);
+    } else if let Some(code) = native_code {
+        url.push_str("#orqella_native=");
+        url.push_str(&code);
+    }
     window.navigate(url.parse()?)?;
     dismiss_settings_panel(app);
     Ok(())
@@ -4183,6 +4232,36 @@ mod tests {
         }
     }
     use super::*;
+
+    #[test]
+    fn cold_link_after_gateway_start_still_reaches_the_first_navigation() {
+        let state = AppState::new();
+        // start_gateway has published its origin but the startup window is
+        // still on the bundled page, which cannot handle live navigation.
+        *state.gateway_origin.lock().unwrap() = Some("http://127.0.0.1:19477".into());
+        let query = "?focus=files&focusNode=local&focusHub=other";
+        assert_eq!(state.route_focus(query.into()), None);
+        assert_eq!(state.finish_startup().as_deref(), Some(query));
+        assert_eq!(state.finish_startup(), None);
+        assert_eq!(
+            state.route_focus(query.into()),
+            Some(("http://127.0.0.1:19477".into(), query.into()))
+        );
+        assert_eq!(state.finish_startup(), None);
+    }
+
+    #[test]
+    fn startup_shortcuts_do_not_follow_switches_or_override_settings() {
+        let state = AppState::new();
+        assert_eq!(state.route_focus("first".into()), None);
+        state.select(false);
+        assert_eq!(state.route_focus("second".into()), None);
+        assert_eq!(state.finish_startup(), None);
+        let state = AppState::new();
+        state.settings_requested.store(true, Ordering::SeqCst);
+        assert_eq!(state.route_focus("ignored".into()), None);
+        assert_eq!(state.finish_startup(), None);
+    }
 
     #[test]
     fn local_pages_use_the_bundled_app_base() {
