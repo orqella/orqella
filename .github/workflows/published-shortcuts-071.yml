@@ -81,6 +81,6 @@ jobs:
         shell: bash
         run: |
           if test -f "$RUNNER_TEMP/desktop-sample.txt"; then
-            awk '/Call graph:/ {graph=1} graph && /Thread_/ && ++threads == 2 {exit} graph && /\\(in / {print}' "$RUNNER_TEMP/desktop-sample.txt" | cut -c1-192
+            awk '/Call graph:/ {graph=1} graph && /Thread_/ && ++threads == 2 {exit} graph && index($0, "(in ") {print}' "$RUNNER_TEMP/desktop-sample.txt" | cut -c1-192
             grep -m 8 -E 'dispatch_sync|NSAlert|TCCAccess|runModal|NSWindow |mach_msg2_trap' "$RUNNER_TEMP/desktop-sample.txt" | cut -c1-185
           fi
