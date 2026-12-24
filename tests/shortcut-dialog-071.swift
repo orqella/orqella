@@ -22,7 +22,7 @@ func read(_ el: AXUIElement, _ key: String) -> AnyObject? {
 }
 func find(_ text: String, press: Bool = true) {
     var seen: [String] = []
-    for attempt in 0..<28 {
+    for attempt in 0..<12 {
         Thread.sleep(forTimeInterval: 0.3)
         seen = []
         var queue = read(app, "AXWindows") as? [AXUIElement] ?? []
@@ -52,10 +52,21 @@ func find(_ text: String, press: Bool = true) {
             }
             queue += read(item, "AXChildren") as? [AXUIElement] ?? []
         }
-        if attempt == 1 || attempt == 20 {
+        if attempt == 1 || attempt == 9 {
             var windows: CFTypeRef?
             let status = AXUIElementCopyAttributeValue(app, "AXWindows" as CFString, &windows)
             print("Looking for \(text): active=\(process.isActive), terminated=\(process.isTerminated), status=\(status.rawValue), roles=\(roles)")
+            let info = CGWindowListCopyWindowInfo([.optionOnScreenOnly,.excludeDesktopElements], kCGNullWindowID) as? [[String:Any]] ?? []
+            for win in info where win["kCGWindowOwnerPID"] as? Int32 == process.processIdentifier {
+                print("Fixture window bounds", win["kCGWindowBounds"] ?? "?")
+            }
+            if attempt == 1 && status == .cannotComplete {
+                let sample = Process()
+                sample.executableURL = URL(fileURLWithPath: "/usr/bin/sample")
+                sample.arguments = ["\(process.processIdentifier)", "1", "25", "-file", env["RUNNER_TEMP"]! + "/desktop-sample.txt"]
+                try? sample.run()
+                sample.waitUntilExit()
+            }
         }
     }
     print("Missing \(text). Fixture controls: \(seen)")

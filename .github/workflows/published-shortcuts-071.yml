@@ -76,3 +76,10 @@ jobs:
       - name: Open a shortcut through the OS and check the destination and default
         shell: pwsh
         run: ./tests/shortcut-071.ps1
+      - name: Identify the waiting dialog in the disposable app
+        if: failure() && runner.os == 'macOS'
+        shell: bash
+        run: |
+          if test -f "$RUNNER_TEMP/desktop-sample.txt"; then
+            grep -E -m 25 'NSAlert|NSApplication |runModal|run_on_main|rfd::|TCCAccess|NSWindow |_dispatch_main_queue|__ulock_wait|semaphore_wait' "$RUNNER_TEMP/desktop-sample.txt" | cut -c1-180
+          fi
