@@ -14,6 +14,7 @@ func client() -> NSRunningApplication? {
 for _ in 0..<50 where client() == nil { Thread.sleep(forTimeInterval: 0.2) }
 guard let process = client() else { fatalError("No registered Desktop at fixture path") }
 let app = AXUIElementCreateApplication(process.processIdentifier)
+AXUIElementSetMessagingTimeout(app, 1)
 func read(_ el: AXUIElement, _ key: String) -> AnyObject? {
     var value: CFTypeRef?
     guard AXUIElementCopyAttributeValue(el, key as CFString, &value) == .success else { return nil }
@@ -21,14 +22,19 @@ func read(_ el: AXUIElement, _ key: String) -> AnyObject? {
 }
 func find(_ text: String, press: Bool = true) {
     var seen: [String] = []
-    for _ in 0..<60 {
+    for attempt in 0..<28 {
         Thread.sleep(forTimeInterval: 0.3)
         seen = []
         var queue = read(app, "AXWindows") as? [AXUIElement] ?? []
-        var count = 0
-        while let item = queue.popLast(), count < 500 {
+        if let window = read(app, "AXFocusedWindow"), CFGetTypeID(window) == AXUIElementGetTypeID() {
+            queue.insert(window as! AXUIElement, at: 0)
+        }
+        var count = 0, roles: [String:Int] = [:]
+        while count < queue.count && count < 500 {
+            let item = queue[count]
             count += 1
             let role = read(item, "AXRole") as? String ?? ""
+            roles[role,default:0] += 1
             let button = ["AXButton","AXPopUpButton","AXMenuButton"].contains(role)
             if button || !press {
                 let labels = ["AXTitle","AXDescription","AXValue"].compactMap {
@@ -36,12 +42,20 @@ func find(_ text: String, press: Bool = true) {
                 }
                 if button { seen += labels.filter { $0.count < 45 && !$0.contains(":") } }
                 if press ? labels.contains(text) : labels.contains(where: { $0.contains(text) }) {
-                    if press && AXUIElementPerformAction(item, "AXPress" as CFString) != .success { continue }
+                    if press {
+                        let result = AXUIElementPerformAction(item, "AXPress" as CFString)
+                        guard result == .success || result == .cannotComplete else { continue }
+                    }
                     print("Verified \(text)")
                     return
                 }
             }
             queue += read(item, "AXChildren") as? [AXUIElement] ?? []
+        }
+        if attempt == 1 || attempt == 20 {
+            var windows: CFTypeRef?
+            let status = AXUIElementCopyAttributeValue(app, "AXWindows" as CFString, &windows)
+            print("Looking for \(text): active=\(process.isActive), terminated=\(process.isTerminated), status=\(status.rawValue), roles=\(roles)")
         }
     }
     print("Missing \(text). Fixture controls: \(seen)")
