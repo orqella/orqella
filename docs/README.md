@@ -7,6 +7,9 @@ For everyday use, see the [dashboard guides](https://orqella.io/docs/).
 
 ## Platform and developer references
 
+- [Choose what to build](PLATFORM.md) — authority, examples, disposable preview and compatibility.
+- [First-party helper access](HELPERS.md) — what you can do with each helper off.
+
 - [Public scope](PUBLIC_SCOPE.md) — what is in this repository and what is not.
 - [Architecture](ARCHITECTURE.md) — daemon boundaries and transports.
 - [Build a dashboard shell](shell/AUTHOR.md) — verify the kit, try a starter and rehearse an upgrade offline.

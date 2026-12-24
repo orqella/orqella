@@ -89,11 +89,12 @@ and `orqella module guide` (the module agent guide).
 
 ## Start here
 
-- Dashboard: `http://orqella.localhost:9477/`
-- Loopback alias: `http://127.0.0.1:9477/`
+- Start locally with **Orqella Desktop → Use Local Service** or run
+  `orqella open` on the computer running Orqella. A bare local URL or
+  bookmark needs an existing session. Local use does not require Tailscale.
 - Run in the foreground: `orqella serve`
 - Run as a per-user service: `orqella service install`
-- Open the dashboard: `orqella open`
+- [First card](#first-card): live CPU and memory without a helper.
 - Check the installation: `orqella doctor`
 - MCP gateway: `orqella mcp` (stdio) or `[mcp] enabled = true` (HTTP `/mcp`);
   see `docs/MCP.md`
@@ -139,8 +140,8 @@ and URLs first:
 curl -fsSL https://orqella.io/install.sh | sh -s -- --dry-run
 ```
 
-For optional Agent Harness setup use `orqella setup`. This grants the
-first-party permissions unless you pass `--no-grant` to review them yourself.
+For optional Agent Harness setup use `orqella setup --no-grant` and ask the
+user to review permissions. Omitting `--no-grant` grants first-party permissions.
 The first install can seed a detected agent. Reruns preserve the saved
 conversation default and startup destination. Build uses separate settings.
 
@@ -184,6 +185,15 @@ downloads the exact reviewed GitHub release, verifies its signed archive hash,
 replaces the binary, refreshes the agent skill, and restarts the daemon. It
 does not use a git checkout.
 
+## First card
+
+Use **Find System** or **Home → Add app**, verify Orqella as publisher and
+the selected computer, then **Install** and review. For live CPU and memory
+`node.metrics` alone is enough. Leave the helper, agent and cross-machine grants off. If the
+catalog is unavailable, reconnect and **Refresh**. If the card is hidden,
+use **Dashboard → Edit → Cards**. To disable it or change access use
+**Settings → Apps** (older label: **Modules**).
+
 ## Everyday CLI
 
 Run the daemon and manage the service:
@@ -193,8 +203,8 @@ orqella serve                  # foreground on the configured port
 orqella serve --port 9478      # temporary alternate port
 orqella serve --no-dashboard   # API and peer endpoints only
 orqella open                   # print and open the dashboard URL
-orqella setup                  # install Agent Harness and connect a coding agent
-orqella setup --install-opencode
+orqella setup --no-grant       # install Agent Harness and connect a coding agent
+orqella setup --no-grant --install-opencode
 orqella setup --status --json
 orqella tailnet check          # check Tailscale without the daemon
 orqella tailnet status         # Direct Serve state from the daemon
@@ -280,6 +290,7 @@ Backups, support, updates, and removal:
 
 ```bash
 orqella backup create           # zip of config, themes, state, modules, module data
+orqella backup verify <file>    # read back the archive without restoring
 orqella backup restore <file>   # restore a backup zip
 orqella backup                  # print backup help
 orqella support                 # redacted troubleshooting bundle
@@ -317,6 +328,7 @@ Active, pinned and known-good copies also require the current
 ```bash
 orqella module new ./my-page            # scaffold a module repo
 orqella module check ./my-page          # validate the manifest and files
+orqella module check ./my-page --interactions  # trusted UI, simulated host
 orqella module dev ./my-page            # install into the running daemon and open it
 orqella module install ./my-page
 orqella module install https://github.com/acme/orqella-weather --branch main
@@ -324,6 +336,7 @@ orqella module list
 orqella module update my-page
 orqella module checkpoint my-page "Add forecast"
 orqella module remove my-page
+orqella module export my-page --preview   # inspect code and exclusions
 orqella module export my-page ./my-page.zip
 orqella module verify ./my-page.zip
 orqella module import ./my-page.zip
@@ -353,8 +366,9 @@ Data, settings and grants stay behind. See `docs/MODULE_REPOS.md`.
 `module new`, `module dev`, `module check`, and `module guide` are the main
 authoring commands. `module guide` prints the same full module-authoring guide
 the AI builder receives. `module dev` installs the local folder into the running
-daemon and opens the page; if the module declares a sensitive permission such
-as `backend`, approve it in Settings → Modules before testing the backend.
+daemon and opens the page or locates a card. For a hidden card, choose
+**Edit → Cards** on the intended board. If the module declares a sensitive permission such
+as `backend`, ask the user to review it in Settings → Apps before testing the backend.
 
 Local folder installs are copied into the module store and initialized as a git
 repository when needed; they are not signature-gated. Git URL installs and git
@@ -391,9 +405,10 @@ orqella module dev .
 ```
 
 `module new` creates a git repository and commits the scaffold. Commit later
-source edits with ordinary git. `module dev` installs or updates the local
-folder and opens the page; re-run it after edits, or refresh the page if only UI
-assets changed. `module checkpoint <id>` commits the installed copy when you are
+source edits with ordinary git. `module dev` copies the external folder into
+the module store. Re-run `orqella module dev .` after every external edit,
+including UI-only changes. Refresh alone sees only the installed copy.
+`module checkpoint <id>` commits the installed copy when you are
 working through Orqella rather than the source folder.
 
 ```text
@@ -447,9 +462,9 @@ help = "How often the page refreshes."
 
 At least one of `entry` or `overview` must exist. Modules with only an overview
 card do not appear in page navigation. `page_default = false` keeps a page out
-of the tab list until the user enables it in Settings → Modules. Overview cards
+of the tab list until the user enables it in Settings → Apps. Overview cards
 declare a preferred size (default `2×3`); users can move and resize them from
-**Edit** on the Overview or a custom dashboard. Entry, overview, settings, and
+**Edit** on a dashboard. Entry, overview, settings, and
 icon paths are relative to the module root and must exist; icons must be image
 files.
 
@@ -637,7 +652,7 @@ folder or multi-file selection.
 Sensitive permissions (`backend`, `mcp`, `downloads`, `agent`, `media.record`,
 `app.open`, `node.proxy:*`, and `node.proxy.manage:*`) are not auto-granted.
 Install or update, then review and save
-the permission sheet in Settings → Modules before the module can use them.
+the permission sheet in Settings → Apps before the module can use them.
 
 ### Sidecars
 
@@ -675,7 +690,7 @@ ready_timeout_ms = 15000
 - Python requirements create a managed venv under the daemon data directory at
   `sidecar-venvs/<module-id>` and refresh when the requirements file changes.
 - Sidecar logs are in the daemon data directory. Use **Show log** in
-  Settings → Modules when startup or `backend.request` fails.
+  Settings → Apps when startup or `backend.request` fails.
 
 `[backend] sandbox = false` opts out of filesystem sandboxing for modules that
 need local desktop, keyring, model, or setup access. Review the effective
@@ -723,7 +738,10 @@ URL; artifact URLs are fetched without extra authentication headers.
   paired or discovered fleet machine.
 
 `orqella build "..."` and the Build page run the configured default agent against
-a staging directory and install a validated module. The Build page also edits
+a staging directory. Check **Review before install** on each request. Newer
+Dashboard builds default to review; older versions may install automatically.
+Copy drafts before reloading. If submission is uncertain, check the job on
+the selected machine before acting again. The Build page also edits
 installed modules: edits run against a copy, must keep the module ID, and are
 validated before replacing the installed module. Agent jobs persist across
 daemon restarts. `[agent].timeout_secs = 0` (the default) means no timeout; a
@@ -738,8 +756,8 @@ In the official dashboard, Settings includes:
   installation/creation.
 - **Agents** — Build configuration and the Agent Harness module's standard
   settings editor for its registry, conversation default and startup destination.
-- **Dashboards** — create, rename, and delete custom dashboards.
-- **Modules** — select a module, enable/disable it, open it, export or remove
+- **Boards** (formerly **Dashboards**) — create, rename, copy and delete boards.
+- **Apps** (formerly **Modules**) — select a module, enable/disable it, open it, export or remove
   it, review permissions, edit generated settings, inspect repository state,
   restart the sidecar, and show its log.
 - **Fleet** — a machine × module version matrix across every reachable
@@ -747,9 +765,10 @@ In the official dashboard, Settings includes:
   managed modules update from the module index; git checkouts update from
   their origin.
 
-The **Overview** dashboard is the protected default. It opens from the Orqella
-brand in the top-left and cannot be deleted. Custom dashboards are shell pages,
-not modules: they have no manifest, page iframe, sidecar, permissions, or
+The Orqella brand opens **Home**, the app launcher. The first board is named
+**Dashboard**. Deleting it is remembered; later installs do not recreate it.
+Use **Settings → Boards** to create a board and **Edit → Cards** to
+add a card to it. Dashboards are shell pages with no manifest, page iframe, sidecar, permissions, or
 package. Dashboard definitions, selected cards, and layouts are shared with
 every client connected to the same machine. Each dashboard stores an
 independent desktop layout and mobile card order; the desktop grid fills the
@@ -771,8 +790,10 @@ and selectors. The Theme card in Settings shows the resolved path and has a
 
 Custom themes are standalone files under `<config>/themes/<id>.css` with a
 `<id>.json` metadata sidecar; they appear in the same picker. The Theme card's
-prompt uses the configured default agent to create a complete new theme. The
-hub selects it even if the tab closes, unless someone made a newer choice.
+prompt uses the configured default agent to create a complete new theme.
+With draft support, preview it first and use **Apply to hub** only with
+approval. Older versions can select it automatically even if the tab closes,
+unless someone made a newer choice.
 Generating a theme does not modify the personal override, and each
 generation creates a separate theme rather than editing an existing one.
 
@@ -860,10 +881,9 @@ Tailscale routes. The hub's Serve URL is
 `https://<machine>.<tailnet>.ts.net:9443`. Tailscale supplies identity, ACLs,
 MagicDNS, NAT traversal, and DERP.
 
-Pairing is only for routes that do not use Tailscale, such as a direct LAN URL.
-Browsers, desktop clients, and mobile apps use the user's Tailscale client or
-the browser WASM node. No Orqella relay, account, activation code, or tunnel is
-used.
+Manual hub pairing can connect an already reachable LAN endpoint. Desktop
+also has a separate advanced pairing flow using a Serve URL and a code.
+Mobile defaults to its built-in Tailscale login; system Tailscale is optional.
 
 - Fleet access is authorized by Tailscale ACLs plus a verified Serve identity.
   Scope the Serve port with tags or user rules when the tailnet is shared.
@@ -871,10 +891,14 @@ used.
 - `orqella rotate-peer` rotates this machine's peer secret; re-pair direct
   peers. Fleet machines do not use the peer secret.
 - Wake-on-LAN is available for peers that support it.
-- Browser access uses `[tailnet] browser_control = true` (the default) and a
-  Tailscale Serve endpoint. The hub owner's Tailscale login is allowed
-  automatically; add other users to `browser_users`. The daemon never binds a
-  public TCP port.
+- With Direct enabled and `[tailnet] browser_control = true` (the default),
+  an empty `browser_users` gives full dashboard access to every verified
+  login allowed by the Serve ACL. Before enabling Direct on a shared network,
+  restrict the Serve port to trusted users and devices. A nonempty list
+  restricts browser and Mobile sessions to the named Tailscale logins,
+  including the owner. Include your own login if you need access.
+  `browser_control = false` disables these sessions. Neither setting
+  restricts separately authorized fleet or paired requests.
 - Set `[tailnet] fleet = false` to disable automatic discovery and fleet
   authorization on a hub.
 

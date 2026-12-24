@@ -292,7 +292,7 @@ Keep new dashboards in place, respect deletions and merge unrelated edits.
 
 At the 50-dashboard limit, keep unsaved conflict copies on the client. Show
 whether the draft survived a storage write, offer a private download and retry
-after making room. In the official shell **Settings → Dashboards → Recover
+after making room. In the official shell **Settings → Boards → Recover
 edits** resumes a draft left in another tab or before switching products.
 The download contains private dashboard state and is **not** a sharing recipe.
 

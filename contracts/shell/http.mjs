@@ -120,6 +120,9 @@ export const schemas = {
     capabilities: strings, node: row({ id: literal("local"), name: string, dashboard: bool, origin: string }),
     config: ref("Configuration"), agent_available: bool, onboarding: row({ completed: bool }),
     themes: array(row({ id, name: string, color_scheme: string })), theme_stamp: string, theme_revision: uuid,
+  }, {
+    last_backup: nullable(row({ machine_id: id, verified_at: instant, files: count,
+      shell_omissions: count, has_dashboards: bool, has_state: bool })),
   }),
   Metrics: row({ hostname: string, os: string, arch: string, uptime_secs: count, cpu_percent: number,
     memory_used: count, memory_total: count, processes: count }),
@@ -160,7 +163,7 @@ export const schemas = {
     config_changes: ref("ConfigChanges"), added_permissions: strings, removed_permissions: strings, changed_files: strings,
     pending_permissions: strings, publisher: nullable(ref("GitPublisher")), digest, confirmation: digest,
     git_revision: nullable({ ...id, pattern: "^[a-f0-9]{40}(?:[a-f0-9]{24})?$" }), rollback: nullable(string),
-  }),
+  }, { shared_files: strings }),
   LifecycleReply: union(row({ plan: ref("ChangePlan") }), row({ code: array(snapshot), retained: array(snapshot) }),
     row({ ok }, { module: ref("Module"), sidecar_error: nullable(string), kept_data: bool })),
   Dashboard: row({ ...dashboard, visible: visibility }),
@@ -201,7 +204,7 @@ export const schemas = {
   Job: row({ id, kind: id, status: id, module_id: nullable(string), error: nullable(string), started_at: instant,
     finished_at: nullable(instant), progress: ref("Progress"), prompt: string, workspace: string },
   { installed: bool, recovered: bool, session_id: string, can_recover: bool, installed_path: nullable(string),
-    base_digest: digest, theme: row({ id, selection: nullable(choice("applied", "superseded", "save_failed")) }) }),
+    base_digest: digest, theme: row({ id, selection: nullable(choice("applied", "superseded", "save_failed", "saved")) }) }),
   Workshop: union(
     action("start", { prompt: id, review: bool }, { module_id: nullable(id), from_job: nullable(id) }),
     action("apply", { id, digest }), action("validate", { id }), action("clear_finished", { ids: array(id, { uniqueItems: true }) }),
@@ -279,11 +282,15 @@ bind("shell.applyFleet daemon.applyFleet", ref("FleetResult"), ref("FleetReview"
 bind("shell.apply daemon.applyNode", ref("UpdateResult"), input({ review: digest }), "updates.reviewed");
 bind("shell.fleet daemon.fleet", array(ref("PeerReport")));
 bind("daemon.check", row({ local: ref("UpdateCheck"), peers: array(ref("PeerReport")) }));
-bind("daemon.status", row({ status: string }, { phase: string, review: digest, version: string }));
+bind("daemon.status", row({ status: string }, { phase: string, review: digest, version: string, running_version: id, machine_id: id }));
 bind("dashboards.list", ref("Workspace"));
 bind("dashboards.save", ref("Workspace"), ref("Definitions"));
 bind("dashboards.layout", ref("Workspace"), input({ revision: count, layout: ref("Layout") }), "dashboards.layouts");
 bind("dashboards.sync", ref("SyncReport"), input({ revision: count }), "dashboards.sync.checked");
+const copyReview = input({ destination: id, revision: count, matching: strings, omitted: strings, cards: strings });
+bind("dashboards.copy", row({ destination: id, preview: bool, review: copyReview, name: id, saved: nullable(id), dropped: strings }),
+  input({ node: id, revision: count, template: bool, action: union(literal("preview"),
+    input({ create: input({ review: copyReview }) }), input({ replace: input({ review: copyReview }) })) }), "dashboards.copy.review");
 bind("dashboards.syncFleet", ref("SyncReport"), input({ revision: count }), "dashboards.sync.fleet");
 bind("dashboards.syncRetry", ref("SyncReport"), input({ revision: count, retry: uuid }), "dashboards.sync.retry");
 bind("pins.list", ref("PinSnapshot"), null, "ecosystem.pins");
@@ -357,6 +364,9 @@ bind("apps.handoff", row({ delivered: bool }), input({ handoff_id: id }), "apps.
 bind("config.get", ref("Configuration"));
 bind("config.audit", row({ ok, enabled: bool }), input({ enabled: bool }));
 bind("themes.status", row(theme));
+bind("themes.preview", row({ id, css: string, scheme: string }), null, "config.theme.preview");
+bind("themes.draft", row({ ok, job, theme_id: id, theme_name: string }),
+  input({ prompt: bytes({ ...id, maxLength: 8000, pattern: "\\S" }, 8000), theme_revision: uuid }), "config.theme.preview");
 bind("config.theme", row({ ok, ...theme }), input({ theme: id, theme_revision: uuid }), "config.theme.checked");
 bind("themes.generate", row({ ok, job, theme_id: id, theme_name: string }),
   input({ prompt: bytes({ ...id, maxLength: 8000, pattern: "\\S" }, 8000), theme_revision: uuid }), "config.theme.checked");

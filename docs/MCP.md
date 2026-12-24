@@ -306,9 +306,9 @@ The gateway follows the daemon trust model:
   install/control/build tools; `admin` adds updates and wake.
 - **A module tool is missing**: confirm the module declares `permissions =
   ["backend", "mcp"]`, has `[mcp] enabled = true`, is enabled, and has both
-  grants in Settings → Modules.
+  grants in Settings → Apps.
 - **A module tool fails with “sidecar is not running”**: restart the module
-  sidecar in Settings → Modules or with `orqella_module_control` (`restart`).
+  sidecar in Settings → Apps or with `orqella_module_control` (`restart`).
 - **The MCP client shows no tools**: the stdio server writes logs to stderr;
   check the client's MCP log. The gateway needs a valid daemon token before it
   can list module tools; core tools still list when the daemon is down, but
@@ -329,3 +329,31 @@ printf '%s\n' \
 
 Use the [MCP Inspector](https://modelcontextprotocol.io/docs/tools/inspector)
 or a real client to exercise resources and prompts.
+
+## Verify a connection and report changes
+
+Start with `orqella_status`. Match `node.name` and `node.machine_id` to the
+intended hub before acting. `local` is relative to this gateway. Inspect
+`orqella_nodes` for a peer and supply its ID explicitly. Stop if the target
+is unclear. `mcp_profile` describes this connection. `http_mcp.profile`
+describes the configured HTTP gateway, which can differ from a stdio client.
+Dashboard → Hub settings → What’s running → Developer diagnostics shows the
+hub and HTTP configuration. Older hubs can omit fields.
+
+`read` inspects. `dev` and `admin` can change state. Match the requested
+operation to the tool description, target and profile before calling it.
+Keep permission and trust changes in the trusted settings UI. Check
+`/?settings=activity` on the affected hub for recorded changes. For a build
+call `orqella_builds` with the original `node` and `job` ID. If a reply is
+lost, inspect current state before asking the operator to decide about a retry.
+Never repeat a write to discover whether it arrived.
+
+Report:
+
+> Target and profile: … · Inspected: … · Changed: …
+>
+> Confirmed by: job ID, version, or read-back … · Still uncertain: …
+>
+> Verify in: … · Undo or recover: …
+
+Omit credentials, private requests and raw logs from support messages.

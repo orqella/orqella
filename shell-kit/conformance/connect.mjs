@@ -144,7 +144,7 @@ export async function verifyConnect({ machine, fixture, browser, path, manifest,
       channel.port1.close();
       window.dispatchEvent(new Event("focus"));
     });
-    const button = second.page.getByRole("button", { name: "Reconnect", exact: true });
+    const button = second.page.getByRole("button", { name: /^Reconnect( this tab)?$/ });
     await button.waitFor();
     assert.equal(await second.page.locator("#shellSection").isVisible(), false);
     await button.click();

@@ -53,7 +53,7 @@ verifies one of:
 
 Git and HTTPS index installs do not require a publisher signature because the index pins the
 exact tree digest. Permission review is unchanged: sensitive grants still start
-pending in **Settings → Modules**.
+pending in **Settings → Apps**.
 
 `config.toml` also supports a default override and additional indexes:
 
@@ -84,7 +84,7 @@ The index format and first-party entries live in
 4. Review and confirm the selected version, source and digest. The
    destination verifies the signed export again on apply. Runtime data,
    settings, Git history and grants are excluded. Review permissions in
-   **Settings → Modules**. Keep secrets out of the code tree.
+   **Settings → Apps**. Keep secrets out of the code tree.
 
 Refresh that machine's index to review later edits, even at the same version.
 There is no background push, public upload or separate listener. An offline
@@ -120,7 +120,7 @@ the selected machine, including a Tailscale peer. The hub forwards those request
 the peer's `/api/v1/peer/module-index` and `/api/v1/peer/modules/lifecycle`
 endpoints with its peer token.
 
-Settings → Modules follows the same selector. Enable/disable, permissions,
+Settings → Apps follows the same selector. Enable/disable, permissions,
 config, remove, export, sidecar restart and log, and git update/checkpoint use
 `/api/v1/nodes/{node}/modules/{id}/...`. A peer receives the matching
 `/api/v1/peer/modules/{id}/...` request with the hub's peer token, so module
@@ -172,7 +172,7 @@ See [release review](SIGNING.md#git-installs-and-updates).
 An installation with no recorded baseline is
 treated as customized until reviewed.
 
-Settings → Modules shows the selected machine's installed modules and the
+Settings → Apps shows the selected machine's installed modules and the
 selected module's remote, branch, short commit, and dirty state.
 It exposes **Update from git** and **Checkpoint**. The daemon routes are:
 
@@ -181,7 +181,7 @@ It exposes **Update from git** and **Checkpoint**. The daemon routes are:
 
 ## Review, uninstall and recovery
 
-Use **Settings → Modules → History & recovery** on the selected machine.
+Use **Settings → Apps → History & recovery** on the selected machine.
 Disable keeps everything installed. **Uninstall and keep data** removes the
 active checkout, settings and grants. It moves `data/` and host storage
 (`module-data/<id>.json`) into a private `retained-modules/<id>/<snapshot>/`

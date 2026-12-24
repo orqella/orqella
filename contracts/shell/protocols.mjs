@@ -145,7 +145,7 @@ export const protocols = {
       privateQuery: ["__orqella_transport", "__orqella_app", "__orqella_node"] },
     appHost: { local: "/p/{mount}{path}{query}", remote: "/n/{node}/p/{mount}{path}{query}" },
   },
-  links: { localModule: "/?module={id}", officialOnce: "/__orqella/ui/embedded", recovery: "/__orqella/recovery",
+  links: { localModule: "/?module={id}", localCard: "/?card={id}", officialOnce: "/__orqella/ui/embedded", recovery: "/__orqella/recovery",
     selected: "/__orqella/ui/{key}~{revision}", knownGood: "/__orqella/ui/{key}~{revision}~{generation}",
     fragmentProofs: ["orqella_bootstrap", "orqella_native"], privateReturn: ["node", "module"] },
   callbacks: { states: "kit.d.ts#SessionState", handlers: "surfaces.d.ts#HostHandlers", events: "surfaces.d.ts#SurfaceEvent",
@@ -213,6 +213,7 @@ export async function verifyProtocols(hostMethods, rpc) {
   }
   const cli = await source("src/main.rs");
   assert.ok(cli.includes(protocols.links.localModule.replace("{id}", "{}")), "CLI module link drift");
+  assert.ok(cli.includes(protocols.links.localCard.replace("{id}", "{}")), "CLI card link drift");
   assert.ok(cli.includes(`#${protocols.links.fragmentProofs[0]}={}`), "CLI bootstrap link drift");
   const desktop = await source("client/desktop/src-tauri/src/lib.rs");
   assert.ok(desktop.includes(`url.push_str("#${protocols.links.fragmentProofs[1]}=")`), "Desktop launch link drift");

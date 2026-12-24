@@ -1575,6 +1575,14 @@ async fn machine_index_tracks_edits_and_installs_only_reviewed_signed_code() {
         })
         .unwrap();
     let reviewed = json_ok(call(request(&first)).await).await;
+    let shared = reviewed["plan"]["shared_files"].as_array().unwrap();
+    assert!(shared.contains(&json!("ui/index.html")));
+    assert!(shared.contains(&json!("module.toml")));
+    assert!(!shared.contains(&json!("data/secret.json")));
+    assert_eq!(
+        reviewed["plan"]["digest"],
+        first["modules"][0]["index_digest"]
+    );
     let apply = |listing: &Value, reviewed: &Value| {
         let mut body = request(listing);
         body["preview"] = json!(false);

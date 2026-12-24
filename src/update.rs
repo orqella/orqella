@@ -1262,6 +1262,7 @@ fn apply_inner(
     enforce_forward_update(paths, &release.version)?;
     let resolved = resolve_release(config, release)?;
     resolved.require_review(config, review)?;
+    state["phase"] = json!("downloading");
     *state = log_line(
         paths,
         state,
@@ -1284,6 +1285,7 @@ fn apply_inner(
         MAX_UPDATE_ASSET_BYTES,
     )?;
 
+    state["phase"] = json!("downloaded");
     *state = log_line(paths, state, "Verifying the release checksum…");
     let expected = &resolved.sha256;
     let actual = sha256_file(&archive_path)?;
@@ -1311,6 +1313,7 @@ fn apply_inner(
     if update_public_key(&live)?.1 != resolved.signer {
         bail!("update signer changed; run `orqella update check` again");
     }
+    state["phase"] = json!("installing");
     *state = log_line(paths, state, "Installing the new binary…");
     let executable = current_exe_path()?;
     let backup = install_binary(&extracted, &executable)?;
@@ -1318,6 +1321,7 @@ fn apply_inner(
     state["previous_version"] = json!(env!("CARGO_PKG_VERSION"));
     state["executable"] = json!(executable);
 
+    state["phase"] = json!("installed");
     *state = log_line(paths, state, "Restarting the daemon…");
     activate_binary(
         &executable,

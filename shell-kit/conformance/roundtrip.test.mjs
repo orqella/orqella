@@ -5,6 +5,26 @@ import { installProducts, machine } from "./fleet.mjs";
 import { checkTraffic } from "./traffic.mjs";
 
 const official = process.env.ORQELLA_OFFICIAL_PACKAGE;
+
+async function copyBoard(page, button, count) {
+  if (!(await button.innerText()).startsWith("Copy")) {
+    await button.click();
+    await page.locator("#toasts", {hasText:"Dashboard synced"}).waitFor();
+    return;
+  }
+  await button.click();
+  const review = page.locator("dialog.board-copy");
+  const rows = review.locator("section");
+  assert.equal(await rows.count(), count);
+  for (let i = 0; i < count; i++) {
+    const row = rows.nth(i);
+    await row.getByRole("button",{name:"Preview",exact:true}).click();
+    await row.getByRole("button",{name:/^Create /}).click();
+    await row.getByText(/^Copied as /).waitFor();
+    assert.equal(await row.getByRole("button").count(),0);
+  }
+  await review.getByText("Close",{exact:true}).click();
+}
 test("fleet board: independent duplicate modules, detail navigation, disconnect and both products",
   { skip: !official && "requires a packaged official UI", timeout: 75000 }, async t => {
     const { chromium } = await import(process.env.PLAYWRIGHT_MODULE || "playwright");
@@ -97,9 +117,7 @@ test("fleet board: independent duplicate modules, detail navigation, disconnect 
     await body("b:sample").filter({ hasText: "local:overview:sample:2.0.0" }).waitFor({ timeout: 17000 });
     await page.click("[data-view=settings]");
     await page.click("[data-settings-tab=dashboards]");
-    const posted = page.waitForResponse(r => r.url().endsWith(`/${id}/sync/fleet`));
-    await page.click(`[data-dashboard-sync="${id}"]`);
-    assert.ok((await (await posted).json()).peers.every(result => result.ok));
+    await copyBoard(page, page.locator(`[data-dashboard-sync="${id}"]`), 2);
     await page.goto(hub.origin + "/__orqella/recovery");
     await choose("io.orqella.examples.atlas");
     await page.getByRole("button", { name: "Dashboards", exact: true }).click();
@@ -148,6 +166,13 @@ test("pins: offline sibling tabs recover independently, keep a newer hub choice 
     await write(1234);
     const tile = (page, node, pinned) =>
       page.locator(`[data-pin-module=sample][data-node=${node}][aria-pressed=${pinned}]`).first();
+    async function chooser(page) {
+      const choose = page.locator("[data-choose-machine=sample]");
+      if (await choose.count()) {
+        await choose.click();
+        await page.locator("#ecoOverlayClose").waitFor();
+      }
+    }
     await a.locator("article", { hasText: "io.orqella.shell" }).getByText("Use on this client").click();
     await tile(a, "local", true).waitFor();
     await b.goto(hub.origin);
@@ -155,8 +180,10 @@ test("pins: offline sibling tabs recover independently, keep a newer hub choice 
     const offline = async (page, node, pinned) => {
       await page.route("**" + checked, route => route.request().method() === "PUT"
         ? route.fulfill({ status: 503, json: { error: "offline" } }) : route.continue());
+      await chooser(page);
+      const target = await page.locator("#ecoOverlayClose").isVisible() ? page.locator("#ecoOverlay") : page;
       const failed = page.waitForResponse(r => r.url().endsWith(checked) && r.status() === 503);
-      await tile(page, node, pinned).click();
+      await tile(target, node, pinned).click();
       await failed;
       await tile(page, node, !pinned).waitFor();
     };
@@ -192,6 +219,8 @@ test("pins: offline sibling tabs recover independently, keep a newer hub choice 
     assert.deepEqual(Object.keys(saved.pins), [remote]);
     await apply.waitFor({ state: "hidden" });
     await a.reload();
+    await tile(a, "peer", true).waitFor();
+    await chooser(a);
     await tile(a, "local", false).waitFor();
     await tile(a, "peer", true).waitFor();
     assert.deepEqual((await read()).pins, saved.pins);
@@ -278,7 +307,7 @@ test("dashboard list: offline reorder keeps hub order, survives reload and reche
 test("workspace: two packaged products, desktop and compact profiles, conflict copy and peer round trip",
   { skip: !official && "requires a packaged official UI", timeout: 60000 }, async t => {
     const { chromium } = await import(process.env.PLAYWRIGHT_MODULE || "playwright");
-    const peer = await machine(t, { secondCard: true });
+    const peer = await machine(t, { secondCard: true, machineId:"peer" });
     const hub = await machine(t, { peer, secondCard: true });
     const browser = await chromium.launch({ executablePath: process.env.CHROMIUM_PATH });
     t.after(() => browser.close());
@@ -351,9 +380,7 @@ test("workspace: two packaged products, desktop and compact profiles, conflict c
     await desktop.reload();
     await settings();
     const template = desktop.locator(`[data-dashboard-template="${id}"]`);
-    if (await template.count()) await template.click();
-    else await desktop.click(`[data-dashboard-sync="${id}"]`);
-    await desktop.locator("#toasts", { hasText: "Dashboard synced" }).waitFor();
+    await copyBoard(desktop, await template.count() ? template : desktop.locator(`[data-dashboard-sync="${id}"]`), 1);
     await peer.unlock(destination, recovery);
     await destination.locator("#install").waitFor();
     const received = await read(destination, peer);
@@ -390,7 +417,13 @@ test("workspace: two packaged products, desktop and compact profiles, conflict c
     const warning = desktop.locator("#dashboardSync", { hasText: "50 dashboards" });
     await warning.waitFor();
     await desktop.click(`[data-dashboard-sync="${id}"]`);
-    await desktop.locator("#toasts", { hasText: "Finish saving" }).waitFor();
+    const dialog = desktop.locator("dialog.board-copy");
+    if (await dialog.count()) {
+      await dialog.getByText("Preview", { exact:true }).click();
+      await dialog.getByText(/Finish saving/).waitFor();
+      assert.equal(await dialog.getByRole("button", {name:/^Create /}).count(), 0);
+      await dialog.getByText("Close", { exact:true }).click();
+    } else await desktop.locator("#toasts", { hasText: "Finish saving" }).waitFor();
     const download = desktop.waitForEvent("download");
     await warning.getByText("Download private draft").click();
     const file = JSON.parse(await readFile(await (await download).path(), "utf8"));

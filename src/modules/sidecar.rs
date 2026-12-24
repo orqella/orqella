@@ -1367,9 +1367,33 @@ fn python_install_hint() -> &'static str {
     }
 }
 
+#[cfg(target_os = "linux")]
+fn sandbox_python(name: &str) -> Option<String> {
+    // Match the read-only system mounts in sandboxed_command. A version
+    // manager in the user's home may work during detection but is invisible
+    // inside bubblewrap. Never bind the user's home to make it work.
+    ["/usr/local/bin", "/usr/bin", "/bin"]
+        .iter()
+        .filter_map(|dir| Path::new(dir).join(name).canonicalize().ok())
+        .find(|path| path.is_file() && (path.starts_with("/usr") || path.starts_with("/bin")))
+        .map(|path| path.to_string_lossy().into_owned())
+}
+
 fn find_python(setup: &PythonSetup) -> Result<PythonInterpreter> {
     let spec = setup.python.as_deref().unwrap_or("");
     for interpreter in python_candidates() {
+        #[cfg(target_os = "linux")]
+        let interpreter = if setup.sandbox {
+            let Some(program) = sandbox_python(&interpreter.program) else {
+                continue;
+            };
+            PythonInterpreter {
+                program,
+                ..interpreter
+            }
+        } else {
+            interpreter
+        };
         if !command_in_path(&interpreter.program) {
             continue;
         }
@@ -1381,6 +1405,13 @@ fn find_python(setup: &PythonSetup) -> Result<PythonInterpreter> {
         }
     }
     let required = if spec.is_empty() { "Python" } else { spec };
+    #[cfg(target_os = "linux")]
+    if setup.sandbox {
+        bail!(
+            "module `{}` needs {required} in the filesystem sandbox. Install a matching system Python under /usr; per-user interpreters may be unavailable.",
+            setup.module_id
+        );
+    }
     bail!(
         "module `{}` needs {required}, but no matching interpreter was found. {}",
         setup.module_id,
@@ -1945,6 +1976,16 @@ args = ["--serve"]
         let error = prepare_python(&setup).unwrap_err().to_string();
         assert!(error.contains("needs >=99.0"));
         assert!(error.contains("test-module"));
+        #[cfg(target_os = "linux")]
+        {
+            let sandboxed = PythonSetup {
+                sandbox: true,
+                ..setup
+            };
+            let error = prepare_python(&sandboxed).unwrap_err().to_string();
+            assert!(error.contains("system Python"));
+            assert!(error.contains(">=99.0"));
+        }
     }
 
     #[test]

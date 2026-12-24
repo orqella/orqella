@@ -225,7 +225,12 @@ async function run() {
   await scenario("core.locked", async () => {
     assert.equal((await page.request.get(hub.origin + "/api/v1/info")).status(), 401);
     await page.goto(hub.origin);
-    await page.getByText(/Locked\. Run orqella open/).waitFor();
+    // Older hubs give every client the local command. Newer native
+    // clients must reconnect through their own sign-in flow.
+    const guidance = simulation
+      ? /^Locked\. (?:Reconnect to this hub from your original client|Run orqella open)/
+      : /^Locked\. Run orqella open/;
+    await page.getByText(guidance).waitFor();
     assert.equal(await page.evaluate(() => !!window.OrqellaShell), false);
   });
   await scenario("core.start", async () => {

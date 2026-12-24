@@ -70,7 +70,7 @@ export async function exercise({ browser, name, path, manifest, driver, scenario
     await test("start", async () => {
       const catalog = name === "fleet" ? await catalogFixture(t) : null;
       if (name === "apps") application = await appFixture(t);
-      peer = catalog?.peer ?? await machine(t, { ...offline, version: "2.0.0" });
+      peer = catalog?.peer ?? await machine(t, { ...offline, version: "2.0.0", machineId:"peer" });
       hub = await machine(t, {
         ...offline, peer, indexUrl: catalog?.indexUrl ?? offline.indexUrl,
         permissions: ["administration", "apps"].includes(name) ? ["app.open"] : [],
@@ -149,7 +149,16 @@ export async function exercise({ browser, name, path, manifest, driver, scenario
         assert.equal((await read("dashboards")).dashboards.find(d => d.id === id).visible.sample, true);
       });
       await test("sync", async () => {
-        await act("workspaceSync", `dashboards/${encodeURIComponent(id)}/sync`);
+        const base = `dashboards/${encodeURIComponent(id)}`;
+        if (driver.workspaceCopy) {
+          const preview = await act("workspaceSync", `${base}/copy`);
+          const result = await preview.json();
+          assert.equal(result.preview, true);
+          assert.equal(result.destination, "peer");
+          const applied = await act("workspaceCopy", `${base}/copy`);
+          assert.deepEqual(applied.request().postDataJSON().action, { create:{review:result.review} });
+          assert.equal((await applied.json()).preview, false);
+        } else await act("workspaceSync", `${base}/sync`);
         const destination = await browser.newPage();
         t.after(() => destination.close());
         destination.setDefaultTimeout(8000);

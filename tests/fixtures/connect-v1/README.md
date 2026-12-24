@@ -1,7 +1,7 @@
 # Connect browser fixture · suite 1
 
 Use this snapshot with the `connect-shared-origin` profile of Shell Kit
-0.1.0. From this directory in the reviewed core revision:
+0.1.11. From this directory in the reviewed core revision:
 
 ```sh
 sha256sum --strict -c SHA256SUMS

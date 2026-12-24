@@ -2927,8 +2927,9 @@ fn ensure_session_current(state: &AppState, session: u64) -> Result<()> {
 /// this user's bootstrap token. A daemon run by another account on the same
 /// machine is not auto-connected.
 async fn probe_local_hub() -> Result<(HubInfo, String)> {
-    let token = local_bootstrap_token()
-        .context("no Orqella daemon is running for this user (bootstrap token not found)")?;
+    let token = local_bootstrap_token().context(
+        "No local service found for this user. Standalone Desktop needs Orqella Core. Install the combined package or check `orqella service status` if Core is already installed.",
+    )?;
     let hub = probe_hub_with_bootstrap(&local_hub(), &token).await?;
     Ok((hub, token))
 }
@@ -2946,14 +2947,19 @@ async fn probe_hub_with_bootstrap(base: &str, token: &str) -> Result<HubInfo> {
         .header("x-orqella-bootstrap", token.trim())
         .send()
         .await
-        .context("Cannot reach the local service. Start Orqella on this computer and try again.")?;
+        .context("The local service is stopped or unreachable. Check `orqella service status` and start Orqella on this computer, then retry.")?;
     if response.status() == reqwest::StatusCode::UNAUTHORIZED {
         anyhow::bail!("the local Orqella daemon is running for a different user");
     }
     if !response.status().is_success() {
         anyhow::bail!("local hub returned {}", response.status());
     }
-    response.json::<HubInfo>().await?.validate_api()
+    response
+        .json::<HubInfo>()
+        .await
+        .context("Unexpected local service response. Check the Orqella service and port.")?
+        .validate_api()
+        .context("Incompatible local service. Check for Core and Desktop updates on this computer.")
 }
 
 /// Give a known local install a short window to finish starting at login

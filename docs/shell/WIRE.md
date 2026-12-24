@@ -131,7 +131,23 @@ URLs and tickets out of diagnostics and module events.
   `_secs` and `expires_in` are seconds, `_ms` milliseconds. Calendar
   instants are RFC 3339. Pin and recent timestamps use Unix milliseconds.
 - Keep dashboard and layout array order, including unknown cards.
-  Recents are newest first. Jobs are sorted by descending start time;
+- When both machines advertise `dashboards.copy.review`, POST to
+  `/api/v1/dashboards/{id}/copy` with the source `revision`, destination
+  `node`, `template` flag and `action: "preview"`. Show dropped and omitted
+  cards and matches. Send the same fields and `action: {create: {review}}`
+  or, only after explicit confirmation, `{replace: {review}}`. Replacement
+  retains the previous board and layouts on the destination. A conflict
+  needs a new preview. Check an uncertain result on that machine before
+  retrying; never fall back to fleet sync.
+- With `config.theme.preview`, use `/api/v1/config/theme/draft` for an
+  agent job that ends with selection `saved`. Preview CSS from
+  `/api/v1/config/theme/preview/{id}` only in an isolated sample. Keep
+  confirmation outside the sample. Selection still requires a checked
+  write. The earlier `/agent` operation can change the hub after tab closure.
+- `last_backup` in hub info is optional and can be null. It records a
+  successful read-back on this installation at creation time. Verify the
+  actual archive again before restoring it.
+- Recents are newest first. Jobs are sorted by descending start time;
   do not infer identity from a tie. Treat other inventories as unordered
   unless specified. Fleet application processes peer groups of up to four,
   then local; match results **by ID**. Missing, unexpected or repeated

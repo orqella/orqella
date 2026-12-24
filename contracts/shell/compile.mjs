@@ -47,7 +47,7 @@ for (const line of text.trim().split("\n")) {
   if (audience === "entry") headers["X-Orqella-Local-Entry"] = "<private>";
   if (policy.endsWith("+") || (mutate && path.startsWith("/api/") && audience !== "peer") ||
       ["native", "serve"].includes(audience)) headers["X-Orqella"] = "1";
-  const scope = audience === "peer" ? "peer" : path.includes("{node}") || id === "peers.sync" ? "target" :
+  const scope = audience === "peer" ? "peer" : path.includes("{node}") || id === "peers.sync" || id === "dashboards.copy" ? "target" :
     ["daemon.check", "daemon.applyFleet", "daemon.fleet", "shell.applyFleet", "shell.fleet", "dashboards.sync", "dashboards.syncFleet", "dashboards.syncRetry"].includes(id) ? "fleet" : "hub";
   const effect = method === "ANY" ? "delegated" : checks.has(id) ? "probe" : mutate ? "mutation" :
     ["stream", "ws"].includes(representation) ? "stream" : id === "dashboards.list" ? "seed-if-missing" : "read";

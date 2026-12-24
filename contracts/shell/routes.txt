@@ -44,6 +44,7 @@ GET /api/v1/dashboards dashboards.list shell workspace json
 PUT /api/v1/dashboards dashboards.save shell workspace json
 PUT /api/v1/dashboards/{id}/layout/{profile} dashboards.layout shell workspace json
 POST /api/v1/dashboards/{id}/sync dashboards.sync shell workspace json
+POST /api/v1/dashboards/{id}/copy dashboards.copy shell workspace json
 POST /api/v1/dashboards/{id}/sync/fleet dashboards.syncFleet shell workspace json
 POST /api/v1/dashboards/{id}/sync/retry dashboards.syncRetry shell workspace json
 GET /api/v1/ecosystem/pins pins.list shell workspace json
@@ -143,6 +144,8 @@ POST /api/v1/config/audit config.audit shell administration json
 GET /api/v1/config/theme themes.status shell administration json
 POST /api/v1/config/theme config.theme shell administration json
 POST /api/v1/config/theme/agent themes.generate shell administration json
+POST /api/v1/config/theme/draft themes.draft shell administration json
+GET /api/v1/config/theme/preview/{id} themes.preview shell administration json
 GET /api/v1/config/theme/agent/{id} themes.job shell administration json
 POST /api/v1/config/agent config.agent shell administration json
 POST /api/v1/config/agent/checked config.agentEdit shell administration json
@@ -196,6 +199,7 @@ GET /api/v1/peer/downloads/{id} peer.downloadBare peer remote stream
 GET /api/v1/peer/downloads/{id}/{filename} peer.download peer remote stream
 POST /api/v1/peer/dashboards/sync peer.sync peer remote json
 POST /api/v1/peer/dashboards/sync/checked peer.syncChecked peer remote json
+POST /api/v1/peer/dashboards/copy peer.copy peer remote json
 POST /api/v1/peer/dashboards/sync/fleet peer.syncFleet peer remote json
 GET /api/v1/peer/update/check peer.check peer fleet json
 POST /api/v1/peer/update/apply peer.applyAlias peer fleet json

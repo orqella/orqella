@@ -35,15 +35,24 @@ Tailscale. Already have a hub? [Connect from another device](#remote-machines-an
 1. [Install Orqella](#install) on the computer that will run your apps.
 2. Launch **Orqella Desktop** (choose **Use Local Service** if asked) or run
    `orqella open` there to open an authorized browser tab.
-3. Choose **Find System** on the welcome screen, then **Install**. Review the
-   changes and permissions. Open **Dashboard** to see live CPU and memory use.
-   The card works with `node.metrics`; you can leave `agent` and `backend` off.
-   Later, find more apps in **Home → Add app**.
+3. Choose **Find System** or **Home → Add app**. If the catalog is offline,
+   reconnect and choose **Refresh**. Check the computer and publisher
+   (Orqella), choose **Install** and confirm the review.
+4. Look for live CPU and memory on the System card. The card works with
+   `node.metrics` alone; leave `agent` and `backend` off. If it didn't open,
+   choose **Dashboard → Edit → Cards**. To change access or disable System,
+   use **Settings → Apps** (older label: **Modules**).
 
 Prefer **Feed** or **Files**? Choose either on the welcome screen, or select
 **Continue to Home** to skip setup. Home shows your recent apps, dashboards
-and builds across devices connected to this hub. Star an app to pin it on a
-specific machine, or choose **By machine** to group apps by computer.
+and builds across devices connected to this hub. Choose a machine when an
+app has multiple installations. Star an app to pin it on a specific machine.
+
+**Missing a control?** The interface updates independently of the service.
+Core 0.28.1 embeds Dashboard 0.8.2 for recovery. Check **Settings → General**
+for versions and **App versions and missing controls** where available.
+In Settings, **Boards** was previously **Dashboards**, and **Apps** was
+**Modules**. [Choose what to build](docs/PLATFORM.md).
 
 You can change these choices later:
 

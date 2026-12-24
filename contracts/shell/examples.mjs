@@ -45,6 +45,8 @@ export const examples = {
     { targets: [review, { ...review, review: "b".repeat(64) }] }],
   "daemon.applyNode": [{ review: digest }, { confirm: true }],
   "dashboards.sync": [{ revision: 1 }, { revision: -1 }],
+  "dashboards.copy": [{ node: "studio", revision: 1, template: false, action: "preview" },
+    { node: "studio", revision: 1, template: false, action: "replace" }],
   "dashboards.syncFleet": [{ revision: 1 }, {}],
   "nodes.launchTarget": [{ action: "wake", node: "studio", expected: "studio" }, { action: "wake", node: "studio" }],
   "modules.install": [{ index_id: "sample", index_version: "1.0.0" }, { url: null }],
@@ -53,6 +55,7 @@ export const examples = {
   "builds.start": [{ prompt: "Build a clock" }, { prompt: "" }],
   "config.audit": [{ enabled: true }, { enabled: 1 }],
   "themes.generate": [{ theme_revision: revision, prompt: "Dark blue" }, { theme_revision: revision, prompt: " " }],
+  "themes.draft": [{ theme_revision: revision, prompt: "Forest" }, { prompt: "Forest" }],
   "pairing.connect": [{ code: "synthetic", target_url: "https://studio.example", transport: "tailnet" }, { code: "synthetic" }],
 };
 examples["shell.apply"] = examples["daemon.applyNode"];
@@ -107,6 +110,9 @@ const check = { ok: true, available: true, review: digest, current: "1.0.0", lat
 const direct = { installed: true, enabled: true, running: true, serve_configured: true,
   serve_url: "https://studio.example:9443", peers: [], error: null };
 export const responses = {
+  "dashboards.copy": [{ destination: "studio", preview: true, name: "Work", saved: null, dropped: [],
+    review: { destination: "studio", revision: 1, matching: [], omitted: [], cards: ["system"] } }, { preview: true }],
+  "themes.preview": [{ id: "blue", css: ":root{}", scheme: "dark" }, { id: "blue" }],
   "session.status": [session, { ...session, privileged: null }],
   "hub.info": [info, { ...info, platform: {} }],
   "config.get": [config, { ...config, agent: { ...agent, revision: null } }],
@@ -207,6 +213,7 @@ sameReply("shell.applyFleet", "daemon.applyFleet");
 sameReply("shell.fleet", "daemon.fleet");
 sameReply("dashboards.list", "dashboards.save dashboards.layout");
 sameReply("dashboards.sync", "dashboards.syncRetry dashboards.syncFleet");
+sameReply("themes.generate", "themes.draft");
 sameReply("pins.list", "pins.save");
 sameReply("recents.list", "recents.record recents.clear");
 sameReply("nodes.list", "nodes.probe nodes.refresh");

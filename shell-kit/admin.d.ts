@@ -45,7 +45,7 @@ export interface ThemeCatalog {
 export interface ThemeJob {
   readonly id: string; readonly themeId: string;
   readonly status: "queued" | "running" | "succeeded" | "failed" | "interrupted";
-  readonly selection: "applied" | "superseded" | "save_failed" | null;
+  readonly selection: "applied" | "saved" | "superseded" | "save_failed" | null;
   readonly error: string | null;
 }
 export function themeCatalog(info: HubInfo): ThemeCatalog;

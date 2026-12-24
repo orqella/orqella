@@ -161,6 +161,8 @@ pub struct ChangePlan {
     pub added_permissions: Vec<String>,
     pub removed_permissions: Vec<String>,
     pub changed_files: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub shared_files: Option<Vec<String>>,
     pub pending_permissions: Vec<String>,
     pub rollback: Option<String>,
     pub digest: String,
@@ -1483,6 +1485,7 @@ impl ModuleStore {
             changed_files: if customized
                 || source_changed
                 || signer_changed
+                || change.source.starts_with("local:")
                 || change.git_policy == Some(GitPolicy::ReviewRelease)
             {
                 let mut files = Vec::new();
@@ -1492,6 +1495,11 @@ impl ModuleStore {
                 Vec::new()
             },
             pending_permissions: next.pending_permissions,
+            shared_files: change
+                .source
+                .starts_with(&format!("index:{id}@machine:"))
+                .then(|| super::signing::distribution_files(staged))
+                .transpose()?,
             config_changes: next.config_changes,
             rollback,
             digest: digest_tree(change.staging.path())?,

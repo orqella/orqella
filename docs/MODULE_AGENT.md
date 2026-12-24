@@ -111,7 +111,7 @@ Module settings are declared with `[[config.fields]]` and render automatically o
 
 To embed a third-party page such as a video player, declare the exact HTTPS origins in `ui.frame_origins`. The daemon adds them to the module document's CSP `frame-src`; paths, wildcards, and credentials are rejected. Load the provider only after a click, and keep an external link as a fallback.
 
-Overview cards should declare a preferred size with `ui.overview_width` and `ui.overview_height` in dashboard grid cells (default `2x3`). Size the card for its normal content so it does not need an internal scrollbar; a dashboard uses this as the starting size, and users can move and resize cards from **Edit** on any dashboard. Cards keep their positions; dropping one over occupied cells pushes the displaced cards to the next free slots, and empty cells stay empty. Page and dashboard tabs are reordered by dragging their grips in the sidebar (or the mobile menu) while editing. Dashboard definitions, visible cards, and layouts are shared by every client of the daemon. Each dashboard keeps a desktop layout and a separate mobile order, and the desktop grid folds down to fit narrow windows without horizontal scrolling. Additional dashboards are created in **Settings → Dashboards**; they use the same cards and are not modules. A fresh daemon seeds a deletable **Dashboard** that shows installed overview cards, and later module installs appear there automatically while `overview_default` is true. Deleting that dashboard stops the automatic population.
+Overview cards should declare a preferred size with `ui.overview_width` and `ui.overview_height` in dashboard grid cells (default `2x3`). Size the card for its normal content so it does not need an internal scrollbar; a dashboard uses this as the starting size, and users can move and resize cards from **Edit** on any dashboard. Cards keep their positions; dropping one over occupied cells pushes the displaced cards to the next free slots, and empty cells stay empty. Page and dashboard tabs are reordered by dragging their grips in the sidebar (or the mobile menu) while editing. Dashboard definitions, visible cards, and layouts are shared by every client of the daemon. Each dashboard keeps a desktop layout and a separate mobile order, and the desktop grid folds down to fit narrow windows without horizontal scrolling. Additional dashboards are created in **Settings → Boards**; they use the same cards and are not modules. A fresh daemon seeds a deletable **Dashboard** that shows installed overview cards, and later module installs appear there automatically while `overview_default` is true. Deleting that dashboard stops the automatic population.
 
 ### Node scope
 
@@ -343,6 +343,24 @@ Before finishing:
 Create the files and report the checks you ran. In a managed job, stop here.
 
 ## Standalone authoring only
+
+Start with `orqella module new sample --surface card`, `--surface page`
+(default), or `--surface both`. Older CLIs generate only a page. `module dev`
+copies the project; run it again after each external edit. For a card-only
+install, look on the board where the card is shown. On older interfaces or
+if it is hidden, use **Edit → Cards**. Create a board in **Settings →
+Boards** (older label: **Dashboards**) if necessary. Respect hidden cards and existing layouts.
+For trusted source, `orqella module check . --interactions` tests the UI
+against a simulated host without installing it. `--preview` keeps the
+browser open. Set `PLAYWRIGHT_MODULE` to an absolute path to a trusted
+Playwright `index.mjs` and `CHROMIUM_PATH` to Chromium. See
+`docs/PLATFORM.md` for scenarios, limits and a failing example.
+Use `orqella module dev . --no-open` to print a link without opening a
+browser. Review the source, machine and bounded change list. If the CLI stops
+because installed edits or a different source would be replaced, save the
+installed code separately and inspect `orqella module install . --preview`.
+For work requiring a separate program, see `examples/sidecar-module` in the
+Core repository. Test with backend access off before enabling its helper.
 
 Outside a managed job, commit the source in its own repository and use
 `orqella module dev .` to install and open it for testing. Check the ID first:

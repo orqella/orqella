@@ -67,6 +67,10 @@ fn local_status(state: &AppState, kind: Kind, remote: bool) -> Response {
                 )
             });
         }
+        if let Some(fields) = value.as_object_mut() {
+            fields.insert("running_version".into(), json!(env!("CARGO_PKG_VERSION")));
+            fields.insert("machine_id".into(), json!(state.config().machine_id));
+        }
         return response(value);
     }
     let Ok(mut value) = shells::update_report(&state.paths, &state.config()) else {

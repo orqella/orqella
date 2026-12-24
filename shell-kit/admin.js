@@ -165,7 +165,7 @@ export function themeAdmin(hub) {
   function job(value, id) {
     if (value?.kind !== "theme" || !id || value.id !== id || !value.theme?.id ||
         !["queued", "running", "succeeded", "failed", "interrupted"].includes(value.status) ||
-        (value.status === "succeeded" && !["applied", "superseded", "save_failed"].includes(value.theme.selection))) {
+        (value.status === "succeeded" && !["applied", "saved", "superseded", "save_failed"].includes(value.theme.selection))) {
       throw new HubError("invalid_response", "Invalid theme job.");
     }
     return Object.freeze({ id, status: value.status, themeId: value.theme.id,

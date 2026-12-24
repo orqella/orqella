@@ -32,7 +32,7 @@ test(`${engine}: Desktop offline action and same-name hubs at high zoom`, async 
   // Render the shipped Settings page with only the native commands stubbed.
   await page.addInitScript(() => {
     window.__TAURI__ = { core: { async invoke(command, args) {
-      if (command === "desktop_status") return { mode: "local", shell_url: null };
+      if (command === "desktop_status") return { mode: "local", shell_url: location.search ? "http://desktop.test" : null };
       if (command === "connect_local") throw new Error("Unavailable: " + "W".repeat(512));
       if (command === "saved_hubs") return ["first", "second"].map(id => ({
         id, name: "W".repeat(128), tailnet_url: `https://${id}.test:9443`,
@@ -42,7 +42,7 @@ test(`${engine}: Desktop offline action and same-name hubs at high zoom`, async 
     } } };
   });
   const settings = await client("desktop/ui/settings.html");
-  await page.route(origin + "/settings", route => route.fulfill({ contentType: "text/html", body: settings }));
+  await page.route(origin + "/settings*", route => route.fulfill({ contentType: "text/html", body: settings }));
   await page.goto(origin + "/settings");
   const retry = page.getByRole("button", { name: "Reconnect local service" });
   await retry.press("Enter");
@@ -69,6 +69,16 @@ test(`${engine}: Desktop offline action and same-name hubs at high zoom`, async 
   assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
   await page.getByRole("button", { name: /Connect.*second\.test/ }).press("Enter");
   assert.equal(await page.evaluate(() => window.selected), "second");
+  await page.goto(origin + "/settings?connected");
+  await page.getByRole("heading", { name:"Desktop settings" }).waitFor();
+  const remote = page.getByRole("button", { name: /Connect.*second\.test/ });
+  await remote.click();
+  assert.match(await page.locator("#leave").innerText(), /second\.test.*Unsaved drafts/s);
+  await page.keyboard.press("Escape");
+  assert.equal(await page.evaluate(() => window.selected), undefined);
+  await remote.click();
+  await page.getByRole("button", {name:"Leave dashboard"}).click();
+  await page.waitForFunction(() => window.selected === "second");
 });
 
 test(`${engine}: both packaged dashboards, module focus and embedded recovery`, { timeout: 120000 }, async t => {

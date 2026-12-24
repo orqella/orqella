@@ -44,7 +44,39 @@ const timer = setInterval(() => {
 setTimeout(() => process.exit(2), 25000).unref();
 `;
 
-test("themes: daemon selects after tab close, preserves a newer choice, both shells load the saved theme",
+test("a draft completed after tab close leaves the hub theme unchanged", async t => {
+  const { chromium } = await import(process.env.PLAYWRIGHT_MODULE || "playwright");
+  const hub = await machine(t, { buildAgent: agent });
+  const browser = await chromium.launch({ executablePath: process.env.CHROMIUM_PATH });
+  t.after(() => browser.close());
+  const profile = await browser.newContext();
+  const tab = await profile.newPage();
+  await hub.unlock(tab, "/__orqella/recovery");
+  await tab.locator("#install").waitFor({ timeout: 5000 });
+  const root = hub.origin + "/api/v1/config/theme";
+  const read = async suffix => (await profile.request.get(root + suffix)).json();
+  const before = await read("");
+  const request = { data: { prompt: "sunset", theme_revision: before.theme_revision }, headers: { "X-Orqella": "1" } };
+  const { job } = await (await profile.request.post(root + "/draft", request)).json();
+  assert.match(job.id, /^[a-f0-9]{32}$/);
+  await tab.close();
+  await writeFile(join(hub.home, "data/workshop/jobs", job.id, "finish"), "");
+  let saved;
+  for (let i = 0; i < 100; i++) {
+    saved = await read(`/agent/${job.id}`);
+    if (!["queued", "running"].includes(saved.status)) break;
+    await delay(50);
+  }
+  assert.equal(saved.theme.selection, "saved");
+  assert.deepEqual(await read(""), before);
+  const preview = await read(`/preview/${saved.theme.id}`);
+  assert.match(preview.css, /--fixture-theme/);
+  assert.doesNotMatch(preview.css, /--private-override/);
+  assert.equal((await profile.request.get(root + "/preview/unknown")).status(), 404);
+  assert.deepEqual(await read(""), before);
+});
+
+test("themes: preserve newer choices, respect draft mode after close, both shells load the approved theme",
   { skip: !process.env.ORQELLA_OFFICIAL_PACKAGE, timeout: 55000 }, async t => {
     const { chromium } = await import(process.env.PLAYWRIGHT_MODULE || "playwright");
     const hub = await machine(t, { buildAgent: agent, indexUrl: "http://127.0.0.1:1/index.json" });
@@ -75,7 +107,7 @@ test("themes: daemon selects after tab close, preserves a newer choice, both she
     };
     async function generate() {
       await page.fill("#themePrompt", "A sunset palette");
-      const start = page.waitForResponse(r => r.url().endsWith("/config/theme/agent"));
+      const start = page.waitForResponse(r => r.url().endsWith(drafts ? "/config/theme/draft" : "/config/theme/agent"));
       await page.click("#generateTheme");
       const result = await (await start).json();
       assert.equal(result.ok, true);
@@ -104,21 +136,28 @@ test("themes: daemon selects after tab close, preserves a newer choice, both she
       assert.ok((await response.body()).length);
     }
     const first = await admin.catalog();
+    const drafts = await page.locator("#previewTheme:enabled").count() > 0;
     assert.equal(first.themes.filter(t => !t.custom).length, 7);
     const pending = await generate();
     const changed = await admin.select(first, "daybreak");
     const restored = await admin.select(changed, first.selected);
     await assert.rejects(admin.generate(first, "stale"), { status: 409 });
     const skipped = await finish(pending);
-    assert.equal(skipped.selection, "superseded");
-    await page.locator("#themeAgentStatus", { hasText: "newer selection was kept" }).waitFor();
+    assert.equal(skipped.selection, drafts ? "saved" : "superseded");
+    await page.locator("#themeAgentStatus", { hasText: drafts ? "Saved to the picker" : "newer selection was kept" }).waitFor();
     await page.locator("#themeSelect:enabled").waitFor();
-    assert.equal(await page.inputValue("#themeSelect"), first.selected);
+    assert.equal(await page.inputValue("#themeSelect"), drafts ? skipped.themeId : first.selected);
     assert.equal((await admin.catalog()).revision, restored.revision);
     const second = await generate();
     await page.close();
     const applied = await finish(second);
-    assert.equal(applied.selection, "applied");
+    assert.equal(applied.selection, drafts ? "saved" : "applied");
+    if (drafts) {
+      const unchanged = await admin.catalog();
+      assert.equal(unchanged.selected, first.selected);
+      assert.equal(unchanged.revision, restored.revision);
+      await admin.select(unchanged, applied.themeId);
+    }
     const catalog = await admin.catalog();
     assert.equal(catalog.selected, applied.themeId);
     assert.equal(catalog.themes.filter(t => t.custom).length, 2);
@@ -178,6 +217,11 @@ test("themes: daemon selects after tab close, preserves a newer choice, both she
     await reopened.waitForFunction(id => document.querySelector("#themeSelect:enabled")?.value === id, third.themeId);
     for (const theme of first.themes) {
       await reopened.selectOption("#themeSelect", theme.id);
+      if (drafts) {
+        await reopened.click("#previewTheme");
+        await reopened.click(".theme-preview [value=apply]");
+        await reopened.locator(".theme-preview").waitFor({state:"detached"});
+      }
       await reopened.locator("#themeSelect:enabled").waitFor();
       const tokens = await reopened.evaluate(() => {
         const style = getComputedStyle(document.documentElement);

@@ -168,6 +168,11 @@ enum Command {
 
 #[derive(Subcommand)]
 enum BackupCommand {
+    /// Read back a backup and preview its contents without restoring it.
+    Verify {
+        /// Defaults to the newest normally named backup in your home directory.
+        path: Option<PathBuf>,
+    },
     /// Write a local backup zip (includes config, themes, state, modules, and module data).
     Create {
         /// Destination zip path. Defaults to ~/orqella-backup-<timestamp>.zip.
@@ -269,11 +274,22 @@ enum ModuleCommand {
     /// Scaffold a new module.
     New {
         path: PathBuf,
+        /// Choose page, card or both.
+        #[arg(long, default_value = "page")]
+        surface: String,
         #[arg(long)]
         force: bool,
     },
     /// Validate a module directory.
-    Check { path: PathBuf },
+    Check {
+        path: PathBuf,
+        /// Exercise trusted local UI in a disposable Chromium fixture (requires Node and PLAYWRIGHT_MODULE).
+        #[arg(long)]
+        interactions: bool,
+        /// Show the disposable preview and keep it open for inspection.
+        #[arg(long)]
+        preview: bool,
+    },
     /// Install a module directory or git repository URL.
     Install {
         source: String,
@@ -289,8 +305,13 @@ enum ModuleCommand {
     List,
     /// Print the module agent guide.
     Guide,
-    /// Install a module into the running daemon and print its page URL.
-    Dev { path: PathBuf },
+    /// Install a local copy and open its page or locate its card.
+    Dev {
+        path: PathBuf,
+        /// Print the development link without launching a browser.
+        #[arg(long)]
+        no_open: bool,
+    },
     /// Update from the module index or git upstream.
     Update {
         id: String,
@@ -330,7 +351,14 @@ enum ModuleCommand {
         source: String,
     },
     /// Export a module package to a file.
-    Export { id: String, output: PathBuf },
+    Export {
+        id: String,
+        #[arg(required_unless_present = "preview")]
+        output: Option<PathBuf>,
+        /// Inspect the signed installed code and exclusions without writing a ZIP.
+        #[arg(long, conflicts_with = "output")]
+        preview: bool,
+    },
     /// Import a module package file.
     Import { file: PathBuf },
     /// Push an installed module to a paired machine.
@@ -544,6 +572,17 @@ async fn main() -> Result<()> {
         // Backup create and restore do not depend on a healthy config.
         // Restore in particular must work when config.toml is corrupt.
         match command {
+            BackupCommand::Verify { path } => {
+                let source = match path {
+                    Some(path) => path.clone(),
+                    None => latest_backup_path()?,
+                };
+                let summary = backup::verify_backup(&source)?;
+                print_backup_summary(&source, &summary);
+                println!(
+                    "verified    archive contents readable. No files restored. Rehearse on an isolated installation before relying on it."
+                );
+            }
             BackupCommand::Create {
                 output,
                 omit_damaged_shells,
@@ -1196,8 +1235,13 @@ async fn lifecycle_command(paths: &Paths, config: &Config, body: serde_json::Val
 async fn module_command(command: ModuleCommand, paths: Paths, config: Config) -> Result<()> {
     use serde_json::json;
     match command {
-        ModuleCommand::New { path, force } => scaffold_module(&path, force)?,
-        ModuleCommand::Check { path } => check_module(&path)?,
+        ModuleCommand::New { path, force, surface } => scaffold_module(&path, force, &surface)?,
+        ModuleCommand::Check { path, interactions, preview } => {
+            let manifest = check_module(&path)?;
+            if interactions || preview {
+                check_interactions(&path, &manifest, preview)?;
+            }
+        }
         ModuleCommand::Install {
             source,
             branch,
@@ -1375,20 +1419,58 @@ async fn module_command(command: ModuleCommand, paths: Paths, config: Config) ->
         ModuleCommand::Guide => {
             println!("{}", include_str!("../docs/MODULE_AGENT.md"));
         }
-        ModuleCommand::Dev { path } => {
+        ModuleCommand::Dev { path, no_open } => {
             let manifest = modules::Manifest::load(&path)?;
             let path = absolute_local_path(path)?;
+            let lifecycle = "/api/v1/modules/lifecycle";
+            let preview = daemon_json(&paths, &config, reqwest::Method::POST, lifecycle,
+                Some(json!({"action":"install", "path":path, "preview":true}))).await?;
+            let plan = &preview["plan"];
+            let source = format!("local:{}", path.display());
+            if plan["id"] != manifest.id || plan["source"] != source || plan["version"] != manifest.version
+                || !plan["confirmation"].as_str().is_some_and(|s| s.len() == 64)
+            {
+                bail!("could not verify the local change plan; check the source and daemon");
+            }
+            eprintln!("{} → {} on this computer ({})", path.display(), manifest.id, config.machine_id);
+            if let Some(files) = plan["changed_files"].as_array() {
+                for file in files.iter().filter_map(|v| v.as_str()) {
+                    eprintln!("  {}", file.escape_default());
+                }
+            }
+            if !matches!(plan["action"].as_str(), Some("install" | "update"))
+                || plan["customized"] != false || plan["source_changed"] != false
+                || plan["signer_changed"] != false
+                || (plan["action"] == "update" && plan["previous_source"] != source)
+            {
+                bail!("stopped before replacing customized code or another source. Inspect the installed copy and run `orqella module install <folder> --preview` to review replacement, settings and access");
+            }
             let result = daemon_json(&paths, &config, reqwest::Method::POST,
-                "/api/v1/modules/install", Some(json!({ "path": path }))).await?;
-            if result["module"]["id"] != manifest.id {
-                bail!("daemon did not confirm installation of {}", manifest.id);
+                lifecycle, Some(json!({ "action":"install", "path": path, "confirmation":plan["confirmation"] }))).await
+                .context("check the installed copy and module history before retrying")?;
+            if result["ok"] != true || result["module"]["id"] != manifest.id || result["module"]["source"] != source {
+                bail!("installation unconfirmed for {}; check module history before retrying", manifest.id);
             }
             if let Some(error) = result["sidecar_error"].as_str() {
                 bail!("installed but sidecar needs attention: {error}");
             }
-            let page = format!("{}/?module={}", config.origin().trim_end_matches('/'), manifest.id);
+            let page = development_url(&config.origin(), &manifest);
+            eprintln!("Installed {} ({}) from {} on this computer.", manifest.name, manifest.id, path.display());
+            if result["module"]["enabled"] != true {
+                eprintln!("Disabled. Enable in Settings → Modules before opening.");
+            } else if result["module"]["backend"] == "sidecar" {
+                eprintln!("Enabled. Check helper access and readiness in Settings → Modules.");
+            } else {
+                eprintln!("Enabled. Open the link to check the installed UI.");
+            }
+            eprintln!("Re-run `orqella module dev` with this folder after each source edit, including UI changes.");
+            if manifest.entry.is_none() {
+                eprintln!("Card only: look for {} on a board. If missing, open a board → Edit → Cards, or create one in Settings → Dashboards.", manifest.name);
+            }
             println!("{page}");
-            open_url(&bootstrap_url(&paths, &page));
+            if !no_open {
+                open_url(&bootstrap_url(&paths, &page));
+            }
         }
         ModuleCommand::History => lifecycle_command(&paths, &config, json!({"action":"history"})).await?,
         ModuleCommand::Restore { id, snapshot, confirm } => lifecycle_command(&paths, &config, json!({
@@ -1413,7 +1495,8 @@ async fn module_command(command: ModuleCommand, paths: Paths, config: Config) ->
             }
             println!("removed {id}; retained data is listed by `orqella module history`");
         }
-        ModuleCommand::Export { id, output } => {
+        ModuleCommand::Export { id, output, preview } => {
+            util::validate_module_id(&id)?;
             let client = local_client();
             let url = format!("{}/api/v1/modules/{}/export", config.origin(), id);
             let response = client
@@ -1428,8 +1511,27 @@ async fn module_command(command: ModuleCommand, paths: Paths, config: Config) ->
                 );
             }
             let bytes = response.bytes().await?;
-            std::fs::write(&output, bytes)?;
-            println!("exported {id} to {}", output.display());
+            if preview {
+                let tree = modules::package::import(&bytes)?;
+                let root = tree.path();
+                let manifest = modules::Manifest::load(root)?;
+                if manifest.id != id {
+                    bail!("exported module ID changed");
+                }
+                let report = modules::signing::verify_tree(root, &[], false, true)?;
+                println!("Installed code: {id} v{} on {}", manifest.version, config.machine_id);
+                println!("Signer: {}", report.fingerprint.context("missing signer")?);
+                println!("Revision: {}", modules::signing::digest_tree(root)?);
+                println!("Includes uncommitted installed edits. Check every file for secrets, private prompts and local paths before sharing.");
+                println!("Excluded: root data/, settings, grants, .git, .config, .cache, .local, target, node_modules, .venv, __pycache__ and sidecar.log. A new package signature accompanies these files:");
+                for file in modules::signing::distribution_files(root)? {
+                    println!("  {file:?}");
+                }
+            } else {
+                let output = output.context("provide a ZIP destination or --preview")?;
+                std::fs::write(&output, bytes)?;
+                println!("exported {id} to {}", output.display());
+            }
         }
         ModuleCommand::Import { file } => {
             let bytes = std::fs::read(&file)?;
@@ -2322,6 +2424,15 @@ fn backup_create(paths: &Paths, output: Option<PathBuf>, omit_damaged_shells: bo
     println!(
         "warning: this archive contains live peer credentials, identity keys, and module data; store it like a password."
     );
+    let summary = backup::verify_backup(&written)
+        .context("backup written but read-back failed; keep your last verified copy")?;
+    println!(
+        "verified    {} readable; rehearse restore on a separate installation",
+        count_label(summary.files, "file", "files")
+    );
+    if backup::record_creation(paths, &summary).is_err() {
+        eprintln!("warning: could not record this read-back for the dashboard");
+    }
     Ok(())
 }
 
@@ -2346,7 +2457,31 @@ async fn backup_restore(
         Some(path) => path,
         None => latest_backup_path()?,
     };
-    let summary = backup::inspect_backup(&source)?;
+    let summary = backup::verify_backup(&source)?;
+    print_backup_summary(&source, &summary);
+    if existing_local_state(paths) {
+        println!(
+            "safety      {}",
+            if no_safety_backup {
+                "disabled by --no-safety-backup"
+            } else {
+                "a safety archive will be created and checked before replacement"
+            }
+        );
+    }
+    restore_reviewed(
+        paths,
+        config,
+        &source,
+        yes,
+        no_safety_backup,
+        quarantine_damaged_shells,
+        confirm_protected_shells,
+    )
+    .await
+}
+
+fn print_backup_summary(source: &Path, summary: &backup::BackupSummary) {
     println!("backup      {}", source.display());
     println!(
         "contents    {}, {}, {}, {}",
@@ -2374,6 +2509,17 @@ async fn backup_restore(
     for release in &summary.shell_omissions {
         eprintln!("partial backup · missing {release}");
     }
+}
+
+async fn restore_reviewed(
+    paths: &Paths,
+    config: &Config,
+    source: &Path,
+    yes: bool,
+    no_safety_backup: bool,
+    quarantine_damaged_shells: bool,
+    confirm_protected_shells: Option<&str>,
+) -> Result<()> {
     let damage = backup::review_shell_damage(paths)?;
     if !damage.releases.is_empty() {
         for release in &damage.releases {
@@ -2428,6 +2574,8 @@ async fn backup_restore(
                     eprintln!("partial safety backup · omitted {release}");
                 }
                 println!("safety backup written to {}", written.display());
+                backup::verify_backup(&written)
+                    .context("safety backup failed read-back; restore stopped")?;
             }
             Err(error) => {
                 return Err(error).context(
@@ -2439,7 +2587,7 @@ async fn backup_restore(
 
     let report = backup::restore_backup_reviewed(
         paths,
-        &source,
+        source,
         quarantine_damaged_shells.then_some((&damage, confirm_protected_shells)),
     )?;
     println!(
@@ -2469,7 +2617,9 @@ async fn backup_restore(
             "Review releases in Shells and recovery. Unpin if needed, then choose Restore to roll back explicitly."
         );
     }
-    println!("restart the daemon to load the restored state");
+    println!(
+        "restart the daemon to load the restored state; check boards, access and a module with saved data"
+    );
     Ok(())
 }
 
@@ -2572,7 +2722,24 @@ fn open_url(url: &str) {
         .status();
 }
 
-fn scaffold_module(path: &Path, force: bool) -> Result<()> {
+fn development_url(origin: &str, manifest: &modules::Manifest) -> String {
+    let origin = origin.trim_end_matches('/');
+    if manifest.entry.is_some() {
+        format!("{origin}/?module={}", manifest.id)
+    } else {
+        format!("{origin}/?card={}", manifest.id)
+    }
+}
+
+fn scaffold_module(path: &Path, force: bool, surface: &str) -> Result<()> {
+    let entries = match surface {
+        "page" => "entry = \"ui/index.html\"",
+        "card" => "overview = \"ui/index.html\"\noverview_default = true",
+        "both" => {
+            "entry = \"ui/index.html\"\noverview = \"ui/index.html\"\noverview_default = true"
+        }
+        _ => bail!("choose --surface page, card or both"),
+    };
     if path.exists() && !force {
         bail!(
             "{} already exists; pass --force to replace it",
@@ -2597,29 +2764,23 @@ fn scaffold_module(path: &Path, force: bool) -> Result<()> {
     std::fs::write(
         path.join("module.toml"),
         format!(
-            "schema = 1\nid = \"{id}\"\nname = \"My module\"\nversion = \"0.1.0\"\napi_version = \"1\"\ndescription = \"A small Orqella page.\"\nentry = \"ui/index.html\"\nnode_scope = \"node\"\npermissions = [\"node.metrics\"]\n\n[ui]\nsurface = \"page\"\n\n[backend]\nkind = \"none\"\n"
+            "schema = 1\nid = \"{id}\"\nname = \"{id}\"\nversion = \"0.1.0\"\napi_version = \"1\"\ndescription = \"CPU and memory readings on this computer.\"\n{entries}\nnode_scope = \"node\"\npermissions = [\"node.metrics\"]\n\n[backend]\nkind = \"none\"\n"
         ),
     )?;
     std::fs::write(
         path.join("ui/index.html"),
-        r#"<!doctype html>
-<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>My module</title><link rel="stylesheet" href="/assets/theme.css"><link rel="stylesheet" href="/assets/module.css"><style>body{margin:0;background:var(--bg);color:var(--ink);font:15px var(--font-sans)}main{padding:28px 32px}</style></head><body><main class="stack"><header class="page-head"><div><p class="eyebrow">My module</p><h1>My module</h1></div></header><article class="card"><p id="out" class="muted">Connecting…</p></article></main><script src="app.js"></script></body></html>
-"#,
+        include_str!("scaffold/index.html"),
     )?;
-    std::fs::write(
-        path.join("ui/app.js"),
-        r#"window.orqella.ready(async (ctx) => {
-  const m = await window.orqella.call("system.metrics");
-  document.getElementById("out").textContent = `${ctx.node.name}: CPU ${Math.round(m.cpu_percent)}% · memory ${Math.round((m.memory_used / m.memory_total) * 100)}%`;
-});"#,
-    )?;
+    std::fs::write(path.join("ui/app.js"), include_str!("scaffold/app.js"))?;
     std::fs::write(
         path.join("AGENTS.md"),
         include_str!("../docs/MODULE_AGENT.md"),
     )?;
     std::fs::write(
         path.join("README.md"),
-        "# My module\n\nAn Orqella module repository. Run `orqella module check .`, then `orqella module dev .`. Share it as a git repository or export it as a signed module package.\n",
+        format!(
+            "# {id}\n\nRun `orqella module check .`, then `orqella module dev .` after each edit. The daemon runs an installed copy. Verify the machine name and CPU reading, turn on live refresh and test a disconnect. No background program is required. Keep changes in source control before sharing.\n"
+        ),
     )?;
     std::fs::write(
         path.join(".gitignore"),
@@ -2636,11 +2797,19 @@ fn scaffold_module(path: &Path, force: bool) -> Result<()> {
     Ok(())
 }
 
-fn check_module(path: &Path) -> Result<()> {
+fn check_module(path: &Path) -> Result<modules::Manifest> {
     let manifest = modules::Manifest::load(path)?;
     println!(
         "valid: {} {} ({})",
         manifest.name, manifest.version, manifest.id
+    );
+    println!(
+        "runtime: {}",
+        match manifest.backend.kind {
+            modules::manifest::BackendKind::None => "no helper required",
+            _ if !manifest.backend.supported_here() => "helper unsupported on this platform",
+            _ => "helper declared; startup and grants untested",
+        }
     );
     println!(
         "permissions: {}",
@@ -2682,6 +2851,44 @@ fn check_module(path: &Path) -> Result<()> {
     } else {
         println!("warning: git is not installed; module changes cannot be rolled back with git.");
     }
+    Ok(manifest)
+}
+
+fn check_interactions(path: &Path, manifest: &modules::Manifest, preview: bool) -> Result<()> {
+    use std::process::{Command, Stdio};
+    let playwright = std::env::var_os("PLAYWRIGHT_MODULE")
+        .map(PathBuf::from)
+        .context("Set PLAYWRIGHT_MODULE to the absolute path to a trusted Playwright index.mjs")?;
+    if !playwright.is_absolute() || !playwright.is_file() {
+        bail!("PLAYWRIGHT_MODULE must be an absolute path to a trusted Playwright index.mjs");
+    }
+    let fixture = serde_json::json!({
+        "id": manifest.id, "name": manifest.name, "version": manifest.version,
+        "permissions": manifest.permissions, "preview": preview,
+        "surfaces": { "page": manifest.entry, "overview": manifest.overview, "settings": manifest.settings },
+        "styles": { "/assets/module.css": include_str!("assets/platform/module.css"),
+                    "/assets/theme.css": include_str!("assets/platform/theme.css") },
+    });
+    let mut node = Command::new("node")
+        .args([
+            "--input-type=module",
+            "-e",
+            include_str!("scaffold/check.mjs"),
+            "--",
+        ])
+        .arg(path.canonicalize()?)
+        .stdin(Stdio::piped())
+        .spawn()
+        .context("interaction checks require Node.js")?;
+    let written = serde_json::to_writer(
+        node.stdin.take().context("missing fixture input")?,
+        &fixture,
+    );
+    let status = node.wait()?;
+    if !status.success() {
+        bail!("interaction checks failed; see the surface and scenario above");
+    }
+    written?;
     Ok(())
 }
 
@@ -2712,9 +2919,15 @@ mod tests {
         let cli = Cli::try_parse_from(["orqella", "module", "new", "./demo", "--force"]).unwrap();
         match cli.command {
             Some(Command::Module {
-                command: ModuleCommand::New { path, force },
+                command:
+                    ModuleCommand::New {
+                        path,
+                        force,
+                        surface,
+                    },
             }) => {
                 assert_eq!(path, PathBuf::from("./demo"));
+                assert_eq!(surface, "page");
                 assert!(force);
             }
             _ => panic!("unexpected command"),
@@ -2801,7 +3014,7 @@ mod tests {
     fn scaffold_creates_a_valid_module_and_refuses_to_overwrite() {
         let root = tempfile::tempdir().unwrap();
         let path = root.path().join("My Demo");
-        scaffold_module(&path, false).unwrap();
+        scaffold_module(&path, false, "page").unwrap();
         for file in [
             "module.toml",
             "ui/index.html",
@@ -2817,9 +3030,30 @@ mod tests {
         assert_eq!(manifest.entry.as_deref(), Some("ui/index.html"));
         check_module(&path).unwrap();
 
-        let error = scaffold_module(&path, false).unwrap_err();
+        let error = scaffold_module(&path, false, "page").unwrap_err();
         assert!(format!("{error:#}").contains("--force"));
-        scaffold_module(&path, true).unwrap();
+        scaffold_module(&path, true, "page").unwrap();
+    }
+
+    #[test]
+    fn development_links_match_scaffold_surfaces() {
+        let root = tempfile::tempdir().unwrap();
+        for surface in ["card", "both", "page"] {
+            let path = root.path().join(surface);
+            scaffold_module(&path, false, surface).unwrap();
+            check_module(&path).unwrap();
+            let m = modules::Manifest::load(&path).unwrap();
+            assert_eq!(m.overview.is_some(), surface != "page");
+            assert_eq!(m.entry.is_some(), surface != "card");
+            let query = if surface == "card" { "card" } else { "module" };
+            assert_eq!(
+                development_url("http://localhost:9477/", &m),
+                format!("http://localhost:9477/?{query}={surface}")
+            );
+        }
+        let bad = root.path().join("bad");
+        assert!(scaffold_module(&bad, false, "invalid").is_err());
+        assert!(!bad.exists());
     }
 
     #[test]

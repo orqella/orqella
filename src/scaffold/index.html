@@ -1,0 +1,27 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>Computer readings</title>
+  <link rel="stylesheet" href="/assets/theme.css">
+  <link rel="stylesheet" href="/assets/module.css">
+  <style>
+    body { background: var(--bg); color: var(--ink); font-family: var(--font-sans); }
+    main { padding: clamp(4px, 3vw, 28px); overflow-wrap: anywhere; }
+    button { min-height: 44px; }
+  </style>
+</head>
+<body>
+  <main class="stack">
+    <h1 id="machine">Computer readings</h1>
+    <p id="out">Waiting for readings…</p>
+    <p role="status" class="muted" id="status">Connecting…</p>
+    <div class="row wrap">
+      <button class="button" id="refresh" disabled>Refresh</button>
+      <label><input type="checkbox" id="live"> Refresh every 5 seconds</label>
+    </div>
+  </main>
+  <script src="app.js"></script>
+</body>
+</html>

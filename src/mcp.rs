@@ -404,6 +404,7 @@ impl OrqellaMcp {
             "node": {
                 "id": info["node"]["id"],
                 "name": info["node"]["name"],
+                "machine_id": info["config"]["machine_id"],
                 "origin": info["node"]["origin"],
                 "dashboard": info["node"]["dashboard"],
             },
@@ -427,6 +428,13 @@ impl OrqellaMcp {
             },
             "capabilities": info["capabilities"],
             "mcp_profile": self.profile.as_str(),
+            "operations": {
+                "access": if self.profile == McpProfile::Read { "inspect only" } else { "inspect and change" },
+                "target": "local means this gateway's hub. Check orqella_nodes before selecting a peer.",
+                "activity": "/?settings=activity",
+                "builds": "Use orqella_builds with the same node and match the job ID. Never repeat an unconfirmed start.",
+                "permissions": "Review in trusted App settings. Never request credentials in a support message.",
+            },
         }))
     }
 
@@ -2396,7 +2404,7 @@ mod tests {
                 "api_version": "1",
                 "node": {"id": "local", "name": "test-node", "origin": "http://127.0.0.1", "dashboard": true},
                 "themes": [{"id": "nocturne"}],
-                "config": {"theme": "nocturne", "agent": {"preset": "opencode", "resolved_viewer": null}},
+                "config": {"machine_id":"studio","theme": "nocturne", "agent": {"preset": "opencode", "resolved_viewer": null}},
                 "capabilities": ["system", "modules"]
             }),
             ("GET", "/api/v1/modules") => json!([module_fixture()]),
@@ -2555,6 +2563,10 @@ mod tests {
 
         let status = client.dispatch("orqella_status", json!({})).await.unwrap();
         assert_eq!(status["name"], "Orqella");
+        assert_eq!(status["node"]["machine_id"], "studio");
+        assert_eq!(status["mcp_profile"], "dev");
+        assert_eq!(status["operations"]["access"], "inspect and change");
+        assert_eq!(status["operations"]["activity"], "/?settings=activity");
         assert_eq!(status["counts"]["modules"], 1);
         assert_eq!(status["counts"]["module_tools"], 1);
 

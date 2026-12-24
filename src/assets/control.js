@@ -308,6 +308,26 @@ async function render(failure, selection) {
   add(products, "p", registry.overrides
     ? "Use once opens a dashboard until you reload. A client preference applies to this profile and hub. The hub default applies to everyone without a preference."
     : "Client choices are disabled. Everyone follows the hub default. You can still open the official UI once for recovery.");
+  // Pin the first-party public key with Core. Never source a suggested key
+  // from the same network response that supplies the release under review.
+  const focus = {
+    product: "io.orqella.focus", repository: "orqella/orqella-focus",
+    key: "U0xHS6bY1dDBefxPJSkwytOk9q7nCebBZsyF9PVRqP5Qlkf9JMdncing",
+  };
+  if (!historyPending && registry.overrides && !registry.products.some(p =>
+    p.origin?.repository === focus.repository && p.origin?.key === focus.key &&
+    p.releases[0]?.product.id === focus.product)) {
+    const guide = add(products, "details", "");
+    add(guide, "summary", "Try another interface · Focus");
+    add(guide, "p", "Focus opens one app page and its machine switcher. It has full hub access. Review the publisher, supported clients and capabilities before installing. Choose Use once to keep your usual startup.");
+    add(guide, "code", `${focus.product} · ${focus.repository} · ${focus.key}`);
+    action(guide, "Fill in Focus publisher", () => {
+      for (const [key, value] of Object.entries(focus)) publisher.elements.namedItem(key).value = value;
+      document.querySelector("#signed").replaceChildren();
+      document.querySelector("#publisher").open = true;
+      publisher.querySelector("button").focus();
+    });
+  }
   if (displayedPreference === undefined) {
     add(products, "p", "Client storage is unavailable. This client follows the hub default.");
   } else if (displayedPreference !== null) {
@@ -577,9 +597,27 @@ async function boot() {
     link.href = adapter.documentUrl?.(path) ?? path;
   }
   if (!await unlock()) {
-    statusLine.textContent = "Locked. Run orqella open on the hub to sign in.";
+    const local = ["orqella.localhost", "localhost", "127.0.0.1", "[::1]"].includes(location.hostname);
+    if (adapter.client === "browser" && local) {
+      document.title = "Sign in on this computer · Orqella";
+      document.querySelector("h1").textContent = "Sign in on this computer";
+      statusLine.textContent = "Locked. Run orqella open on this computer to sign in.";
+      document.querySelector("#localSignIn").hidden = false;
+      const copy = document.querySelector("#copyCommand");
+      copy.onclick = async () => {
+        try {
+          await navigator.clipboard.writeText("orqella open");
+          statusLine.textContent = "Command copied. Run it in a terminal on this computer.";
+        } catch {
+          statusLine.textContent = "Select the command below and copy it manually.";
+        }
+      };
+    } else {
+      statusLine.textContent = "Locked. Reconnect to this hub from your original client to sign in.";
+    }
     return;
   }
+  document.querySelector("#localSignIn").remove();
   registry = await request(base + "products");
   const selection = await shellChoice(registry, adapter);
   preference = selection.preference;

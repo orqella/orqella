@@ -102,6 +102,20 @@ mod tests {
     use super::*;
 
     #[test]
+    fn guidance_covers_browser_audience_board_deletion_and_external_edits() {
+        let guide = SKILL.split_whitespace().collect::<Vec<_>>().join(" ");
+        for claim in [
+            "an empty `browser_users` gives full dashboard access to every verified login allowed by the Serve ACL",
+            "including the owner. Include your own login",
+            "brand opens **Home**",
+            "later installs do not recreate it",
+            "after every external edit, including UI-only changes",
+        ] {
+            assert!(guide.contains(claim), "Missing guidance: {claim}");
+        }
+    }
+
+    #[test]
     fn install_writes_the_bundled_skill_and_is_idempotent() {
         let dir = tempfile::tempdir().unwrap();
         assert!(install(dir.path()).unwrap());

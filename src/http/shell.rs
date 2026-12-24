@@ -878,6 +878,7 @@ pub(super) async fn info(State(state): State<Arc<AppState>>, headers: HeaderMap)
         "themes": theme::catalog(&state.paths.config_dir),
         "theme_revision": config.theme_revision,
         "theme_stamp": selected.stamp(),
+        "last_backup": crate::backup::last_creation(&state.paths, &config.machine_id),
         "theme_path": state.paths.config_dir.join("theme.css").display().to_string(),
         "config": summary,
     }))

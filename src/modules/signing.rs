@@ -299,6 +299,14 @@ pub(super) fn resume_digest(root: &Path) -> Result<String> {
     Ok(hex::encode(hash.finalize()))
 }
 
+/// Relative paths covered by the distribution digest, including uncommitted files.
+pub fn distribution_files(root: &Path) -> Result<Vec<String>> {
+    let mut files = Vec::new();
+    collect(root, root, &mut files)?;
+    files.sort_by(|a, b| a.0.cmp(&b.0));
+    Ok(files.into_iter().map(|(name, _)| name).collect())
+}
+
 pub fn digest_tree(root: &Path) -> Result<String> {
     let mut files = Vec::new();
     collect(root, root, &mut files)?;

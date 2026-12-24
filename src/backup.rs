@@ -615,6 +615,51 @@ struct PlannedEntry {
 /// Inspect a backup without modifying the installation. A support bundle is
 /// rejected: it is redacted and must never be treated as a restore artifact.
 pub fn inspect_backup(path: &Path) -> Result<BackupSummary> {
+    inspect_contents(path, false)
+}
+
+/// Also stream every restorable file to EOF, including opaque module data.
+/// The same file handle is used for inventory, store and payload checks.
+pub fn verify_backup(path: &Path) -> Result<BackupSummary> {
+    inspect_contents(path, true)
+}
+
+// Historical evidence only. Never publish the archive path, inventory, or
+// credentials. This receipt is local and is not part of the restored state.
+#[derive(Serialize, Deserialize)]
+pub struct CreationReceipt {
+    machine_id: String,
+    verified_at: String,
+    files: usize,
+    shell_omissions: usize,
+    has_dashboards: bool,
+    has_state: bool,
+}
+
+pub fn record_creation(paths: &Paths, summary: &BackupSummary) -> Result<()> {
+    let config: Config = toml::from_str(&fs::read_to_string(&paths.config_file)?)?;
+    let record = CreationReceipt {
+        machine_id: config.machine_id,
+        verified_at: crate::util::now_iso(),
+        files: summary.files,
+        shell_omissions: summary.shell_omissions.len(),
+        has_dashboards: summary.has_dashboards,
+        has_state: summary.has_state,
+    };
+    crate::util::write_atomic(
+        &paths.data_dir.join("backup-receipt.json"),
+        &serde_json::to_vec(&record)?,
+    )
+}
+
+pub fn last_creation(paths: &Paths, machine_id: &str) -> Option<CreationReceipt> {
+    let file =
+        crate::util::open_read_no_follow(&paths.data_dir.join("backup-receipt.json")).ok()?;
+    let record: CreationReceipt = serde_json::from_reader(file.take(4096)).ok()?;
+    (!machine_id.is_empty() && record.machine_id == machine_id).then_some(record)
+}
+
+fn inspect_contents(path: &Path, read_all: bool) -> Result<BackupSummary> {
     let label = path.display().to_string();
     let mut archive = open_archive(path)?;
     let planned = plan_restore(&mut archive, &label)?;
@@ -630,6 +675,18 @@ pub fn inspect_backup(path: &Path) -> Result<BackupSummary> {
         }
         Ok(bytes)
     })?;
+    if read_all {
+        for entry in &planned {
+            let mut file = archive
+                .by_index(entry.index)?
+                .take(entry.size.saturating_add(1));
+            let actual = std::io::copy(&mut file, &mut std::io::sink())
+                .with_context(|| format!("cannot read {}", entry.relative.display()))?;
+            if actual != entry.size {
+                bail!("unexpected size for {}", entry.relative.display());
+            }
+        }
+    }
     Ok(BackupSummary {
         shell_omissions,
         ..summarize(&planned)
@@ -1574,6 +1631,31 @@ mod tests {
     }
 
     #[test]
+    fn backup_receipt_is_local_and_only_describes_the_matching_machine() {
+        let root = tempfile::tempdir().unwrap();
+        let paths = paths(root.path());
+        paths.ensure().unwrap();
+        let config = Config::load_or_create(&paths).unwrap();
+        let id = &config.machine_id;
+        assert!(last_creation(&paths, id).is_none());
+        let archive = create_backup(&paths, &root.path().join("private-name.zip")).unwrap();
+        let summary = verify_backup(&archive).unwrap();
+        record_creation(&paths, &summary).unwrap();
+        assert!(last_creation(&paths, "other").is_none());
+        let receipt = last_creation(&paths, id).unwrap();
+        assert_eq!(receipt.files, summary.files);
+        assert!(
+            !serde_json::to_string(&receipt)
+                .unwrap()
+                .contains("private-name")
+        );
+        let second = create_backup(&paths, &root.path().join("another.zip")).unwrap();
+        assert_eq!(verify_backup(&second).unwrap().files, summary.files);
+        fs::write(paths.data_dir.join("backup-receipt.json"), "broken").unwrap();
+        assert!(last_creation(&paths, id).is_none());
+    }
+
+    #[test]
     fn support_bundle_redacts_secrets_and_omits_runtime_data() {
         let root = tempfile::tempdir().unwrap();
         let paths = paths(root.path());
@@ -2025,7 +2107,7 @@ command=["demo"]
 
         let destination = source_root.path().join("backup.zip");
         create_backup(&source, &destination).unwrap();
-        let summary = inspect_backup(&destination).unwrap();
+        let summary = verify_backup(&destination).unwrap();
         assert_eq!(summary.modules, vec!["demo".to_string()]);
         assert_eq!(summary.custom_themes, 1);
         assert!(summary.has_config);

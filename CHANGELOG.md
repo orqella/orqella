@@ -5,6 +5,16 @@ and desktop client are recorded here.
 
 ## Unreleased
 
+- Review a board copy on each destination, keep the previous layouts when
+  replacing a board and preview a theme before applying it to the hub.
+  See the [Shell Kit 0.1.11 migration guide](docs/shell/migrations/0.1.10-to-0.1.11.md).
+- Check a backup without restoring it with `orqella backup verify FILE`.
+  New backups and pre-restore safety copies are read back after creation.
+- Choose a card, page or both in `module new`. Inspect the installed files
+  with `module export ID --preview` before sharing. `module dev` checks for
+  conflicting edits before replacing the installed copy.
+- Desktop explains which connection will close before switching hubs.
+  Local browser sign-in keeps the requested bookmark in place.
 - With Focus 0.2.0, use **Shortcuts** on a module page to create a
   Desktop shortcut for the selected machine. Linux can also add the
   module to the app launcher. Browser and Connect bookmarks follow the

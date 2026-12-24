@@ -115,6 +115,7 @@ pub struct ThemeJob {
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ThemeSelection {
+    Saved,
     Applied,
     Superseded,
     SaveFailed,

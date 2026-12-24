@@ -268,6 +268,7 @@ pub fn router(state: Arc<AppState>) -> Router {
             "/api/v1/dashboards/{id}/layout/{profile}",
             put(dashboards::save_layout),
         )
+        .route("/api/v1/dashboards/{id}/copy", post(dashboards::copy::send))
         .route(
             "/api/v1/dashboards/{id}/sync",
             post(dashboards::sync_dashboard),
@@ -525,6 +526,10 @@ pub fn router(state: Arc<AppState>) -> Router {
             get(downloads::node_download),
         )
         .route(
+            "/api/v1/peer/dashboards/copy",
+            post(dashboards::copy::receive),
+        )
+        .route(
             "/api/v1/peer/dashboards/sync",
             post(dashboards::peer_sync_dashboard),
         )
@@ -680,6 +685,11 @@ pub fn router(state: Arc<AppState>) -> Router {
             "/api/v1/config/theme",
             get(settings::theme_status).post(settings::set_theme),
         )
+        .route(
+            "/api/v1/config/theme/preview/{id}",
+            get(settings::preview_theme),
+        )
+        .route("/api/v1/config/theme/draft", post(settings::draft_theme))
         .route(
             "/api/v1/config/theme/agent",
             post(settings::start_theme_agent),

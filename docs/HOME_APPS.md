@@ -14,7 +14,7 @@ With the matching Home Screen v2 clients and Dashboard 0.8.1 or later,
 open a saved dashboard in the official shell,
 choose **Add to Home Screen**, and review the listed cards and permissions.
 Continue in the setup sheet, install from the browser and compare the
-approval labels. In **Settings → Dashboards**, choose **Set icon** to draw
+approval labels. In **Settings → Boards**, choose **Set icon** to draw
 a 5×5 mark before installing. The phone may retain the original name and
 icon until you install again.
 

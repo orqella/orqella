@@ -390,6 +390,7 @@ function wireServiceWorker() {
 let disconnected = false;
 function disconnect({ signedOut = false } = {}) {
   if (disconnected) return;
+  const previous = connectedHub && new URL(connectedHub).host;
   if (signedOut) clearBookmark();
   disconnected = true;
   connectBlocked = true;
@@ -412,7 +413,7 @@ function disconnect({ signedOut = false } = {}) {
   $("error").hidden = false;
   $("error").textContent = signedOut
     ? "Signed out of Connect in this tab."
-    : "Connection lost. Reload Connect to reconnect to your hub.";
+    : `This tab’s connection${previous ? ` to ${previous}` : ""} ended. Reconnect this tab and verify the computer. Other tabs have separate connections. Keep your browser data.`;
   const reload = document.createElement("button");
   reload.className = "button";
   reload.textContent = "Reconnect";
@@ -658,6 +659,7 @@ async function connectToHub(candidate) {
   if (disconnected || connectedHub || attempt !== selection) return false;
   hub = url;
   connectedHub = url;
+  if ($("tabHub")) $("tabHub").textContent = `This tab · ${new URL(url).host}`;
   document.body.classList.add("orqella-connected");
   $("shellSection").hidden = false;
   $("machinesSection").hidden = true;
@@ -1025,10 +1027,14 @@ $("connectForm").addEventListener("submit", (event) => {
   event.preventDefault();
   void start();
 });
-$("signOut")?.addEventListener("click", () => {
+function signOut() {
   tailnetNode = null;
   disconnect({ signedOut: true });
   ipn?.logout?.();
+}
+$("signOut")?.addEventListener("click", signOut);
+$("tabSignOut")?.addEventListener("click", () => {
+  if (connectedHub && confirm(`Sign out of ${new URL(connectedHub).host} in this tab? Copy unsaved drafts first. Other tabs stay connected.`)) signOut();
 });
 $("manualConnect").addEventListener("click", () => {
   showError("");

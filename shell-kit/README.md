@@ -13,7 +13,7 @@ from the download being checked. In a fresh directory, with `set -e` enabled:
 
 ```sh
 set -e
-archive=orqella-shell-kit-0.1.10.tar.gz
+archive=orqella-shell-kit-0.1.11.tar.gz
 minisign -VHm "$archive.sha256" -x "$archive.sha256.minisig" -p /trusted/orqella/release/orqella-update.pub
 sha256sum "$archive" | cmp - "$archive.sha256"
 mkdir kit
@@ -899,7 +899,7 @@ the committed results independently of the candidate UI.
 | Profile | Driver keys and expected actions |
 | --- | --- |
 | `apps` | `modules` opens Probe. The runner launches an app from its SDK, checks one handoff, the destination cookie and Back or Close. `appsReturn` reopens Probe without repeating the launch. |
-| `workspace` | `workspace` creates **Fixture board**; `workspaceCard` enables the local Probe card; `workspaceSync` sends it to the peer. The peer must receive the same ID, name and card. |
+| `workspace` | `workspace` creates **Fixture board**; `workspaceCard` enables the local Probe card. For reviewed copies, `workspaceSync` previews on the peer and `workspaceCopy` creates the reviewed board. For legacy sync, omit `workspaceCopy` and send in `workspaceSync`. The peer must receive the same ID, name and card. |
 | `administration` | `administration` sets Probe's Caption to **Fixture caption**; `administrationGrant` grants `app.open`; `administrationDisable` disables Probe locally. The peer must be unaffected. |
 | `build` | `build` starts a new module with review required. A disposable script produces the proposal. `buildReview` opens its comparison; `buildApply` installs the reviewed digest. `app.open` must remain pending. |
 | `fleet` | `fleet` reviews and applies the Widget 2.0.0 update on both machines. Each must use its own preview confirmation and retain only `storage`. Requires `tar`; the catalog and archives are local. |

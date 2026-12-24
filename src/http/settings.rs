@@ -99,10 +99,43 @@ pub(super) async fn set_theme(
     }
 }
 
+pub(super) async fn preview_theme(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<String>,
+) -> Response {
+    let dir = &state.paths.config_dir;
+    if !theme::catalog(dir).iter().any(|entry| entry.id == id) {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+    let preview = theme::resolve(dir, &id);
+    if preview.id != id {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+    (
+        [(header::CACHE_CONTROL, "no-store")],
+        Json(json!({
+            "id": id, "css": preview.css, "scheme": preview.scheme
+        })),
+    )
+        .into_response()
+}
+
+// A distinct endpoint prevents an older daemon silently selecting a draft.
+pub(super) async fn draft_theme(
+    State(state): State<Arc<AppState>>,
+    Json(body): Json<ThemeAgentRequest>,
+) -> Response {
+    generate_theme(state, body, false)
+}
+
 pub(super) async fn start_theme_agent(
     State(state): State<Arc<AppState>>,
     Json(body): Json<ThemeAgentRequest>,
 ) -> Response {
+    generate_theme(state, body, true)
+}
+
+fn generate_theme(state: Arc<AppState>, body: ThemeAgentRequest, apply: bool) -> Response {
     let Some(revision) = body.theme_revision else {
         return theme_revision_required();
     };
@@ -134,6 +167,9 @@ pub(super) async fn start_theme_agent(
     let hub = Arc::clone(&state);
     match state.builder.start_theme(request, move |id| {
         use crate::agent::ThemeSelection;
+        if !apply {
+            return ThemeSelection::Saved;
+        }
         match select_theme(&hub, id, revision) {
             Ok(Some(_)) => ThemeSelection::Applied,
             Ok(None) => ThemeSelection::Superseded,
@@ -146,7 +182,7 @@ pub(super) async fn start_theme_agent(
         Ok(job) => {
             state.audit(
                 "theme.agent",
-                json!({ "job": job.id, "base": base_theme, "theme": theme_id.clone(), "prompt": prompt }),
+                json!({ "job": job.id, "base": base_theme, "theme": theme_id.clone(), "apply": apply }),
             );
             Json(json!({
                 "ok": true,

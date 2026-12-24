@@ -53,6 +53,8 @@
     </header>
   <main class="connect-main" id="connectMain">
     <section class="connect-launch">
+      <p class="hint">For a computer already running Orqella with Direct over Tailscale enabled. Apps here share browser storage. Only use computers and apps you trust together.</p>
+      <p class="hint"><a href="/docs/#/getting-started">Set up a computer</a> · <a href="/docs/#/troubleshooting#use-local-service-or-run-orqella-open">I'm on that computer</a></p>
       <div id="connectStatus" class="connect-status" role="status" aria-live="polite">
         <span class="connect-spinner" aria-hidden="true"></span>
         <p id="connectStatusText">Connecting to Tailscale…</p>
@@ -83,6 +85,10 @@
     </section>
 
     <section id="shellSection" hidden>
+      <div class="tab-controls">
+        <span id="tabHub"></span>
+        <button type="button" class="button ghost" id="tabSignOut">Sign out</button>
+      </div>
       <iframe id="shell" title="Orqella" src="about:blank"></iframe>
     </section>
   </main>

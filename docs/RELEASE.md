@@ -367,7 +367,7 @@ verified publication job promotes it. Keep signing keys outside the repository.
     host, and a paired Tailscale app host in Safari. Verify `orqella hosts print`
     includes all three and `orqella hosts remove` leaves unrelated entries.
 16. Install a signed module from a git URL (trust its publisher first), edit it,
-    run `module checkpoint`, and verify Settings → Modules shows the commit and
+    run `module checkpoint`, and verify Settings → Apps shows the commit and
     a clean tree.
 17. Push a new commit to the module origin, run `module update`, and verify the
     version changes while `data/` survives. Verify an unsigned update requires

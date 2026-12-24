@@ -328,6 +328,7 @@ pub(super) fn product_routes() -> Router<Arc<AppState>> {
 }
 
 const DASHBOARD_SYNC_TIMEOUT_SECS: u64 = 15;
+pub(super) mod copy;
 mod fleet_sync;
 use fleet_sync::FleetSnapshot;
 

@@ -1199,6 +1199,15 @@ test("packaged lifecycle: Atlas peer and official catalog, mixed Fleet results, 
     const inventory = async node => (await (await page.request.get(`${hub.origin}/api/v1/nodes/${node}/modules`)).json())
       .find(item => item.id === "widget");
     async function review(selector, approve = true) {
+      await page.locator(selector).waitFor();
+      if (selector === install && await page.locator("#runningSummary").count()) {
+        await page.click(selector);
+        const sheet = page.locator("dialog.change-review");
+        await sheet.locator("summary").click();
+        const text = await sheet.innerText();
+        await sheet.locator(approve ? "[value=apply]" : "[value=cancel]").click();
+        return text;
+      }
       const pending = page.waitForEvent("dialog");
       const click = page.click(selector);
       const dialog = await pending;
@@ -1298,8 +1307,11 @@ test("packaged operations: enable, logs, checkpoint, export, uninstall and signe
     await installProducts(hub, page);
     await page.locator("article", { hasText: "io.orqella.shell" }).getByText("Use on this client").click();
     await page.click("[data-view=settings]");
-    confirm();
+    await page.locator("[data-install-index=widget]").waitFor();
+    const sheet = await page.locator("#runningSummary").count();
+    if (!sheet) confirm();
     await page.click("[data-install-index=widget]");
+    if (sheet) await page.click("dialog.change-review [value=apply]");
     await page.click("[data-review=widget]");
     await page.check("[data-permission=backend]");
     await page.click("#grantPermissions");

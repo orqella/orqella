@@ -23,6 +23,51 @@ async function clientFor(browser, target) {
   return client;
 }
 
+test("reviewed copy: competing edits stop replacement and both layouts survive recovery", { timeout: 30000 }, async t => {
+  const { chromium } = await import(process.env.PLAYWRIGHT_MODULE || "playwright");
+  const b = await machine(t, { machineId: "b" });
+  const a = await machine(t, { machineId: "a", routes: [b.routeAs("b-link")] });
+  const browser = await chromium.launch({ executablePath: process.env.CHROMIUM_PATH });
+  t.after(() => browser.close());
+  const [source, target] = await Promise.all([a, b].map(item => clientFor(browser, item)));
+  const boards = "/api/v1/dashboards";
+  async function add(client, name) {
+    const start = await readWorkspace(client);
+    return client.request(boards, { method: "PUT", body: {
+      revision: start.revision, dashboards: [...start.dashboards, { id: "ops", name, visible: { sample: true, missing: true } }],
+      initialLayouts: { ops: { desktop: { order: ["sample"] }, mobile: { order: ["sample", "missing"] } } },
+    } });
+  }
+  const { revision } = await add(source, "Source");
+  const original = await add(target, "Original");
+  const copy = (action, template = false) => source.request(`${boards}/ops/copy`, {
+    method: "POST", body: { revision, node: "b", action, template },
+  });
+  const first = await copy("preview");
+  assert.deepEqual(first.review.matching, ["Original"]);
+  assert.deepEqual(first.review.cards, ["a:missing", "a:sample"]);
+  assert.equal((await readWorkspace(target)).revision, original.revision);
+  const edit = prepareEdit(await readWorkspace(target), "ops", { name: "Competing edit" });
+  await saveEdit(target, edit);
+  await assert.rejects(copy({ replace: { review: first.review } }), { status: 409 });
+  const preview = await copy("preview");
+  assert.deepEqual(preview.review.matching, ["Competing edit"]);
+  await assert.rejects(copy({ replace: { review: { ...preview.review, destination: "c" } } }), { status: 409 });
+  const result = await copy({ replace: { review: preview.review } });
+  const saved = await readWorkspace(target);
+  const backup = saved.dashboards.find(d => d.name === result.saved);
+  assert.match(backup.name, /Competing edit/);
+  assert.deepEqual(saved.layouts[backup.id], original.layouts.ops);
+  assert.equal(saved.dashboards.find(d => d.id === "ops").name, "Source");
+  await assert.rejects(copy({ replace: { review: preview.review } }), { status: 409 });
+  const local = await copy("preview", true);
+  assert.deepEqual(local.review.omitted, ["missing"]);
+  const created = await copy({ create: { review: local.review } }, true);
+  assert.equal(created.saved, null);
+  assert.equal(created.name, "Source (copy 1)");
+  assert.equal((await readWorkspace(target)).dashboards.length, saved.dashboards.length + 1);
+});
+
 test("fleet sync: stable owners, unavailable cards, implicit defaults and exact retries", { timeout: 60000 }, async t => {
   const { chromium } = await import(process.env.PLAYWRIGHT_MODULE || "playwright");
   const b = await machine(t, { machineId: "b", secondCard: true });

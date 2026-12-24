@@ -68,6 +68,8 @@
     .hub-label { margin: 0 0 2px; font-size: 12px; color: var(--muted); }
     .error { color: var(--red); white-space: pre-wrap; }
     .hidden, [hidden] { display: none !important; }
+    dialog { background: var(--panel); color: var(--ink); border: 1px solid var(--line); max-width: min(28rem, 90vw); overflow-wrap: anywhere; }
+    dialog::backdrop { background: rgb(0 0 0 / 55%); }
     :focus-visible { outline: 2px solid var(--mint); outline-offset: 2px; }
   </style>
 </head>
@@ -109,7 +111,7 @@
         <input id="tailnetCode" aria-label="Pairing code" placeholder="Pairing code" autocomplete="off" spellcheck="false" style="flex:0 1 170px">
         <button id="tailnetPair">Pair machine</button>
       </div>
-      <p class="status">On the hub, open Settings → General → Machines &amp; daemon updates → Advanced: manual pairing → Create code on serving hub. Pairing gives this desktop full access.</p>
+      <p class="status">In Hub settings → General, find Advanced: manual pairing under Updates &amp; recovery (Machines on older hubs). Choose Create code on serving hub. Pairing gives this desktop full access.</p>
     </details>
   </section>
 
@@ -132,6 +134,15 @@
 
   <p id="error" class="error hidden" role="alert" aria-live="assertive"></p>
 </main>
+<dialog id="leave" aria-labelledby="leaveTitle">
+  <form method="dialog">
+    <h2 id="leaveTitle">Leave this dashboard?</h2>
+    <p id="leaveTarget"></p>
+    <p>This closes the current connection immediately. Unsaved drafts and open app views may be lost. Save or copy work first. If the next connection fails, choose the previous computer again in Desktop settings.</p>
+    <button value="stay" autofocus>Stay</button>
+    <button value="leave">Leave dashboard</button>
+  </form>
+</dialog>
 <script>
   const invoke = window.__TAURI__?.core?.invoke;
   const $ = (id) => document.getElementById(id);
@@ -161,10 +172,10 @@
     const mode = connected ? "settings" : "onboarding";
     if (document.body.dataset.mode === mode) return;
     document.body.dataset.mode = mode;
-    document.title = connected ? "Orqella Settings" : "Orqella";
-    $("pageTitle").textContent = connected ? "Orqella Settings" : "Welcome to Orqella";
+    document.title = connected ? "Desktop settings · Orqella" : "Orqella";
+    $("pageTitle").textContent = connected ? "Desktop settings" : "Welcome to Orqella";
     $("subtitle").textContent = connected
-      ? "Manage your connection, Tailscale hubs, and updates."
+      ? "To use an app on another computer, use the machine selector in your dashboard. Hub settings manages apps and access. Change the whole dashboard here."
       : "Where do you want to run your apps?";
     $("close").hidden = !connected;
     $("connectionSection").hidden = !connected;
@@ -174,6 +185,19 @@
   let tailnetPoll = null;
   let tailnetBusy = false;
   let selection = 0;
+  let live = false;
+  async function allowLeave(target) {
+    if (!live) return true;
+    const dialog = $("leave");
+    if (dialog.open) return false;
+    $("leaveTarget").textContent = target;
+    dialog.returnValue = "stay";
+    const before = selection;
+    const choice = new Promise(resolve => dialog.addEventListener("close", () =>
+      resolve(before === selection && dialog.returnValue === "leave"), { once: true }));
+    dialog.showModal();
+    return choice;
+  }
   function beginSelection() {
     ++selection;
     stopTailnetPoll();
@@ -380,6 +404,7 @@
   }
 
   async function connectTailnetMachine(hub) {
+    if (!await allowLeave(`Change the whole dashboard to ${hub.name} (${hub.tailnet_url})?`)) return;
     beginSelection();
     clearError();
     const buttons = hubButtons();
@@ -395,6 +420,10 @@
   }
 
   async function connectTailnetHub(hub) {
+    if (!await allowLeave(`Change the whole dashboard to ${hub.name} (${hub.url})?`)) {
+      $("tailnetStatus").textContent = "Connection unchanged.";
+      return;
+    }
     beginSelection();
     clearError();
     const buttons = hubButtons();
@@ -419,6 +448,7 @@
       const status = await call("desktop_status");
       if (request !== statusRequest) return;
       const connected = isConnected(status);
+      live = connected && Boolean(status.shell_url);
       setMode(connected);
       if (status.mode === "signed_out") {
         $("subtitle").textContent = "Signed out after a dashboard lost approval. Choose Connect beside your saved hub to sign in again.";
@@ -463,6 +493,7 @@
   }
 
   $("local").onclick = async () => {
+    if (!await allowLeave("Open a new dashboard session on this computer?")) return;
     beginSelection();
     clearError();
     $("local").disabled = true;
@@ -486,6 +517,7 @@
     catch (error) { showError(error); }
   };
   $("disconnect").onclick = async () => {
+    if (!await allowLeave("Disconnect Desktop from this computer?")) return;
     beginSelection();
     clearError();
     try { await call("disconnect_session"); await refreshStatus(); }
@@ -531,6 +563,7 @@
     }
   };
   window.addEventListener("keydown", (event) => {
+    if ($("leave").open) return;
     if ((event.ctrlKey || event.metaKey) && event.key === ",") {
       if (!$("close").hidden) {
         event.preventDefault();
