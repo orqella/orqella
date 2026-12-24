@@ -1,4 +1,4 @@
-param([Parameter(Mandatory)][int]$AppId, [ValidateSet('Create','Mismatch','Offline')][string]$Mode='Create')
+param([Parameter(Mandatory)][int]$AppId, [ValidateSet('Create','Mismatch','Offline','Stay')][string]$Mode='Create')
 $ErrorActionPreference = "Stop"
 if ($env:GITHUB_ACTIONS -ne "true" -or $env:RUNNER_OS -ne "Windows") { throw "Disposable runner required" }
 Add-Type -AssemblyName UIAutomationClient,UIAutomationTypes,System.Windows.Forms
@@ -41,6 +41,36 @@ function Select-Action([string]$name, [switch]$Dialog) {
     }
   }
   throw "No $name in the installed Desktop. Fixture controls: $($seen -join ', ')"
+}
+if ($Mode -eq 'Stay') {
+  Select-Action 'Reconnect local service'
+  $all = [System.Windows.Automation.Condition]::TrueCondition
+  for ($n=0; $n -lt 30; $n++) {
+    Start-Sleep -Milliseconds 350
+    $roots = [System.Windows.Automation.AutomationElement]::RootElement.FindAll(
+      [System.Windows.Automation.TreeScope]::Children, $owner)
+    $names = @($roots | ForEach-Object {
+      $_.FindAll([System.Windows.Automation.TreeScope]::Descendants,$all) | ForEach-Object { $_.Current.Name }
+    }) -join ' '
+    if ($names.Contains('Open a new dashboard session on this computer?') -and $names.Contains('Unsaved drafts')) { break }
+  }
+  if ($n -eq 30) { throw 'Missing reconnect warning' }
+  Select-Action 'Stay'
+  Select-Action 'Close settings'
+  for ($n=0; $n -lt 30; $n++) {
+    Start-Sleep -Milliseconds 350
+    $roots = [System.Windows.Automation.AutomationElement]::RootElement.FindAll(
+      [System.Windows.Automation.TreeScope]::Children, $owner)
+    foreach ($window in $roots) {
+      foreach ($item in $window.FindAll([System.Windows.Automation.TreeScope]::Descendants,$all)) {
+        if ($item.Current.ControlType -ne [System.Windows.Automation.ControlType]::Edit) { continue }
+        $value = $null
+        if ($item.TryGetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern,[ref]$value) -and
+            $value.Current.Value -ceq 'Unsent fixture note') { Write-Host 'Verified draft'; exit 0 }
+      }
+    }
+  }
+  throw 'Missing draft after Stay'
 }
 if ($Mode -ne 'Create') {
   if ($Mode -eq 'Offline') { Select-Action 'Use Local Service' }

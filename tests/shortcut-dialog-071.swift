@@ -139,7 +139,13 @@ case "Mismatch": find("Could not open Focus", press: false)
 case "Offline":
     find("Use Local Service")
     find("service is stopped or unreachable", press: false)
-case "Quit": break
+case "Stay":
+    find("Reconnect local service")
+    find("Open a new dashboard session on this computer?", press: false)
+    find("Unsaved drafts", press: false)
+    find("Stay")
+    find("Close settings")
+    find("Unsent fixture note", press: false)
 default: exit(2)
 }
 // The command line helper does not run an AppKit event loop. Check the

@@ -39,9 +39,13 @@ entry="index.html"
 permissions=["storage"]
 '@ | Set-Content sample/module.toml
 @'
-<!doctype html><p>Shortcut target</p>
+<!doctype html><p>Shortcut target</p><label>Draft <input id="draft"></label>
 <script>
-window.orqella.ready(context => {
+window.orqella.ready(async context => {
+  const draft = document.querySelector("#draft");
+  draft.value = "Unsent fixture note";
+  // Store only a page-load marker. The draft has no save or restore code.
+  await window.orqella.call("storage.set",{key:"load",value:Math.random().toString(36)});
   window.orqella.call("storage.set",{key:"target",value:context.client+":"+context.surface+":"+context.node.id});
 });
 </script>
@@ -84,7 +88,7 @@ try {
   }
   $receipt = "$data/module-data/sample.json"
   for ($i=0; $i -lt 120; $i++) {
-    if (Test-Path $receipt) {
+    if ((Test-Path $receipt) -and (Get-Content $receipt -Raw | ConvertFrom-Json).target) {
       $target = (Get-Content $receipt -Raw | ConvertFrom-Json).target
       if ($target -ne "desktop:page:local") { throw "Unexpected view $target" }
       if ((& $core shell list | ConvertFrom-Json).default -ne "embedded") { throw "Default changed" }
@@ -102,10 +106,21 @@ try {
         $client.WaitForExit()
         Remove-Item -LiteralPath $receipt
         Invoke-Item -LiteralPath $created[0].FullName
-        for ($n=0; $n -lt 60 -and !(Test-Path $receipt); $n++) { Start-Sleep -Milliseconds 500 }
+        for ($n=0; $n -lt 60; $n++) {
+          Start-Sleep -Milliseconds 500
+          if ((Test-Path $receipt) -and (Get-Content $receipt -Raw | ConvertFrom-Json).target) { break }
+        }
         if ((Get-Content $receipt -Raw | ConvertFrom-Json).target -ne "desktop:page:local") { throw "Wrong destination" }
         if ((& $core shell list | ConvertFrom-Json).default -ne "embedded") { throw "Default changed" }
         Write-Host "Created shortcut passed a cold start with the original default"
+        $before = (Get-Content $receipt -Raw | ConvertFrom-Json).load
+        $live = @(Get-Process -Name orqella-desktop | Where-Object { $_.Path -eq $installed })
+        if ($live.Count -ne 1 -or !$before) { throw "Expected a single live page" }
+        Start-Process $installed -ArgumentList '--settings'
+        & powershell.exe -NoProfile -NonInteractive -File tests/shortcut-dialog-071.ps1 -AppId $live[0].Id -Mode Stay
+        if ($LASTEXITCODE -or (Get-Content $receipt -Raw | ConvertFrom-Json).load -cne $before) { throw "Page changed after Stay" }
+        if ((& $core shell list | ConvertFrom-Json).default -ne "embedded") { throw "Default changed" }
+        Write-Host "Stay retained the live page, draft and default"
         foreach ($mode in 'Mismatch','Offline') {
           $client = @(Get-Process -Name orqella-desktop | Where-Object { $_.Path -eq $installed })
           if ($client.Count -ne 1) { throw "Expected one signed client" }
@@ -146,9 +161,18 @@ try {
         Remove-Item -LiteralPath $receipt
         & /usr/bin/open $created[0].FullName
         if ($LASTEXITCODE) { throw "Created file did not open" }
-        for ($n=0; $n -lt 60 -and !(Test-Path $receipt); $n++) { Start-Sleep -Milliseconds 500 }
+        for ($n=0; $n -lt 60; $n++) {
+          Start-Sleep -Milliseconds 500
+          if ((Test-Path $receipt) -and (Get-Content $receipt -Raw | ConvertFrom-Json).target) { break }
+        }
         if ((Get-Content $receipt -Raw | ConvertFrom-Json).target -ne "desktop:page:local") { throw "Wrong destination" }
-        Check-Mac Quit
+        $before = (Get-Content $receipt -Raw | ConvertFrom-Json).load
+        if (!$before) { throw "Expected a live page" }
+        & /usr/bin/open -a $app 'orqella://settings'
+        if ($LASTEXITCODE) { throw "Settings did not open" }
+        Check-Mac Stay
+        if ((Get-Content $receipt -Raw | ConvertFrom-Json).load -cne $before) { throw "Page changed after Stay" }
+        Write-Host "Stay retained the live page, draft and default"
         Write-Host "Created shortcut passed a cold start with the original default"
         Remove-Item -LiteralPath $receipt
         $wrong = "$env:RUNNER_TEMP/Other.inetloc"
