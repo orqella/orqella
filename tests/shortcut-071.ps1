@@ -1,0 +1,198 @@
+$ErrorActionPreference = "Stop"
+if ($env:GITHUB_ACTIONS -ne "true" -or $env:ORQELLA_HOME) { throw "Needs a fresh hosted runner" }
+$link = 'orqella://module/sample?hub=shortcut-test&node=local'
+if ($IsWindows) {
+  $cfg = "$env:APPDATA/orqella"
+  $data = "$env:LOCALAPPDATA/orqella"
+  $core = "$PWD/orqella.exe"
+  $shortcut = "$env:RUNNER_TEMP/Sample.url"
+  Set-Content -LiteralPath $shortcut -Value "[InternetShortcut]`r`nURL=$link`r`n" -Encoding ascii -NoNewline
+} else {
+  $cfg = $data = "$HOME/Library/Application Support/orqella"
+  $core = "$PWD/orqella"
+  $shortcut = "$env:RUNNER_TEMP/Sample.inetloc"
+  $escaped = $link.Replace('&','&amp;')
+  Set-Content -LiteralPath $shortcut -Value "<?xml version=`"1.0`" encoding=`"UTF-8`"?>`n<plist version=`"1.0`"><dict><key>URL</key><string>$escaped</string></dict></plist>" -Encoding utf8NoBOM
+}
+if ((Test-Path $cfg) -or (Test-Path $data) -or !(Test-Path $shortcut)) { throw "Wrong initial state" }
+New-Item -ItemType Directory $cfg, sample | Out-Null
+@'
+config_version = 3
+machine_id = "shortcut-test"
+[tailnet]
+enabled = false
+auto_serve = false
+fleet = false
+[shell]
+auto_check = false
+auto_apply = false
+[onboarding]
+completed = true
+'@ | Set-Content "$cfg/config.toml"
+@'
+schema=1
+id="sample"
+name="Sample"
+api_version="1"
+version="1.0.0"
+entry="index.html"
+permissions=["storage"]
+'@ | Set-Content sample/module.toml
+@'
+<!doctype html><p>Shortcut target</p><label>Draft <input id="draft"></label>
+<script>
+window.orqella.ready(async context => {
+  const draft = document.querySelector("#draft");
+  draft.value = "Unsent fixture note";
+  // Store only a page-load marker. The draft has no save or restore code.
+  await window.orqella.call("storage.set",{key:"load",value:Math.random().toString(36)});
+  window.orqella.call("storage.set",{key:"target",value:context.client+":"+context.surface+":"+context.node.id});
+});
+</script>
+'@ | Set-Content sample/index.html
+& $core module install "$PWD/sample"
+if ($LASTEXITCODE) { throw "Module install failed" }
+$archive = "$PWD/orqella-shell-0.2.1.tar.gz"
+$review = & $core shell install $archive | ConvertFrom-Json
+if ($review.manifest.product.id -ne "io.orqella.focus") { throw "Unexpected product" }
+$result = & $core shell install $archive --approve $review.digest --reviewed-connect $review.manifest.connect_report.tree_sha256 | ConvertFrom-Json
+if (!$result.installed) { throw "Focus installation failed" }
+if ($IsWindows) {
+  $exe = Resolve-Path "client/target/debug/bundle/nsis/*0.7.2*setup.exe"
+  $install = Start-Process -FilePath $exe -ArgumentList "/S" -Wait -PassThru
+  if ($install.ExitCode) { throw "Installer failed" }
+  $installed = "$env:LOCALAPPDATA\Orqella Desktop\orqella-desktop.exe"
+  if ((Get-FileHash $installed).Hash -ne (Get-FileHash 'client/target/debug/orqella-desktop.exe').Hash) { throw "Unexpected test executable" }
+  Get-FileHash $installed
+  (Get-Item 'Registry::HKEY_CURRENT_USER\Software\Classes\orqella\shell\open\command').GetValue('')
+} else {
+  $app = "$PWD/client/target/debug/bundle/macos/Orqella Desktop.app"
+  & /System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister -f $app
+  if ($LASTEXITCODE) { throw "App registration failed" }
+  plutil -lint $shortcut
+  if ($LASTEXITCODE) { throw "Invalid shortcut" }
+  plutil -extract CFBundleURLTypes json -o - "$app/Contents/Info.plist"
+  if ($LASTEXITCODE) { throw "Missing scheme registration" }
+}
+$hub = Start-Process $core -ArgumentList "serve" -PassThru -NoNewWindow
+try {
+  for ($i=0; $i -lt 50; $i++) {
+    if ($hub.HasExited) { throw "Daemon exited" }
+    try { $health = Invoke-RestMethod "http://127.0.0.1:9477/healthz"; break } catch { Start-Sleep -Milliseconds 300 }
+  }
+  if (!$health.ok -or $health.version -ne "0.28.1") { throw "Unexpected hub" }
+  if ($IsWindows) { Invoke-Item $shortcut } else {
+    & /usr/bin/open $shortcut
+    if ($LASTEXITCODE) { throw "Failed to open shortcut" }
+  }
+  $receipt = "$data/module-data/sample.json"
+  for ($i=0; $i -lt 120; $i++) {
+    if ((Test-Path $receipt) -and (Get-Content $receipt -Raw | ConvertFrom-Json).target) {
+      $target = (Get-Content $receipt -Raw | ConvertFrom-Json).target
+      if ($target -ne "desktop:page:local") { throw "Unexpected view $target" }
+      if ((& $core shell list | ConvertFrom-Json).default -ne "embedded") { throw "Default changed" }
+      Write-Host "Native shortcut opened $target with the embedded default intact"
+      if ($IsWindows) {
+        $client = Get-Process -Name orqella-desktop | Where-Object { $_.Path -eq $installed }
+        if (@($client).Count -ne 1) { throw "Expected one installed Desktop" }
+        & powershell.exe -NoProfile -NonInteractive -File tests/shortcut-dialog-071.ps1 -AppId $client.Id
+        if ($LASTEXITCODE) { throw "Shortcut UI check failed" }
+        $created = @(Get-ChildItem ([Environment]::GetFolderPath('DesktopDirectory')) -Filter 'Orqella - *.url')
+        if ($created.Count -ne 1 -or (Get-Content -Raw -LiteralPath $created[0].FullName) -cne (Get-Content -Raw -LiteralPath $shortcut)) {
+          throw "Created shortcut does not match the expected module, computer and hub"
+        }
+        $client.Kill($true)
+        $client.WaitForExit()
+        Remove-Item -LiteralPath $receipt
+        Invoke-Item -LiteralPath $created[0].FullName
+        for ($n=0; $n -lt 60; $n++) {
+          Start-Sleep -Milliseconds 500
+          if ((Test-Path $receipt) -and (Get-Content $receipt -Raw | ConvertFrom-Json).target) { break }
+        }
+        if ((Get-Content $receipt -Raw | ConvertFrom-Json).target -ne "desktop:page:local") { throw "Wrong destination" }
+        if ((& $core shell list | ConvertFrom-Json).default -ne "embedded") { throw "Default changed" }
+        Write-Host "Created shortcut passed a cold start with the original default"
+        $before = (Get-Content $receipt -Raw | ConvertFrom-Json).load
+        $live = @(Get-Process -Name orqella-desktop | Where-Object { $_.Path -eq $installed })
+        if ($live.Count -ne 1 -or !$before) { throw "Expected a single live page" }
+        Start-Process $installed -ArgumentList '--settings'
+        & powershell.exe -NoProfile -NonInteractive -File tests/shortcut-dialog-071.ps1 -AppId $live[0].Id -Mode Stay
+        if ($LASTEXITCODE -or (Get-Content $receipt -Raw | ConvertFrom-Json).load -cne $before) { throw "Page changed after Stay" }
+        if ((& $core shell list | ConvertFrom-Json).default -ne "embedded") { throw "Default changed" }
+        Write-Host "Stay retained the live page, draft and default"
+        foreach ($mode in 'Mismatch','Offline') {
+          $client = @(Get-Process -Name orqella-desktop | Where-Object { $_.Path -eq $installed })
+          if ($client.Count -ne 1) { throw "Expected one test client" }
+          $client[0].Kill($true)
+          $client[0].WaitForExit()
+          if ($mode -eq 'Mismatch') {
+            Remove-Item -LiteralPath $receipt
+            $wrong = "$env:RUNNER_TEMP/Other.url"
+            (Get-Content -Raw $shortcut).Replace('hub=shortcut-test','hub=other-test') | Set-Content -LiteralPath $wrong -Encoding ascii -NoNewline
+            Invoke-Item -LiteralPath $wrong
+          } else {
+            $hub.Kill($true)
+            $hub.WaitForExit()
+            Invoke-Item -LiteralPath $shortcut
+          }
+          for ($n=0; $n -lt 30; $n++) {
+            Start-Sleep -Milliseconds 350
+            $next = @(Get-Process -Name orqella-desktop -ErrorAction SilentlyContinue | Where-Object { $_.Path -eq $installed })
+            if ($next.Count -eq 1) { break }
+          }
+          if ($next.Count -ne 1) { throw "Expected a new installed client" }
+          & powershell.exe -NoProfile -NonInteractive -File tests/shortcut-dialog-071.ps1 -AppId $next[0].Id -Mode $mode
+          if ($LASTEXITCODE -or (Test-Path $receipt)) { throw "Unexpected $mode result" }
+          if ((& $core shell list | ConvertFrom-Json).default -ne "embedded") { throw "Default changed" }
+          Write-Host "$mode did not open the module or change the default"
+        }
+      } else {
+        function Check-Mac([string]$mode) {
+          & swift tests/shortcut-dialog-071.swift $app $mode
+          if ($LASTEXITCODE) { throw "macOS $mode failed: $LASTEXITCODE" }
+          if ((& $core shell list | ConvertFrom-Json).default -ne "embedded") { throw "Default changed" }
+        }
+        Check-Mac Create
+        $created = @(Get-ChildItem "$HOME/Desktop" -Filter 'Orqella - *.inetloc')
+        if ($created.Count -ne 1 -or (Get-Content -Raw -LiteralPath $created[0].FullName) -cne (Get-Content -Raw -LiteralPath $shortcut)) {
+          throw "Created shortcut does not match the expected module, computer and hub"
+        }
+        Remove-Item -LiteralPath $receipt
+        & /usr/bin/open $created[0].FullName
+        if ($LASTEXITCODE) { throw "Created file did not open" }
+        for ($n=0; $n -lt 60; $n++) {
+          Start-Sleep -Milliseconds 500
+          if ((Test-Path $receipt) -and (Get-Content $receipt -Raw | ConvertFrom-Json).target) { break }
+        }
+        if ((Get-Content $receipt -Raw | ConvertFrom-Json).target -ne "desktop:page:local") { throw "Wrong destination" }
+        $before = (Get-Content $receipt -Raw | ConvertFrom-Json).load
+        if (!$before) { throw "Expected a live page" }
+        & /usr/bin/open -a $app 'orqella://settings'
+        if ($LASTEXITCODE) { throw "Settings did not open" }
+        Check-Mac Stay
+        if ((Get-Content $receipt -Raw | ConvertFrom-Json).load -cne $before) { throw "Page changed after Stay" }
+        Write-Host "Stay retained the live page, draft and default"
+        Write-Host "Created shortcut passed a cold start with the original default"
+        Remove-Item -LiteralPath $receipt
+        $wrong = "$env:RUNNER_TEMP/Other.inetloc"
+        (Get-Content -Raw $shortcut).Replace('hub=shortcut-test','hub=other-test') | Set-Content -LiteralPath $wrong -Encoding utf8NoBOM -NoNewline
+        & /usr/bin/open $wrong
+        if ($LASTEXITCODE) { throw "Cannot open alternate link" }
+        Check-Mac Mismatch
+        if (Test-Path $receipt) { throw "Wrong hub launched module" }
+        $hub.Kill($true)
+        $hub.WaitForExit()
+        & /usr/bin/open $shortcut
+        if ($LASTEXITCODE) { throw "Cannot open offline link" }
+        Check-Mac Offline
+        if (Test-Path $receipt) { throw "Offline launch reached module" }
+      }
+      return
+    }
+    Start-Sleep -Milliseconds 500
+  }
+  Get-Process -Name 'orqella*' -ErrorAction SilentlyContinue | Select-Object ProcessName,Id | Out-Host
+  throw "Target never loaded"
+} finally {
+  if (!$hub.HasExited) { $hub.Kill($true); $hub.WaitForExit() }
+}
