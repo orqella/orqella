@@ -133,8 +133,36 @@ try {
           Write-Host "$mode did not open the module or change the default"
         }
       } else {
-        & swift -e 'import ApplicationServices; print(AXIsProcessTrusted() ? "Runner has accessibility permission" : "No runner accessibility permission; native dialog test unavailable")'
-        if ($LASTEXITCODE) { throw "Unable to read accessibility availability" }
+        function Check-Mac([string]$mode) {
+          & swift tests/shortcut-dialog-071.swift $app $mode
+          if ($LASTEXITCODE) { throw "macOS $mode failed: $LASTEXITCODE" }
+          if ((& $core shell list | ConvertFrom-Json).default -ne "embedded") { throw "Default changed" }
+        }
+        Check-Mac Create
+        $created = @(Get-ChildItem "$HOME/Desktop" -Filter 'Orqella - *.inetloc')
+        if ($created.Count -ne 1 -or (Get-Content -Raw -LiteralPath $created[0].FullName) -cne (Get-Content -Raw -LiteralPath $shortcut)) {
+          throw "Created shortcut does not match the expected module, computer and hub"
+        }
+        Remove-Item -LiteralPath $receipt
+        & /usr/bin/open $created[0].FullName
+        if ($LASTEXITCODE) { throw "Created file did not open" }
+        for ($n=0; $n -lt 60 -and !(Test-Path $receipt); $n++) { Start-Sleep -Milliseconds 500 }
+        if ((Get-Content $receipt -Raw | ConvertFrom-Json).target -ne "desktop:page:local") { throw "Wrong destination" }
+        Check-Mac Quit
+        Write-Host "Created shortcut passed a cold start with the original default"
+        Remove-Item -LiteralPath $receipt
+        $wrong = "$env:RUNNER_TEMP/Other.inetloc"
+        (Get-Content -Raw $shortcut).Replace('hub=shortcut-test','hub=other-test') | Set-Content -LiteralPath $wrong -Encoding utf8NoBOM -NoNewline
+        & /usr/bin/open $wrong
+        if ($LASTEXITCODE) { throw "Cannot open alternate link" }
+        Check-Mac Mismatch
+        if (Test-Path $receipt) { throw "Wrong hub launched module" }
+        $hub.Kill($true)
+        $hub.WaitForExit()
+        & /usr/bin/open $shortcut
+        if ($LASTEXITCODE) { throw "Cannot open offline link" }
+        Check-Mac Offline
+        if (Test-Path $receipt) { throw "Offline launch reached module" }
       }
       return
     }

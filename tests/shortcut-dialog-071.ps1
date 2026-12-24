@@ -43,6 +43,7 @@ function Select-Action([string]$name, [switch]$Dialog) {
   throw "No $name in the installed Desktop. Fixture controls: $($seen -join ', ')"
 }
 if ($Mode -ne 'Create') {
+  if ($Mode -eq 'Offline') { Select-Action 'Use Local Service' }
   $expected = if ($Mode -eq 'Mismatch') { 'Could not open Focus.*hub identity' } else { 'service is stopped or unreachable' }
   $all = [System.Windows.Automation.Condition]::TrueCondition
   for ($n=0; $n -lt 70; $n++) {
