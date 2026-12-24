@@ -89,6 +89,24 @@ try {
       if ($target -ne "desktop:page:local") { throw "Unexpected view $target" }
       if ((& $core shell list | ConvertFrom-Json).default -ne "embedded") { throw "Default changed" }
       Write-Host "Native shortcut opened $target with the embedded default intact"
+      if ($IsWindows) {
+        $client = Get-Process -Name orqella-desktop | Where-Object { $_.Path -eq $installed }
+        if (@($client).Count -ne 1) { throw "Expected one installed Desktop" }
+        & powershell.exe -NoProfile -NonInteractive -File tests/shortcut-dialog-071.ps1 -AppId $client.Id
+        if ($LASTEXITCODE) { throw "Shortcut UI check failed" }
+        $created = @(Get-ChildItem ([Environment]::GetFolderPath('DesktopDirectory')) -Filter 'Orqella - *.url')
+        if ($created.Count -ne 1 -or (Get-Content -Raw -LiteralPath $created[0].FullName) -cne (Get-Content -Raw -LiteralPath $shortcut)) {
+          throw "Created shortcut does not match the expected module, computer and hub"
+        }
+        $client.Kill($true)
+        $client.WaitForExit()
+        Remove-Item -LiteralPath $receipt
+        Invoke-Item -LiteralPath $created[0].FullName
+        for ($n=0; $n -lt 60 -and !(Test-Path $receipt); $n++) { Start-Sleep -Milliseconds 500 }
+        if ((Get-Content $receipt -Raw | ConvertFrom-Json).target -ne "desktop:page:local") { throw "Wrong destination" }
+        if ((& $core shell list | ConvertFrom-Json).default -ne "embedded") { throw "Default changed" }
+        Write-Host "Created shortcut passed a cold start with the original default"
+      }
       return
     }
     Start-Sleep -Milliseconds 500
