@@ -23,10 +23,12 @@ function Select-Action([string]$name, [switch]$Dialog) {
         if ($item.Current.Name.Trim() -ne $name -or !$item.Current.IsEnabled) { continue }
         if ($name -eq 'Shortcuts') {
           # WebView2 exposes the popup trigger as an expandable control.
-          $item.SetFocus()
-          if (!$item.Current.HasKeyboardFocus) { throw "Focus did not reach Shortcuts" }
-          [System.Windows.Forms.SendKeys]::SendWait('{ENTER}')
-          Write-Host "Selected Shortcuts with Enter"
+          $popup = $null
+          if (!$item.TryGetCurrentPattern([System.Windows.Automation.ExpandCollapsePattern]::Pattern,[ref]$popup)) {
+            throw "Unexpected patterns: $(($item.GetSupportedPatterns() | ForEach-Object { $_.ProgrammaticName }) -join ',')"
+          }
+          $popup.Expand()
+          Write-Host "Selected Shortcuts via Expand"
           return
         }
         $invoke = $null
