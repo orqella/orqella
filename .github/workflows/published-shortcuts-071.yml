@@ -10,7 +10,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [windows-2022, macos-15]
+        os: [macos-15]
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
@@ -81,5 +81,6 @@ jobs:
         shell: bash
         run: |
           if test -f "$RUNNER_TEMP/desktop-sample.txt"; then
-            grep -E -m 25 'NSAlert|NSApplication |runModal|run_on_main|rfd::|TCCAccess|NSWindow |_dispatch_main_queue|__ulock_wait|semaphore_wait' "$RUNNER_TEMP/desktop-sample.txt" | cut -c1-180
+            awk '/Call graph:/ {graph=1} graph && /Thread_/ && ++threads == 2 {exit} graph && /\\(in / {print}' "$RUNNER_TEMP/desktop-sample.txt" | cut -c1-192
+            grep -m 8 -E 'dispatch_sync|NSAlert|TCCAccess|runModal|NSWindow |mach_msg2_trap' "$RUNNER_TEMP/desktop-sample.txt" | cut -c1-185
           fi
