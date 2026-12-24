@@ -269,7 +269,7 @@ windows
 keys -M ctrl -k comma -m ctrl
 expect "fresh dashboard session"
 keys -k Tab -s 150 -k Return
-expect "Cannot reach the local service"
+expect "service is stopped or unreachable"
 restart_service() {
   /orqella serve >restart.log 2>&1 &
   daemon=$!
@@ -507,9 +507,13 @@ client=$!
 expect "Isolated plain app"
 main_id=$(desktop_id)
 keys -M ctrl -k comma -m ctrl
-expect "Manage your connection"
+expect "machine selector"
 expect "Local daemon"
 windows
+keys -k Tab -s 100 -k Tab -s 100 -k Return
+expect "Leave this dashboard"
+keys -k Escape
+expect "Local daemon"
 keys -k Escape
 plain_app
 expect "Socket login verified"
