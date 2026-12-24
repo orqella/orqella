@@ -34,8 +34,7 @@ func answerShortcut(_ answer: String) {
                   pid != process.processIdentifier, checked.insert(pid).inserted,
                   let owner = NSRunningApplication(processIdentifier: pid),
                   let id = owner.bundleIdentifier, id.hasPrefix("com.apple.") else { continue }
-            if attempt == 8 { print("Visible system presenter: \(id)") }
-            guard id.lowercased().contains("notification") || id.lowercased().contains("coreservicesuiagent") || owner.isActive else { continue }
+            guard id == "com.apple.UserNotificationCenter" else { continue }
             let presenter = AXUIElementCreateApplication(pid)
             AXUIElementSetMessagingTimeout(presenter, 1)
             for window in read(presenter,"AXWindows") as? [AXUIElement] ?? [] {
@@ -133,7 +132,9 @@ case "Create":
     find("Create desktop shortcut")
     answerShortcut("OK")
     find("Shortcut created on your desktop.", press: false)
-    guard try count() == 1 else { exit(1) }
+    let created = try count()
+    guard created == 1 else { print("Expected one test shortcut, found \(created)"); exit(1) }
+    print("Exactly one shortcut after cancellation and creation")
 case "Mismatch": find("Could not open Focus", press: false)
 case "Offline":
     find("Use Local Service")
@@ -141,6 +142,14 @@ case "Offline":
 case "Quit": break
 default: exit(2)
 }
-guard process.terminate() else { exit(1) }
-for _ in 0..<50 where !process.isTerminated { Thread.sleep(forTimeInterval: 0.2) }
-guard process.isTerminated else { exit(1) }
+// The command line helper does not run an AppKit event loop. Check the
+// actual fixture PID for the cold launch instead of cached termination state.
+let pid = process.processIdentifier
+guard pid > 1, client()?.processIdentifier == pid else { exit(1) }
+guard kill(pid, SIGTERM) == 0 else { print("Cannot stop test app"); exit(1) }
+for _ in 0..<50 {
+    if kill(pid, 0) != 0 && errno == ESRCH { print("Test app stopped"); exit(0) }
+    Thread.sleep(forTimeInterval: 0.2)
+}
+print("Test app still running")
+exit(1)
