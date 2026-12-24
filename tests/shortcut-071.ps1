@@ -45,6 +45,9 @@ permissions=["storage"]
 window.orqella.ready(async context => {
   const draft = document.querySelector("#draft");
   draft.value = "Unsent fixture note";
+  // Start in the editor, as a user composing the note would. Do this
+  // once, never when returning from Settings or activating the window.
+  draft.focus();
   // Report only the comparison. No code restores an input or stores its value.
   const inspect = document.querySelector("#inspect");
   let checks = 0;
@@ -68,7 +71,7 @@ if ($review.manifest.product.id -ne "io.orqella.focus") { throw "Unexpected prod
 $result = & $core shell install $archive --approve $review.digest --reviewed-connect $review.manifest.connect_report.tree_sha256 | ConvertFrom-Json
 if (!$result.installed) { throw "Focus installation failed" }
 if ($IsWindows) {
-  $exe = Resolve-Path "Orqella.Desktop_0.7.2_x64-setup.exe"
+  $exe = Resolve-Path "Orqella.Desktop_0.7.3_x64-setup.exe"
   $install = Start-Process -FilePath $exe -ArgumentList "/S" -Wait -PassThru
   if ($install.ExitCode) { throw "Installer failed" }
   $installed = "$env:LOCALAPPDATA\Orqella Desktop\orqella-desktop.exe"

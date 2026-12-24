@@ -1,7 +1,7 @@
-name: Check signed Desktop 0.7.2 shortcuts and live drafts on Core 0.29.0
+name: Check signed Desktop 0.7.3 shortcuts and live drafts on Core 0.29.0
 on:
   push:
-    branches: [test/published-shortcuts-0290]
+    branches: [test/published-shortcuts-073]
 permissions:
   contents: read
 jobs:
@@ -40,11 +40,11 @@ jobs:
           fi
           gh release download v0.29.0 -R orqella/orqella -p "$archive"
           gh release download shell-v0.2.1 -R orqella/orqella-focus -p orqella-shell-0.2.1.tar.gz
-          gh release download desktop-v0.7.2 -R orqella/orqella "${formats[@]}"
+          gh release download desktop-v0.7.3 -R orqella/orqella "${formats[@]}"
           echo "$digest  $archive" | "${check[@]}"
           echo "d4189d90a3900cef1ae120a0e137607e54ea47ed8ead83116ca7c8169488602f  orqella-shell-0.2.1.tar.gz" | "${check[@]}"
           for file in Orqella.Desktop_*; do
-            awk -v file="$file" '$2==file {print; found=1} END {exit !found}' tests/published-072.sha256 | "${check[@]}"
+            awk -v file="$file" '$2==file {print; found=1} END {exit !found}' tests/published-073.sha256 | "${check[@]}"
           done
           if [[ "$RUNNER_OS" != Windows ]]; then tar -xf "$archive" ./orqella; fi
       - name: Verify macOS signatures and tickets on both architectures
@@ -58,17 +58,17 @@ jobs:
             echo "Verified timestamped Core signature: $cli"
           done
           for cpu in x64 aarch64; do
-            dmg="Orqella.Desktop_0.7.2_$cpu.dmg"
+            dmg="Orqella.Desktop_0.7.3_$cpu.dmg"
             codesign --verify --verbose=2 "$dmg"
             xcrun stapler validate "$dmg"
             spctl --assess --type open --context context:primary-signature --verbose=4 "$dmg"
             mkdir "$cpu"
-            tar -xzf "Orqella.Desktop_0.7.2_$cpu.app.tar.gz" -C "$cpu"
+            tar -xzf "Orqella.Desktop_0.7.3_$cpu.app.tar.gz" -C "$cpu"
             app="$cpu/Orqella Desktop.app"
             codesign --verify --deep --strict --verbose=2 "$app"
             xcrun stapler validate "$app"
             spctl --assess --type execute --verbose=4 "$app"
-            test "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$app/Contents/Info.plist")" = 0.7.2
+            test "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$app/Contents/Info.plist")" = 0.7.3
           done
       - name: Verify Windows signatures and timestamps
         if: runner.os == 'Windows'
@@ -76,7 +76,7 @@ jobs:
         run: |
           Expand-Archive orqella-0.29.0-windows-x86_64.zip -DestinationPath published-core
           Move-Item published-core/orqella.exe ./orqella.exe
-          foreach ($path in 'orqella.exe','Orqella.Desktop_0.7.2_x64-setup.exe','Orqella.Desktop_0.7.2_x64_en-US.msi') {
+          foreach ($path in 'orqella.exe','Orqella.Desktop_0.7.3_x64-setup.exe','Orqella.Desktop_0.7.3_x64_en-US.msi') {
             $sig = Get-AuthenticodeSignature $path
             if ($sig.Status -ne 'Valid' -or !$sig.TimeStamperCertificate -or $sig.SignerCertificate.Subject -notmatch 'Griffin ONeill') {
               throw "Unexpected signature on $path"
