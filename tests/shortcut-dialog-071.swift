@@ -20,6 +20,51 @@ func read(_ el: AXUIElement, _ key: String) -> AnyObject? {
     guard AXUIElementCopyAttributeValue(el, key as CFString, &value) == .success else { return nil }
     return value
 }
+// CFUserNotificationDisplayAlert is presented by a separate system process.
+// Never press a generic system button without verifying the exact test prompt.
+func answerShortcut(_ answer: String) {
+    let link = "orqella://module/sample?hub=shortcut-test&node=local"
+    for attempt in 0..<40 {
+        Thread.sleep(forTimeInterval: 0.3)
+        guard !process.isTerminated else { exit(1) }
+        let owners = CGWindowListCopyWindowInfo([.optionOnScreenOnly,.excludeDesktopElements], kCGNullWindowID) as? [[String:Any]] ?? []
+        var checked = Set<Int32>()
+        for win in owners {
+            guard let pid = win["kCGWindowOwnerPID"] as? Int32,
+                  pid != process.processIdentifier, checked.insert(pid).inserted,
+                  let owner = NSRunningApplication(processIdentifier: pid),
+                  let id = owner.bundleIdentifier, id.hasPrefix("com.apple.") else { continue }
+            if attempt == 8 { print("Visible system presenter: \(id)") }
+            guard id.lowercased().contains("notification") || id.lowercased().contains("coreservicesuiagent") || owner.isActive else { continue }
+            let presenter = AXUIElementCreateApplication(pid)
+            AXUIElementSetMessagingTimeout(presenter, 1)
+            for window in read(presenter,"AXWindows") as? [AXUIElement] ?? [] {
+                var queue = [window], texts = [String](), buttons = [AXUIElement]()
+                var n = 0
+                while n < queue.count && n < 100 {
+                    let item = queue[n]
+                    n += 1
+                    let labels = ["AXTitle","AXDescription","AXValue"].compactMap { read(item, $0) as? String }
+                    texts += labels
+                    if read(item,"AXRole") as? String == "AXButton" && labels.contains(answer) { buttons.append(item) }
+                    queue += read(item,"AXChildren") as? [AXUIElement] ?? []
+                }
+                let body = texts.joined(separator:"\n")
+                let question = body.contains("Create this Orqella shortcut?")
+                let target = body.contains(link)
+                let path = body.contains("/Desktop/Orqella - ") && body.contains(".inetloc")
+                if attempt == 8 { print("Presenter \(id) question=\(question) target=\(target) path=\(path) buttons=\(buttons.count)") }
+                guard question && target && path && buttons.count == 1 else { continue }
+                let result = AXUIElementPerformAction(buttons[0],"AXPress" as CFString)
+                guard result == .success || result == .cannotComplete else { exit(1) }
+                print("Matched shortcut confirmation in \(id): \(answer)")
+                return
+            }
+        }
+    }
+    print("Missing exact shortcut confirmation for \(answer)")
+    exit(1)
+}
 func find(_ text: String, press: Bool = true) {
     var seen: [String] = []
     for attempt in 0..<12 {
@@ -82,11 +127,11 @@ case "Create":
     guard try count() == 0 else { exit(1) }
     find("Shortcuts")
     find("Create desktop shortcut")
-    find("Cancel")
+    answerShortcut("Cancel")
     find("Cancelled.", press: false)
     guard try count() == 0 else { exit(1) }
     find("Create desktop shortcut")
-    find("OK")
+    answerShortcut("OK")
     find("Shortcut created on your desktop.", press: false)
     guard try count() == 1 else { exit(1) }
 case "Mismatch": find("Could not open Focus", press: false)
