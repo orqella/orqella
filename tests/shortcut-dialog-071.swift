@@ -136,6 +136,7 @@ case "Create":
     guard created == 1 else { print("Expected one test shortcut, found \(created)"); exit(1) }
     print("Exactly one shortcut after cancellation and creation")
 case "Mismatch": find("Could not open Focus", press: false)
+case "Correct": find("Unsent fixture note", press: false)
 case "Offline":
     find("Use Local Service")
     find("service is stopped or unreachable", press: false)

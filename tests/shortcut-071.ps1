@@ -196,10 +196,26 @@ try {
         Remove-Item -LiteralPath $receipt
         $wrong = "$env:RUNNER_TEMP/Other.inetloc"
         (Get-Content -Raw $shortcut).Replace('hub=shortcut-test','hub=other-test') | Set-Content -LiteralPath $wrong -Encoding utf8NoBOM -NoNewline
-        & /usr/bin/open $wrong
-        if ($LASTEXITCODE) { throw "Cannot open alternate link" }
-        Check-Mac Mismatch
-        if (Test-Path $receipt) { throw "Wrong hub launched module" }
+        $alternate = & plutil -extract URL raw -o - $wrong
+        if ($LASTEXITCODE -or $alternate -cne 'orqella://module/sample?hub=other-test&node=local') { throw 'Unexpected alternate link' }
+        foreach ($attempt in 1..6) {
+          Write-Host "Cold launch $attempt, wrong hub"
+          & /usr/bin/open $wrong
+          if ($LASTEXITCODE) { throw "Cannot open alternate link" }
+          try { Check-Mac Mismatch } finally {
+            if (Test-Path $receipt) { throw "Wrong hub launched module" }
+            if ((& $core shell list | ConvertFrom-Json).default -ne "embedded") { throw "Default changed" }
+            Write-Host "No module receipt and unchanged default on wrong hub"
+          }
+          Write-Host "Cold launch $attempt, original hub"
+          & /usr/bin/open $created[0].FullName
+          if ($LASTEXITCODE) { throw "Cannot open created link" }
+          Check-Mac Correct
+          $result = Get-Content $receipt -Raw | ConvertFrom-Json
+          if ($result.target -cne "desktop:page:local" -or !$result.load -or $result.load -ceq $before) { throw "Wrong cold launch target" }
+          $before = $result.load
+          Remove-Item -LiteralPath $receipt
+        }
         $hub.Kill($true)
         $hub.WaitForExit()
         & /usr/bin/open $shortcut
