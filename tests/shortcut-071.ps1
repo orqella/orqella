@@ -59,10 +59,16 @@ $result = & $core shell install $archive --approve $review.digest --reviewed-con
 if (!$result.installed) { throw "Focus installation failed" }
 if ($IsWindows) {
   $exe = Resolve-Path "client/target/debug/bundle/nsis/*0.7.2*setup.exe"
+  # Packaging patches the bundle marker. Compare against the executable
+  # inside this exact installer, before any installed app is launched.
+  $unpacked = "$env:RUNNER_TEMP\reviewed-nsis"
+  & 7z x "-o$unpacked" $exe.Path orqella-desktop.exe
+  if ($LASTEXITCODE) { throw "Could not inspect the NSIS package" }
+  $expected = (Get-FileHash "$unpacked\orqella-desktop.exe").Hash
   $install = Start-Process -FilePath $exe -ArgumentList "/S" -Wait -PassThru
   if ($install.ExitCode) { throw "Installer failed" }
   $installed = "$env:LOCALAPPDATA\Orqella Desktop\orqella-desktop.exe"
-  if ((Get-FileHash $installed).Hash -ne (Get-FileHash 'client/target/debug/orqella-desktop.exe').Hash) { throw "Unexpected test executable" }
+  if ((Get-FileHash $installed).Hash -ne $expected) { throw "Unexpected test executable" }
   Get-FileHash $installed
   (Get-Item 'Registry::HKEY_CURRENT_USER\Software\Classes\orqella\shell\open\command').GetValue('')
 } else {
