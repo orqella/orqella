@@ -5,7 +5,7 @@ and desktop client are recorded here.
 
 ## 0.29.0 — 2026-12-24
 
-- Dashboard 0.10.0 is included for first launch and recovery. Try System
+- Dashboard 0.10.1 is included for first launch and recovery. Try System
   with metrics alone, find cards by name and review the destination and
   permissions before installing an app.
 

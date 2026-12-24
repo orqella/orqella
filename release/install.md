@@ -8,7 +8,7 @@ On first launch, choose **Find System** for live CPU and memory with
 `node.metrics` alone. On an existing hub, use **Home → Add app**.
 Check the destination computer before confirming.
 
-Core includes [Dashboard 0.10.0](https://github.com/orqella/orqella-shell/releases/tag/shell-v0.10.0).
+Core includes [Dashboard 0.10.1](https://github.com/orqella/orqella-shell/releases/tag/shell-v0.10.1).
 If you use a separately installed interface, check its version in Settings.
 The embedded interface is available at `/__orqella/ui/embedded`.
 
