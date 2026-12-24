@@ -1,4 +1,4 @@
-param([Parameter(Mandatory)][int]$AppId, [ValidateSet('Create','Mismatch','Offline','Stay')][string]$Mode='Create')
+param([Parameter(Mandatory)][int]$AppId, [ValidateSet('Create','Mismatch','Offline','Before','Stay')][string]$Mode='Create')
 $ErrorActionPreference = "Stop"
 if ($env:GITHUB_ACTIONS -ne "true" -or $env:RUNNER_OS -ne "Windows") { throw "Disposable runner required" }
 Add-Type -AssemblyName UIAutomationClient,UIAutomationTypes,System.Windows.Forms
@@ -42,9 +42,10 @@ function Select-Action([string]$name, [switch]$Dialog) {
   }
   throw "No $name in the installed Desktop. Fixture controls: $($seen -join ', ')"
 }
-if ($Mode -eq 'Stay') {
-  Select-Action 'Reconnect local service'
+if ($Mode -in 'Before','Stay') {
   $all = [System.Windows.Automation.Condition]::TrueCondition
+  if ($Mode -eq 'Stay') {
+  Select-Action 'Reconnect local service'
   for ($n=0; $n -lt 30; $n++) {
     Start-Sleep -Milliseconds 350
     $roots = [System.Windows.Automation.AutomationElement]::RootElement.FindAll(
@@ -57,20 +58,33 @@ if ($Mode -eq 'Stay') {
   if ($n -eq 30) { throw 'Missing reconnect warning' }
   Select-Action 'Stay'
   Select-Action 'Close settings'
+  }
+  if ($Mode -eq 'Before') { Select-Action 'Inspect fixture draft' } else { Select-Action 'Draft intact 1' }
+  $expected = if ($Mode -eq 'Before') { 'Draft intact 1' } else { 'Draft intact 2' }
   for ($n=0; $n -lt 30; $n++) {
     Start-Sleep -Milliseconds 350
     $roots = [System.Windows.Automation.AutomationElement]::RootElement.FindAll(
       [System.Windows.Automation.TreeScope]::Children, $owner)
+    if (@($roots | Where-Object { $_.Current.Name -like 'Desktop settings*' }).Count) { continue }
+    $matched = $false
+    $exact = $false
     foreach ($window in $roots) {
-      foreach ($item in $window.FindAll([System.Windows.Automation.TreeScope]::Descendants,$all)) {
-        if ($item.Current.ControlType -ne [System.Windows.Automation.ControlType]::Edit) { continue }
+      $items = $window.FindAll([System.Windows.Automation.TreeScope]::Descendants,$all)
+      if ($n -eq 0 -or $n -eq 25) {
+        Write-Host "Fixture controls" (($items | ForEach-Object { $_.Current.Name } | Where-Object { $_ -match '^[a-zA-Z0-9 ]{3,42}$' }) -join ', ')
+      }
+      foreach ($item in $items) {
+        if ($item.Current.Name -ceq $expected) { $matched = $true }
+        if ($item.Current.ControlType.Id -ne [System.Windows.Automation.ControlType]::Edit.Id) { continue }
         $value = $null
+        if ($n -eq 0) { Write-Host "Input patterns:" (($item.GetSupportedPatterns() | ForEach-Object { $_.ProgrammaticName }) -join ', ') }
         if ($item.TryGetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern,[ref]$value) -and
-            $value.Current.Value -ceq 'Unsent fixture note') { Write-Host 'Verified draft'; exit 0 }
+            $value.Current.Value -ceq 'Unsent fixture note') { $exact = $true }
       }
     }
+    if ($matched -and $exact) { Write-Host "Verified draft via DOM and UI Automation: $Mode"; exit 0 }
   }
-  throw 'Missing draft after Stay'
+  throw "Draft check $Mode DOM=$matched UIA=$exact"
 }
 if ($Mode -ne 'Create') {
   if ($Mode -eq 'Offline') { Select-Action 'Use Local Service' }

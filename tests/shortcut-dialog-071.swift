@@ -145,6 +145,12 @@ case "Stay":
     find("Unsaved drafts", press: false)
     find("Stay")
     find("Close settings")
+    func settingsClosed() -> Bool {
+        guard let windows = read(app, "AXWindows") as? [AXUIElement], !windows.isEmpty else { return false }
+        return !windows.contains { (read($0, "AXTitle") as? String ?? "").hasPrefix("Desktop settings") }
+    }
+    for _ in 0..<30 where !settingsClosed() { Thread.sleep(forTimeInterval: 0.2) }
+    guard settingsClosed() else { print("Settings remained open"); exit(1) }
     find("Unsent fixture note", press: false)
 default: exit(2)
 }

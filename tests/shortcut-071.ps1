@@ -40,10 +40,20 @@ permissions=["storage"]
 '@ | Set-Content sample/module.toml
 @'
 <!doctype html><p>Shortcut target</p><label>Draft <input id="draft"></label>
+<button id="inspect">Inspect fixture draft</button>
 <script>
 window.orqella.ready(async context => {
   const draft = document.querySelector("#draft");
   draft.value = "Unsent fixture note";
+  // Report only the comparison. No code restores an input or stores its value.
+  const inspect = document.querySelector("#inspect");
+  let checks = 0;
+  inspect.onclick = () => {
+    ++checks;
+    const ok = draft.value === "Unsent fixture note" && draft.isConnected;
+    inspect.textContent = (ok ? "Draft intact " : "Draft changed ") + checks;
+    window.orqella.call("storage.set", { key: "checked", value: ok ? checks : -1 });
+  };
   // Store only a page-load marker. The draft has no save or restore code.
   await window.orqella.call("storage.set",{key:"load",value:Math.random().toString(36)});
   window.orqella.call("storage.set",{key:"target",value:context.client+":"+context.surface+":"+context.node.id});
@@ -58,7 +68,7 @@ if ($review.manifest.product.id -ne "io.orqella.focus") { throw "Unexpected prod
 $result = & $core shell install $archive --approve $review.digest --reviewed-connect $review.manifest.connect_report.tree_sha256 | ConvertFrom-Json
 if (!$result.installed) { throw "Focus installation failed" }
 if ($IsWindows) {
-  $exe = Resolve-Path "Orqella.Desktop_0.7.1_x64-setup.exe"
+  $exe = Resolve-Path "Orqella.Desktop_0.7.2_x64-setup.exe"
   $install = Start-Process -FilePath $exe -ArgumentList "/S" -Wait -PassThru
   if ($install.ExitCode) { throw "Installer failed" }
   $installed = "$env:LOCALAPPDATA\Orqella Desktop\orqella-desktop.exe"
@@ -116,9 +126,18 @@ try {
         $before = (Get-Content $receipt -Raw | ConvertFrom-Json).load
         $live = @(Get-Process -Name orqella-desktop | Where-Object { $_.Path -eq $installed })
         if ($live.Count -ne 1 -or !$before) { throw "Expected a single live page" }
+        function Inspect-Draft([string]$mode,[int]$expected) {
+          & powershell.exe -NoProfile -NonInteractive -File tests/shortcut-dialog-071.ps1 -AppId $live[0].Id -Mode $mode
+          $exit = $LASTEXITCODE
+          $record = Get-Content $receipt -Raw | ConvertFrom-Json
+          if ($record.load -cne $before) { throw "Module loaded again: $mode" }
+          Write-Host "Unchanged page marker: $mode. Draft comparison: $($record.checked)"
+          if ($exit) { throw "Windows controls check failed: $mode" }
+          if ($record.checked -ne $expected) { throw "Unconfirmed input value: $mode" }
+        }
+        Inspect-Draft Before 1
         Start-Process $installed -ArgumentList '--settings'
-        & powershell.exe -NoProfile -NonInteractive -File tests/shortcut-dialog-071.ps1 -AppId $live[0].Id -Mode Stay
-        if ($LASTEXITCODE -or (Get-Content $receipt -Raw | ConvertFrom-Json).load -cne $before) { throw "Page changed after Stay" }
+        Inspect-Draft Stay 2
         if ((& $core shell list | ConvertFrom-Json).default -ne "embedded") { throw "Default changed" }
         Write-Host "Stay retained the live page, draft and default"
         foreach ($mode in 'Mismatch','Offline') {
