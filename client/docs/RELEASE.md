@@ -27,9 +27,9 @@ cargo tauri build --bundles deb,rpm,appimage -- --locked
 Expected Linux artifacts:
 
 ```text
-target/release/bundle/deb/Orqella Desktop_0.7.1_amd64.deb
-target/release/bundle/rpm/Orqella Desktop-0.7.1-1.x86_64.rpm
-target/release/bundle/appimage/Orqella Desktop_0.7.1_amd64.AppImage
+target/release/bundle/deb/Orqella Desktop_0.7.2_amd64.deb
+target/release/bundle/rpm/Orqella Desktop-0.7.2-1.x86_64.rpm
+target/release/bundle/appimage/Orqella Desktop_0.7.2_amd64.AppImage
 ```
 
 ## Signing
@@ -56,8 +56,11 @@ and [Windows installer pairing](../../docs/WINDOWS_SIGNING.md#review-the-desktop
 4. App-origin isolation: cookie/storage leak test.
 5. Sleep/wake and network change.
 6. Disconnect, quit cleanup.
-7. Deep link `orqella://settings`. On Windows verify that startup and
-   Settings load in the main WebView2 window without opening the browser.
+7. Deep link `orqella://settings`. On Windows verify that startup stays in
+   the main WebView2 window and live settings opens once in its own window
+   without opening the browser. From a one-visit Focus page with an unsent
+   draft, choose **Reconnect local service → Stay**, close settings and
+   check that the same document, draft and startup preference remain.
    Create a module shortcut from Focus. Quit Desktop completely, then open
    the generated `.inetloc`, `.url` or `.desktop` file through the OS.
    Verify the target module and machine, quit and reopen normally, and

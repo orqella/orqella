@@ -183,7 +183,10 @@ expect() {
   for ((attempt = 0; attempt < ${2:-15}; attempt++)); do
     kill -0 "$client"
     # Adjacent windows can put unrelated text on the same OCR line.
-    if [[ -n ${3:-} ]] && rect=$(swaymsg -t get_tree | jq -er --arg title "$3 · local — Orqella" '
+    if [[ ${3:-} == settings ]] && rect=$(swaymsg -t get_tree | jq -er '
+      .. | objects | select(.name == "Desktop settings") | .rect | "\(.x),\(.y) \(.width)x\(.height)"'); then
+      grim -g "$rect" screen.png
+    elif [[ -n ${3:-} ]] && rect=$(swaymsg -t get_tree | jq -er --arg title "$3 · local — Orqella" '
       .. | objects | select(.name == $title) | .rect | "\(.x),\(.y) \(.width)x\(.height)"'); then
       grim -g "$rect" screen.png 2>/dev/null || grim screen.png
     else
@@ -249,6 +252,16 @@ for _ in {1..10}; do tabs+=(-k Tab -s 90); done
 keys "${tabs[@]}"
 keys "keep"
 expect "keep"
+keys -M ctrl -k comma -m ctrl
+expect "machine selector"
+keys -k Tab -s 100 -k Tab -s 100 -k Return
+expect "Leave this dashboard"
+keys -k Escape
+expect "Local daemon"
+keys -k Escape
+windows
+expect "keep"
+echo "Stay kept the live module and its draft"
 shortcut
 expect "unsaved work"
 keys -k Return
@@ -268,8 +281,18 @@ expect "keep editing"
 windows
 keys -M ctrl -k comma -m ctrl
 expect "fresh dashboard session"
-keys -k Tab -s 150 -k Return
-expect "Cannot reach the local service"
+keys -k Tab -s 100 -k Tab -s 100 -k Return
+expect "Leave this dashboard"
+keys -k Escape
+keys -k Escape
+windows
+expect "keep editing"
+keys -M ctrl -k comma -m ctrl
+expect "fresh dashboard session"
+keys -k Tab -s 100 -k Tab -s 100 -k Return
+expect "Leave this dashboard"
+keys -k Tab -s 100 -k Return
+expect "service is stopped or unreachable"
 restart_service() {
   /orqella serve >restart.log 2>&1 &
   daemon=$!
@@ -282,7 +305,7 @@ restart_service() {
 sed -i 's/desktop-test/other-test/' hub/config/config.toml
 restart_service
 keys -k Return
-expect "identity changed"
+expect "identity changed" 15 settings
 kill "$daemon"
 wait "$daemon" || true
 sed -i 's/other-test/desktop-test/' hub/config/config.toml
@@ -507,10 +530,14 @@ client=$!
 expect "Isolated plain app"
 main_id=$(desktop_id)
 keys -M ctrl -k comma -m ctrl
-expect "Manage your connection"
+expect "machine selector"
 expect "Local daemon"
-windows
+keys -k Tab -s 100 -k Tab -s 100 -k Return
+expect "Leave this dashboard"
 keys -k Escape
+expect "Local daemon"
+keys -k Escape
+windows
 plain_app
 expect "Socket login verified"
 windows saved

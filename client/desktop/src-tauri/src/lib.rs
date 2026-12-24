@@ -512,8 +512,8 @@ struct AppState {
     /// Explicit Settings stays open. The same page shown automatically
     /// during a startup outage yields to the verified dashboard.
     settings_requested: AtomicBool,
-    /// Dashboard URL to return to when the settings page closes.
-    settings_return_url: std::sync::Mutex<Option<String>>,
+    /// Settings zoom is independent of requests from the remote dashboard.
+    settings_zoom: AtomicUsize,
     /// Base URL of the bundled local pages, captured from the startup window.
     local_page_base: std::sync::Mutex<Option<url::Url>>,
     session: AtomicU64,
@@ -542,6 +542,7 @@ impl AppState {
             mode: Mutex::new("starting".into()),
             profile: Mutex::new(Profile::default()),
             zoom_index: AtomicUsize::new(DEFAULT_ZOOM_INDEX),
+            settings_zoom: AtomicUsize::new(DEFAULT_ZOOM_INDEX),
             ..Self::default()
         }
     }
@@ -1132,6 +1133,9 @@ fn windows_bundled_page(label: &str, url: &url::Url) -> bool {
 fn navigation_plugin<R: tauri::Runtime>(state: Arc<AppState>) -> tauri::plugin::TauriPlugin<R> {
     tauri::plugin::Builder::new("orqella-navigation")
         .on_navigation(move |_webview, url| {
+            if _webview.label() == "settings" {
+                return settings_page_allowed(url);
+            }
             #[cfg(windows)]
             if windows_bundled_page(_webview.label(), url) {
                 return true;
@@ -1221,6 +1225,12 @@ fn create_main_window(app: &tauri::AppHandle) -> Result<()> {
             .lock()
             .expect("local page base lock") = Some(url);
     }
+    let handle = app.clone();
+    window.on_window_event(move |event| {
+        if matches!(event, tauri::WindowEvent::Destroyed) {
+            dismiss_settings_panel(&handle);
+        }
+    });
     apply_test_theme(&window);
     Ok(())
 }
@@ -1478,15 +1488,17 @@ fn zoom_page(
     // re-check the navigation allowlist so an unexpected origin that matches a
     // URL pattern still cannot touch the webview.
     let url = webview.url().map_err(|error| error.to_string())?;
-    if !desktop_navigation_allowed(state.inner(), &url) {
-        return Err("page zoom is not available on this origin".into());
-    }
+    let index = match webview.label() {
+        "settings" if settings_page_allowed(&url) => &state.settings_zoom,
+        "main" if desktop_navigation_allowed(state.inner(), &url) => &state.zoom_index,
+        _ => return Err("page zoom is not available on this origin".into()),
+    };
     let steps = steps.clamp(-MAX_ZOOM_MESSAGE_STEPS, MAX_ZOOM_MESSAGE_STEPS);
-    let current = state.zoom_index.load(Ordering::SeqCst);
+    let current = index.load(Ordering::SeqCst);
     let next = zoom_index_after(current, steps);
     let level = ZOOM_LEVELS[next];
     webview.set_zoom(level).map_err(|error| error.to_string())?;
-    state.zoom_index.store(next, Ordering::SeqCst);
+    index.store(next, Ordering::SeqCst);
     tracing::debug!(steps, level, "page zoom adjusted");
     Ok(level)
 }
@@ -1706,18 +1718,100 @@ fn show_recovery(app: &tauri::AppHandle) {
     });
 }
 
-/// Show the bundled local settings/onboarding page in the main window.
-///
-/// The dashboard is external content and has no privileged Tauri commands. The
-/// bundled local page is covered by a local-only capability, so this navigation
-/// keeps the same security boundary as the old separate settings window.
+fn settings_page_allowed(url: &url::Url) -> bool {
+    url.as_str()
+        == if cfg!(windows) {
+            "http://tauri.localhost/settings.html"
+        } else {
+            "tauri://localhost/settings.html"
+        }
+}
+
+fn dismiss_settings_panel(app: &tauri::AppHandle) {
+    if let Some(panel) = app.get_webview_window("settings") {
+        let _ = panel.destroy();
+    }
+}
+
+// A return URL cannot restore an in-memory draft or a one-visit Focus page.
+// Keep the live document mounted. Only startup and recovery without a gateway
+// need the connection page in the main window.
 fn show_settings(app: &tauri::AppHandle) {
+    if let Some(panel) = app.get_webview_window("settings") {
+        let _ = panel.show();
+        let _ = panel.set_focus();
+        return;
+    }
     let state = app.state::<Arc<AppState>>().inner().clone();
+    if state
+        .gateway_origin
+        .lock()
+        .expect("gateway origin lock")
+        .is_some()
+    {
+        let app = app.clone();
+        let session = state.session.load(Ordering::SeqCst);
+        // WebView2 window creation must run outside synchronous event callbacks.
+        tauri::async_runtime::spawn(async move {
+            let _switch = state.switch.lock().await;
+            if ensure_session_current(&state, session).is_err()
+                || app.get_webview_window("main").is_none()
+                || state.gateway.lock().await.is_none()
+            {
+                return;
+            }
+            if let Some(panel) = app.get_webview_window("settings") {
+                let _ = panel.show();
+                let _ = panel.set_focus();
+                return;
+            }
+            let panel = WebviewWindowBuilder::new(
+                &app,
+                "settings",
+                WebviewUrl::App("settings.html".into()),
+            )
+            .title("Desktop settings")
+            .inner_size(780.0, 720.0)
+            .min_inner_size(360.0, 360.0)
+            .initialization_script(zoom_shortcut_script())
+            .on_new_window(|_, _| tauri::webview::NewWindowResponse::Deny)
+            .build();
+            let panel = match panel {
+                Ok(panel) => panel,
+                Err(error) => {
+                    tracing::warn!(%error, "could not open Desktop settings");
+                    return;
+                }
+            };
+            apply_test_theme(&panel);
+            let _ = panel.set_zoom(ZOOM_LEVELS[state.settings_zoom.load(Ordering::SeqCst)]);
+            let _ = panel.set_focus();
+            let handle = app.clone();
+            panel.on_window_event(move |event| {
+                if !matches!(event, tauri::WindowEvent::Destroyed) {
+                    return;
+                }
+                let handle = handle.clone();
+                tauri::async_runtime::spawn(async move {
+                    let state = handle.state::<Arc<AppState>>();
+                    let _switch = state.switch.lock().await;
+                    // The user may close the panel after an unsuccessful switch.
+                    if state.gateway.lock().await.is_none()
+                        && handle.get_webview_window("settings").is_none()
+                    {
+                        show_settings_for(&handle, state.inner());
+                    }
+                });
+            });
+        });
+        return;
+    }
     state.settings_requested.store(true, Ordering::SeqCst);
     show_settings_for(app, &state);
 }
 
 fn show_settings_for(app: &tauri::AppHandle, state: &Arc<AppState>) {
+    dismiss_settings_panel(app);
     let Some(window) = app.get_webview_window("main") else {
         return;
     };
@@ -1731,21 +1825,6 @@ fn show_settings_for(app: &tauri::AppHandle, state: &Arc<AppState>) {
         let _ = window.set_focus();
         return;
     }
-    if let Ok(mut current) = window.url()
-        && current.scheme() != "tauri"
-        && current.scheme() != "about"
-        && desktop_navigation_allowed(state, &current)
-    {
-        if current.fragment().is_some_and(|fragment| {
-            fragment.starts_with("orqella_bootstrap=") || fragment.starts_with("orqella_native=")
-        }) {
-            current.set_fragment(None);
-        }
-        *state
-            .settings_return_url
-            .lock()
-            .expect("settings return lock") = Some(current.to_string());
-    }
     if let Err(error) = window.navigate(page) {
         tracing::warn!(%error, "could not show settings page");
         state.settings_requested.store(false, Ordering::SeqCst);
@@ -1757,8 +1836,16 @@ fn show_settings_for(app: &tauri::AppHandle, state: &Arc<AppState>) {
 #[tauri::command]
 async fn close_settings(
     app: tauri::AppHandle,
+    webview: tauri::Webview,
     state: tauri::State<'_, Arc<AppState>>,
 ) -> Result<(), String> {
+    if webview.label() == "settings" {
+        dismiss_settings_panel(&app);
+        if let Some(window) = app.get_webview_window("main") {
+            let _ = window.set_focus();
+        }
+        return Ok(());
+    }
     close_settings_inner(&app, state.inner())
         .await
         .map_err(|error| error.to_string())
@@ -1768,22 +1855,6 @@ async fn close_settings_inner(app: &tauri::AppHandle, state: &Arc<AppState>) -> 
     let session = state.session.load(Ordering::SeqCst);
     let _switch = state.switch.lock().await;
     ensure_session_current(state, session)?;
-    let Some(window) = app.get_webview_window("main") else {
-        return Ok(());
-    };
-    let return_url = state
-        .settings_return_url
-        .lock()
-        .expect("settings return lock")
-        .take();
-    if let Some(value) = return_url
-        && let Ok(url) = value.parse::<url::Url>()
-        && desktop_navigation_allowed(state, &url)
-    {
-        state.settings_requested.store(false, Ordering::SeqCst);
-        window.navigate(url)?;
-        return Ok(());
-    }
     if state.gateway.lock().await.is_some() {
         state.settings_requested.store(false, Ordering::SeqCst);
         navigate_gateway(app, state, "", session, None).await?;
@@ -2306,6 +2377,8 @@ fn save_profile(app: &tauri::AppHandle, profile: &Profile) -> Result<()> {
 struct StatusPayload {
     mode: String,
     shell_url: Option<String>,
+    /// A retired gateway can still have a visible draft in its paused page.
+    has_dashboard: bool,
 }
 
 #[tauri::command]
@@ -2317,14 +2390,16 @@ async fn desktop_status(state: tauri::State<'_, Arc<AppState>>) -> Result<Status
         .require_loaded()
         .map_err(|e| e.to_string())?;
     let mode = state.mode.lock().await.clone();
-    let shell_url = state
-        .gateway
-        .lock()
-        .await
+    let gateway = state.gateway.lock().await;
+    let shell_url = gateway
         .as_ref()
         .filter(|gateway| !gateway.retired())
         .map(|gateway| gateway.base_url.clone());
-    Ok(StatusPayload { mode, shell_url })
+    Ok(StatusPayload {
+        mode,
+        shell_url,
+        has_dashboard: gateway.is_some(),
+    })
 }
 
 #[tauri::command]
@@ -2338,6 +2413,7 @@ async fn connect_local(
         let session = state.select(false);
         let _switch = state.switch.lock().await;
         ensure_session_current(&state, session).map_err(|error| error.to_string())?;
+        retire_live_page(&app, &state)?;
         stop_gateway(&state).await;
         session
     } else {
@@ -2679,8 +2755,27 @@ async fn disconnect_session(
     leave_selection(&app, &state, true).await?;
     Ok(StatusPayload {
         mode: "disconnected".into(),
+        has_dashboard: false,
         shell_url: None,
     })
+}
+
+// Only called after the user explicitly confirmed leaving. Retire the old
+// document before reusing its gateway. The panel keeps any connection error.
+fn retire_live_page(app: &tauri::AppHandle, state: &AppState) -> Result<(), String> {
+    if state
+        .gateway_origin
+        .lock()
+        .expect("gateway origin lock")
+        .is_some()
+    {
+        let page = local_page_url(state, "index.html").ok_or("missing startup page")?;
+        app.get_webview_window("main")
+            .ok_or("missing dashboard")?
+            .navigate(page)
+            .map_err(|e| e.to_string())?;
+    }
+    Ok(())
 }
 
 /// Cancel probes before waiting for an in-flight gateway replacement. A
@@ -2693,6 +2788,7 @@ async fn leave_selection(
     let session = state.select(stay_in_settings);
     let _switch = state.switch.lock().await;
     ensure_session_current(state, session).map_err(|e| e.to_string())?;
+    retire_live_page(app, state)?;
     stop_gateway(state).await;
     *state.local_machine.lock().await = None;
     *state.mode.lock().await = "disconnected".into();
@@ -2701,6 +2797,9 @@ async fn leave_selection(
     profile.mode = "disconnected".into();
     profile.auto_connect = false;
     save_profile(app, &profile).map_err(|e| format!("could not save disconnected profile: {e}"))?;
+    if stay_in_settings {
+        show_settings_for(app, state);
+    }
     Ok(session)
 }
 
@@ -3030,6 +3129,7 @@ async fn connect_local_inner(
     }
     Ok(StatusPayload {
         mode: "local".into(),
+        has_dashboard: true,
         shell_url: state
             .gateway
             .lock()
@@ -3136,6 +3236,7 @@ async fn connect_saved_hub(
     begin_health_monitor(app.clone(), state.clone(), saved.id.clone(), session);
     Ok(StatusPayload {
         mode: "tailnet".into(),
+        has_dashboard: true,
         shell_url: state
             .gateway
             .lock()
@@ -3631,21 +3732,12 @@ async fn navigate_gateway(
     let window = app
         .get_webview_window("main")
         .context("main webview window is missing")?;
-    *state
-        .settings_return_url
-        .lock()
-        .expect("settings return lock") = None;
     window.navigate(url.parse()?)?;
+    dismiss_settings_panel(app);
     Ok(())
 }
 
 async fn stop_gateway(state: &Arc<AppState>) {
-    // A reconnect while settings are open must run navigate_gateway again
-    // to supply fresh proof, even if the gateway reuses its previous port.
-    *state
-        .settings_return_url
-        .lock()
-        .expect("settings return lock") = None;
     *state.gateway_origin.lock().expect("gateway origin lock") = None;
     *state
         .navigation_origins
@@ -5003,6 +5095,22 @@ mod tests {
             "http://127.0.0.1.example.com:19477/",
         ] {
             assert!(!covered(url), "{url} must not reach the zoom command");
+        }
+    }
+
+    #[test]
+    fn live_settings_only_loads_the_bundled_document() {
+        let state = AppState::new();
+        let page = local_page_url(&state, "settings.html").unwrap();
+        assert!(settings_page_allowed(&page));
+        for value in [
+            "index.html",
+            "settings.html?next=other",
+            "settings.html#other",
+            "http://127.0.0.1:19477/settings.html",
+            "https://example.org/settings.html",
+        ] {
+            assert!(!settings_page_allowed(&page.join(value).unwrap()));
         }
     }
 

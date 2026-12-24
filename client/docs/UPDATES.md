@@ -23,13 +23,14 @@ calls `AppHandle::restart()` after installation.
 
 ## Verification
 
-The settings page was previously exercised on Linux; re-run this checklist
-after the in-window settings change:
+Check both the startup screen and the separate live settings window:
 
 - **Check for updates** in a preview build returns the explicit
   "Release updates are not configured" message instead of calling a dead
   endpoint or crashing.
 - The update panel serializes version, release notes, and publish date.
+- With a draft open, choose Install, then Stay. Check that the download
+  never starts and the original document is still open.
 - The install command compiles behind the same updater plugin and emits
   progress/installed events.
 

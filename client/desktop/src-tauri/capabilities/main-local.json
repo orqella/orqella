@@ -1,11 +1,12 @@
 {
   "$schema": "../gen/schemas/desktop-schema.json",
   "identifier": "main-local",
-  "description": "Privileged commands for the bundled local onboarding/settings page in the main window. The remote dashboard URL is not a local app URL, so it cannot use these commands.",
+  "description": "Bundled onboarding and Desktop settings only. Remote dashboard pages have no access.",
   "local": true,
-  "windows": ["main"],
+  "windows": ["main", "settings"],
   "permissions": [
     "core:default",
+    "allow-zoom-page",
     "allow-desktop-status",
     "allow-connect-local",
     "allow-pair-tailnet-machine",

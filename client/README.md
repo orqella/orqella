@@ -143,8 +143,11 @@ cargo tauri build --bundles app,dmg        # macOS
    the system Tailscale client to find hubs. There is no close button until a
    connection exists.
 4. After connecting, open **Settings** from the app menu, with `Ctrl+,`
-   (`Cmd+,` on macOS), or from the tray. Settings opens in the main window and
-   closes with the X or Escape.
+   (`Cmd+,` on macOS), or from the tray. Desktop 0.7.2 keeps your dashboard
+   open while you use a separate settings window. Choose **Stay**, then close
+   settings with the X or Escape to return to the same draft. Save your work
+   before confirming a switch, reconnect, disconnect or update. On earlier
+   versions, save your work before opening Desktop settings.
 5. To use another machine, choose **Find hubs on your tailnet** (or complete
    **Log in with Tailscale** / **Install Tailscale** when the system client
    needs setup). Orqella reads the tailnet netmap, probes the hubs that answer

@@ -64,15 +64,17 @@
 
 - The dashboard is external content (`http://127.0.0.1:<port>`); Tauri IPC is
   not granted to it, except the single `zoom_page` command. That capability is
-  scoped to loopback shell origins and only changes the main window's native
-  page zoom; the command also re-checks the navigation allowlist.
+  scoped to loopback shell origins and changes only the dashboard's native page zoom;
+  the command also re-checks the navigation allowlist.
 - Custom commands are listed in the Tauri app-command manifest. The bundled
-  local onboarding/settings page in `main` has its own local-only capability;
+  local pages in `main` and `settings` share a local-only capability;
   the remote dashboard URL does not match it and has none of the privileged
   commands.
-- The settings page uses only local styling and never loads hub CSS. Opening
-  settings navigates the main window to the bundled page; closing it returns to
-  the saved dashboard URL.
+- The settings page uses only local styling and never loads hub CSS. With a
+  gateway, Desktop opens a window restricted to the bundled `settings.html`
+  and denies popups. Closing it leaves the dashboard document mounted, even
+  when the service has stopped. Startup and disconnected onboarding remain
+  in the main window.
 - Navigation is allowlisted to parsed loopback hosts, the canonical Orqella
   host, and active app-origin names; other HTTP(S) links open in the system
   browser. External URLs are validated as HTTP(S) without credentials; Windows
