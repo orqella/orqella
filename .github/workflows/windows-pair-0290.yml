@@ -1,0 +1,51 @@
+name: Verify published Core 0.29.0 and Desktop 0.7.2 on Windows
+on:
+  push:
+    branches: [test/windows-pair-0290-public]
+permissions:
+  contents: read
+jobs:
+  pair:
+    runs-on: windows-2022
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          submodules: recursive
+          fetch-depth: 2
+          persist-credentials: false
+      - name: Match the published source
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD^)" = b3451293c6a4170f04d83ed2625b815496321039
+          git diff --exit-code HEAD^ HEAD -- . ':!.github/workflows/windows-pair-0290.yml' ':!tests/pair-0290.ps1'
+          test "$(git rev-parse HEAD:web)" = adbb87ee35de8e56b0738a6d0e00b67f6b9144d3
+          echo "ORQELLA_BUILD_COMMIT=$(git rev-parse --short=7 HEAD^)" >> "$GITHUB_ENV"
+      - name: Verify release downloads against reviewed digests and native signatures
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          ./scripts/windows-desktop.ps1 -Version 0.29.0
+          $zip = "orqella-0.29.0-windows-x86_64.zip"
+          $setup = "Orqella-Setup-0.29.0-windows-x86_64.exe"
+          gh release download v0.29.0 -R orqella/orqella -p $zip -p $setup
+          if ($LASTEXITCODE) { throw "Download failed" }
+          if ((Get-FileHash $zip).Hash -ne "80039f7d5d13e897554838aa8d962ebd86196e7151e1765ae8b633d7fe80fe4b") { throw "Signed ZIP mismatch" }
+          if ((Get-FileHash $setup).Hash -ne "ec156a78412bb6ec65bc928b518529fd990030f4b033d57ee25b689c83a29556") { throw "Combined setup mismatch" }
+          Expand-Archive $zip -DestinationPath target/release
+          $core = "target/release/orqella.exe"
+          if ((Get-FileHash $core).Hash -ne "db4233a4c8b0db0131dfd0765771d873e2b672120f119225b10ac7b282af9225") { throw "Core executable mismatch" }
+          foreach ($path in $core,$setup) {
+            $sig = Get-AuthenticodeSignature $path
+            if ($sig.Status -ne "Valid" -or !$sig.TimeStamperCertificate -or $sig.SignerCertificate.Subject -notmatch 'Griffin ONeill') {
+              throw "Unexpected signature on $path"
+            }
+            Write-Host "Verified timestamped Authenticode: $path"
+          }
+          gh release download shell-v0.10.2 -R orqella/orqella-shell --pattern orqella-shell-0.10.2.tar.gz
+          if ($LASTEXITCODE -or (Get-FileHash orqella-shell-0.10.2.tar.gz).Hash -ne "1a01d0b1705c2f13eb21e3eec7aa32a27902d257dcf0c0a99dd0b68b385ec613") { throw "Dashboard mismatch" }
+      - name: Install the combined setup, verify startup, then exercise Atlas, Dashboard and offline reset
+        env:
+          TEST_RUNNER: ${{ runner.environment }}
+        run: ./tests/pair-0290.ps1
