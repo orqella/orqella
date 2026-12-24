@@ -1,0 +1,48 @@
+name: Test Core 0.29.0 with published Desktop
+on:
+  push:
+    branches: [test/windows-pair-0290]
+permissions:
+  contents: read
+jobs:
+  pair:
+    runs-on: windows-2022
+    timeout-minutes: 30
+    env:
+      AWS_LC_SYS_PREBUILT_NASM: "1"
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          submodules: recursive
+          fetch-depth: 2
+          persist-credentials: false
+      - name: Check candidate tree
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD^)" = cf45bb35b5e198e3cb3aa1bd2a09d64a31e8b015
+          git diff --exit-code HEAD^ HEAD -- . ':!.github/workflows/windows-pair-0290.yml' ':!tests/pair-0290.ps1'
+          test "$(git rev-parse HEAD:web)" = 048f939198edf78a92cb68059b60102deae45cfa
+          echo "ORQELLA_BUILD_COMMIT=$(git rev-parse --short=7 HEAD^)" >> "$GITHUB_ENV"
+          git rev-parse HEAD^
+          git submodule status
+      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec
+        with:
+          toolchain: stable
+      - uses: Swatinem/rust-cache@e9d7b9f1e587218970671bac74e5511ed9506e6a
+        with:
+          save-if: "false"
+      - name: Build the candidate
+        run: cargo build --locked --release -p orqella
+      - name: Verify the exact pair, including Authenticode and timestamp
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          # Stage the candidate pin only on this clean runner. Check the release
+          # checksum, local bytes and timestamped signature before installation.
+          "91716eac9b085a5a44f94017e3fd114bc0c54f665e0386252df70104d40ef1c0  Orqella.Desktop_0.7.1_x64-setup.exe" | Set-Content -Encoding ascii release/windows-desktop/0.29.0.sha256
+          ./scripts/windows-desktop.ps1 -Version 0.29.0
+          gh release download shell-v0.10.0 -R orqella/orqella-shell --pattern orqella-shell-0.10.0.tar.gz
+          if ($LASTEXITCODE -or (Get-FileHash orqella-shell-0.10.0.tar.gz).Hash -ne "d7d48638bddb0c3e53b9029f10197fbcb1283a4a7ec44ecb8c697dbfb8eb5eba") { throw "Dashboard mismatch" }
+      - name: Exercise installed Desktop with Atlas, Dashboard and offline reset
+        run: ./tests/pair-0290.ps1
