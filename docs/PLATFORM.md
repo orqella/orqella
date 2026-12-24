@@ -74,7 +74,7 @@ fullscreen and verified handoff operations. It checks the adapter, advertised
 features, exact target and current grants using reads only. Unknown peer
 support stays unknown. In the Core source tree, set `ORQELLA_TEST_DAEMON`
 to the absolute binary path, unset `ORQELLA_TEST_WEB` and run
-`node --test tests/module-development.mjs`. The older embedded Dashboard
-0.8.2 still opens the page; use **Edit → Cards** for card placement. With
-the updated Dashboard, `/?card=sample` can locate the card. Treat these
+`node --test tests/module-development.mjs`. Core 0.29.0 embeds Dashboard
+0.10.0, where `/?card=sample` locates the card. On the older Dashboard
+0.8.2 use **Edit → Cards** for card placement. Treat these
 versions as test observations. Check capabilities before offering an action.

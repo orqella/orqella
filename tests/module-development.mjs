@@ -34,9 +34,9 @@ test("external source, card and page links, edits and replacement protection", a
     const card = surface === "card";
     assert.equal(link.search, `?${card ? "card" : "module"}=${id}`);
     assert.equal(link.hash, "");
-    if (card && !process.env.ORQELLA_TEST_WEB) {
+    if (card) {
       assert.match(result.stderr, /Edit → Cards/);
-      continue;
+      assert.match(result.stderr, /Settings → Boards/);
     }
     await hub.unlock(page, "/" + link.search);
     const frame = page.frameLocator(card ? `[data-overview-frame="${id}"]` : "#moduleFrame");

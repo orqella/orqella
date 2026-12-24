@@ -735,7 +735,7 @@ async fn ensure_agent_harness(
             }
             Err(error) => {
                 warnings.push(format!(
-                    "Agent Harness was installed, but its first-party access could not be granted: {error:#}. Review it in Settings → Modules."
+                    "Agent Harness was installed, but its first-party access could not be granted: {error:#}. Review it in Settings → Apps (formerly Modules)."
                 ));
             }
         }

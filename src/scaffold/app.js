@@ -18,7 +18,7 @@ async function read() {
   }
   if (context.module?.granted_permissions?.includes("node.metrics") === false) {
     out.textContent = "Metrics access is off.";
-    statusLine.textContent = "Review node.metrics in Settings → Modules.";
+    statusLine.textContent = "Review node.metrics in Settings → Apps (formerly Modules).";
     return;
   }
   if (!live.checked) statusLine.textContent = "Reading…";

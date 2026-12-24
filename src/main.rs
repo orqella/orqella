@@ -1457,15 +1457,15 @@ async fn module_command(command: ModuleCommand, paths: Paths, config: Config) ->
             let page = development_url(&config.origin(), &manifest);
             eprintln!("Installed {} ({}) from {} on this computer.", manifest.name, manifest.id, path.display());
             if result["module"]["enabled"] != true {
-                eprintln!("Disabled. Enable in Settings → Modules before opening.");
+                eprintln!("Disabled. Enable in Settings → Apps (formerly Modules) before opening.");
             } else if result["module"]["backend"] == "sidecar" {
-                eprintln!("Enabled. Check helper access and readiness in Settings → Modules.");
+                eprintln!("Enabled. Check helper access and readiness in Settings → Apps (formerly Modules).");
             } else {
                 eprintln!("Enabled. Open the link to check the installed UI.");
             }
             eprintln!("Re-run `orqella module dev` with this folder after each source edit, including UI changes.");
             if manifest.entry.is_none() {
-                eprintln!("Card only: look for {} on a board. If missing, open a board → Edit → Cards, or create one in Settings → Dashboards.", manifest.name);
+                eprintln!("Card only: look for {} on a board. If missing, open a board → Edit → Cards, or create one in Settings → Boards (formerly Dashboards).", manifest.name);
             }
             println!("{page}");
             if !no_open {
@@ -1996,7 +1996,7 @@ async fn setup_command(
             .any(|permission| permission == "backend")
         {
             println!(
-                "                    runs unsandboxed to launch harnesses; review in Settings -> Modules"
+                "                    runs unsandboxed to launch harnesses; review in Settings -> Apps (formerly Modules)"
             );
         }
     } else {

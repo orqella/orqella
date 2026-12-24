@@ -3,7 +3,11 @@
 All notable changes to the open-source Orqella core, dashboard, browser client,
 and desktop client are recorded here.
 
-## Unreleased
+## 0.29.0 — 2026-12-24
+
+- Dashboard 0.10.0 is included for first launch and recovery. Try System
+  with metrics alone, find cards by name and review the destination and
+  permissions before installing an app.
 
 - Review a board copy on each destination, keep the previous layouts when
   replacing a board and preview a theme before applying it to the hub.
@@ -13,8 +17,18 @@ and desktop client are recorded here.
 - Choose a card, page or both in `module new`. Inspect the installed files
   with `module export ID --preview` before sharing. `module dev` checks for
   conflicting edits before replacing the installed copy.
+- Local browser sign-in keeps the requested bookmark in place. The optional
+  Focus setup shows the publisher for review before approval.
+- On Linux, sandboxed Python helpers look for an interpreter in the mounted
+  system directories. Install a system Python if you only use a version manager.
+
+## Desktop 0.7.1
+
 - Desktop explains which connection will close before switching hubs.
-  Local browser sign-in keeps the requested bookmark in place.
+  Cancel to keep the connection, or check local service availability first.
+
+## Desktop 0.7.0 and Shell Kit 0.1.10
+
 - With Focus 0.2.0, use **Shortcuts** on a module page to create a
   Desktop shortcut for the selected machine. Linux can also add the
   module to the app launcher. Browser and Connect bookmarks follow the

@@ -1,30 +1,25 @@
-## Core 0.28.1: OpenCode sign-in
+## Core 0.29.0: first launch, board copies and recovery
 
-Finish Terminal jobs before restarting. Update Core on the machine running
-OpenCode, then open the OpenCode workspace again from Agent Harness.
-This fixes launches that stopped at **Connect to a server** with OpenCode
-2.6.6. You can leave OpenCode running.
+Before updating, finish Terminal jobs, save unsent work and run
+`orqella backup create`. The update restarts the service. Once you have
+Core 0.29.0, check a backup without restoring it with `orqella backup verify FILE`.
 
-If your Home Screen icon still asks for a server, open the workspace in
-Orqella Mobile and approve the existing icon again. Keep the icon and
-its browser data in place.
+On first launch, choose **Find System** for live CPU and memory with
+`node.metrics` alone. On an existing hub, use **Home → Add app**.
+Check the destination computer before confirming.
 
-## Also in Core 0.28: choose where your modules come from
+Core includes [Dashboard 0.10.0](https://github.com/orqella/orqella-shell/releases/tag/shell-v0.10.0).
+If you use a separately installed interface, check its version in Settings.
+The embedded interface is available at `/__orqella/ui/embedded`.
 
-Update the serving hub and the
-machines you want to share between, then install
-[Dashboard 0.9.0](https://github.com/orqella/orqella-shell/releases/tag/shell-v0.9.0)
-on the serving hub. The embedded recovery dashboard remains available
-at `/__orqella/ui/embedded`.
-
-Select the destination machine. Under **Settings → General → Install module**,
-choose an index or add a Git repository over HTTPS or an HTTPS JSON endpoint.
-Updates stay with the original source. Removing an index keeps installed code.
-
-**Local modules** automatically includes installed local builds and edits.
-To copy one, choose the development machine's index on the destination,
-verify the signing key and review the exact code. Settings, data and grants
-stay behind. See [sharing instructions](https://github.com/orqella/orqella/blob/v0.28.0/docs/MODULE_REPOS.md#share-a-development-module-between-machines).
+- Update the serving hub and participating machines for reviewed board
+  copies. Create a new board or explicitly replace one and keep a recovery copy.
+- Preview a theme before applying it to the whole hub.
+- When building a module, preview a card directly, check for conflicting
+  edits and review the files to share with `orqella module export ID --preview`.
+  See the [platform guide](https://github.com/orqella/orqella/blob/v0.29.0/docs/PLATFORM.md).
+- On Linux, sandboxed Python helpers need a system interpreter. A Python
+  installation inside your home folder is outside the sandbox.
 
 ## Upgrading from before Core 0.26.0 and Desktop 0.6.0
 
