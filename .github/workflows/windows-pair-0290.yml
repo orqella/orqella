@@ -1,0 +1,45 @@
+name: Verify final Core 0.29.0 with Desktop 0.7.1 and Dashboard 0.10.1
+on:
+  push:
+    branches: [test/windows-pair-0290-final]
+permissions:
+  contents: read
+jobs:
+  pair:
+    runs-on: windows-2022
+    timeout-minutes: 30
+    env:
+      AWS_LC_SYS_PREBUILT_NASM: "1"
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          submodules: recursive
+          fetch-depth: 2
+          persist-credentials: false
+      - name: Check candidate tree
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD^)" = 87cb50131ebf33b36c3f9f2baeb0b56c9424eb54
+          git diff --exit-code HEAD^ HEAD -- . ':!.github/workflows/windows-pair-0290.yml' ':!tests/pair-0290.ps1'
+          test "$(git rev-parse HEAD:web)" = b94fc33274e775021ab98c27168871efad28ad82
+          echo "ORQELLA_BUILD_COMMIT=$(git rev-parse --short=7 HEAD^)" >> "$GITHUB_ENV"
+          git rev-parse HEAD^
+          git submodule status
+      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec
+        with:
+          toolchain: stable
+      - uses: Swatinem/rust-cache@e9d7b9f1e587218970671bac74e5511ed9506e6a
+        with:
+          save-if: "false"
+      - name: Build the candidate
+        run: cargo build --locked --release -p orqella
+      - name: Verify the exact pair, including Authenticode and timestamp
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          ./scripts/windows-desktop.ps1 -Version 0.29.0
+          gh release download shell-v0.10.1 -R orqella/orqella-shell --pattern orqella-shell-0.10.1.tar.gz
+          if ($LASTEXITCODE -or (Get-FileHash orqella-shell-0.10.1.tar.gz).Hash -ne "0ef58f6a06764253d9af69d9f9f851186f40952411a34d3383358d267202d383") { throw "Dashboard mismatch" }
+      - name: Exercise installed Desktop with Atlas, Dashboard and offline reset
+        run: ./tests/pair-0290.ps1
