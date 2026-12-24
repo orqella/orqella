@@ -1,5 +1,5 @@
-//! Each leased app has its own GTK window. Only the dashboard is a Tauri
-//! WebView. Apps have private website data and no Tauri IPC.
+//! Each leased app has its own GTK window. Dashboard and Desktop settings
+//! use Tauri. Apps have private website data and no Tauri IPC.
 use super::*;
 use orqella_desktop_gateway::{AppView, AppViewOpener, NotificationRequest, NotificationSender};
 use sha2::{Digest, Sha256};

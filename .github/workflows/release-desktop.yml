@@ -102,7 +102,7 @@ jobs:
             --repo "${GITHUB_REPOSITORY}" \
             --draft --verify-tag \
             --title "Orqella Desktop v${VERSION}" \
-            --notes $'Desktop uses a new SLH-DSA publisher starting with 0.6.0. If upgrading from an earlier version, install from an independently trusted download. Hub HTTPS and WSS require TLS 1.3 with X25519MLKEM768.\n\nmacOS builds are signed with a Developer ID certificate and notarized by Apple. Windows builds are Authenticode-signed. Verify downloads with `SHA256SUMS.txt`.'
+            --notes $'Save drafts before opening Settings in older versions. Desktop 0.7.2 keeps your dashboard open while you review connection settings. Choose Stay and close Settings to return to the same page. Save work before confirming a switch, reconnect or update.\n\nDesktop uses a new SLH-DSA publisher starting with 0.6.0. If upgrading from an earlier version, install from an independently trusted download. Hub HTTPS and WSS require TLS 1.3 with X25519MLKEM768.\n\nmacOS builds are signed with a Developer ID certificate and notarized by Apple. Windows builds are Authenticode-signed. Verify downloads with `SHA256SUMS.txt`.'
           id=$(gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --json databaseId,isDraft |
             jq -er 'select(.isDraft == true) | .databaseId')
           [[ $id =~ ^[0-9]+$ ]]

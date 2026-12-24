@@ -12,6 +12,11 @@ Core includes [Dashboard 0.10.2](https://github.com/orqella/orqella-shell/releas
 If you use a separately installed interface, check its version in Settings.
 The embedded interface is available at `/__orqella/ui/embedded`.
 
+The Windows setup includes [Desktop 0.7.2](https://github.com/orqella/orqella/releases/tag/desktop-v0.7.2).
+Desktop updates independently. In earlier versions, save drafts before
+opening Desktop settings. In 0.7.2, choose **Stay** and close settings
+to return to the same page without losing edits.
+
 - Update the serving hub and participating machines for reviewed board
   copies. Create a new board or explicitly replace one and keep a recovery copy.
 - Preview a theme before applying it to the whole hub.

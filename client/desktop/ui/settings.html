@@ -185,7 +185,8 @@
   let tailnetPoll = null;
   let tailnetBusy = false;
   let selection = 0;
-  let live = false;
+  // Until the local status arrives, never assume there is no session to lose.
+  let live = true;
   async function allowLeave(target) {
     if (!live) return true;
     const dialog = $("leave");
@@ -448,7 +449,7 @@
       const status = await call("desktop_status");
       if (request !== statusRequest) return;
       const connected = isConnected(status);
-      live = connected && Boolean(status.shell_url);
+      live = status.has_dashboard || (connected && Boolean(status.shell_url));
       setMode(connected);
       if (status.mode === "signed_out") {
         $("subtitle").textContent = "Signed out after a dashboard lost approval. Choose Connect beside your saved hub to sign in again.";
@@ -462,7 +463,7 @@
         status.mode === "tailnet" ? "Tailscale Direct connection" :
         status.mode === "reconnecting" ? "Reconnecting… Choose Disconnect to stop trying." :
         status.mode === "disconnected" ? "Disconnected" : status.mode;
-      $("close").hidden = !connected || !status.shell_url;
+      $("close").hidden = !live;
       if (!poll) await listTailnetMachines();
       if (request !== statusRequest) return;
       if (status.mode === "starting" || status.mode === "reconnecting") {
@@ -546,6 +547,7 @@
     }
   };
   $("installUpdate").onclick = async () => {
+    if (!await allowLeave("Install the update and restart Desktop?")) return;
     clearError();
     $("installUpdate").disabled = true;
     $("updateStatus").textContent = "Downloading and installing…";

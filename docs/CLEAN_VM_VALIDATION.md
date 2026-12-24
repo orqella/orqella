@@ -127,16 +127,34 @@ Check:
   ```bash
   orqella module install ./examples/sidecar-module
   ```
-  Review and grant its `backend` permission in Settings → Modules, open the
+  Review and grant its `backend` permission in Settings → Apps, open the
   module page, call its backend, then remove it.
 - `orqella doctor` reports a healthy local setup.
-- `orqella backup create` creates a zip; `orqella support` creates a redacted
-  zip. Restore the backup into a scratch `ORQELLA_HOME` and confirm the config,
-  themes, modules, and module data come back.
+- `orqella backup create` writes a private ZIP and reports how many files
+  it could read back. Run `orqella backup verify FILE` on that exact archive.
+  Check the listed modules, counts and any omissions before restoring.
+  `orqella support` creates a separate redacted ZIP that cannot be restored.
+- Restore the backup into an isolated, stopped scratch `ORQELLA_HOME` with
+  disposable data. Verify the safety copy, then check the restored config,
+  themes, boards, module data and permissions. Do not start the copy on
+  the original network with the original machine's identity.
 
 Stop the foreground process after this step.
 
 ## 5. Test the installers and service
+
+Check the deployment separately from the release. The site selects releases
+at build time. Until the next successful deployment, the installer and
+Desktop updater can still offer the previous versions.
+
+1. Compare `https://orqella.io/assets/latest.txt` and `/assets/releases.json`
+   with both stable tags. Compare `/desktop/latest.json` with the verified
+   Desktop release, including every platform URL and signature.
+2. Compare `/install.sh` with the daemon release asset. Run the verified
+   script with `--dry-run` and check both versions before installing.
+3. If the site still offers older releases, check the reviewed platform pin
+   in `orqella/orqella.io` and its **Deploy site** run on `main`. Record
+   the deployment run separately from the two release runs.
 
 Release installers are the primary path. On Linux or macOS:
 

@@ -22,10 +22,18 @@ and desktop client are recorded here.
 - On Linux, sandboxed Python helpers look for an interpreter in the mounted
   system directories. Install a system Python if you only use a version manager.
 
+## Desktop 0.7.2
+
+- Desktop keeps the current page and app windows open while you review
+  connection settings. Choose **Stay** and close settings to resume editing.
+  Save drafts before confirming a switch, reconnect, disconnect or update.
+  In older versions, save your work before opening Desktop settings.
+
 ## Desktop 0.7.1
 
 - Desktop explains which connection will close before switching hubs.
-  Cancel to keep the connection, or check local service availability first.
+  Cancelling keeps the connection but opening settings can lose unsent edits.
+  Update to 0.7.2 for draft preservation.
 
 ## Desktop 0.7.0 and Shell Kit 0.1.10
 

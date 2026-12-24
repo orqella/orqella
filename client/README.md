@@ -143,18 +143,24 @@ cargo tauri build --bundles app,dmg        # macOS
    the system Tailscale client to find hubs. There is no close button until a
    connection exists.
 4. After connecting, open **Settings** from the app menu, with `Ctrl+,`
-   (`Cmd+,` on macOS), or from the tray. Settings opens in the main window and
-   closes with the X or Escape.
+   (`Cmd+,` on macOS), or from the tray. Desktop 0.7.2 keeps your dashboard
+   open while you use a separate settings window. Choose **Stay**, then close
+   settings with the X or Escape to return to the same draft. Save your work
+   before confirming a switch, reconnect, disconnect or update. On earlier
+   versions, save your work before opening Desktop settings.
 5. To use another machine, choose **Find hubs on your tailnet** (or complete
    **Log in with Tailscale** / **Install Tailscale** when the system client
    needs setup). Orqella reads the tailnet netmap, probes the hubs that answer
    `/healthz`, and opens the only one or shows a picker. The hub authorizes the
    desktop's Tailscale Serve identity; no pairing code is needed.
 6. Manual pairing is under **Advanced**. On the hub, open **Settings → General
-   → Direct over Tailscale → Pair this machine**, then enter the hub's
-   `https://<name>.<tailnet>.ts.net:9443` URL and the pairing code. Pairing
-   stores a device token in the OS keychain and grants a privileged native
-   session even when browser control is disabled.
+   → Updates & recovery → Advanced: manual pairing**. Older dashboards call
+   this section **Machines & daemon updates**. Choose **Create code on serving
+   hub**, then enter the hub's `https://<name>.<tailnet>.ts.net:9443` URL
+   and the pairing code in Desktop. Choose **Pair machine**. Pairing stores
+   a device token in the OS keychain and grants a privileged native session
+   even when browser control is disabled. Check the saved hub's address and
+   choose **Connect** to open it.
 
 The client remembers the last mode, hub, and shell port. A local daemon always
 wins on launch when one is running for the same user. If the preferred shell
