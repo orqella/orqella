@@ -20,7 +20,9 @@ licenses.
 
 The separate Freenet helper and WASM contract use LGPL-3.0-only dependencies.
 See the [distribution boundary](../rendezvous/README.md#distribution-boundary)
-before packaging. The independent [one-pair relay](../rendezvous/relay/README.md)
+before packaging. The [offline source review](../rendezvous/README.md#prepare-an-offline-source-review)
+collects the helper, contract and mailbox dependency sources for inspection
+and a separate rebuild. The independent [one-pair relay](../rendezvous/relay/README.md)
 uses Go and Pion. Its build collects dependency licenses, notices and patents
 from the selected modules alongside the project license. Review the resulting
 bundle and any nested licensing obligations before distribution. None of

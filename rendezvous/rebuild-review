@@ -1,0 +1,15 @@
+#!/usr/bin/env bash
+# Run from the generated review directory, never against live services.
+set -euo pipefail
+umask 077
+out=$(realpath -m "${1:?supply a new output directory}")
+cd "$(dirname "$0")"
+[[ $out != "$PWD" && $out != "$PWD/"* ]] || exit 1
+sha256sum --quiet -c SHA256SUMS
+mkdir -- "$out"
+export CARGO_HOME="$out/cargo" CARGO_TARGET_DIR="$out/target" CARGO_NET_OFFLINE=true
+mkdir "$CARGO_HOME" "$out/source"
+cp -R rendezvous "$out/source/"
+bash "$out/source/rendezvous/build-contract" "$CARGO_TARGET_DIR" "$PWD/vendor"
+cargo build --frozen --manifest-path "$out/source/rendezvous/Cargo.toml"
+cargo build --frozen --manifest-path "$out/source/rendezvous/mailbox/Cargo.toml"

@@ -1,0 +1,58 @@
+#!/usr/bin/env bash
+# Local licensing and offline rebuild review only. No upload or installer.
+set -euo pipefail
+umask 077
+out=$(realpath -m "${1:?supply a new directory outside this checkout}")
+texts=${2:-/usr/share/licenses/spdx}
+texts=$(realpath "$texts")
+cd "$(dirname "$0")/.."
+[[ $out != "$PWD" && $out != "$PWD/"* ]] || exit 1
+paths=(LICENSE rendezvous/{Cargo.toml,Cargo.lock,README.md,build-contract,rebuild-review,src,contract/{Cargo.toml,Cargo.lock,src},mailbox/{Cargo.toml,Cargo.lock,src,WIRE.md}})
+git diff --quiet HEAD -- "${paths[@]}" || { echo "Commit adapter changes before review" >&2; exit 1; }
+mkdir -- "$out"
+git archive HEAD -- "${paths[@]}" | tar -x -C "$out"
+git rev-parse HEAD > "$out/REVISION"
+mkdir "$out/licenses" "$out/.cargo"
+cp "$texts"/{LGPL-3.0-only,GPL-3.0-only}.txt "$out/licenses/"
+mv "$out/rendezvous/rebuild-review" "$out/"
+cd "$out"
+rustc -Vv > TOOLCHAIN
+cargo -V >> TOOLCHAIN
+cargo vendor --locked --offline --versioned-dirs --manifest-path rendezvous/Cargo.toml \
+  --sync rendezvous/contract/Cargo.toml --sync rendezvous/mailbox/Cargo.toml vendor > .cargo/config.toml
+grep -Fxq 'directory = "vendor"' .cargo/config.toml
+python3 - <<'PY'
+import json
+from pathlib import Path
+import tomllib
+
+root = Path("rendezvous")
+packages = {}
+for project in (root, root / "contract", root / "mailbox"):
+    lock = tomllib.loads((project / "Cargo.lock").read_text())
+    for crate in lock["package"]:
+        if "source" not in crate:
+            continue
+        if crate["source"] != "registry+https://github.com/rust-lang/crates.io-index":
+            raise SystemExit("unexpected dependency source")
+        key = f"{crate['name']}-{crate['version']}"
+        folder = Path("vendor") / key
+        if json.loads((folder / ".cargo-checksum.json").read_text())["package"] != crate["checksum"]:
+            raise SystemExit(f"checksum mismatch: {key}")
+        if key not in packages:
+            meta = tomllib.loads((folder / "Cargo.toml").read_text())["package"]
+            notices = sorted(str(p) for p in folder.rglob("*") if p.is_file() and
+                             p.name.lower().startswith(("license", "licence", "copying",
+                                                        "copyright", "notice", "patents", "unlicense")))
+            packages[key] = {"license": meta.get("license"), "license_file": meta.get("license-file"),
+                             "checksum": crate["checksum"], "projects": [], "notices": notices}
+        packages[key]["projects"].append(str(project))
+if set(packages) != {p.name for p in Path("vendor").iterdir()}:
+    raise SystemExit("unexpected vendored packages")
+Path("REVIEW.json").write_text(json.dumps(packages, sort_keys=True, indent=2) + "\n")
+print(f"{len(packages)} locked dependencies. Review declarations and nested licenses manually.")
+for key, item in sorted(packages.items()):
+    if not item["notices"] or not item["license"] or "LGPL" in item["license"]:
+        print("Review:", key, item["license"], len(item["notices"]), "candidate notice files")
+PY
+find . -type f ! -path ./SHA256SUMS -print0 | LC_ALL=C sort -z | xargs -0 sha256sum > SHA256SUMS

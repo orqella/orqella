@@ -9,6 +9,14 @@ match across installations: the code participates in the mailbox address.
 Changing the compiler, contract or dependencies requires checking the digest
 and coordinating a protocol cutover.
 
+**Preview upgrade:** The old `0cb8a295…` build embedded local paths.
+`build-contract` now remaps registry and toolchain paths and verifies
+`25f1455ec2c94cb61f3295dfbbebf6032dcc13bc92930f05f5fc3f8c327ce94f`.
+Update all helpers used for a pair together, including the one beside
+`oq-mailbox`. Mixed builds use different registers and will time out.
+Keep the pairing, counters and credentials. Let pending negotiations
+finish first. No change is needed to the node or the relay.
+
 ## Adapter protocol
 
 One operation per process, binary stdin/stdout, integers big-endian. Read
@@ -42,3 +50,36 @@ standard Core/desktop packages. Review licensing, notices, corresponding
 source and rebuild/relink requirements before distributing either executable
 or WASM, including deployment to a public overlay. The local build script
 does not authorize redistribution or change the project's license policy.
+
+### Prepare an offline source review
+
+On Linux, with Git, GNU tools, Python 3.11+, the Rust toolchain from
+`docs/PRIVATE_ROUTES.md` and the locked dependencies cached, run from
+the repository root. Use two new directories outside the checkout:
+
+```sh
+bash rendezvous/review-source /path/to/review /path/to/spdx
+bash /path/to/review/rebuild-review /path/to/build
+```
+
+Provide the standard `GPL-3.0-only.txt` and `LGPL-3.0-only.txt` texts in
+the second argument to `review-source` (default `/usr/share/licenses/spdx`).
+If the local Cargo cache lacks a target-specific crate, fetch all three
+locked dependency sets first with `cargo fetch --locked --manifest-path`
+and each of `rendezvous/Cargo.toml`, `rendezvous/contract/Cargo.toml` and
+`rendezvous/mailbox/Cargo.toml`. The review scripts do not fetch dependencies.
+
+The first script exports the committed adapter, contract and mailbox
+sources, their lockfiles, vendored dependencies, license texts, toolchain
+versions and checksums. `REVIEW.json` indexes manifest declarations and
+possible notice files, including those nested inside crates. Inspect
+license exceptions, copyright headers and missing notices manually. The
+lockfiles include optional dependencies and other target platforms.
+
+The second script verifies the files and builds from a separate copy with
+an empty Cargo home. It checks the exact release contract digest before
+embedding that contract in a debug helper and builds the debug mailbox.
+Use a trusted local review directory. The checksum list detects accidental
+changes and does not authenticate a downloaded source bundle. No Freenet
+node, Core, relay, system compiler or installed service is included. This
+is a local rebuild check; distribution review is still required.

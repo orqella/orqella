@@ -1,0 +1,21 @@
+#!/usr/bin/env bash
+# The contract bytes select the mailbox. Normalize source locations in
+# embedded Rust diagnostics before checking the protocol digest.
+set -euo pipefail
+root=$(realpath "$(dirname "$0")")
+target=$(realpath -m "${1:?supply a target directory}")
+crates=$(realpath -m "${2:-${CARGO_HOME:-$HOME/.cargo}/registry/src/index.crates.io-1949cf8c6b5b557f}")
+sysroot=$(rustc --print sysroot)
+flags=("--remap-path-prefix=$crates=/crates" "--remap-path-prefix=$sysroot=/toolchain")
+export CARGO_ENCODED_RUSTFLAGS
+CARGO_ENCODED_RUSTFLAGS=$(IFS=$'\x1f'; echo "${flags[*]}")
+cargo build --manifest-path "$root/contract/Cargo.toml" --target-dir "$target" \
+  --locked --release --target wasm32-unknown-unknown
+contract="$target/wasm32-unknown-unknown/release/orqella_contact_contract.wasm"
+expected=25f1455ec2c94cb61f3295dfbbebf6032dcc13bc92930f05f5fc3f8c327ce94f
+[[ $(sha256sum < "$contract") == "$expected  -" ]] || {
+  echo "Contract digest mismatch. Check the Rust toolchain and source paths." >&2
+  exit 1
+}
+install -m 644 "$contract" "$root/register.wasm"
+echo "Verified contract $expected"
