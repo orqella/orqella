@@ -19,6 +19,17 @@ finish first. No change is needed to the node or the relay.
 
 ## Adapter protocol
 
+After starting a Freenet **network** node on demand, run
+`orqella-freenet wait-peer 7509` with the actual loopback API port. It
+waits up to 25 seconds for the node to report a connected peer. Exit 0
+means at least one connection was reported; any other exit means stop
+and check the node before login. It reads no input, writes no contract,
+prints no addresses and does not start a node. It cannot establish that
+the other device is reachable. Skip this optional check for local-only
+nodes. Never use it to decide whether to repeat a previous publication.
+
+With no arguments the helper implements the normal register protocol:
+
 One operation per process, binary stdin/stdout, integers big-endian. Read
 through EOF: ASCII `OQR2`, local API port (u16), ML-DSA-65 verification key
 (1,952 bytes), selector (32 bytes), then optionally one sealed register value

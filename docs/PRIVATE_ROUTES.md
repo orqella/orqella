@@ -75,6 +75,13 @@ and helper for that endpoint. The helper never starts a node or joins a
 network on your behalf. Start the hub with `orqella serve` and leave
 the dashboard enabled. The client only needs the `private` command.
 
+If you start network nodes on demand, check each local node before the
+first login. Run `orqella-freenet wait-peer 7509 </dev/null` with the
+configured port and check for exit status 0. A node can open its loopback
+port before it joins the overlay. This optional check waits up to 25
+seconds for a peer and sends no offers. A successful check does not
+guarantee delivery. Skip it on endpoints using HTTPS discovery.
+
 Optional `<config_dir>/private-network.json` (portable: `config/`):
 
 ```json

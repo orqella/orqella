@@ -1,7 +1,10 @@
 //! Single-use, keyless adapter to a local Freenet node. See README for framing.
 use anyhow::{Result, bail, ensure};
 use freenet_stdlib::{
-    client_api::{ContractRequest, ContractResponse, HostResponse, WebApi},
+    client_api::{
+        ClientRequest, ContractRequest, ContractResponse, HostResponse, NodeQuery, QueryResponse,
+        WebApi,
+    },
     prelude::*,
 };
 use std::{
@@ -33,7 +36,56 @@ fn read_frame(input: impl Read) -> Result<(u16, Vec<u8>)> {
     Ok((port, input))
 }
 
+async fn connect(port: u16) -> Result<WebApi> {
+    let url = format!("ws://127.0.0.1:{port}/v1/contract/command?encodingProtocol=native");
+    let (ws, _) = tokio_tungstenite::connect_async(url).await?;
+    Ok(WebApi::start(ws))
+}
+
+fn readiness_port(args: &[std::ffi::OsString]) -> Result<Option<u16>> {
+    let [command, raw] = args else {
+        ensure!(args.is_empty());
+        return Ok(None);
+    };
+    ensure!(command == "wait-peer");
+    let text = raw
+        .to_str()
+        .ok_or_else(|| anyhow::anyhow!("invalid port"))?;
+    let port = text.parse::<u16>()?;
+    ensure!(port != 0 && port.to_string() == text);
+    Ok(Some(port))
+}
+
+// Read-only preflight for a freshly started network node. A listening
+// WebSocket can precede the first peer handshake. Never probe with a PUT.
+async fn wait_peer(port: u16) -> Result<()> {
+    let mut delay = 100;
+    loop {
+        let check = async {
+            let mut api = connect(port).await?;
+            api.send(ClientRequest::NodeQueries(NodeQuery::ConnectedPeers))
+                .await?;
+            Ok::<_, anyhow::Error>(matches!(
+                api.recv().await?,
+                HostResponse::QueryResponse(QueryResponse::ConnectedPeers { peers }) if !peers.is_empty()
+            ))
+        };
+        if matches!(
+            tokio::time::timeout(Duration::from_secs(2), check).await,
+            Ok(Ok(true))
+        ) {
+            return Ok(());
+        }
+        tokio::time::sleep(Duration::from_millis(delay)).await;
+        delay = (delay * 2).min(1000);
+    }
+}
+
 async fn run() -> Result<()> {
+    let args = std::env::args_os().skip(1).collect::<Vec<_>>();
+    if let Some(port) = readiness_port(&args)? {
+        return tokio::time::timeout(Duration::from_secs(25), wait_peer(port)).await?;
+    }
     let (port, input) = read_frame(std::io::stdin())?;
     let code = Arc::new(ContractCode::from(CODE.to_vec()));
     let contract: ContractContainer = ContractWasmAPIVersion::V1(WrappedContract::new(
@@ -42,9 +94,7 @@ async fn run() -> Result<()> {
     ))
     .into();
     let key = contract.key();
-    let url = format!("ws://127.0.0.1:{port}/v1/contract/command?encodingProtocol=native");
-    let (ws, _) = tokio_tungstenite::connect_async(url).await?;
-    let mut api = WebApi::start(ws);
+    let mut api = connect(port).await?;
     let writing = input.len() > HEADER;
     let request = if writing {
         ContractRequest::Put {
@@ -124,6 +174,22 @@ async fn main() -> std::process::ExitCode {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn peer_preflight_accepts_only_an_explicit_loopback_port() -> Result<()> {
+        assert_eq!(readiness_port(&[])?, None);
+        assert_eq!(
+            readiness_port(&["wait-peer".into(), "7509".into()])?,
+            Some(7509)
+        );
+        for raw in ["", "0", "65536", "07509", "+7509", "remote:7509", "7509/"] {
+            assert!(readiness_port(&["wait-peer".into(), raw.into()]).is_err());
+        }
+        assert!(readiness_port(&["wait-peer".into()]).is_err());
+        assert!(readiness_port(&["other".into(), "7509".into()]).is_err());
+        assert!(readiness_port(&["wait-peer".into(), "7509".into(), "extra".into()]).is_err());
+        Ok(())
+    }
 
     #[test]
     fn exact_request_header_and_bounded_record() {
