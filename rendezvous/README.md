@@ -23,7 +23,8 @@ no payload, EOF and successful exit indicates an explicit `NotFound` for
 the requested instance. No other error implies absence. Older readers
 already reject lengths above 16,384 and will resubscribe. The separate
 [restricted mailbox](mailbox/WIRE.md) translates a miss into HTTP 204.
-EOF or timeout means the operation ended;
+An empty update delta carries no change and emits no frame. An empty GET
+state is invalid. EOF or timeout means the operation ended;
 the caller decides when to subscribe again. Never log raw frames or SDP.
 
 The contract accepts signed full records both as state and as deltas. It

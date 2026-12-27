@@ -12,23 +12,29 @@ use std::{
 
 const CODE: &[u8] = include_bytes!("../register.wasm");
 
-fn emit(record: &[u8]) -> Result<()> {
-    ensure!(record.len() <= 16384);
-    let mut out = std::io::stdout().lock();
+const HEADER: usize = 4 + 2 + 1952 + 32;
+
+fn emit_record(mut out: impl Write, record: &[u8]) -> Result<()> {
+    // Empty frames are reserved for successful writes.
+    ensure!((1..=16384).contains(&record.len()));
     out.write_all(&(record.len() as u16).to_be_bytes())?;
     out.write_all(record)?;
     out.flush()?;
     Ok(())
 }
 
-async fn run() -> Result<()> {
+fn read_frame(input: impl Read) -> Result<(u16, Vec<u8>)> {
+    let mut reader = input.take((HEADER + 16385) as u64);
     let mut input = Vec::new();
-    const HEADER: usize = 4 + 2 + 1952 + 32;
-    std::io::stdin()
-        .take((HEADER + 16385) as u64)
-        .read_to_end(&mut input)?;
+    reader.read_to_end(&mut input)?;
     ensure!((HEADER..=HEADER + 16384).contains(&input.len()) && input.starts_with(b"OQR2"));
     let port = u16::from_be_bytes(input[4..6].try_into()?);
+    ensure!(port != 0);
+    Ok((port, input))
+}
+
+async fn run() -> Result<()> {
+    let (port, input) = read_frame(std::io::stdin())?;
     let code = Arc::new(ContractCode::from(CODE.to_vec()));
     let contract: ContractContainer = ContractWasmAPIVersion::V1(WrappedContract::new(
         code,
@@ -75,21 +81,25 @@ async fn run() -> Result<()> {
             | ContractResponse::UpdateResponse { key: k, .. }
                 if writing && k == key =>
             {
-                return emit(&[]);
+                let mut out = std::io::stdout().lock();
+                out.write_all(&0u16.to_be_bytes())?;
+                out.flush()?;
+                return Ok(());
             }
             ContractResponse::SubscribeResponse {
                 key: k,
                 subscribed: true,
             } if !writing && k == key => {}
             ContractResponse::GetResponse { key: k, state, .. } if !writing && k == key => {
-                emit(state.as_ref())?
+                emit_record(std::io::stdout().lock(), state.as_ref())?
             }
             ContractResponse::UpdateNotification { key: k, update } if !writing && k == key => {
                 match update {
                     UpdateData::State(s) | UpdateData::StateAndDelta { state: s, .. } => {
-                        emit(s.as_ref())?
+                        emit_record(std::io::stdout().lock(), s.as_ref())?
                     }
-                    UpdateData::Delta(d) => emit(d.as_ref())?,
+                    UpdateData::Delta(d) if d.as_ref().is_empty() => continue,
+                    UpdateData::Delta(d) => emit_record(std::io::stdout().lock(), d.as_ref())?,
                     _ => bail!("delta"),
                 }
             }
@@ -108,5 +118,38 @@ async fn main() -> std::process::ExitCode {
         std::process::ExitCode::SUCCESS
     } else {
         std::process::ExitCode::FAILURE
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn exact_request_header_and_bounded_record() {
+        let mut input = vec![0; HEADER + 16385];
+        input[..4].copy_from_slice(b"OQR2");
+        assert!(read_frame(&input[..HEADER]).is_err());
+        input[4..6].copy_from_slice(&7509u16.to_be_bytes());
+        assert!(read_frame(&input[..HEADER - 1]).is_err());
+        assert!(read_frame(input.as_slice()).is_err());
+        for size in [HEADER, HEADER + 16384] {
+            let (port, data) = read_frame(&input[..size]).unwrap();
+            assert_eq!(port, 7509);
+            assert_eq!(data, input[..size]);
+        }
+        input[3] = b'1';
+        assert!(read_frame(&input[..HEADER]).is_err());
+    }
+
+    #[test]
+    fn data_frames_never_emit_an_ack_or_missing_sentinel() {
+        let mut out = Vec::new();
+        assert!(emit_record(&mut out, &[]).is_err());
+        assert!(emit_record(&mut out, &[7; 16385]).is_err());
+        assert!(out.is_empty());
+        emit_record(&mut out, &[7; 16384]).unwrap();
+        assert_eq!(out[..2], 16384u16.to_be_bytes());
+        assert_eq!(out[2..], [7; 16384]);
     }
 }

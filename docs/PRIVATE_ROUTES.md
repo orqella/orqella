@@ -32,6 +32,33 @@ is the optimized build option. See the [adapter protocol and distribution
 notes](../rendezvous/README.md) before sharing builds. A normal Core build
 does not start the adapter or serve the enrollment endpoint.
 
+### Check compatibility before sharing a build
+
+The [Linux compatibility check](../tests/private/check) uses the Core
+checkout, its exact Shell gitlink, and the Mobile and website revisions in
+[`clients.json`](../tests/private/clients.json). These pins are independent
+of the clients' production platform and release workflows. Use clean client
+checkouts, Rust and the WASM target above, Go 1.27.5, Node 22 or newer,
+`jq`, OpenSSL, Playwright 1.64.1 and Chromium. On a disposable Linux test host:
+
+```sh
+PLAYWRIGHT_MODULE=/absolute/path/to/node_modules/playwright/index.mjs \
+CHROMIUM_PATH=/absolute/path/to/chromium \
+  bash tests/private/check /path/to/mobile /path/to/orqella.io
+```
+
+The check builds and tests the helper, contract, mailbox, daemon and browser
+client. It verifies the contract digest and native notices. A disposable
+owner approves the browser through Settings. The test checks failed
+publication, explicit retry after reload, direct WebRTC authentication,
+retirement, revocation and forget. HTTPS fronts bind loopback. The test
+uses a file register in place of Freenet; it needs a usable local network
+interface for ICE. Run separate real-overlay, relay and physical-device
+tests before release. The [workflow](../.github/workflows/private.yml)
+also checks the Linux Desktop picker. It has no signing or deployment step.
+
+### Configure the test installations
+
 Use separate `ORQELLA_HOME` directories for test installations. Start a local
 Freenet node on each device on the same overlay; restrict the native WebSocket
 API to loopback. The default port is 7509. The helper never starts a node or

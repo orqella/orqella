@@ -88,3 +88,6 @@ impl ContractInterface for Register {
         }))
     }
 }
+
+#[cfg(test)]
+mod tests;

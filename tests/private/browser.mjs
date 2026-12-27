@@ -1,0 +1,209 @@
+// Real Core, pinned owner Shell, mailbox, Mobile WASM and standalone browser.
+// Only the public overlay is replaced, by a local OQR2 file register.
+import assert from "node:assert/strict";
+import { execFileSync, spawn } from "node:child_process";
+import { createHash, X509Certificate } from "node:crypto";
+import { once } from "node:events";
+import { copyFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { createServer } from "node:https";
+import { createServer as socket } from "node:net";
+import { tmpdir } from "node:os";
+import { extname, join, resolve } from "node:path";
+import test from "node:test";
+import { setTimeout as delay } from "node:timers/promises";
+
+const { chromium } = await import(process.env.PLAYWRIGHT_MODULE);
+const [bin, mobile, site] = process.argv.slice(2).map(p => resolve(p));
+const loopback = "127.0.0.1";
+
+test("browser pairing, explicit retry, live access after retirement, revocation", { timeout: 150000 }, async t => {
+  const dir = mkdtempSync(join(tmpdir(), "oq-private-"));
+  const env = { HOME: dir, ORQELLA_HOME: dir, ORQELLA_WEB_DIR: resolve("web"), PATH: "/usr/bin:/bin" };
+  const processes = [];
+  let browser, server;
+  t.after(async () => {
+    try {
+      await browser?.close();
+    } finally {
+      server?.close();
+      server?.closeAllConnections();
+      for (const child of processes.reverse()) {
+        if (child.exitCode === null && child.signalCode === null && child.kill()) await once(child, "exit");
+      }
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+  const run = (name, ...args) => {
+    const child = spawn(join(dir, name), args, { cwd: dir, env, stdio: ["ignore", "pipe", "ignore"] });
+    processes.push(child);
+    return child;
+  };
+  const cli = (...args) => execFileSync(join(dir, "orqella"), ["private", ...args],
+    { cwd: dir, env, encoding: "utf8", timeout: 10000, stdio: ["ignore", "pipe", "ignore"] });
+  const read = path => readFileSync(join(dir, path));
+  for (const name of ["orqella", "oq-mailbox"]) copyFileSync(join(bin, name), join(dir, name));
+  mkdirSync(join(dir, "register"));
+  writeFileSync(join(dir, "orqella-freenet"), `#!${process.execPath}\n` +
+    readFileSync(new URL("register.cjs", import.meta.url), "utf8"), { mode: 0o700 });
+  execFileSync("openssl", ["req", "-x509", "-newkey", "rsa:2048", "-noenc", "-days", "1",
+    "-keyout", "key", "-out", "cert", "-subj", "/CN=*.ci.test", "-addext", "subjectAltName=DNS:*.ci.test"],
+  { cwd: dir, stdio: "ignore" });
+  const cert = read("cert");
+  const pin = createHash("sha256").update(new X509Certificate(cert).publicKey.export({
+    type: "spki", format: "der",
+  })).digest("base64");
+  let adapter, origin, zone, answers = 0;
+  const attempts = [];
+  const types = { ".js": "text/javascript", ".html": "text/html", ".wasm": "application/wasm",
+    ".css": "text/css", ".png": "image/png" };
+  server = createServer({ key: read("key"), cert }, async (req, res) => {
+    const { host, authorization, cookie } = req.headers;
+    if (host === `pair.${zone}` && req.method === "GET" && !cookie && !authorization) {
+      const path = req.url === "/private/" ? "/private/index.html" : req.url;
+      if (/^\/(assets\/logo\.png|private\/(index\.html|private\.css|(?:private|workspace|storage|wasm_exec)\.js|route\.wasm))$/.test(path)) {
+        return res.writeHead(200, { "content-type": types[extname(path)] }).end(read("root" + path));
+      }
+    }
+    if (host !== `mail.${zone}` || !adapter || cookie || req.headers.origin !== origin ||
+        !["/v1/offer", "/v1/answer"].includes(req.url)) return res.writeHead(403).end();
+    const headers = { origin };
+    let body;
+    if (req.method === "OPTIONS" && !authorization) {
+      headers["access-control-request-method"] = req.headers["access-control-request-method"];
+      headers["access-control-request-headers"] = req.headers["access-control-request-headers"];
+    } else if (req.method === "POST" && authorization) {
+      headers.authorization = authorization;
+      headers["content-type"] = req.headers["content-type"];
+      const chunks = [];
+      for await (const chunk of req) chunks.push(chunk);
+      body = Buffer.concat(chunks);
+      if (req.url === "/v1/offer") {
+        attempts.push(Number(body.readBigUInt64BE(19)));
+        // An ambiguous publication must consume a sequence and stop.
+        if (attempts.length === 1) return res.writeHead(502, { "access-control-allow-origin": origin }).end();
+      }
+    } else return res.writeHead(403).end();
+    try {
+      const out = await fetch(adapter + req.url, { method: req.method, headers, body, redirect: "error" });
+      if (req.url === "/v1/answer" && out.status === 200) answers++;
+      res.writeHead(out.status, Object.fromEntries(out.headers)).end(Buffer.from(await out.arrayBuffer()));
+    } catch { res.writeHead(502).end(); }
+  });
+  server.listen(0, loopback);
+  await once(server, "listening");
+  zone = `ci.test:${server.address().port}`;
+  origin = `https://pair.${zone}`;
+  execFileSync("bash", [join(site, "private/build"), join(mobile, "tsnetbridge"), join(dir, "root"), join(dir, "frames")],
+    { stdio: "inherit", env: { ...process.env, ORQELLA_PRIVATE_ZONE: zone, ORQELLA_PRIVATE_CORE: process.cwd() } });
+  assert(read("root/private/PRIVATE-NOTICES.txt").length > 1000);
+  assert(read("frames/module/module-sw.js").equals(readFileSync("web-client/module-sw.js")));
+
+  const probe = socket().listen(0, loopback);
+  await once(probe, "listening");
+  const port = probe.address().port;
+  await new Promise(resolve => probe.close(resolve));
+  mkdirSync(join(dir, "config"));
+  writeFileSync(join(dir, "config/config.toml"), `config_version=3
+[server]
+bind="127.0.0.1"
+port=${port}
+[shell]
+auto_check=false
+[onboarding]
+completed=true
+[tailnet]
+enabled=false
+fleet=false
+`);
+  const daemon = run("orqella", "serve");
+  daemon.stdout.resume();
+  const hub = `http://${loopback}:${port}`;
+  for (let i = 0; ; i++) {
+    assert(i < 200 && daemon.exitCode === null, "isolated daemon unavailable");
+    if (await fetch(hub + "/healthz").then(r => r.ok, () => false)) break;
+    await delay(50);
+  }
+  browser = await chromium.launch({ executablePath: process.env.CHROMIUM_PATH, args: [
+    "--no-proxy-server", "--host-resolver-rules=MAP *.ci.test 127.0.0.1", `--ignore-certificate-errors-spki-list=${pin}`,
+  ] });
+  const page = await browser.newPage();
+  const owner = await browser.newPage();
+  await owner.route("**/*", route => new URL(route.request().url()).origin === hub ? route.continue() : route.abort());
+  await page.goto(origin + "/private/");
+  await page.click("#start");
+  await page.waitForSelector("#digest:visible");
+  const raw = await page.inputValue("#raw");
+  const digest = await page.innerText("#digest");
+  assert.equal(digest.replaceAll(" ", ""), createHash("sha256").update(raw).digest("hex"));
+  await owner.goto(hub);
+  assert(await owner.evaluate(async proof => (await fetch("/__orqella/bootstrap", {
+    method: "POST", headers: { "X-Orqella": "1", "X-Orqella-Bootstrap": proof },
+  })).ok, read("data/bootstrap.token").toString().trim()));
+  await owner.reload();
+  await owner.click('[data-view="settings"]');
+  await owner.click("#privateSettings [data-add]");
+  await owner.fill("[name=device]", "CI browser");
+  await owner.selectOption("[name=kind]", "browser");
+  await owner.fill("[name=raw]", raw);
+  await owner.click("[data-check]");
+  await owner.waitForSelector("[data-hash]:visible");
+  assert.equal(await owner.innerText("[data-hash]"), digest);
+  await owner.check("[name=matched]");
+  await owner.click("[data-pair] [type=submit]");
+  await owner.waitForSelector("[data-finish]:visible");
+  const approval = await owner.inputValue("[data-finish] textarea");
+  const fingerprint = await owner.innerText("[data-result]");
+  await owner.click("[data-done]");
+  assert(!(await owner.inputValue("[data-finish] textarea")));
+  await page.fill("#approval", approval);
+  await page.fill("#verify", "0".repeat(64));
+  await page.click("#check");
+  await page.waitForSelector("#check:enabled");
+  assert(!(await page.inputValue("#approval")));
+  await page.fill("#approval", approval);
+  await page.fill("#verify", fingerprint);
+  await page.click("#check");
+  await page.waitForSelector("#mailbox:visible");
+  assert(!(await page.inputValue("#approval")));
+  const [device] = JSON.parse(cli("status"));
+  assert.equal(device.kind, "browser");
+  cli("mailbox", device.machine_id, device.revision, "pair");
+  const box = run("oq-mailbox", "0", "7509", "pair", origin);
+  const stopped = once(box, "exit");
+  const [line] = await once(box.stdout, "data", { signal: AbortSignal.timeout(5000) });
+  assert.match(String(line), /^listening 127\.0\.0\.1:\d+\s*$/);
+  adapter = "http://" + String(line).trim().split(" ")[1];
+  const mailbox = `https://mail.${zone}`;
+  await page.fill("#origin", mailbox);
+  assert(!await page.isChecked("#remember"));
+  await page.check("#remember");
+  const login = async () => {
+    await page.fill("#token", read("pair/token").toString());
+    await page.click("#connect");
+  };
+  await login();
+  await page.waitForSelector("#connect:enabled");
+  assert.deepEqual(attempts, [1]);
+  await page.reload();
+  await page.click("#restore");
+  await page.waitForSelector("#mailbox:visible");
+  assert(!(await page.inputValue("#token")));
+  assert.equal(await page.inputValue("#origin"), mailbox);
+  assert.deepEqual(attempts, [1]);
+  await login();
+  await page.waitForSelector("#machines p", { timeout: 60000 });
+  assert.match(await page.innerText("#machines"), /Online/);
+  assert.equal(answers, 1);
+  execFileSync(join(dir, "oq-mailbox"), ["retire", "pair"], { cwd: dir, env, timeout: 5000 });
+  assert.equal((await stopped)[0], 0);
+  await page.click("#refresh");
+  await page.waitForSelector("#machines p");
+  cli("revoke", device.machine_id, device.revision);
+  await page.click("#refresh");
+  await page.waitForFunction(() => document.querySelector("#status").textContent.includes("unavailable"));
+  assert.deepEqual(attempts, [1, 2]);
+  await page.click("#reset");
+  page.once("dialog", d => d.accept());
+  await page.click("#forget");
+  await page.waitForFunction(() => document.querySelector("#saved").hidden && !document.querySelector("#start").disabled);
+});
