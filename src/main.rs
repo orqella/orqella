@@ -503,17 +503,36 @@ enum PrivateCommand {
         input: PathBuf,
         fingerprint: String,
     },
+    /// Verify a Tailscale Serve destination against the paired hub key for Auto.
+    LinkTailnet { name: String, origin: String },
     /// Client: open the dashboard and keep the local gateway running.
     Connect {
         name: String,
         /// Write the sensitive one-use URL as a private JSON file instead of opening a browser.
         #[arg(long)]
         url_file: Option<PathBuf>,
+        /// Prefer the last working route for a verified pair of destinations.
+        #[arg(long, conflicts_with_all = ["url_file","tailscale"])]
+        auto: bool,
+        /// Use only the separately verified Tailscale Serve route.
+        #[arg(long, conflicts_with = "url_file")]
+        tailscale: bool,
+        /// End the local gateway when its supervising Desktop process closes stdin.
+        #[arg(long, hide = true, conflicts_with = "url_file")]
+        supervised: bool,
     },
     /// Client: list imported profile names without revealing keys.
     Profiles,
+    /// List the Desktop picker choices. No credentials or host addresses.
+    Choices,
     /// Hub: list private devices and current revisions.
     Status,
+    /// Hub: create a new restricted mailbox directory for one active pairing.
+    Mailbox {
+        machine_id: String,
+        revision: uuid::Uuid,
+        directory: PathBuf,
+    },
     /// Hub: disconnect a device and invalidate its sessions.
     Revoke {
         machine_id: String,
@@ -562,13 +581,66 @@ async fn private_command(paths: &Paths, config: &Config, command: PrivateCommand
             private_route::import(paths, &name, &input, &fingerprint)?;
             println!("Imported {name}. Use orqella private connect {name}");
         }
-        PrivateCommand::Connect { name, url_file } => {
-            private_route::connect(paths, &name, url_file.as_deref(), open_url).await?
+        PrivateCommand::LinkTailnet { name, origin } => {
+            private_route::link_tailnet(paths, &name, &origin).await?;
+            println!(
+                "Verified the same hub on both routes. Use orqella private connect {name} --auto"
+            );
+        }
+        PrivateCommand::Choices => println!(
+            "{}",
+            serde_json::to_string(&private_route::choices(paths)?)?
+        ),
+        PrivateCommand::Connect {
+            name,
+            url_file,
+            auto,
+            tailscale,
+            supervised,
+        } => {
+            use private_route::Choice;
+            let choice = if auto {
+                Choice::Auto
+            } else if tailscale {
+                Choice::Tailscale
+            } else {
+                Choice::Private
+            };
+            let connect =
+                private_route::connect(paths, &name, url_file.as_deref(), open_url, choice);
+            if supervised {
+                let (tx, closed) = tokio::sync::oneshot::channel();
+                std::thread::spawn(move || {
+                    let _ = std::io::Read::read(&mut std::io::stdin(), &mut [0u8]);
+                    let _ = tx.send(());
+                });
+                tokio::select! { biased; _=closed=>{},result=connect=>result? }
+            } else {
+                connect.await?
+            }
         }
         PrivateCommand::Profiles => {
             println!(
                 "{}",
                 serde_json::to_string_pretty(&private_route::profiles(paths)?)?
+            );
+        }
+        PrivateCommand::Mailbox {
+            machine_id,
+            revision,
+            directory,
+        } => {
+            let keys = daemon_json(
+                paths,
+                config,
+                Method::POST,
+                "/api/v1/private/mailbox-keys",
+                Some(json!({"machine_id": machine_id, "revision": revision})),
+            )
+            .await?;
+            private_route::provision_mailbox(&directory, &machine_id, keys)?;
+            println!(
+                "Created client.pub, hub.pub and token. Deliver the credential privately. No service was started."
             );
         }
         PrivateCommand::Status => {

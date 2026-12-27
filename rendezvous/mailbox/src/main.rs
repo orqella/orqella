@@ -1,0 +1,336 @@
+//! Single-pair, initiating-side adapter. See WIRE.md.
+use aws_lc_rs::signature::{ML_DSA_65, UnparsedPublicKey};
+use axum::{
+    Router,
+    body::to_bytes,
+    extract::{Request, State},
+    http::{HeaderMap, HeaderValue, Method, StatusCode as Status, Uri, header::*},
+    response::{IntoResponse, Response},
+};
+use std::{
+    env, fs, io,
+    os::unix::fs::PermissionsExt,
+    path::{Path, PathBuf},
+    process::Stdio,
+    sync::{Arc, Mutex},
+    time::{Duration, Instant},
+};
+use subtle::ConstantTimeEq;
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    net::TcpListener,
+    process::Command,
+    sync::Semaphore,
+    time::timeout,
+};
+
+const DOMAIN: &[u8] = b"orqella/register/2\0";
+const HEAD: usize = DOMAIN.len() + 8 + 32;
+const SIG: usize = 3309;
+const MAX: usize = 16384;
+const ZERO: [u8; 32] = [0; 32];
+type Public = [u8; 1952];
+
+struct Bridge {
+    helper: PathBuf,
+    port: u16,
+    client: Public,
+    hub: Public,
+    bearer: String,
+    origin: Option<HeaderValue>,
+    slots: Semaphore,
+    budget: Mutex<Instant>,
+}
+
+fn private_file(path: &Path, directory: bool) -> io::Result<()> {
+    let meta = fs::symlink_metadata(path)?;
+    let correct_type = if directory {
+        meta.is_dir()
+    } else {
+        meta.is_file()
+    };
+    if correct_type && meta.permissions().mode() & 0o077 == 0 {
+        Ok(())
+    } else {
+        Err(io::Error::other("expected private directory or token file"))
+    }
+}
+
+fn parse_origin(value: &str) -> Option<HeaderValue> {
+    let uri: Uri = value.parse().ok()?;
+    let authority = uri.authority()?.as_str();
+    if value != format!("https://{authority}") || authority.contains('@') || uri.host()?.is_empty()
+    {
+        return None;
+    }
+    HeaderValue::from_str(value).ok()
+}
+
+#[tokio::main(worker_threads = 2)]
+async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let args: Vec<_> = env::args().collect();
+    if !(4..=5).contains(&args.len()) {
+        return Err("usage: oq-mailbox LISTEN_PORT NODE_PORT PAIR_DIR [WEB_ORIGIN]".into());
+    }
+    let listen: u16 = args[1].parse()?;
+    let port: u16 = args[2].parse()?;
+    let dir = Path::new(&args[3]);
+    let origin = args
+        .get(4)
+        .map(|s| parse_origin(s).ok_or("invalid HTTPS origin"))
+        .transpose()?;
+    let helper = env::current_exe()?.with_file_name("orqella-freenet");
+    if port == 0 || port == listen || !helper.is_file() {
+        return Err("invalid node port or missing companion".into());
+    }
+    private_file(dir, true)?;
+    private_file(&dir.join("token"), false)?;
+    let text = fs::read_to_string(dir.join("token"))?;
+    let token = text.strip_suffix('\n').unwrap_or(&text);
+    if token.len() != 64
+        || !token
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    {
+        return Err("invalid token file".into());
+    }
+    let key = |name| -> io::Result<Public> {
+        fs::read(dir.join(name))?
+            .try_into()
+            .map_err(|_| io::Error::other("invalid public key"))
+    };
+    let client = key("client.pub")?;
+    let hub = key("hub.pub")?;
+    if client == hub {
+        return Err("expected distinct public keys".into());
+    }
+    let state = Bridge {
+        helper,
+        port,
+        client,
+        hub,
+        bearer: format!("Bearer {token}"),
+        origin,
+        slots: Semaphore::new(2),
+        budget: Mutex::new(Instant::now()),
+    };
+    let app = Router::new().fallback(handle).with_state(Arc::new(state));
+    let listener = TcpListener::bind(("127.0.0.1", listen)).await?;
+    let local = listener.local_addr()?;
+    if local.port() == port {
+        return Err("node and listener ports conflict".into());
+    }
+    println!("listening {local}");
+    axum::serve(listener, app).await?;
+    Ok(())
+}
+
+fn single(headers: &HeaderMap, name: HeaderName) -> Option<&HeaderValue> {
+    let mut values = headers.get_all(name).iter();
+    let first = values.next()?;
+    values.next().is_none().then_some(first)
+}
+
+async fn handle(State(bridge): State<Arc<Bridge>>, request: Request) -> Response {
+    let headers = request.headers();
+    let browser = headers.contains_key(ORIGIN);
+    let allowed =
+        browser && bridge.origin.is_some() && single(headers, ORIGIN) == bridge.origin.as_ref();
+    let mut response = if browser && !allowed {
+        Status::FORBIDDEN.into_response()
+    } else {
+        dispatch(&bridge, request, allowed)
+            .await
+            .unwrap_or_else(IntoResponse::into_response)
+    };
+    let headers = response.headers_mut();
+    headers.insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    headers.insert(VARY, HeaderValue::from_static("Origin"));
+    if let Some(origin) = bridge.origin.as_ref().filter(|_| allowed) {
+        headers.insert(ACCESS_CONTROL_ALLOW_ORIGIN, origin.clone());
+        headers.insert(
+            ACCESS_CONTROL_ALLOW_METHODS,
+            HeaderValue::from_static("POST"),
+        );
+        headers.insert(
+            ACCESS_CONTROL_ALLOW_HEADERS,
+            HeaderValue::from_static("Authorization, Content-Type"),
+        );
+    }
+    response
+}
+
+async fn dispatch(bridge: &Bridge, request: Request, browser: bool) -> Result<Response, Status> {
+    let offer = match request.uri().path_and_query().map(|p| p.as_str()) {
+        Some("/v1/offer") => true,
+        Some("/v1/answer") => false,
+        _ => return Err(Status::NOT_FOUND),
+    };
+    let headers = request.headers();
+    if browser
+        && request.method() == Method::OPTIONS
+        && single(headers, ACCESS_CONTROL_REQUEST_METHOD).is_some_and(|m| m == "POST")
+    {
+        return Ok(Status::NO_CONTENT.into_response());
+    }
+    if request.method() != Method::POST {
+        return Err(Status::METHOD_NOT_ALLOWED);
+    }
+    let auth = single(headers, AUTHORIZATION).ok_or(Status::UNAUTHORIZED)?;
+    if !bool::from(auth.as_bytes().ct_eq(bridge.bearer.as_bytes())) {
+        return Err(Status::UNAUTHORIZED);
+    }
+    if headers.contains_key(CONTENT_ENCODING)
+        || !single(headers, CONTENT_TYPE).is_some_and(|v| v == "application/octet-stream")
+    {
+        return Err(Status::UNSUPPORTED_MEDIA_TYPE);
+    }
+    let _slot = bridge
+        .slots
+        .try_acquire()
+        .map_err(|_| Status::TOO_MANY_REQUESTS)?;
+    // At most 12 immediately, replenished at four requests per second.
+    {
+        let mut next = bridge.budget.lock().unwrap();
+        let now = Instant::now();
+        let reserved = now.max(*next) + Duration::from_millis(250);
+        if reserved > now + Duration::from_secs(3) {
+            return Err(Status::TOO_MANY_REQUESTS);
+        }
+        *next = reserved;
+    }
+    let body = timeout(
+        Duration::from_secs(2),
+        to_bytes(request.into_body(), if offer { MAX } else { 32 }),
+    )
+    .await
+    .map_err(|_| Status::REQUEST_TIMEOUT)?
+    .map_err(|_| Status::PAYLOAD_TOO_LARGE)?;
+    let (key, selector, state): (&Public, &[u8], &[u8]) = if offer {
+        verify(&bridge.client, &ZERO, &body)?;
+        (&bridge.client, &ZERO, &body)
+    } else {
+        if body.len() != 32 || body[..] == ZERO {
+            return Err(Status::BAD_REQUEST);
+        }
+        (&bridge.hub, &body, &[])
+    };
+    let op = mailbox(bridge, key, selector, state);
+    match timeout(Duration::from_secs(if offer { 9 } else { 3 }), op).await {
+        Err(_) if offer => Err(Status::GATEWAY_TIMEOUT),
+        Err(_) | Ok(Ok(None)) => Ok(Status::NO_CONTENT.into_response()),
+        Ok(Err(_)) => Err(Status::BAD_GATEWAY),
+        Ok(Ok(Some(record))) => Ok(record.into_response()),
+    }
+}
+
+fn verify(key: &Public, selector: &[u8], record: &[u8]) -> Result<(), Status> {
+    if !(HEAD + 28 + SIG..=MAX).contains(&record.len())
+        || !record.starts_with(DOMAIN)
+        || record[DOMAIN.len()..HEAD - 32] == [0; 8]
+        || &record[HEAD - 32..HEAD] != selector
+    {
+        return Err(Status::BAD_REQUEST);
+    }
+    let (message, sig) = record.split_at(record.len() - SIG);
+    UnparsedPublicKey::new(&ML_DSA_65, key)
+        .verify(message, sig)
+        .map_err(|_| Status::FORBIDDEN)
+}
+
+async fn mailbox(
+    bridge: &Bridge,
+    key: &Public,
+    selector: &[u8],
+    state: &[u8],
+) -> io::Result<Option<Vec<u8>>> {
+    let mut child = Command::new(&bridge.helper)
+        .env_clear()
+        .kill_on_drop(true)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()?;
+    let mut input = child.stdin.take().unwrap();
+    input.write_all(b"OQR2").await?;
+    input.write_u16(bridge.port).await?;
+    input.write_all(key).await?;
+    input.write_all(selector).await?;
+    input.write_all(state).await?;
+    drop(input);
+    let mut out = child.stdout.take().unwrap();
+    let size = usize::from(out.read_u16().await?);
+    let invalid = || io::Error::other("invalid companion output");
+    if !state.is_empty() || size == usize::from(u16::MAX) {
+        let expected = if state.is_empty() {
+            usize::from(u16::MAX)
+        } else {
+            0
+        };
+        if size != expected || out.read(&mut [0]).await? != 0 || !child.wait().await?.success() {
+            return Err(invalid());
+        }
+        return Ok(None);
+    }
+    if !(1..=MAX).contains(&size) {
+        return Err(invalid());
+    }
+    let mut record = vec![0; size];
+    out.read_exact(&mut record).await?;
+    verify(key, selector, &record).map_err(|_| invalid())?;
+    // A subscription normally stays open. Close it after one complete answer.
+    let _ = child.kill().await;
+    Ok(Some(record))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use aws_lc_rs::signature::{KeyPair, ML_DSA_65_SIGNING, PqdsaKeyPair};
+
+    #[test]
+    fn accepts_only_explicit_https_origins() {
+        assert!(parse_origin("https://client.example:9443").is_some());
+        for origin in [
+            "*",
+            "null",
+            "http://client.example",
+            "https://client.example/",
+            "https://client.example?a",
+            "https://name@client.example",
+        ] {
+            assert!(parse_origin(origin).is_none());
+        }
+    }
+
+    #[test]
+    fn deny_ambiguous_headers() {
+        let mut headers = HeaderMap::new();
+        for name in [ORIGIN, AUTHORIZATION, CONTENT_TYPE] {
+            headers.append(name.clone(), HeaderValue::from_static("one"));
+            assert!(single(&headers, name.clone()).is_some());
+            headers.append(name.clone(), HeaderValue::from_static("two"));
+            assert!(single(&headers, name).is_none());
+        }
+    }
+
+    #[test]
+    fn require_pinned_key_and_positive_sequence_even_at_size_limits() {
+        let signer = PqdsaKeyPair::from_seed(&ML_DSA_65_SIGNING, &[1; 32]).unwrap();
+        let other = PqdsaKeyPair::from_seed(&ML_DSA_65_SIGNING, &[2; 32]).unwrap();
+        let key = signer.public_key().as_ref().try_into().unwrap();
+        let wrong = other.public_key().as_ref().try_into().unwrap();
+        for n in [HEAD + 28 + SIG, MAX] {
+            let mut record = vec![0; n];
+            record[..DOMAIN.len()].copy_from_slice(DOMAIN);
+            assert_eq!(verify(key, &ZERO, &record), Err(Status::BAD_REQUEST));
+            record[DOMAIN.len() + 7] = 1;
+            let (message, sig) = record.split_at_mut(n - SIG);
+            signer.sign(message, sig).unwrap();
+            assert!(verify(key, &ZERO, &record).is_ok());
+            assert_eq!(verify(wrong, &ZERO, &record), Err(Status::FORBIDDEN));
+            record.push(0);
+            assert!(verify(key, &ZERO, &record).is_err());
+        }
+    }
+}

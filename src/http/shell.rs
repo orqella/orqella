@@ -347,6 +347,35 @@ pub(super) async fn tailnet_session(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
 ) -> Response {
+    serve_request(state, headers, ServeRequest::Login).await
+}
+
+enum ServeRequest {
+    Login,
+    #[cfg(feature = "private-route")]
+    Binding(crate::private_route::Challenge),
+}
+
+#[cfg(feature = "private-route")]
+pub(super) async fn private_binding(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(challenge): Json<crate::private_route::Challenge>,
+) -> Response {
+    if ["cookie", "x-orqella-reconnect", "x-orqella-local-entry"]
+        .iter()
+        .any(|h| headers.contains_key(*h))
+    {
+        return StatusCode::FORBIDDEN.into_response();
+    }
+    serve_request(state, headers, ServeRequest::Binding(challenge)).await
+}
+
+async fn serve_request(
+    state: Arc<AppState>,
+    headers: HeaderMap,
+    purpose: ServeRequest,
+) -> Response {
     if headers
         .get("x-orqella")
         .and_then(|value| value.to_str().ok())
@@ -498,6 +527,15 @@ pub(super) async fn tailnet_session(
             })),
         )
             .into_response();
+    }
+    // A route check uses the full current Serve policy and fresh whois
+    // above, but must never allocate a dashboard session or consume one.
+    match purpose {
+        ServeRequest::Login => {}
+        #[cfg(feature = "private-route")]
+        ServeRequest::Binding(proof) => {
+            return crate::private_route::binding(&state, &headers, &identity.login_name, &proof);
+        }
     }
     state.refresh_shell_sessions();
     if !state.confirm_serve(cookie, challenge) {

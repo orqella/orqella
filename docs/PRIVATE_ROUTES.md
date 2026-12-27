@@ -9,8 +9,8 @@ Running nodes and relaying traffic can still cost bandwidth and money.
 **A private approval grants full dashboard access outside Tailscale ACLs.**
 Only approve devices you trust with that authority. The existing local,
 Tailscale, direct and fleet paths keep their existing authorization rules.
-This build adds a CLI browser gateway and owner controls. The Desktop
-machine picker and hosted Connect gateway keep their existing transports.
+This build adds a CLI browser gateway and owner controls. An optional Linux
+Desktop picker can launch it. Hosted Connect keeps its existing transport.
 Separate Mobile and standalone browser previews can use a restricted
 mailbox for signaling. They need their own builds and explicit enrollment.
 
@@ -102,6 +102,76 @@ Never take a fingerprint from the same untrusted transfer as the file.
    For automation, `--url-file PATH` writes a one-use URL as a JSON string
    to a new private file. Open it promptly and delete it. Never log it.
 
+## Link the same hub for Auto (Linux preview)
+
+After private import, use the exact HTTPS Serve origin of a hub that also
+allows your Tailscale browser login:
+
+```sh
+orqella private link-tailnet desk https://hub.example.ts.net:9443
+orqella private connect desk --auto
+```
+
+The client pins the unique Tailscale node ID and origin. A cookie-free
+`POST /__orqella/private-binding` uses the same fresh Serve identity and
+browser policy checks as login, without allocating a dashboard session.
+It requests a fresh ML-DSA-65 signature for this origin,
+device fingerprint and nonce from the active private pairing. It checks the
+node again after verification. Every linked Serve launch repeats these
+checks. Only the origin goes to the browser, which needs its own login.
+The mapping cannot overwrite an existing binding. Re-enroll under a new
+profile if the hub identity or Serve address changes.
+
+Auto starts with private access and remembers the last authenticated route
+for this linked profile. It tries the other route once if the pinned node
+is offline, the local Freenet port is unreachable, or the data channel
+times out after a verified answer. Missing peers, refused logins, bad proofs,
+ambiguous publication, missing answers and failed mutual authentication
+stop the attempt. A missing helper is a configuration error. No open
+session, pending operation, handoff or cookie changes transport.
+`private connect desk` stays private. `--tailscale` requires the link and
+uses only Serve. Revoking the private pairing disables linked launches;
+ordinary independently authorized Tailscale access remains separate.
+
+For the optional Desktop launcher build `orqella-desktop` with
+`--features private-picker` from `client/`. Place the feature-enabled
+`orqella` and `orqella-freenet` beside the Desktop executable in a trusted
+directory. Use the same OS owner and disallow group and other writes.
+In Desktop settings choose **Private network → Show paired hubs**. The
+launcher opens the system browser, leaves the current Desktop dashboard
+and startup settings intact, and supervises one private gateway. Stop it
+from settings or exit Desktop. A Serve browser tab runs independently.
+
+## Prepare a lightweight mailbox (Linux preview)
+
+After approving the phone or browser, run on the hub:
+
+```sh
+orqella private status
+orqella private mailbox MACHINE_ID REVISION NEW_DIRECTORY
+```
+
+Use the exact active revision and a new directory under a private parent
+outside your backup tree. The CLI retrieves only the two public keys via
+the local administrator API and creates a fresh random bearer locally.
+It refuses an existing directory. It neither starts a service nor installs
+a proxy. Send the three files privately to the mailbox operator. Deliver
+only the mailbox origin and `token` to the client in addition to its
+separately verified approval. Never give the operator an approval file.
+
+On a trusted mailbox host with a loopback-only node on the same overlay:
+
+```sh
+cargo build --locked --manifest-path rendezvous/mailbox/Cargo.toml
+```
+
+Place `orqella-freenet` beside the resulting `oq-mailbox`. Run
+`oq-mailbox LISTEN_PORT NODE_PORT PAIR_DIR [WEB_ORIGIN]` behind your own
+HTTPS proxy. Follow the [wire and deployment contract](../rendezvous/mailbox/WIRE.md).
+Stop the old process and replace its directory to rotate credentials.
+Revocation on the hub ends dashboard access even if the adapter remains
+online. Retire the old adapter separately to prevent further mailbox use.
+
 ## Operation and recovery
 
 - The terminal reports `direct` or `TURN` after mutual authentication. The
@@ -167,7 +237,8 @@ Revocation ends future access and cannot undo an operation already accepted.
 
 ## Assumptions to review before broader deployment
 
-1. Manual enrollment and two locally managed Freenet nodes are acceptable.
+1. Manual enrollment and independent Freenet nodes, one possibly hosted by
+   the client's mailbox operator, are acceptable.
 2. Users can opt into an independently operated UDP relay where needed.
 3. A separate, privileged browser profile is the initial client experience.
    Existing saved routes never switch to this identity implicitly.

@@ -37,6 +37,7 @@ fn main() {
             "check_updates",
             "install_update",
             "saved_hubs",
+            "private_picker",
             "list_downloads",
             "zoom_page",
             "close_settings",

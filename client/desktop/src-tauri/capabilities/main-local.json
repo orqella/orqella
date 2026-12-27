@@ -22,6 +22,7 @@
     "allow-check-updates",
     "allow-install-update",
     "allow-saved-hubs",
+    "allow-private-picker",
     "allow-list-downloads",
     "allow-close-settings",
     "allow-updater-configured"

@@ -2,6 +2,7 @@
 use gtk::prelude::*;
 #[cfg(target_os = "linux")]
 mod app_view;
+mod private_picker;
 mod shortcuts;
 
 use anyhow::{Context, Result};
@@ -995,6 +996,7 @@ pub fn run() {
     let (launched, launch_events) = tokio::sync::oneshot::channel();
     let app = tauri::Builder::default()
         .manage(state)
+        .manage(private_picker::Launcher::default())
         .plugin(tauri_plugin_single_instance::init(|app, argv, _cwd| {
             handle_deep_links(app, &argv);
         }))
@@ -1043,6 +1045,7 @@ pub fn run() {
             check_updates,
             install_update,
             saved_hubs,
+            private_picker::private_picker,
             list_downloads,
             zoom_page,
             close_settings,

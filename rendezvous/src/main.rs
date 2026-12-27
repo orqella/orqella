@@ -62,6 +62,15 @@ async fn run() -> Result<()> {
             bail!("host")
         };
         match reply {
+            // Only an explicit miss for this exact GET is a pending answer.
+            // Reserve a length outside the register range; a PUT ack, EOF or
+            // transport error must never look like this response.
+            ContractResponse::NotFound { instance_id } if !writing && instance_id == *key.id() => {
+                let mut out = std::io::stdout().lock();
+                out.write_all(&u16::MAX.to_be_bytes())?;
+                out.flush()?;
+                return Ok(());
+            }
             ContractResponse::PutResponse { key: k }
             | ContractResponse::UpdateResponse { key: k, .. }
                 if writing && k == key =>

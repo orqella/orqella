@@ -55,6 +55,7 @@ fn profile_dir(paths: &Paths, name: &str) -> Result<PathBuf> {
 }
 
 pub fn import(paths: &Paths, name: &str, input: &Path, expected: &str) -> Result<()> {
+    let target = profile_dir(paths, name)?;
     let approval: Approval = serde_json::from_value(verify_file(input, expected)?)?;
     let now = now()?;
     ensure!(
@@ -78,11 +79,11 @@ pub fn import(paths: &Paths, name: &str, input: &Path, expected: &str) -> Result
         .write(true)
         .open(dir.join("imports"))?;
     lock.try_lock().context("another import is in progress")?;
+    let _guard = ProfileLock(lock);
     let pending = dir.join(format!("pending-{}", approval.device));
     let seed = read(&pending)?;
     ensure!(fingerprint(&public(seed)?) == approval.device);
     Link::new(seed, hex::decode(&approval.key)?, approval.secret)?;
-    let target = profile_dir(paths, name)?;
     ensure!(!target.try_exists()?, "choose a new profile name");
     let stage = tempfile::tempdir_in(&dir)?;
     util::restrict_dir(stage.path())?;
@@ -126,6 +127,17 @@ pub fn profiles(paths: &Paths) -> Result<Vec<String>> {
     }
     names.sort();
     Ok(names)
+}
+
+pub fn choices(paths: &Paths) -> Result<Vec<serde_json::Value>> {
+    profiles(paths)?
+        .into_iter()
+        .map(|name| {
+            let dir = profile_dir(paths, &name)?;
+            let linked = read::<selection::Binding>(&dir.join("binding")).is_ok();
+            Ok(serde_json::json!({"name":name,"linked":linked}))
+        })
+        .collect()
 }
 
 type Open = oneshot::Sender<yamux::Stream>;
@@ -220,7 +232,7 @@ async fn negotiate(
     pc.answer(answer.sdp).await?;
     let io = timeout(Duration::from_secs(20), first)
         .await
-        .context("ICE failed; check network or configure an independent TURN server")??;
+        .map_err(|_| selection::Unreachable)??;
     tracing::debug!("private data channel open");
     let mut control = rtc::connect(io, &tls, &link, nonce).await?;
     control.write_u8(activate.into()).await?;
@@ -263,25 +275,58 @@ fn origins(path: PathBuf) -> OriginStore {
     })
 }
 
-pub async fn connect(
-    paths: &Paths,
-    name: &str,
-    url_file: Option<&Path>,
-    open: fn(&str),
-) -> Result<()> {
-    let dir = profile_dir(paths, name)?;
-    signal::helper()?;
-    if let Some(output) = url_file {
-        ensure!(!output.try_exists()?, "activation URL file already exists");
+struct ProfileLock(std::fs::File);
+
+impl Drop for ProfileLock {
+    fn drop(&mut self) {
+        // A child between fork and exec can otherwise keep the descriptor
+        // locked briefly after the operation has returned.
+        let _ = self.0.unlock();
     }
-    let path = dir.join("profile");
-    // A separately named lock survives atomic replacement of profile files.
+}
+
+fn lock_profile(dir: &Path) -> Result<ProfileLock> {
     let guard = std::fs::OpenOptions::new()
         .create(true)
         .truncate(false)
         .write(true)
         .open(dir.join("active"))?;
     guard.try_lock().context("profile already running")?;
+    Ok(ProfileLock(guard))
+}
+
+pub async fn link_tailnet(paths: &Paths, name: &str, url: &str) -> Result<()> {
+    let dir = profile_dir(paths, name)?;
+    let _guard = lock_profile(&dir)?;
+    let profile: Profile = read(&dir.join("profile"))?;
+    let link = Link::new(
+        profile.seed,
+        hex::decode(&profile.approval.key)?,
+        profile.approval.secret,
+    )?;
+    let binding = selection::Binding::establish(url, &link).await?;
+    create(&dir.join("binding"), &binding)?;
+    Ok(())
+}
+
+pub async fn connect(
+    paths: &Paths,
+    name: &str,
+    url_file: Option<&Path>,
+    open: fn(&str),
+    choice: Choice,
+) -> Result<()> {
+    let dir = profile_dir(paths, name)?;
+    ensure!(
+        choice == Choice::Private || url_file.is_none(),
+        "URL files are only for explicit private routes"
+    );
+    if let Some(output) = url_file {
+        ensure!(!output.try_exists()?, "activation URL file already exists");
+    }
+    let path = dir.join("profile");
+    // A separately named lock survives atomic replacement of profile files.
+    let _guard = lock_profile(&dir)?;
     let mut profile: Profile = read(&path)?;
     let approval = &profile.approval;
     let link = Arc::new(Link::new(
@@ -289,7 +334,48 @@ pub async fn connect(
         hex::decode(&approval.key)?,
         approval.secret,
     )?);
+    let binding_path = dir.join("binding");
+    let mut binding: Option<selection::Binding> =
+        if binding_path.try_exists()? && choice != Choice::Private {
+            Some(read(&binding_path)?)
+        } else {
+            None
+        };
+    let mut allow_serve = false;
+    if choice != Choice::Private {
+        let bound = binding
+            .as_mut()
+            .context("First verify both routes with private link-tailnet")?;
+        if bound.first(choice) == Choice::Tailscale {
+            match bound.verify(&link).await {
+                Ok(()) => {
+                    bound.success(&dir, Choice::Tailscale)?;
+                    open(&bound.origin);
+                    return Ok(());
+                }
+                Err(e) if choice == Choice::Auto && e.is::<selection::Unreachable>() => {
+                    eprintln!("Verified Tailscale node offline. Trying private access.");
+                }
+                Err(e) => return Err(e),
+            }
+        } else {
+            allow_serve = true;
+        }
+    }
+    signal::helper()?;
     let net = rtc::Network::load(paths)?;
+    if allow_serve {
+        // An unavailable local node can be diagnosed before issuing an
+        // offer. A missing or invalid answer might instead be revocation.
+        let node = tokio::net::TcpStream::connect((std::net::Ipv4Addr::LOCALHOST, net.port));
+        if !matches!(timeout(Duration::from_secs(2), node).await, Ok(Ok(_))) {
+            let bound = binding.as_mut().context("missing binding")?;
+            bound.verify(&link).await?;
+            bound.success(&dir, Choice::Tailscale)?;
+            open(&bound.origin);
+            return Ok(());
+        }
+    }
     let dial = Arc::new(Dial(RwLock::new(None)));
     let config = GatewayConfig {
         bind: [127, profile.namespace, 1, 3].into(),
@@ -323,6 +409,13 @@ pub async fn connect(
                 delay = (delay * 2).min(120);
                 continue;
             }
+            Ok(Err(e)) if allow_serve && e.is::<selection::Unreachable>() => {
+                let bound = binding.as_mut().context("missing binding")?;
+                bound.verify(&link).await?;
+                bound.success(&dir, Choice::Tailscale)?;
+                open(&bound.origin);
+                return Ok(());
+            }
             // Upstream errors can contain endpoint addresses and SDP.
             Ok(Err(_)) => bail!(
                 "Private connection failed. Check the local Freenet node, helper, pairing, clock and ICE settings."
@@ -345,6 +438,11 @@ pub async fn connect(
             gateway.base_url
         );
         if first {
+            if let Ok(mut bound) = read::<selection::Binding>(&binding_path)
+                && bound.success(&dir, Choice::Private).is_err()
+            {
+                eprintln!("Could not save the last working route.");
+            }
             let url = format!("{}#orqella_native={code}", gateway.base_url);
             if let Some(output) = url_file {
                 create(output, &url)?;

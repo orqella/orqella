@@ -138,7 +138,10 @@ async fn subscribe(
     let output = child.stdout.as_mut().context("helper output")?;
     loop {
         let size = output.read_u16().await? as usize;
-        ensure!(size <= 16384);
+        // An explicit GET miss terminates this subscription. The caller
+        // waits before opening another, just as it does after a node error.
+        ensure!(size != usize::from(u16::MAX), "register not found");
+        ensure!((1..=16384).contains(&size));
         let mut bytes = vec![0; size];
         output.read_exact(&mut bytes).await?;
         let result = open(link, &bytes, floor, answer);

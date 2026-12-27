@@ -84,6 +84,101 @@ mod tests {
     use super::*;
     use crate::pairing::REQUEST_ACCESS;
 
+    #[tokio::test]
+    async fn binding_requires_fresh_serve_identity_and_active_matching_pair() -> Result<()> {
+        let home = tempfile::tempdir()?;
+        let mut config = crate::config::Config::default();
+        config.tailnet.enabled = true;
+        config.tailnet.browser_control = true;
+        let state = AppState::new(Paths::from_root(home.path())?, config).await?;
+        let origin = "https://hub.tail.ts.net:9443";
+        state.set_tailnet_endpoints(None, Some(origin));
+        let login = "owner@example.invalid";
+        let mut headers = HeaderMap::new();
+        headers.insert("host", "hub.tail.ts.net:9443".parse()?);
+        headers.insert("tailscale-user-login", login.parse()?);
+        let client = Link::new([1; 32], public([2; 32])?, [3; 32])?;
+        let key = client.key.public_key().as_ref();
+        let device = Device {
+            seed: [2; 32],
+            remote: hex::encode(key),
+            secret: [3; 32],
+        };
+        let source = PairingSource {
+            machine_id: format!("rtc-{}", &fingerprint(key)[..32]),
+            name: "Desktop".into(),
+            kind: "desktop".into(),
+            url: None,
+            transport: "webrtc".into(),
+        };
+        create(&root(&state.paths)?.join(&source.machine_id), &device)?;
+        state
+            .pairing
+            .register_bound(&source, &device.token()?, "", |_| Ok(()))?;
+        let mut challenge = selection::Challenge {
+            device: Sha256::digest(key).into(),
+            nonce: [7; 32],
+            origin: origin.into(),
+        };
+        assert!(prove_binding(&state, &headers, "other@example.invalid", &challenge).is_err());
+        let session = state.issue_serve_session(login);
+        let app = http::router(state.clone());
+        let post = |path: &str, body: Vec<u8>| {
+            HttpRequest::post(path)
+                .header("host", "hub.tail.ts.net:9443")
+                .header("tailscale-user-login", login)
+                .header("cookie", format!("orqella_session={session}"))
+                .header("content-type", "application/json")
+                .header("x-orqella", "1")
+                .body(Body::from(body))
+                .unwrap()
+        };
+        let response = app
+            .clone()
+            .oneshot(post(
+                "/__orqella/private-binding",
+                serde_json::to_vec(&challenge)?,
+            ))
+            .await?;
+        assert_eq!(response.status(), StatusCode::FORBIDDEN);
+        assert!(state.session_grant(&session).is_some());
+        let oversized = app
+            .clone()
+            .oneshot(post("/__orqella/private-binding", vec![0; 1025]))
+            .await?;
+        assert_eq!(oversized.status(), StatusCode::PAYLOAD_TOO_LARGE);
+        let revision = state.pairing.list()[0].revision;
+        let keys = serde_json::json!({"machine_id":source.machine_id,"revision":revision});
+        let response = app
+            .oneshot(post(
+                "/api/v1/private/mailbox-keys",
+                serde_json::to_vec(&keys)?,
+            ))
+            .await?;
+        assert_eq!(response.status(), StatusCode::FORBIDDEN);
+        let mut input = MailboxRequest {
+            machine_id: source.machine_id.clone(),
+            revision,
+        };
+        let pins = active_keys(&state, &input)?;
+        assert_eq!(pins.client, hex::encode(key));
+        assert_eq!(pins.hub, hex::encode(public([2; 32])?));
+        input.revision = Uuid::new_v4();
+        assert!(active_keys(&state, &input).is_err());
+        let signature = prove_binding(&state, &headers, login, &challenge)?;
+        client.verify(&challenge.message(), &signature)?;
+        challenge.nonce[0] ^= 1;
+        assert!(client.verify(&challenge.message(), &signature).is_err());
+        challenge.origin = "https://other.tail.ts.net:9443".into();
+        assert!(prove_binding(&state, &headers, login, &challenge).is_err());
+        challenge.origin = origin.into();
+        state
+            .pairing
+            .register_bound(&source, "different-token", "", |_| Ok(()))?;
+        assert!(prove_binding(&state, &headers, login, &challenge).is_err());
+        Ok(())
+    }
+
     #[test]
     fn delegated_page_hint_is_a_single_virtual_host() {
         let mut h = HeaderMap::new();
@@ -190,6 +285,165 @@ impl Device {
     fn token(&self) -> Result<String> {
         Ok(fingerprint(&serde_json::to_vec(self)?))
     }
+}
+
+// Called only after fresh Serve authorization, using the verified whois
+// identity. A proof cannot create a session, pairing or offer.
+fn prove_binding(
+    state: &AppState,
+    headers: &HeaderMap,
+    verified_login: &str,
+    challenge: &selection::Challenge,
+) -> Result<Vec<u8>> {
+    let login = headers
+        .get("tailscale-user-login")
+        .context("login")?
+        .to_str()?
+        .trim()
+        .to_ascii_lowercase();
+    let config = state.config();
+    ensure!(
+        config.server.dashboard
+            && crate::tailnet::browser_identity_allowed(&config.tailnet, &login)
+            && login.eq_ignore_ascii_case(verified_login.trim())
+    );
+    let host = headers
+        .get("host")
+        .context("host")?
+        .to_str()?
+        .to_ascii_lowercase();
+    ensure!(
+        challenge.origin == format!("https://{host}")
+            && state.tailnet_origin_allowed(&challenge.origin)
+    );
+    let device_id = format!("rtc-{}", &hex::encode(challenge.device)[..32]);
+    let device: Device = read(&root(&state.paths)?.join(&device_id))?;
+    let lease = state
+        .pairing
+        .private_lease(&device.token()?)
+        .context("withdrawn")?;
+    ensure!(lease.private_route && lease.machine_id == device_id && lease.valid());
+    let remote = hex::decode(device.remote)?;
+    ensure!(fingerprint(&remote) == hex::encode(challenge.device));
+    let link = Link::new(device.seed, remote, device.secret)?;
+    link.sign(&challenge.message())
+}
+
+pub(crate) fn binding(
+    state: &AppState,
+    headers: &HeaderMap,
+    verified_login: &str,
+    challenge: &selection::Challenge,
+) -> Response {
+    match prove_binding(state, headers, verified_login, challenge) {
+        Ok(signature) => (
+            [
+                ("cache-control", "no-store"),
+                ("content-type", "application/octet-stream"),
+            ],
+            signature,
+        )
+            .into_response(),
+        Err(_) => StatusCode::FORBIDDEN.into_response(),
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct MailboxRequest {
+    machine_id: String,
+    revision: Uuid,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct MailboxKeys {
+    client: String,
+    hub: String,
+}
+
+// Only export pinned verification keys. Generate the independent mailbox
+// credential in the CLI so it never enters a dashboard response or audit.
+fn active_keys(state: &AppState, input: &MailboxRequest) -> Result<MailboxKeys> {
+    let _guard = state.pairing_lock.lock().expect("pairing operation");
+    let id = &input.machine_id;
+    ensure!(
+        id.len() == 36
+            && id
+                .strip_prefix("rtc-")
+                .is_some_and(|s| s.bytes().all(|b| b.is_ascii_hexdigit()))
+    );
+    let device: Device = read(&root(&state.paths)?.join(id))?;
+    let lease = state
+        .pairing
+        .private_lease(&device.token()?)
+        .context("withdrawn")?;
+    ensure!(
+        lease.private_route
+            && lease.machine_id == *id
+            && lease.id == input.revision
+            && lease.valid()
+    );
+    Ok(MailboxKeys {
+        client: device.remote,
+        hub: hex::encode(public(device.seed)?),
+    })
+}
+
+pub(crate) async fn mailbox_keys(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(input): Json<MailboxRequest>,
+) -> Response {
+    let Some(admin) = headers.get("x-orqella-admin-token") else {
+        return StatusCode::FORBIDDEN.into_response();
+    };
+    if admin.is_empty() || !http::constant_time_eq(admin.as_bytes(), state.admin_token.as_bytes()) {
+        return StatusCode::FORBIDDEN.into_response();
+    }
+    match active_keys(&state, &input) {
+        Ok(keys) => ([("cache-control", "no-store")], Json(keys)).into_response(),
+        Err(_) => (
+            StatusCode::CONFLICT,
+            "Check the active device and revision with private status",
+        )
+            .into_response(),
+    }
+}
+
+pub fn provision_mailbox(dir: &Path, id: &str, value: serde_json::Value) -> Result<()> {
+    let keys: MailboxKeys = serde_json::from_value(value)?;
+    let client = hex::decode(keys.client)?;
+    let hub = hex::decode(keys.hub)?;
+    let size = signature::ML_DSA_65_SIGNING.public_key_len();
+    ensure!(client.len() == size && hub.len() == size && client != hub);
+    ensure!(id == format!("rtc-{}", &fingerprint(&client)[..32]));
+    ensure!(
+        cfg!(unix),
+        "mailbox provisioning requires Unix file permissions"
+    );
+    let mut builder = std::fs::DirBuilder::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        builder.mode(0o700);
+    }
+    builder
+        .create(dir)
+        .context("choose a new directory in a trusted location")?;
+    util::write_atomic(&dir.join("client.pub"), &client)?;
+    util::write_atomic(&dir.join("hub.pub"), &hub)?;
+    // Write last: an incomplete directory cannot start accepting requests.
+    util::write_atomic(
+        &dir.join("token"),
+        hex::encode(rand::random::<[u8; 32]>()).as_bytes(),
+    )?;
+    util::sync_dir(dir)?;
+    util::sync_dir(
+        dir.parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or(Path::new(".")),
+    )
 }
 
 pub(crate) async fn approve(
@@ -502,6 +756,7 @@ async fn dispatch(
                 "/api/v1/pairing/claim"
                     | "/api/v1/pairing/native/start"
                     | "/__orqella/tailnet-session"
+                    | "/__orqella/private-binding"
                     | "/__orqella/local"
                     | "/__orqella/probe"
                     | "/__orqella/bootstrap"

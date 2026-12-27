@@ -18,7 +18,12 @@ through EOF: ASCII `OQR2`, local API port (u16), ML-DSA-65 verification key
 the supplied state. Each reply is a u16 size followed by that many bytes.
 PUT succeeds on an empty frame and successful exit. A subscription can yield
 several frames, including a notification before its GET result. Core independently
-authenticates and decrypts each record. EOF or timeout means the operation ended;
+authenticates and decrypts each record. For GET only, length `0xffff` with
+no payload, EOF and successful exit indicates an explicit `NotFound` for
+the requested instance. No other error implies absence. Older readers
+already reject lengths above 16,384 and will resubscribe. The separate
+[restricted mailbox](mailbox/WIRE.md) translates a miss into HTTP 204.
+EOF or timeout means the operation ended;
 the caller decides when to subscribe again. Never log raw frames or SDP.
 
 The contract accepts signed full records both as state and as deltas. It

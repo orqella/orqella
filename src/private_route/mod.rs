@@ -2,6 +2,7 @@
 mod client;
 mod hub;
 mod rtc;
+mod selection;
 mod signal;
 use crate::{
     config::Paths,
@@ -10,8 +11,13 @@ use crate::{
 };
 use anyhow::{Context, Result, bail, ensure};
 use aws_lc_rs::signature::{self, KeyPair, PqdsaKeyPair};
-pub use client::{connect, import, profiles, request, save_approval, verify_file};
-pub(crate) use hub::{approve, network, resume, save_network};
+pub use client::{
+    choices, connect, import, link_tailnet, profiles, request, save_approval, verify_file,
+};
+pub use hub::provision_mailbox;
+pub(crate) use hub::{approve, binding, mailbox_keys, network, resume, save_network};
+pub(crate) use selection::Challenge;
+pub use selection::Choice;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use sha2::{Digest, Sha256};
 use std::{

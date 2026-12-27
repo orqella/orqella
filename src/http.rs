@@ -782,6 +782,14 @@ pub fn router(state: Arc<AppState>) -> Router {
     {
         router = router
             .route(
+                "/api/v1/private/mailbox-keys",
+                post(crate::private_route::mailbox_keys),
+            )
+            .route(
+                "/__orqella/private-binding",
+                post(shell::private_binding).layer(DefaultBodyLimit::max(1024)),
+            )
+            .route(
                 "/api/v1/private/approve",
                 post(crate::private_route::approve),
             )
