@@ -57,7 +57,8 @@ client. It verifies the contract digest and native notices. A disposable
 owner approves the browser through Settings. The test checks failed
 publication, explicit retry after reload, direct WebRTC authentication,
 mailbox replacement, explicit reconnect, login after a hub restart,
-retirement, revocation and forget. HTTPS fronts bind loopback. The test
+temporary dashboard selection, recovery, retirement, revocation and forget.
+HTTPS fronts bind loopback. The test
 uses a file register in place of Freenet; it needs a usable local network
 interface for ICE. Run separate real-overlay, relay and physical-device
 tests before release. The [workflow](../.github/workflows/private.yml)
@@ -417,7 +418,12 @@ root-relative GET redirects within one app, bounded media ranges, selected
 WebSocket apps and two server-sent event streams (8 MiB and five minutes
 each). No redirect on POST, range or single-use sign-in. Including Core's web client
 files also enables the hub dashboard, isolated modules and single-use cookie
-handoffs to local apps. Peer apps and dashboard recovery remain unsupported.
+handoffs to local apps. Peer apps remain unsupported.
+**Shells and recovery** can open the embedded dashboard or an eligible
+installation once, including a retained known-good version. This chooser
+does not change preferences or defaults. Switching from an open dashboard
+requires confirmation and closes that view. Copy any drafts first.
+Use the hub locally for repairs and administration.
 Local module `download.prepare` requests require a separate file choice
 in the pairing tab and a browser with `showSaveFilePicker`. The client
 streams one verified attachment at a time (256 MiB and five minutes maximum).

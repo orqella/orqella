@@ -16,7 +16,7 @@ const { chromium } = await import(process.env.PLAYWRIGHT_MODULE);
 const [bin, mobile, site] = process.argv.slice(2).map(p => resolve(p));
 const loopback = "127.0.0.1";
 
-test("browser pairing, mailbox rotation, reconnect, hub restart and revocation", { timeout: 180000 }, async t => {
+test("browser pairing, mailbox rotation, reconnect, restart, dashboard recovery and revocation", { timeout: 180000 }, async t => {
   const dir = mkdtempSync(join(tmpdir(), "oq-private-"));
   const env = { HOME: dir, ORQELLA_HOME: dir, ORQELLA_WEB_DIR: resolve("web"), PATH: "/usr/bin:/bin" };
   const processes = [];
@@ -58,6 +58,12 @@ test("browser pairing, mailbox rotation, reconnect, hub restart and revocation",
     ".css": "text/css", ".png": "image/png" };
   server = createServer({ key: read("key"), cert }, async (req, res) => {
     const { host, authorization, cookie } = req.headers;
+    if (host?.endsWith(`.${zone}`) && /^s-[0-9a-f]{48}$/.test(host.split(".")[0]) &&
+        req.method === "GET" && !cookie && !authorization &&
+        /^\/(?:start\.html|(?:start|shell-adapter|socket-shim|app-worker)\.js)$/.test(req.url)) {
+      return res.writeHead(200, { "content-type": types[extname(req.url)], "cache-control": "no-store" })
+        .end(read("frames/shell" + req.url));
+    }
     if (host === `pair.${zone}` && req.method === "GET" && !cookie && !authorization) {
       const path = req.url === "/private/" ? "/private/index.html" : req.url;
       if (/^\/(assets\/logo\.png|private\/(index\.html|private\.css|(?:private|workspace|downloads|storage|wasm_exec)\.js|route\.wasm))$/.test(path)) {
@@ -252,6 +258,26 @@ fleet=false
   const exited = once(daemon, "exit");
   daemon.kill();
   await exited;
+  // Use a separate, locally generated dashboard in the disposable hub.
+  // A nonempty registry makes Core serve its controller on initial launch.
+  delete env.ORQELLA_WEB_DIR;
+  const shell = (...args) => execFileSync(join(dir, "orqella"), ["shell", ...args],
+    { cwd: dir, env, encoding: "utf8", timeout: 15000, stdio: ["ignore", "pipe", "pipe"] });
+  shell("init", "sample-ui", "--id", "org.example.private", "--name", "Browser check");
+  const install = version => {
+    const descriptor = "sample-ui/shell.json";
+    writeFileSync(join(dir, descriptor), JSON.stringify({ ...JSON.parse(read(descriptor)), version }));
+    shell("pack", "sample-ui");
+    const archive = `sample-ui/dist/orqella-shell-${version}.tar.gz`;
+    const review = JSON.parse(shell("install", archive, "--activate"));
+    shell("install", archive, "--activate", "--approve", review.digest);
+    return JSON.parse(shell("list"));
+  };
+  const previous = install("0.1.0");
+  const good = previous.products[0].releases[0].generation;
+  shell("change", previous.revision, JSON.stringify({ action: "confirm", key: previous.default, generation: good }));
+  const initial = install("0.2.0");
+  assert.match(initial.default, /^[0-9a-f]{64}$/);
   await start();
   await resume();
   await page.waitForFunction(() => document.querySelector("#progress").textContent.includes("session ended"),
@@ -263,6 +289,53 @@ fleet=false
   await login("replacement");
   await page.waitForSelector("#machines p", { timeout: 60000 });
   await retireReplacement();
+  await page.click("#shell");
+  const view = page.frameLocator("#surface iframe");
+  const connected = view.getByRole("status").filter({ hasText: "Connected to" });
+  await connected.waitFor({ timeout: 12000 });
+  assert.equal(await connected.evaluate(() => OrqellaShell.version), "0.2.0");
+  const first = await connected.evaluate(() => location.origin);
+  const recover = view.getByRole("link", { name: "Shells and recovery" });
+  const requestRecovery = async accept => {
+    const prompt = page.waitForEvent("dialog", { timeout: 8000 });
+    const [message] = await Promise.all([prompt.then(async d => {
+      await (accept ? d.accept() : d.dismiss());
+      return d.message();
+    }), recover.click()]);
+    assert.match(message, /Unsaved work/);
+  };
+  await requestRecovery(false);
+  await connected.waitFor();
+  assert.equal(await connected.evaluate(() => location.origin), first);
+  await requestRecovery(true);
+  const choose = view.getByRole("button", { name: "Use once", exact: true });
+  await choose.waitFor({ timeout: 12000 });
+  assert.notEqual(await choose.evaluate(() => location.origin), first);
+  assert(await view.locator("#install").isHidden());
+  assert(await view.locator("#publisher").isHidden());
+  assert.deepEqual(await choose.evaluate(async () => [
+    document.cookie, typeof privateCommand, typeof OrqellaClient,
+    (await fetch("/api/v1/info")).status,
+    (await fetch("/api/v1/shell/products", { method: "POST" })).status,
+    (await fetch("/__orqella/ui/embedded")).status,
+  ]), ["", "undefined", "undefined", 502, 502, 502]);
+  await choose.click();
+  await connected.waitFor();
+  assert.equal(await connected.evaluate(() => OrqellaShell.version), "0.2.0");
+  await page.click("#back");
+  await page.click("#chooseShell");
+  await view.getByRole("button", { name: "Open known-good once" }).click();
+  await connected.waitFor();
+  assert.equal(await connected.evaluate(() => OrqellaShell.generation), good);
+  await page.click("#back");
+  await page.click("#chooseShell");
+  await choose.waitFor();
+  await view.getByRole("link", { name: "Open official UI once" }).click();
+  await view.locator('[data-view="settings"]').first().waitFor({ state: "attached", timeout: 12000 });
+  await page.click("#back");
+  const unchanged = JSON.parse(shell("list"));
+  assert.equal(unchanged.default, initial.default);
+  assert.equal(unchanged.revision, initial.revision);
   await page.click("#refresh");
   await page.waitForSelector("#machines p");
   const [current] = JSON.parse(cli("status"));
