@@ -1,0 +1,204 @@
+//! A directional register per device. Only connection descriptions go here.
+use super::*;
+use aws_lc_rs::aead;
+use std::process::Stdio;
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    process::{Child, Command},
+};
+
+const DOMAIN: &[u8] = b"orqella/register/2\0";
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Signal {
+    pub expires: u64,
+    pub nonce: [u8; 32],
+    pub sdp: String,
+    // Only the answer includes the short-lived inner TLS certificate.
+    pub certificate: Option<String>,
+}
+
+// Offer mailbox is stable so a hub can subscribe. Answer addresses are
+// attempt-specific: a restart must never depend on a stale cached answer.
+fn selector(answer: Option<[u8; 32]>) -> [u8; 32] {
+    answer
+        .map(|nonce| Sha256::digest(nonce).into())
+        .unwrap_or_default()
+}
+
+fn encryption(link: &Link) -> Result<aead::LessSafeKey> {
+    Ok(aead::LessSafeKey::new(aead::UnboundKey::new(
+        &aead::AES_256_GCM,
+        &link.secret,
+    )?))
+}
+
+fn seal(link: &Link, seq: u64, signal: &Signal) -> Result<Vec<u8>> {
+    let mut out = DOMAIN.to_vec();
+    out.extend(seq.to_be_bytes());
+    out.extend(selector(signal.certificate.as_ref().map(|_| signal.nonce)));
+    let iv = rand::random::<[u8; 12]>();
+    let mut data = serde_json::to_vec(signal)?;
+    encryption(link)?.seal_in_place_append_tag(
+        aead::Nonce::assume_unique_for_key(iv),
+        aead::Aad::from(&out),
+        &mut data,
+    )?;
+    out.extend(iv);
+    out.extend(data);
+    out.extend(link.sign(&out)?);
+    ensure!(
+        out.len() <= 16384,
+        "too many ICE candidates for the register"
+    );
+    Ok(out)
+}
+
+fn open(link: &Link, bytes: &[u8], floor: u64, answer: Option<[u8; 32]>) -> Result<(u64, Signal)> {
+    let n = DOMAIN.len() + 8 + 32;
+    ensure!(bytes.starts_with(DOMAIN) && (n + 28 + SIG..=16384).contains(&bytes.len()));
+    ensure!(bytes[n - 32..n] == selector(answer));
+    let seq = u64::from_be_bytes(bytes[DOMAIN.len()..n - 32].try_into()?);
+    ensure!(seq > floor);
+    let (signed, sig) = bytes.split_at(bytes.len() - SIG);
+    link.verify(signed, sig)?;
+    let iv = aead::Nonce::try_assume_unique_for_key(&signed[n..n + 12])?;
+    let mut data = signed[n + 12..].to_vec();
+    let clear = encryption(link)?.open_in_place(iv, aead::Aad::from(&signed[..n]), &mut data)?;
+    let value: Signal = serde_json::from_slice(clear)?;
+    let now = now()?;
+    ensure!(value.expires > now && value.expires <= now + 120);
+    ensure!(value.certificate.is_some() == answer.is_some());
+    if let Some(nonce) = answer {
+        ensure!(nonce == value.nonce && seq == floor + 1);
+    }
+    Ok((seq, value))
+}
+
+pub(super) fn helper() -> Result<PathBuf> {
+    let path = std::env::current_exe()?
+        .with_file_name(format!("orqella-freenet{}", std::env::consts::EXE_SUFFIX));
+    ensure!(path.is_file(), "install orqella-freenet next to orqella");
+    Ok(path)
+}
+
+// Pass only public mailbox parameters and sealed records through anonymous
+// pipes. No shell, PATH lookup, inherited environment or node diagnostics.
+async fn mailbox(
+    port: u16,
+    public: &[u8],
+    answer: Option<[u8; 32]>,
+    state: &[u8],
+) -> Result<Child> {
+    let mut child = Command::new(helper()?)
+        .env_clear()
+        .kill_on_drop(true)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()?;
+    let mut input = child.stdin.take().context("helper input")?;
+    input.write_all(b"OQR2").await?;
+    input.write_u16(port).await?;
+    input.write_all(public).await?;
+    input.write_all(&selector(answer)).await?;
+    input.write_all(state).await?;
+    drop(input);
+    Ok(child)
+}
+
+pub(super) async fn send(link: &Link, port: u16, seq: u64, signal: Signal) -> Result<()> {
+    let state = seal(link, seq, &signal)?;
+    timeout(Duration::from_secs(12), async {
+        let mut child = mailbox(
+            port,
+            link.key.public_key().as_ref(),
+            signal.certificate.map(|_| signal.nonce),
+            &state,
+        )
+        .await?;
+        let output = child.stdout.as_mut().context("helper output")?;
+        ensure!(
+            output.read_u16().await? == 0 && child.wait().await?.success(),
+            "no register acknowledgement"
+        );
+        Ok(())
+    })
+    .await?
+}
+
+async fn subscribe(
+    link: &Link,
+    port: u16,
+    floor: u64,
+    answer: Option<[u8; 32]>,
+) -> Result<(u64, Signal)> {
+    let mut child = mailbox(port, &link.remote, answer, &[]).await?;
+    let output = child.stdout.as_mut().context("helper output")?;
+    loop {
+        let size = output.read_u16().await? as usize;
+        ensure!(size <= 16384);
+        let mut bytes = vec![0; size];
+        output.read_exact(&mut bytes).await?;
+        let result = open(link, &bytes, floor, answer);
+        // A notification can race the GET, and caches can return a stale value.
+        if result.is_ok() {
+            return result;
+        }
+    }
+}
+
+pub(super) async fn wait(
+    link: &Link,
+    port: u16,
+    floor: u64,
+    answer: Option<[u8; 32]>,
+) -> (u64, Signal) {
+    let mut delay = 250;
+    loop {
+        let limit = if answer.is_some() { 5 } else { 90 };
+        if let Ok(Ok(record)) = timeout(
+            Duration::from_secs(limit),
+            subscribe(link, port, floor, answer),
+        )
+        .await
+        {
+            return record;
+        }
+        tokio::time::sleep(Duration::from_millis(delay)).await;
+        delay = (delay * 2).min(if answer.is_some() { 1000 } else { 5000 });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn rejects_wrong_sender_direction_key_expiry_replay_and_substitution() -> Result<()> {
+        let a = Link::new([1; 32], public([2; 32])?, [3; 32])?;
+        let b = Link::new([2; 32], public([1; 32])?, [3; 32])?;
+        let c = Link::new([2; 32], public([1; 32])?, [4; 32])?;
+        let mut value = Signal {
+            expires: now()? + 60,
+            nonce: [5; 32],
+            sdp: "example".into(),
+            certificate: None,
+        };
+        let mut bytes = seal(&a, 7, &value)?;
+        assert!(open(&b, &bytes, 6, None).is_ok());
+        assert!(open(&b, &bytes, 7, None).is_err());
+        assert!(open(&a, &bytes, 6, None).is_err());
+        assert!(open(&c, &bytes, 6, None).is_err());
+        assert!(open(&b, &bytes, 6, Some([5; 32])).is_err());
+        bytes[50] ^= 1;
+        assert!(open(&b, &bytes, 6, None).is_err());
+        value.certificate = Some("example".into());
+        let bytes = seal(&a, 7, &value)?;
+        assert!(open(&b, &bytes, 6, Some([5; 32])).is_ok());
+        assert!(open(&b, &bytes, 6, Some([6; 32])).is_err());
+        value.expires = now()?;
+        assert!(open(&b, &seal(&a, 7, &value)?, 6, Some([5; 32])).is_err());
+        Ok(())
+    }
+}

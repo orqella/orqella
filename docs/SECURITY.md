@@ -18,6 +18,10 @@
 
 - Bind to `127.0.0.1` only.
 - Remote access is expected through the user's Tailscale tailnet or a private network.
+- In a `private-route` build an explicit local administrator approval grants a
+  device full dashboard access independently of the tailnet. Protect the
+  approval file, private device directory and any relay credentials. See
+  [Private routes](PRIVATE_ROUTES.md) for revocation, metadata and limits.
 - Module pages use opaque or dedicated origins, except on the shared-origin
   [public gateway](#tailscale-browser-access). Only use that mode with trusted code.
 

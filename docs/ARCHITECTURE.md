@@ -147,6 +147,14 @@ reviewed app directly over system Tailscale, including when the mobile
 process has exited. No service or listener is provisioned by this feature.
 See [Home Screen ingress](HOME_APPS.md) for the contract and test plan.
 
+## Optional private browser route
+
+The `private-route` source build supports a separately approved browser
+gateway. A local helper exchanges sealed connection descriptions via Freenet.
+WebRTC carries an authenticated TLS tunnel to the existing router, with no
+new daemon HTTP port. No fleet discovery or ACL grants this access. See
+[Private routes](PRIVATE_ROUTES.md) for setup and protocol boundaries.
+
 ## Tailscale browser gateway
 
 The daemon stays bound to loopback. When Direct over Tailscale is enabled, the

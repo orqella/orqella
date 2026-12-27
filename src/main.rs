@@ -17,6 +17,12 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
+    /// Manage opt-in Freenet / WebRTC routes.
+    #[cfg(feature = "private-route")]
+    Private {
+        #[command(subcommand)]
+        command: PrivateCommand,
+    },
     /// Start the local daemon.
     Serve {
         #[arg(long)]
@@ -479,14 +485,126 @@ enum UpdateCommand {
     },
 }
 
+#[cfg(feature = "private-route")]
+#[derive(Subcommand)]
+enum PrivateCommand {
+    /// Client: create a ten-minute device request.
+    Request { output: PathBuf },
+    /// Hub: authorize full dashboard access for one verified device.
+    Approve {
+        input: PathBuf,
+        fingerprint: String,
+        name: String,
+        output: PathBuf,
+    },
+    /// Client: import a verified approval under a new profile name.
+    Import {
+        name: String,
+        input: PathBuf,
+        fingerprint: String,
+    },
+    /// Client: open the dashboard and keep the local gateway running.
+    Connect {
+        name: String,
+        /// Write the sensitive one-use URL as a private JSON file instead of opening a browser.
+        #[arg(long)]
+        url_file: Option<PathBuf>,
+    },
+    /// Client: list imported profile names without revealing keys.
+    Profiles,
+    /// Hub: list private devices and current revisions.
+    Status,
+    /// Hub: disconnect a device and invalidate its sessions.
+    Revoke {
+        machine_id: String,
+        revision: uuid::Uuid,
+    },
+}
+
+#[cfg(feature = "private-route")]
+async fn private_command(paths: &Paths, config: &Config, command: PrivateCommand) -> Result<()> {
+    use orqella::private_route;
+    use reqwest::Method;
+    use serde_json::json;
+    match command {
+        PrivateCommand::Request { output } => println!(
+            "Request fingerprint: {}",
+            private_route::request(paths, &output)?
+        ),
+        PrivateCommand::Approve {
+            input,
+            fingerprint,
+            name,
+            output,
+        } => {
+            if output.try_exists()? {
+                bail!("approval output already exists");
+            }
+            let request = private_route::verify_file(&input, &fingerprint)?;
+            let reply = daemon_json(
+                paths,
+                config,
+                Method::POST,
+                "/api/v1/private/approve",
+                Some(json!({"request":request,"name":name})),
+            )
+            .await?;
+            let digest = private_route::save_approval(&output, &reply).context(
+                "Device approved but file not saved. Use private status and revoke before retrying.",
+            )?;
+            println!("Approval fingerprint: {digest}");
+        }
+        PrivateCommand::Import {
+            name,
+            input,
+            fingerprint,
+        } => {
+            private_route::import(paths, &name, &input, &fingerprint)?;
+            println!("Imported {name}. Use orqella private connect {name}");
+        }
+        PrivateCommand::Connect { name, url_file } => {
+            private_route::connect(paths, &name, url_file.as_deref(), open_url).await?
+        }
+        PrivateCommand::Profiles => {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&private_route::profiles(paths)?)?
+            );
+        }
+        PrivateCommand::Status => {
+            let reply = daemon_json(paths, config, Method::GET, "/api/v1/pairing", None).await?;
+            let devices: Vec<_> = reply["devices"]
+                .as_array()
+                .context("invalid device list")?
+                .iter()
+                .filter(|d| d["transport"] == "webrtc")
+                .collect();
+            println!("{}", serde_json::to_string_pretty(&devices)?);
+        }
+        PrivateCommand::Revoke {
+            machine_id,
+            revision,
+        } => {
+            if !machine_id.starts_with("rtc-") {
+                bail!("expected a private device id");
+            }
+            daemon_json(
+                paths,
+                config,
+                Method::POST,
+                "/api/v1/pairing/revoke",
+                Some(json!({"machine_id":machine_id,"revision":revision})),
+            )
+            .await?;
+            println!("Revoked {machine_id}");
+        }
+    }
+    Ok(())
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
-    let mut provider = rustls::crypto::aws_lc_rs::default_provider();
-    provider.kx_groups = vec![rustls::crypto::aws_lc_rs::kx_group::X25519MLKEM768];
-    provider
-        .cipher_suites
-        .retain(|suite| suite.tls13().is_some());
-    provider
+    orqella::tls_provider()
         .install_default()
         .expect("install the TLS provider before creating clients");
     tracing_subscriber::fmt()
@@ -708,6 +826,8 @@ async fn main() -> Result<()> {
         #[cfg(unix)]
         Command::Hosts { command } => hosts_command(command, &config)?,
         Command::Tailnet { command } => tailnet_command(&paths, &config, command).await?,
+        #[cfg(feature = "private-route")]
+        Command::Private { command } => private_command(&paths, &config, command).await?,
         Command::Pair {
             connect,
             url,

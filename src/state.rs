@@ -139,6 +139,10 @@ impl AppState {
     }
 
     pub async fn new(paths: Paths, mut config: Config) -> Result<Arc<Self>> {
+        #[cfg(feature = "private-route")]
+        if rustls::crypto::CryptoProvider::get_default().is_none() {
+            let _ = crate::tls_provider().install_default();
+        }
         tighten_runtime_permissions(&paths);
         let modules = Arc::new(ModuleStore::load(paths.clone()).await?);
         let signing_key = signing::load_or_create_key(&paths)?;
@@ -1158,6 +1162,10 @@ impl AppState {
             .get(scope)?
             .iter()
             .find(|grant| {
+                #[cfg(feature = "private-route")]
+                if !crate::private_route::permits(grant.owner.as_ref()) {
+                    return false;
+                }
                 crate::pairing::constant_time_eq(grant.token.as_bytes(), supplied.as_bytes())
                     && grant.owner.as_ref().is_none_or(AccessLease::valid)
                     && delegated(&grant.owner) == page

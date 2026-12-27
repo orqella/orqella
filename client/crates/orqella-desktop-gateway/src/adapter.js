@@ -98,7 +98,7 @@
     }
   }
   window.addEventListener("pagehide", closeWindows);
-  const adapter = Object.freeze({
+  const desktop = Object.freeze({
     version: 1, client: "desktop",
     ...("__SHORTCUT__" ? {
       appLauncher: "__SHORTCUT__" === "linux",
@@ -148,7 +148,14 @@
       return true;
     },
   });
+  // A standalone browser has no Desktop settings, navigation interceptor,
+  // notification service or native windows. Keep its normal browser actions.
+  const adapter = "__PRIVATE_BROWSER__" === "yes"
+    ? Object.freeze({ version: 1, client: "browser",
+        resolveApp: desktop.resolveApp, registerFrame: desktop.registerFrame })
+    : desktop;
   Object.defineProperty(window, "OrqellaClient", { value: adapter });
+  if (adapter.client === "browser") return;
   // Only the local desktop session uses this check. A public health response
   // cannot tell us whether the document still has its original sign-in.
   if ("__LOCAL_SERVICE__" === "yes") {

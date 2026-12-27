@@ -136,7 +136,12 @@ impl Grant {
         {
             return None;
         }
-        state.session_grant(&self.session)
+        let owner = state.session_grant(&self.session)?;
+        #[cfg(feature = "private-route")]
+        if !crate::private_route::permits(Some(&owner)) {
+            return None;
+        }
+        Some(owner)
     }
 }
 
@@ -355,6 +360,12 @@ pub(super) fn check(
             }
             return Err(Box::new(redirect(&clean)));
         }
+        #[cfg(feature = "private-route")]
+        access
+            .codes
+            .get(code)
+            .and_then(|(_, grant)| grant.owner(state, &target))
+            .ok_or_else(denied)?;
         let (until, grant) = access.codes.remove(code).ok_or_else(denied)?;
         let Some(parent) = grant.owner(state, &target) else {
             return Err(denied());

@@ -3056,6 +3056,8 @@ dependencies = [
  "axum",
  "bytes",
  "futures-util",
+ "hyper",
+ "hyper-util",
  "proptest",
  "reqwest",
  "rustls",

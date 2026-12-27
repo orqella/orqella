@@ -42,6 +42,35 @@ mod tls_tests;
 use app_view::native_app_view;
 pub use app_view::{AppView, AppViewOpener};
 
+pub trait Stream: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send {}
+impl<T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send> Stream for T {}
+
+/// Opens one already authenticated stream to the configured hub. A failed
+/// request is never submitted to a replacement stream.
+pub trait StreamDial: Send + Sync + std::fmt::Debug {
+    fn open(&self) -> futures_util::future::BoxFuture<'_, Result<Box<dyn Stream>>>;
+}
+
+async fn stream_request(
+    dial: &dyn StreamDial,
+    request: reqwest::RequestBuilder,
+) -> Result<reqwest::Response> {
+    let mut request: axum::http::Request<reqwest::Body> = request.build()?.try_into()?;
+    *request.uri_mut() = request
+        .uri()
+        .path_and_query()
+        .context("missing path")?
+        .as_str()
+        .parse()?;
+    let io = hyper_util::rt::TokioIo::new(dial.open().await?);
+    let (mut sender, connection) = hyper::client::conn::http1::handshake(io).await?;
+    tokio::spawn(async move {
+        let _ = connection.await;
+    });
+    let response = sender.send_request(request).await?;
+    Ok(response.map(reqwest::Body::wrap).into())
+}
+
 /// The hub endpoint the gateway forwards to.
 #[derive(Debug, Clone)]
 pub struct Upstream {
@@ -54,6 +83,7 @@ pub struct Upstream {
     pub canonical_port: u16,
     /// Whether the upstream is reached over TLS.
     pub tls: bool,
+    dial: Option<Arc<dyn StreamDial>>,
     #[cfg(all(test, target_os = "linux"))]
     test_trust: Option<tls_tests::Trust>,
 }
@@ -66,6 +96,7 @@ impl Upstream {
             canonical_host: canonical_host.into(),
             canonical_port: port,
             tls: false,
+            dial: None,
             #[cfg(all(test, target_os = "linux"))]
             test_trust: None,
         }
@@ -81,6 +112,7 @@ impl Upstream {
             canonical_host: host,
             canonical_port: port,
             tls: true,
+            dial: None,
             #[cfg(all(test, target_os = "linux"))]
             test_trust: None,
         }
@@ -90,6 +122,18 @@ impl Upstream {
     pub fn with_canonical_port(mut self, port: u16) -> Self {
         self.canonical_port = port;
         self
+    }
+
+    pub fn authenticated(host: String, port: u16, dial: Arc<dyn StreamDial>) -> Self {
+        let mut target = Self::http(host, "private.invalid", port);
+        target.dial = Some(dial);
+        target
+    }
+
+    // Cookies are shared across ports. Keep private browser profiles out of
+    // Desktop's .2 app pool even if their numeric namespaces coincide.
+    fn app_octet(&self) -> u8 {
+        if self.dial.is_some() { 4 } else { 2 }
     }
 
     fn scheme(&self) -> &'static str {
@@ -449,6 +493,7 @@ impl Drop for AppListener {
 }
 
 struct AppOriginManager {
+    shell_bind: IpAddr,
     views: app_view::Views,
     store: Option<OriginStore>,
     allocating: tokio::sync::Mutex<()>,
@@ -508,17 +553,17 @@ fn app_browser_host(ip: IpAddr, canonical: &str, label: Option<&str>, namespace:
 /// that document, but app origins are leased lazily. Enumerating the allocation
 /// namespace keeps a later lease framable without reloading the shell. Only the
 /// gateway's own app listeners exist in that namespace.
-fn app_origin_frame_sources(port: u16, origin_namespace: u8) -> Vec<String> {
+fn app_origin_frame_sources(port: u16, origin_namespace: u8, octet: u8) -> Vec<String> {
     #[cfg(target_os = "macos")]
     {
-        let _ = (port, origin_namespace);
+        let _ = (port, origin_namespace, octet);
         // Legacy static leases are added individually by rewrite_shell_csp.
         vec!["http://*.orqella-app.local:*".to_string()]
     }
     #[cfg(not(target_os = "macos"))]
     {
         (2u8..=254)
-            .map(|last| format!("http://127.{origin_namespace}.{last}.2:{port}"))
+            .map(|last| format!("http://127.{origin_namespace}.{last}.{octet}:{port}"))
             .collect()
     }
 }
@@ -579,7 +624,10 @@ fn origin_owner(node: &str, mount: &str, host: &str) -> String {
 
 impl AppOriginManager {
     fn local_desktop(&self) -> bool {
-        self.store.is_some() && self.remote.is_none() && !self.upstream.tls
+        self.store.is_some()
+            && self.remote.is_none()
+            && !self.upstream.tls
+            && self.upstream.dial.is_none()
     }
 
     // Retire all upstream traffic together, including existing streams and
@@ -644,7 +692,10 @@ impl AppOriginManager {
             bind,
             canonical_host: browser_host.into(),
             upstream_canonical_host: upstream_canonical_host.into(),
-            shell_origin: format!("http://127.0.0.1:{}", self.port.load(Ordering::SeqCst)),
+            shell_origin: format!(
+                "http://{}",
+                SocketAddr::new(self.shell_bind, self.port.load(Ordering::SeqCst))
+            ),
             app_origins: self.app_origins.clone(),
             csp_app_sources: self.csp_app_sources.clone(),
             native_token: self.native_token.clone(),
@@ -749,7 +800,14 @@ impl AppOriginManager {
         }
 
         // Never reuse the old unsaved hash pool (127.<hub>.<slot>.1).
-        let address = |slot| IpAddr::V4(Ipv4Addr::new(127, self.origin_namespace, slot, 2));
+        let address = |slot| {
+            IpAddr::V4(Ipv4Addr::new(
+                127,
+                self.origin_namespace,
+                slot,
+                self.upstream.app_octet(),
+            ))
+        };
         let (slot, preferred) = if let Some(store) = &self.store {
             store(key.clone(), None).await?
         } else {
@@ -935,6 +993,7 @@ impl Gateway {
         let fullscreen_setter = Arc::new(RwLock::new(None));
         let (live, receiver) = tokio::sync::watch::channel(());
         let manager = Arc::new(AppOriginManager {
+            shell_bind: config.bind,
             views: Default::default(),
             store,
             allocating: tokio::sync::Mutex::new(()),
@@ -989,8 +1048,11 @@ impl Gateway {
         let (local_addr, shutdown, task) =
             spawn_shell_listener(config.bind, config.port, state.clone()).await?;
         manager.port.store(local_addr.port(), Ordering::SeqCst);
-        *csp_app_sources.write().expect("csp app sources") =
-            app_origin_frame_sources(local_addr.port(), config.origin_namespace);
+        *csp_app_sources.write().expect("csp app sources") = app_origin_frame_sources(
+            local_addr.port(),
+            config.origin_namespace,
+            config.upstream.app_octet(),
+        );
         let gateway = Self {
             base_url: format!("http://{local_addr}/"),
             local_addr,
@@ -1420,6 +1482,14 @@ async fn native_shim(
         return StatusCode::NOT_FOUND.into_response();
     }
     let script = include_str!("adapter.js")
+        .replace(
+            "__PRIVATE_BROWSER__",
+            if state.upstream.dial.is_some() {
+                "yes"
+            } else {
+                "no"
+            },
+        )
         .replace("__NATIVE_TOKEN__", &state.native_token)
         .replace(
             "__SHORTCUT__",
@@ -1678,7 +1748,11 @@ async fn proxy_http(state: Arc<ProxyState>, request: Request) -> Response {
         upstream = upstream.body(reqwest::Body::wrap_stream(stream));
     }
 
-    let response = match upstream.send().await {
+    let response = match if let Some(dial) = &state.upstream.dial {
+        stream_request(dial.as_ref(), upstream).await
+    } else {
+        upstream.send().await.map_err(Into::into)
+    } {
         Ok(response) => response,
         Err(error) => {
             // The failed URL may contain a launch code or a login handoff.
@@ -1686,7 +1760,7 @@ async fn proxy_http(state: Arc<ProxyState>, request: Request) -> Response {
             // A refused local TCP connection means the listener is gone.
             // Do not forward the old document's requests to its successor.
             // HTTP failures and timeouts are not evidence of a restart.
-            if state.manager.local_desktop() && connection_refused(&error) {
+            if state.manager.local_desktop() && connection_refused(error.as_ref()) {
                 state.manager.retire();
                 return unavailable(
                     &state,
@@ -1830,7 +1904,7 @@ fn connection_refused(mut error: &(dyn std::error::Error + 'static)) -> bool {
 
 async fn proxy_websocket(
     state: Arc<ProxyState>,
-    mut ws: WebSocketUpgrade,
+    ws: WebSocketUpgrade,
     request: Request,
 ) -> Response {
     let (parts, _) = request.into_parts();
@@ -1863,6 +1937,29 @@ async fn proxy_websocket(
         return StatusCode::BAD_GATEWAY.into_response();
     };
     upstream_request.headers_mut().extend(headers);
+    if let Some(dial) = &state.upstream.dial {
+        let mut live = state.manager.live.clone();
+        let connect = async {
+            let io = dial.open().await?;
+            Ok::<_, anyhow::Error>(tokio_tungstenite::client_async(upstream_request, io).await?)
+        };
+        return tokio::select! {
+            biased;
+            _ = live.changed() => StatusCode::SERVICE_UNAVAILABLE.into_response(),
+            result = tokio::time::timeout(Duration::from_secs(15), connect) => match result {
+                Ok(Ok((upstream, response))) => upgrade(ws, live, upstream, response),
+                Ok(Err(error)) => {
+                    if let Some(tokio_tungstenite::tungstenite::Error::Http(response))=error.downcast_ref::<tokio_tungstenite::tungstenite::Error>() {
+                        debug!(status=%response.status(),"private WebSocket rejected by hub");
+                    } else {
+                        debug!("private WebSocket could not establish a stream");
+                    }
+                    StatusCode::BAD_GATEWAY.into_response()
+                },
+                Err(_) => StatusCode::GATEWAY_TIMEOUT.into_response(),
+            }
+        };
+    }
     // The hub may reject a module grant or wait for a peer application.
     // Never announce Open to the WebView before its response arrives.
     let mut live = state.manager.live.clone();
@@ -1885,6 +1982,15 @@ async fn proxy_websocket(
             Err(_) => return StatusCode::GATEWAY_TIMEOUT.into_response(),
         },
     };
+    upgrade(ws, live, upstream, response)
+}
+
+fn upgrade<S: Stream + 'static>(
+    mut ws: WebSocketUpgrade,
+    mut live: tokio::sync::watch::Receiver<()>,
+    upstream: tokio_tungstenite::WebSocketStream<S>,
+    response: tokio_tungstenite::tungstenite::handshake::client::Response,
+) -> Response {
     let mut selected = response.headers().get_all(SEC_WEBSOCKET_PROTOCOL).iter();
     if let Some(protocol) = selected.next() {
         if selected.next().is_some() || !ws.requested_protocols().any(|offer| offer == protocol) {
@@ -1906,11 +2012,9 @@ async fn proxy_websocket(
     })
 }
 
-async fn bridge_websocket(
+async fn bridge_websocket<S: Stream>(
     mut client: WebSocket,
-    mut upstream: tokio_tungstenite::WebSocketStream<
-        tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
-    >,
+    mut upstream: tokio_tungstenite::WebSocketStream<S>,
 ) -> Result<()> {
     loop {
         tokio::select! {
@@ -2576,13 +2680,16 @@ mod tests {
 
     #[test]
     fn app_origin_csp_sources_cover_the_allocation_namespace() {
-        let sources = app_origin_frame_sources(19477, 0);
+        let sources = app_origin_frame_sources(19477, 0, 2);
         #[cfg(not(target_os = "macos"))]
         {
             assert!(sources.contains(&"http://127.0.2.2:19477".to_string()));
             assert!(sources.contains(&"http://127.0.254.2:19477".to_string()));
             assert!(!sources.iter().any(|s| s.starts_with("http://127.0.0.")));
             assert_eq!(sources.len(), 253);
+            let private = app_origin_frame_sources(19477, 128, 4);
+            assert!(private.contains(&"http://127.128.2.4:19477".to_string()));
+            assert!(!private.contains(&"http://127.128.2.2:19477".to_string()));
             let length = sources.iter().map(|source| source.len() + 1).sum::<usize>();
             assert!(length < 8192, "frame-src is too large: {length} bytes");
         }

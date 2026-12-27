@@ -314,6 +314,10 @@ fn resolve(state: &AppState, request: &Request<Body>) -> Option<(Arc<Page>, bool
     let query = request.uri().query().unwrap_or_default();
     if request.uri().path() == "/" && !query.is_empty() {
         let code = query.strip_prefix("__orqella_access=")?;
+        #[cfg(feature = "private-route")]
+        if !crate::private_route::permits(Some(&pages.codes.get(code)?.1.owner)) {
+            return None;
+        }
         let (until, page) = pages.codes.remove(code)?;
         return (until > Instant::now()
             && host == page.host
@@ -322,6 +326,10 @@ fn resolve(state: &AppState, request: &Request<Body>) -> Option<(Arc<Page>, bool
         .then_some((page, true));
     }
     let page = pages.live.get(cookie_value(headers, COOKIE)?)?;
+    #[cfg(feature = "private-route")]
+    if !crate::private_route::permits(Some(&page.owner)) {
+        return None;
+    }
     (host == page.host).then(|| (page.clone(), false))
 }
 

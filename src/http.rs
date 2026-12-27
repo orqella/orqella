@@ -46,7 +46,8 @@ mod pairing;
 mod paths;
 mod peer_routes;
 
-use peer_routes::{constant_time_eq, peer_authorized};
+pub(crate) use peer_routes::constant_time_eq;
+use peer_routes::peer_authorized;
 mod proxies;
 mod rpc;
 mod settings;
@@ -140,6 +141,8 @@ pub async fn serve(
         .await
         .with_context(|| format!("could not bind {addr}; is another Orqella already running?"))?;
     let local = listener.local_addr()?;
+    #[cfg(feature = "private-route")]
+    crate::private_route::resume(&state);
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -775,6 +778,13 @@ pub fn router(state: Arc<AppState>) -> Router {
             "/n/{node}/p/{mount}/{*path}",
             any(proxies::remote_proxy_path),
         );
+    #[cfg(feature = "private-route")]
+    {
+        router = router.route(
+            "/api/v1/private/approve",
+            post(crate::private_route::approve),
+        );
+    }
     router = mcp::mount(Arc::clone(&state), router);
     router
         .layer(DefaultBodyLimit::max(MAX_REQUEST_BYTES))
@@ -936,6 +946,10 @@ async fn host_and_csrf(
         return shell_control::reconnect(challenge);
     }
     let (auth, initiator, mut access) = request_auth(&state, request.headers());
+    #[cfg(feature = "private-route")]
+    if !crate::private_route::permits(access.as_ref()) {
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
     if auth == AuthLevel::None && privileged_api_path(path) {
         return (StatusCode::UNAUTHORIZED, "an Orqella session is required").into_response();
     }
@@ -964,6 +978,10 @@ async fn host_and_csrf(
     if local_app_path && let Some((mount, node)) = app_route_for_state(&state, request.headers()) {
         match app_access::check(&state, &request, &mount, node.as_deref()) {
             Ok((owner, delivery)) => {
+                #[cfg(feature = "private-route")]
+                if !crate::private_route::permits(Some(&owner)) {
+                    return StatusCode::UNAUTHORIZED.into_response();
+                }
                 access = Some(owner);
                 handoff = delivery;
             }
@@ -1472,7 +1490,10 @@ fn app_route_for_host(headers: &HeaderMap, config: &Config) -> Option<(String, O
 /// Fleet machines use the same `<mount>.<node>.<canonical>` shape as paired
 /// machines, so app surfaces and their origin-specific service workers keep
 /// working without a separate code path.
-fn app_route_for_state(state: &AppState, headers: &HeaderMap) -> Option<(String, Option<String>)> {
+pub(crate) fn app_route_for_state(
+    state: &AppState,
+    headers: &HeaderMap,
+) -> Option<(String, Option<String>)> {
     let config = state.config();
     if let Some(route) = app_route_for_host(headers, &config) {
         return Some(route);
