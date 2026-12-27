@@ -174,8 +174,7 @@ The manual flow below stays available.
    mailbox host, in a private directory outside backups:
 
    ```sh
-   umask 077
-   mkdir phone-inbox && openssl rand -hex 32 > phone-inbox/owner
+   oq-mailbox init phone-inbox
    oq-mailbox LISTEN_PORT NODE_PORT phone-inbox --invite
    ```
 
@@ -203,7 +202,8 @@ The adapter now serves that pair. Retire both copies of `owner` and stop
 forwarding the temporary setup paths. For a restart, use the same directory
 without `--invite`. Never remove the `started` marker to reuse an invitation.
 If anything fails, check `orqella private status`, revoke any abandoned grant,
-retire the mailbox and start over with fresh state. Cancelling on the
+stop forwarding the mailbox and run `oq-mailbox retire phone-inbox` on
+its host. Start over with fresh state. Cancelling on the
 phone cannot withdraw an approval that the hub already issued.
 
 ## Prepare a lightweight mailbox manually (Linux preview)
@@ -232,9 +232,12 @@ cargo build --locked --manifest-path rendezvous/mailbox/Cargo.toml
 Place `orqella-freenet` beside the resulting `oq-mailbox`. Run
 `oq-mailbox LISTEN_PORT NODE_PORT PAIR_DIR [WEB_ORIGIN]` behind your own
 HTTPS proxy. Follow the [wire and deployment contract](../rendezvous/mailbox/WIRE.md).
-Stop the old process and replace its directory to rotate credentials.
+To rotate credentials, retire the old mailbox and export to a new directory.
 Revocation on the hub ends dashboard access even if the adapter remains
-online. Retire the old adapter separately to prevent further mailbox use.
+online. Disable forwarding and run `oq-mailbox retire PAIR_DIR` separately.
+This stops a running adapter of this version and prevents restart, leaving
+its private files intact. Older versions must be stopped manually. See the
+[retirement procedure](../rendezvous/mailbox/WIRE.md#stop-and-retire-a-mailbox).
 
 ## Operation and recovery
 

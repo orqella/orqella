@@ -52,6 +52,12 @@ pair. Omit WEB_ORIGIN to disable browser origins, or supply for example
 
 ## One-time phone setup
 
+Run `oq-mailbox init PAIR_DIR` inside a trusted private parent directory on
+a local filesystem. This exclusively creates a 0700 directory and writes
+a random 32-byte setup credential as 64 hex characters in `owner` (0600).
+It never prints the credential. On failure, check for a partial directory
+and use a new name. Never share the directory between devices.
+
 `oq-mailbox LISTEN_PORT NODE_PORT PAIR_DIR --invite` explicitly enables
 native setup for an unused directory containing only `owner` (same format
 and permissions as `token`). Normal mode has no enrollment routes. The
@@ -94,6 +100,25 @@ the operator-supplied `owner` file. Retire the setup credential, remove
 the five setup routes from the proxy and restart in normal mode when
 needed. Failures can leave partial files or a live hub grant. See the
 [hub recovery steps](../../docs/PRIVATE_ROUTES.md#invite-a-phone-by-qr-linux-hub-preview).
+
+## Stop and retire a mailbox
+
+Stop forwarding the public paths, then run `oq-mailbox retire PAIR_DIR`.
+This works with invitation directories and manually exported pairs. It
+creates a durable `retired` marker, leaves existing files intact and waits
+up to two seconds for the local directory lock. This version takes an
+exclusive lock for the life of the adapter. It checks the directory identity,
+permissions and marker every 250 ms and stops if any check fails. Both
+startup modes reject a retired directory. Use a local filesystem with
+directory locking, and stop older versions manually before upgrading;
+they do not honor the lock or marker. Never move a running directory or
+remove the marker. Retrying retirement after a timeout is safe.
+
+Retirement cannot retract a published record or stop a connected session.
+Revoke the pairing on the hub to end access. Keep the old directory private
+until disposing of its credential files and backups. Use a fresh directory
+and credentials for a replacement. A separate operator must retire any
+other copies of the mailbox.
 
 ## Operator boundary
 

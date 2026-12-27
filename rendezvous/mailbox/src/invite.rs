@@ -65,7 +65,7 @@ impl Exchange {
     }
 }
 
-fn write(dir: &Path, name: &str, data: &[u8]) -> io::Result<()> {
+pub(super) fn write(dir: &Path, name: &str, data: &[u8]) -> io::Result<()> {
     let mut file = fs::OpenOptions::new()
         .create_new(true)
         .write(true)

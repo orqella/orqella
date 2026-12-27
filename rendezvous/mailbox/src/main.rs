@@ -1,5 +1,6 @@
 //! Single-pair, initiating-side adapter. See WIRE.md.
 mod invite;
+mod lifecycle;
 use aws_lc_rs::signature::{ML_DSA_65, UnparsedPublicKey};
 use axum::{
     Router,
@@ -69,6 +70,9 @@ fn parse_origin(value: &str) -> Option<HeaderValue> {
 
 fn credential(path: &Path) -> io::Result<String> {
     private_file(path, false)?;
+    if !matches!(fs::symlink_metadata(path)?.len(), 64 | 65) {
+        return Err(io::Error::other("invalid credential length"));
+    }
     let text = fs::read_to_string(path)?;
     let token = text.strip_suffix('\n').unwrap_or(&text);
     if !invite::valid(token.as_bytes()) {
@@ -80,9 +84,27 @@ fn credential(path: &Path) -> io::Result<String> {
 #[tokio::main(worker_threads = 2)]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args: Vec<_> = env::args().collect();
+    if args.len() == 3 {
+        let dir = Path::new(&args[2]);
+        match args[1].as_str() {
+            "init" => {
+                lifecycle::init(dir)?;
+                println!(
+                    "Created private invitation directory. Transfer owner to the hub privately."
+                );
+                return Ok(());
+            }
+            "retire" => {
+                lifecycle::retire(dir).await?;
+                println!("Mailbox retired. Revoke the device on the hub separately.");
+                return Ok(());
+            }
+            _ => {}
+        }
+    }
     if !(4..=5).contains(&args.len()) {
         return Err(
-            "usage: oq-mailbox LISTEN_PORT NODE_PORT PAIR_DIR [WEB_ORIGIN|--invite]".into(),
+            "usage: oq-mailbox init PAIR_DIR | retire PAIR_DIR | LISTEN_PORT NODE_PORT PAIR_DIR [WEB_ORIGIN|--invite]".into(),
         );
     }
     let listen: u16 = args[1].parse()?;
@@ -92,7 +114,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     if port == 0 || port == listen || !helper.is_file() {
         return Err("invalid node port or missing companion".into());
     }
-    private_file(dir, true)?;
+    let lease = lifecycle::Lease::acquire(dir)?;
     let app = if args.get(4).is_some_and(|s| s == "--invite") {
         invite::router(dir, helper, port)?
     } else {
@@ -110,14 +132,22 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         return Err("node and listener ports conflict".into());
     }
     println!("listening {local}");
-    axum::serve(listener, app).await?;
+    tokio::select! {
+        result = async { axum::serve(listener, app).await } => result?,
+        () = lease.until_retired() => eprintln!("Mailbox retired or directory unavailable; stopping."),
+    }
     Ok(())
 }
 
 fn load(dir: &Path, helper: PathBuf, port: u16, origin: Option<HeaderValue>) -> io::Result<Bridge> {
     let bearer = credential(&dir.join("token"))?;
     let key = |name| -> io::Result<Public> {
-        fs::read(dir.join(name))?
+        let path = dir.join(name);
+        let meta = fs::symlink_metadata(&path)?;
+        if !meta.is_file() || meta.len() != 1952 {
+            return Err(io::Error::other("invalid public key file"));
+        }
+        fs::read(path)?
             .try_into()
             .map_err(|_| io::Error::other("invalid public key"))
     };
