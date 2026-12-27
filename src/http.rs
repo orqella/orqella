@@ -782,6 +782,10 @@ pub fn router(state: Arc<AppState>) -> Router {
     {
         router = router
             .route(
+                "/api/v1/private/discovery",
+                post(crate::private_route::set_discovery).layer(DefaultBodyLimit::max(1024)),
+            )
+            .route(
                 "/api/v1/private/stage",
                 post(crate::private_route::stage).layer(DefaultBodyLimit::max(1024)),
             )

@@ -1,4 +1,5 @@
-//! Single-pair, initiating-side adapter. See WIRE.md.
+//! Single-pair adapter, optionally serving the responding hub. See WIRE.md.
+mod hub;
 mod invite;
 mod lifecycle;
 use aws_lc_rs::signature::{ML_DSA_65, UnparsedPublicKey};
@@ -42,6 +43,7 @@ struct Bridge {
     origin: Option<HeaderValue>,
     slots: Semaphore,
     budget: Mutex<Instant>,
+    discovery: Option<hub::Discovery>,
 }
 
 fn private_file(path: &Path, directory: bool) -> io::Result<()> {
@@ -83,7 +85,7 @@ fn credential(path: &Path) -> io::Result<String> {
 
 #[tokio::main(worker_threads = 2)]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let args: Vec<_> = env::args().collect();
+    let mut args: Vec<_> = env::args().collect();
     if args.len() == 3 {
         let dir = Path::new(&args[2]);
         match args[1].as_str() {
@@ -102,9 +104,19 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             _ => {}
         }
     }
+    let hub_origin = if (6..=7).contains(&args.len()) && args[args.len() - 2] == "--hub-origin" {
+        let origin = args.pop().unwrap();
+        args.pop();
+        if !hub::valid_origin(&origin) {
+            return Err("expected canonical HTTPS hub mailbox DNS origin without a path".into());
+        }
+        Some(origin)
+    } else {
+        None
+    };
     if !(4..=5).contains(&args.len()) {
         return Err(
-            "usage: oq-mailbox init PAIR_DIR | retire PAIR_DIR | LISTEN_PORT NODE_PORT PAIR_DIR [WEB_ORIGIN|--invite]".into(),
+            "usage: oq-mailbox init PAIR_DIR | retire PAIR_DIR | LISTEN_PORT NODE_PORT PAIR_DIR [WEB_ORIGIN|--invite] [--hub-origin HTTPS_ORIGIN]".into(),
         );
     }
     let listen: u16 = args[1].parse()?;
@@ -116,7 +128,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     let lease = lifecycle::Lease::acquire(dir)?;
     let app = if args.get(4).is_some_and(|s| s == "--invite") {
-        invite::router(dir, helper, port)?
+        invite::router(dir, helper, port, hub_origin)?
     } else {
         let origin = args
             .get(4)
@@ -124,7 +136,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             .transpose()?;
         Router::new()
             .fallback(handle)
-            .with_state(Arc::new(load(dir, helper, port, origin)?))
+            .with_state(Arc::new(load(dir, helper, port, origin, hub_origin)?))
     };
     let listener = TcpListener::bind(("127.0.0.1", listen)).await?;
     let local = listener.local_addr()?;
@@ -139,7 +151,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
-fn load(dir: &Path, helper: PathBuf, port: u16, origin: Option<HeaderValue>) -> io::Result<Bridge> {
+fn load(
+    dir: &Path,
+    helper: PathBuf,
+    port: u16,
+    origin: Option<HeaderValue>,
+    hub_origin: Option<String>,
+) -> io::Result<Bridge> {
     let bearer = credential(&dir.join("token"))?;
     let key = |name| -> io::Result<Public> {
         let path = dir.join(name);
@@ -165,6 +183,7 @@ fn load(dir: &Path, helper: PathBuf, port: u16, origin: Option<HeaderValue>) -> 
         origin,
         slots: Semaphore::new(2),
         budget: Mutex::new(Instant::now()),
+        discovery: hub_origin.map(hub::Discovery::new),
     })
 }
 
@@ -175,6 +194,15 @@ fn single(headers: &HeaderMap, name: HeaderName) -> Option<&HeaderValue> {
 }
 
 async fn handle(State(bridge): State<Arc<Bridge>>, request: Request) -> Response {
+    if request.uri().path().starts_with("/v1/hub/") {
+        let mut response = hub::dispatch(&bridge, request)
+            .await
+            .unwrap_or_else(IntoResponse::into_response);
+        response
+            .headers_mut()
+            .insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
+        return response;
+    }
     let headers = request.headers();
     let browser = headers.contains_key(ORIGIN);
     let allowed =
@@ -258,7 +286,7 @@ async fn dispatch(bridge: &Bridge, request: Request, browser: bool) -> Result<Re
         }
         (&bridge.hub, &body, &[])
     };
-    let op = mailbox(bridge, key, selector, state);
+    let op = mailbox(bridge, key, selector, state, None);
     match timeout(Duration::from_secs(if offer { 9 } else { 3 }), op).await {
         Err(_) if offer => Err(Status::GATEWAY_TIMEOUT),
         Err(_) | Ok(Ok(None)) => Ok(Status::NO_CONTENT.into_response()),
@@ -286,6 +314,7 @@ async fn mailbox(
     key: &Public,
     selector: &[u8],
     state: &[u8],
+    after: Option<u64>,
 ) -> io::Result<Option<Vec<u8>>> {
     let mut child = Command::new(&bridge.helper)
         .env_clear()
@@ -302,7 +331,7 @@ async fn mailbox(
     input.write_all(state).await?;
     drop(input);
     let mut out = child.stdout.take().unwrap();
-    let size = usize::from(out.read_u16().await?);
+    let mut size = usize::from(out.read_u16().await?);
     let invalid = || io::Error::other("invalid companion output");
     if !state.is_empty() || size == usize::from(u16::MAX) {
         let expected = if state.is_empty() {
@@ -315,15 +344,24 @@ async fn mailbox(
         }
         return Ok(None);
     }
-    if !(1..=MAX).contains(&size) {
-        return Err(invalid());
+    loop {
+        if !(1..=MAX).contains(&size) {
+            return Err(invalid());
+        }
+        let mut record = vec![0; size];
+        out.read_exact(&mut record).await?;
+        verify(key, selector, &record).map_err(|_| invalid())?;
+        if after.is_none_or(|floor| sequence(&record) > floor) {
+            let _ = child.kill().await;
+            return Ok(Some(record));
+        }
+        // A hub can keep the subscription open for the next offer.
+        size = usize::from(out.read_u16().await?);
     }
-    let mut record = vec![0; size];
-    out.read_exact(&mut record).await?;
-    verify(key, selector, &record).map_err(|_| invalid())?;
-    // A subscription normally stays open. Close it after one complete answer.
-    let _ = child.kill().await;
-    Ok(Some(record))
+}
+
+fn sequence(verified: &[u8]) -> u64 {
+    u64::from_be_bytes(verified[DOMAIN.len()..DOMAIN.len() + 8].try_into().unwrap())
 }
 
 #[cfg(test)]

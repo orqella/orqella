@@ -16,6 +16,14 @@
 
 ## Default posture
 
+- Hub-side HTTPS discovery is opt-in per private device. Only the local
+  administrator chooses the operator. Each poll and publication requires a
+  fresh proof tied to the operator origin, client key, operation and body.
+  The mailbox checks both pinned signing keys and cannot authorize dashboard
+  access. A compromised operator can observe metadata or suppress delivery.
+  Keep the setup, phone and hub interfaces separately scoped. See
+  [the protocol](../rendezvous/mailbox/WIRE.md#optional-https-discovery-for-the-hub).
+
 - In a private-route build, `private stage-invite` sends a setup credential
   from a protected local file to the administrator-only loopback API.
   One staging slot expires after five minutes. The dashboard cannot choose

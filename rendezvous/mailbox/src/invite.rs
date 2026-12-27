@@ -10,6 +10,7 @@ struct Setup {
     dir: PathBuf,
     helper: PathBuf,
     port: u16,
+    hub_origin: Option<String>,
     active: OnceLock<Arc<Bridge>>,
     slots: Semaphore,
     state: Mutex<Exchange>,
@@ -32,7 +33,12 @@ pub(super) fn valid(bytes: &[u8]) -> bool {
             .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(b))
 }
 
-pub(super) fn router(dir: &Path, helper: PathBuf, port: u16) -> io::Result<Router> {
+pub(super) fn router(
+    dir: &Path,
+    helper: PathBuf,
+    port: u16,
+    hub_origin: Option<String>,
+) -> io::Result<Router> {
     for file in ["started", "client.pub", "hub.pub", "token"] {
         if dir.join(file).try_exists()? {
             return Err(io::Error::other("invitation directory already used"));
@@ -42,6 +48,7 @@ pub(super) fn router(dir: &Path, helper: PathBuf, port: u16) -> io::Result<Route
         dir: dir.into(),
         helper,
         port,
+        hub_origin,
         active: OnceLock::new(),
         slots: Semaphore::new(4),
         state: Mutex::new(Exchange::new(credential(&dir.join("owner"))?)),
@@ -77,7 +84,8 @@ pub(super) fn write(dir: &Path, name: &str, data: &[u8]) -> io::Result<()> {
 }
 
 async fn handle_invite(State(setup): State<Arc<Setup>>, req: Request) -> Response {
-    if matches!(req.uri().path(), "/v1/offer" | "/v1/answer")
+    if (matches!(req.uri().path(), "/v1/offer" | "/v1/answer")
+        || req.uri().path().starts_with("/v1/hub/"))
         && let Some(bridge) = setup.active.get()
     {
         return handle(State(bridge.clone()), req).await;
@@ -182,7 +190,13 @@ async fn exchange(setup: &Setup, req: Request) -> Result<Response, Status> {
                 write(&setup.dir, "client.pub", client)?;
                 write(&setup.dir, "hub.pub", hub)?;
                 write(&setup.dir, "token", token)?;
-                load(&setup.dir, setup.helper.clone(), setup.port, None)
+                load(
+                    &setup.dir,
+                    setup.helper.clone(),
+                    setup.port,
+                    None,
+                    setup.hub_origin.clone(),
+                )
             };
             let bridge = install().map_err(|_| Status::INTERNAL_SERVER_ERROR)?;
             setup
@@ -225,6 +239,7 @@ mod tests {
             dir,
             helper: "unused".into(),
             port: 1234,
+            hub_origin: None,
             active: OnceLock::new(),
             slots: Semaphore::new(4),
             state: Mutex::new(Exchange::new(format!("Bearer {}", "a".repeat(64)))),
@@ -257,7 +272,7 @@ mod tests {
             exchange(&state, begin()).await.unwrap_err(),
             Status::CONFLICT
         );
-        assert!(router(&dir, "unused".into(), 1234).is_err());
+        assert!(router(&dir, "unused".into(), 1234, None).is_err());
         assert!(exchange(&fixture(dir.clone()), begin()).await.is_err());
         assert_eq!(
             exchange(&state, finish()).await.unwrap_err(),
@@ -306,7 +321,7 @@ mod tests {
             Status::OK
         );
         assert!(exchange(&state, receive()).await.is_err());
-        assert!(load(&dir, "unused".into(), 1234, None).is_ok());
+        assert!(load(&dir, "unused".into(), 1234, None, None).is_ok());
         fs::remove_dir_all(dir).unwrap();
     }
 

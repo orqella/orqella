@@ -62,7 +62,7 @@ pub(super) async fn retire(dir: &Path) -> io::Result<()> {
         // Refuse unrelated directories. Accept either the one-use setup file
         // or a provisioned pair, including a manually exported mailbox.
         if credential(&dir.join("owner")).is_err() {
-            load(dir, PathBuf::new(), 1, None)
+            load(dir, PathBuf::new(), 1, None, None)
                 .map_err(|_| io::Error::other("expected an invitation or provisioned mailbox"))?;
         }
         invite::write(dir, "retired", &[])?;

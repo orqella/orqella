@@ -1,5 +1,6 @@
 //! Optional, explicitly paired native WebRTC access.
 mod client;
+mod discovery;
 mod graphical;
 mod hub;
 mod invite;
@@ -16,8 +17,10 @@ use aws_lc_rs::signature::{self, KeyPair, PqdsaKeyPair};
 pub use client::{
     choices, connect, import, link_tailnet, profiles, request, save_approval, verify_file,
 };
+pub(crate) use discovery::Listeners;
 pub(crate) use graphical::{Pending, invitation, stage};
 pub use hub::provision_mailbox;
+pub(crate) use hub::set_discovery;
 pub(crate) use hub::{approve, binding, mailbox_keys, network, resume, save_network};
 pub use invite::Invitation;
 pub(crate) use selection::Challenge;

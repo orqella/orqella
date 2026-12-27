@@ -34,7 +34,7 @@ fn encryption(link: &Link) -> Result<aead::LessSafeKey> {
     )?))
 }
 
-fn seal(link: &Link, seq: u64, signal: &Signal) -> Result<Vec<u8>> {
+pub(super) fn seal(link: &Link, seq: u64, signal: &Signal) -> Result<Vec<u8>> {
     let mut out = DOMAIN.to_vec();
     out.extend(seq.to_be_bytes());
     out.extend(selector(signal.certificate.as_ref().map(|_| signal.nonce)));
@@ -55,7 +55,12 @@ fn seal(link: &Link, seq: u64, signal: &Signal) -> Result<Vec<u8>> {
     Ok(out)
 }
 
-fn open(link: &Link, bytes: &[u8], floor: u64, answer: Option<[u8; 32]>) -> Result<(u64, Signal)> {
+pub(super) fn open(
+    link: &Link,
+    bytes: &[u8],
+    floor: u64,
+    answer: Option<[u8; 32]>,
+) -> Result<(u64, Signal)> {
     let n = DOMAIN.len() + 8 + 32;
     ensure!(bytes.starts_with(DOMAIN) && (n + 28 + SIG..=16384).contains(&bytes.len()));
     ensure!(bytes[n - 32..n] == selector(answer));

@@ -59,8 +59,8 @@ also checks the Linux Desktop picker. It has no signing or deployment step.
 
 ### Configure the test installations
 
-Use separate `ORQELLA_HOME` directories for test installations. Start a local
-Freenet node on each device on the same overlay; restrict the native WebSocket
+Use separate `ORQELLA_HOME` directories for test installations. By default,
+start a local Freenet node on each Linux machine on the same overlay; restrict the native WebSocket
 API to loopback. The default port is 7509. The helper never starts a node or
 joins a network on your behalf. Start the hub with `orqella serve` and leave
 the dashboard enabled. The client only needs the `private` command.
@@ -101,7 +101,54 @@ on **each**. Each relay needs onward UDP reachability to the other relay's
 allocated address and permission to send there. With one server, verify
 that it permits traffic between its allocations. These settings affect
 WebRTC only. The Freenet nodes still need their own network path; a firewall
-blocking Freenet can prevent signaling before ICE starts.
+blocking Freenet can prevent signaling before ICE starts. A hub can instead
+reach an operator's node over HTTPS as described below.
+
+### Use HTTPS discovery on a restricted hub
+
+Choose this per device when outbound UDP is unavailable or you want to
+run the node elsewhere. The hub needs no local node or `orqella-freenet`
+companion for these pairings. The operator still needs both. Mobile and
+browser clients can use the same operator or an independent mailbox on
+the same overlay. The Linux client gateway still needs a local node.
+
+1. On the operator machine, append `--hub-origin https://mail.example` to
+   the mailbox command, after any browser origin or `--invite`. Keep it
+   on subsequent starts. Use a dedicated origin per pair. Forward only
+   the [specified paths](../rendezvous/mailbox/WIRE.md#optional-https-discovery-for-the-hub)
+   through a trusted certificate and a TLS 1.3 proxy with X25519MLKEM768.
+   The operator learns the hub's address, public identifiers, connection
+   timing and polling activity, and can interrupt discovery. A shared
+   operator can correlate both endpoints.
+2. For a new phone, append `--https-discovery` to the `stage-invite` or
+   `invite` command below. This explicitly selects the invitation origin
+   for ongoing hub discovery. For manual CLI approval use `--hub-origin
+   https://mail.example`, then provision the mailbox using `private mailbox`.
+   The hub will poll before the operator has pins; expect failures until
+   provisioning finishes. Neither the client nor the mailbox can set
+   this address through the invitation.
+3. For an existing pairing, obtain the current revision on the hub and
+   select the operator explicitly:
+
+   ```sh
+   orqella private status
+   orqella private discovery MACHINE_ID REVISION https://mail.example
+   ```
+
+   To return to the local companion, use `orqella private discovery
+   MACHINE_ID REVISION local`. The change affects future offers immediately.
+   Active sessions stay up. An offer already accepted uses its original
+   path for one answer. No automatic switch between discovery paths occurs.
+   Success confirms the setting was saved. Test a new login to verify it.
+
+The daemon stores the destination and hub public-key fingerprint beside
+the pairing. It signs each operation with the existing per-pair identity;
+no extra bearer is stored. A damaged setting pauses discovery. Repair it
+with `private discovery` and the current revision. If the mailbox is
+unavailable, check its exact external origin, certificate, enabled paths,
+pins and node. Start a new login after an uncertain publication. Never
+replay the old one. Revoke a lost device on the hub and retire every
+operator copy of its mailbox.
 
 ## Approve from the hub dashboard
 
@@ -375,8 +422,8 @@ Revocation ends future access and cannot undo an operation already accepted.
 
 ## Assumptions to review before broader deployment
 
-1. Manual enrollment and independent Freenet nodes, one possibly hosted by
-   the client's mailbox operator, are acceptable.
+1. Explicit enrollment and independently operated Freenet nodes or
+   pair-scoped HTTPS mailboxes are acceptable.
 2. Users can opt into independently operated relays with onward UDP reachability.
 3. A separate, privileged browser profile is the initial client experience.
    Existing saved routes never switch to this identity implicitly.

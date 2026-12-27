@@ -23,7 +23,8 @@ impl Drop for Screen {
 
 pub struct Invitation {
     client: reqwest::Client,
-    origin: String,
+    pub(super) origin: String,
+    pub(super) https_discovery: bool,
     owner: String,
     pub(super) expires: u64,
     secret: [u8; 32],
@@ -48,16 +49,15 @@ fn seal(key: &[u8], aad: &[u8], mut data: Vec<u8>) -> Result<Vec<u8>> {
     Ok([iv.as_slice(), &data].concat())
 }
 
-fn check_origin(origin: &str) -> Result<()> {
+pub(super) fn check_origin(origin: &str) -> Result<()> {
     let url = reqwest::Url::parse(origin)?;
     ensure!(
         origin.len() <= 280
             && url.scheme() == "https"
             && origin == url.origin().ascii_serialization()
             && url.port() != Some(0)
-            && url
-                .domain()
-                .is_some_and(|host| host.split('.').all(|s| (1..=63).contains(&s.len())
+            && url.domain().is_some_and(|host| host.len() <= 253
+                && host.split('.').all(|s| (1..=63).contains(&s.len())
                     && !s.starts_with('-')
                     && !s.ends_with('-')
                     && s.bytes()
@@ -119,6 +119,7 @@ impl Invitation {
         let setup = Setup {
             origin: origin.into(),
             owner,
+            https_discovery: false,
         };
         setup.validate()?;
         Ok(setup)
@@ -126,19 +127,18 @@ impl Invitation {
 
     pub(super) fn prepare(setup: Setup) -> Result<(Self, String)> {
         setup.validate()?;
-        let Setup { origin, owner } = setup;
+        let Setup {
+            origin,
+            owner,
+            https_discovery,
+        } = setup;
         let secret: [u8; 32] = rand::random();
         let expires = now()? + 300;
         let qr = format!("OQ1 {origin} {expires} {}", hex::encode(secret));
         let invite = Self {
-            client: reqwest::Client::builder()
-                .tls_backend_preconfigured(crate::update::hub_tls()?)
-                .no_proxy()
-                .redirect(reqwest::redirect::Policy::none())
-                .retry(reqwest::retry::never())
-                .timeout(Duration::from_secs(8))
-                .build()?,
+            client: discovery::client(8)?,
             origin,
+            https_discovery,
             owner,
             expires,
             secret,
@@ -288,6 +288,8 @@ impl Invitation {
 pub struct Setup {
     pub(super) origin: String,
     owner: String,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub https_discovery: bool,
 }
 
 impl Setup {

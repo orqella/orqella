@@ -3,8 +3,8 @@
 One optional, operator-selected **HTTPS origin**. Provision a separate bearer
 per client/hub pair over a trusted channel. The bridge pins the client's
 offer verification key and the hub's answer verification key (raw ML-DSA-65,
-1,952 bytes each). No keys or port in a signaling request. The hub keeps using its
-own local node. This interface only serves the initiating side.
+1,952 bytes each). No keys or port in a signaling request. The hub uses its
+own local node by default. The optional hub interface has separate authorization.
 
 Both operations are POST, no query or trailing slash. Send exactly:
 
@@ -42,13 +42,56 @@ Browser: configure the exact HTTPS frontend Origin for CORS; preflight
 OPTIONS requires no bearer. Native: omit Origin. HTTP loopback is for
 isolated tests and the private proxy hop only.
 
-Integration launch (Linux): `oq-mailbox LISTEN_PORT NODE_PORT PAIR_DIR [WEB_ORIGIN]`.
+Integration launch (Linux): `oq-mailbox LISTEN_PORT NODE_PORT PAIR_DIR [WEB_ORIGIN] [--hub-origin HTTPS_ORIGIN]`.
 `LISTEN_PORT=0` selects a free loopback port; stdout prints
 `listening 127.0.0.1:<port>`. Place trusted `orqella-freenet` next to the
 bridge. `PAIR_DIR` (0700) contains `token` (0600, 64 lowercase hex characters,
 optional final LF), `client.pub` and `hub.pub` (raw bytes). One process per
 pair. Omit WEB_ORIGIN to disable browser origins, or supply for example
 `https://client.example` (no trailing slash).
+
+## Optional HTTPS discovery for the hub
+
+Append `--hub-origin https://mail.example` to enable three additional
+paths. Use the exact externally visible lowercase DNS origin, excluding
+default port 443 and any path. This is independent of the browser CORS
+origin. In `--invite` mode these paths start working only after `finish`
+installs the pins. Include the same `--hub-origin` on each subsequent start.
+Require the proxy to verify the incoming hostname, support TLS 1.3 with
+X25519MLKEM768, accept up to 19,725 bytes and allow 20 seconds per request.
+Disable redirects and retries at every layer. Never expose a general node API.
+
+All requests: POST, `Content-Type: application/octet-stream`, exact path
+without query. No Authorization, Cookie, Origin or Content-Encoding. Data
+responses use 200 with the same content type. Empty success uses 204.
+
+1. `/v1/hub/challenge`: empty body. Returns 32 random bytes N, valid for
+   15 seconds on this adapter instance. At most 32 challenges outstanding.
+2. `/v1/hub/poll`: body `N || signature || payload`. Payload is the
+   hub's persisted u64 offer sequence floor in big-endian order. Return
+   the first pinned, signed zero-selector client register above this floor,
+   or 204 for an explicit miss or elapsed 15-second poll. Helper errors
+   return 502. Core still authenticates, decrypts, checks expiry and advances
+   its floor durably before responding.
+3. `/v1/hub/publish`: same framing with a **fresh** challenge. Payload is
+   a complete sealed register v2 answer signed by the pinned hub key, with
+   positive sequence and nonzero selector. Return 204 on acknowledgement,
+   502 on helper failure or 504 on nine-second timeout. **Never retry**.
+
+The 3,309-byte ML-DSA-65 signature uses the paired hub signing key over
+the concatenation below. `00` and `op` denote individual bytes.
+
+```
+ASCII("orqella/mailbox-hub/1") || 00 || ASCII(HTTPS_ORIGIN) || 00 ||
+client.pub || N || op || payload
+```
+
+`op` is 1 for poll or 2 for publish. The adapter consumes N before
+verifying the signature. Invalid or expired proofs return 403. No bearer
+is accepted for these operations. The hub pool permits three concurrent
+requests, burst 16 replenished at eight per second, with a two-second
+body timeout. Rate-limit challenges at the proxy. This operator can observe
+the hub address and polling schedule and can deny discovery to a pair.
 
 ## One-time phone setup
 
@@ -126,12 +169,13 @@ other copies of the mailbox.
 ## Operator boundary
 
 Keep both executables, the loopback ports and configuration under a trusted
-account. Allow only the two exact paths through a trusted TLS reverse proxy.
+account. Allow only the two client paths plus any explicitly enabled hub
+and temporary enrollment paths through a trusted TLS reverse proxy.
 Validate the hostname, preserve method, path, Origin, preflight headers,
 Authorization, content type and raw bytes. Strip cookies. Disable retries,
 redirects, compression, caching and sensitive request logging. Bound headers,
 body size, connection counts and duration. Do not expose the node API or
-daemon. The adapter allows two concurrent operations per process and a
+daemon. The client interface allows two concurrent operations per process and a
 burst of twelve replenished at four per second; enforce network limits at
 the proxy too. Only one client and hub key pair is allowed per process.
 

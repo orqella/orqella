@@ -489,12 +489,21 @@ enum UpdateCommand {
 #[derive(Subcommand)]
 enum PrivateCommand {
     /// Hub: authorize one QR invitation in local Settings for five minutes.
-    StageInvite { origin: String, owner_file: PathBuf },
+    StageInvite {
+        origin: String,
+        owner_file: PathBuf,
+        /// Keep using this operator for hub discovery after approval.
+        #[arg(long)]
+        https_discovery: bool,
+    },
     /// Hub: show a five-minute phone invitation on a private terminal.
     Invite {
         name: String,
         origin: String,
         owner_file: PathBuf,
+        /// Keep using this operator for hub discovery after approval.
+        #[arg(long)]
+        https_discovery: bool,
     },
     /// Client: create a ten-minute device request.
     Request { output: PathBuf },
@@ -504,6 +513,9 @@ enum PrivateCommand {
         fingerprint: String,
         name: String,
         output: PathBuf,
+        /// Use a self-hosted HTTPS mailbox for hub discovery.
+        #[arg(long)]
+        hub_origin: Option<String>,
     },
     /// Client: import a verified approval under a new profile name.
     Import {
@@ -535,6 +547,12 @@ enum PrivateCommand {
     Choices,
     /// Hub: list private devices and current revisions.
     Status,
+    /// Hub: choose "local" or one exact HTTPS mailbox origin for an active device.
+    Discovery {
+        machine_id: String,
+        revision: uuid::Uuid,
+        destination: String,
+    },
     /// Hub: create a new restricted mailbox directory for one active pairing.
     Mailbox {
         machine_id: String,
@@ -554,8 +572,13 @@ async fn private_command(paths: &Paths, config: &Config, command: PrivateCommand
     use reqwest::Method;
     use serde_json::json;
     match command {
-        PrivateCommand::StageInvite { origin, owner_file } => {
-            let setup = private_route::Invitation::setup(&origin, &owner_file)?;
+        PrivateCommand::StageInvite {
+            origin,
+            owner_file,
+            https_discovery,
+        } => {
+            let mut setup = private_route::Invitation::setup(&origin, &owner_file)?;
+            setup.https_discovery = https_discovery;
             let result = daemon_json(
                 paths,
                 config,
@@ -573,15 +596,20 @@ async fn private_command(paths: &Paths, config: &Config, command: PrivateCommand
             name,
             origin,
             owner_file,
+            https_discovery,
         } => {
             let invitation = private_route::Invitation::scan(&origin, &owner_file, &name).await?;
             let request = invitation.confirm(&name).await?;
+            let mut input = json!({"request":request,"name":name,"kind":"mobile"});
+            if https_discovery {
+                input["hub_origin"] = origin.into();
+            }
             let approval = daemon_json(
                 paths,
                 config,
                 Method::POST,
                 "/api/v1/private/approve",
-                Some(json!({"request":request,"name":name,"kind":"mobile"})),
+                Some(input),
             )
             .await
             .context("Check private status and revoke any unexpected grant before restarting.")?;
@@ -600,17 +628,22 @@ async fn private_command(paths: &Paths, config: &Config, command: PrivateCommand
             fingerprint,
             name,
             output,
+            hub_origin,
         } => {
             if output.try_exists()? {
                 bail!("approval output already exists");
             }
             let request = private_route::verify_file(&input, &fingerprint)?;
+            let mut approval = json!({"request":request,"name":name});
+            if let Some(origin) = hub_origin {
+                approval["hub_origin"] = origin.into();
+            }
             let reply = daemon_json(
                 paths,
                 config,
                 Method::POST,
                 "/api/v1/private/approve",
-                Some(json!({"request":request,"name":name})),
+                Some(approval),
             )
             .await?;
             let digest = private_route::save_approval(&output, &reply).context(
@@ -668,6 +701,18 @@ async fn private_command(paths: &Paths, config: &Config, command: PrivateCommand
             println!(
                 "{}",
                 serde_json::to_string_pretty(&private_route::profiles(paths)?)?
+            );
+        }
+        PrivateCommand::Discovery {
+            machine_id,
+            revision,
+            destination,
+        } => {
+            let reply = daemon_json(paths, config, Method::POST, "/api/v1/private/discovery",
+                Some(json!({"pairing":{"machine_id":machine_id,"revision":revision},"destination":destination}))).await?;
+            anyhow::ensure!(reply["saved"] == true, "discovery setting was not saved");
+            println!(
+                "Saved {destination} for future offers from {machine_id}. Test a new login to verify connectivity."
             );
         }
         PrivateCommand::Mailbox {

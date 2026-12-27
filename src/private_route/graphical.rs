@@ -1,7 +1,7 @@
 //! One administrator-staged mailbox per hub. Only a local owner can start
 //! the exchange. Bind the next steps to that session and a new random ID.
 use super::*;
-use crate::http::{self, AppState};
+use crate::http::AppState;
 use axum::{
     Json,
     extract::State,
@@ -99,15 +99,7 @@ pub(crate) async fn stage(
     headers: HeaderMap,
     Json(setup): Json<invite::Setup>,
 ) -> Response {
-    let admin = headers
-        .get("x-orqella-admin-token")
-        .map_or(&[][..], |h| h.as_bytes());
-    if admin.is_empty()
-        || !http::constant_time_eq(admin, state.admin_token.as_bytes())
-        || headers.contains_key("origin")
-        || headers.contains_key("cookie")
-        || AUTHENTICATED.try_with(|_| ()).is_ok()
-    {
+    if !hub::administrator(&state, &headers) {
         return Status::FORBIDDEN.into_response();
     }
     if setup.validate().is_err() {
@@ -115,12 +107,12 @@ pub(crate) async fn stage(
     }
     if !cfg!(target_os = "linux")
         || !Path::new(ENCODER).is_file()
-        || signal::helper().is_err()
+        || (!setup.https_discovery && signal::helper().is_err())
         || !state.config().server.dashboard
     {
         return (
             Status::SERVICE_UNAVAILABLE,
-            "Use a Linux dashboard hub with /usr/bin/qrencode and orqella-freenet installed.",
+            "Use a Linux dashboard hub with /usr/bin/qrencode. Local discovery also needs orqella-freenet.",
         )
             .into_response();
     }
@@ -197,9 +189,9 @@ pub(crate) async fn invitation(
     let id = match &action {
         Action::Review => {
             return match &pending.phase {
-                Phase::Ready(setup) => {
-                    reply(json!({"id":pending.id,"origin":setup.origin,"expires":pending.expires}))
-                }
+                Phase::Ready(setup) => reply(
+                    json!({"id":pending.id,"origin":setup.origin,"expires":pending.expires,"https_discovery":setup.https_discovery}),
+                ),
                 _ => Status::CONFLICT.into_response(),
             };
         }
@@ -301,7 +293,8 @@ pub(crate) async fn invitation(
             let Ok(request) = exchange.checked_request(&fingerprint, &confirmation) else {
                 return Status::BAD_REQUEST.into_response();
             };
-            let Ok(approval) = hub::enroll_phone(&state, name, request) else {
+            let origin = exchange.https_discovery.then(|| exchange.origin.clone());
+            let Ok(approval) = hub::enroll_phone(&state, name, request, origin) else {
                 return Status::CONFLICT.into_response();
             };
             let Ok(value) = serde_json::to_value(approval) else {
@@ -374,7 +367,8 @@ mod tests {
         assert_eq!(review.headers()["cache-control"], "no-store");
         let bytes = axum::body::to_bytes(review.into_body(), 1024).await?;
         let fields: Value = serde_json::from_slice(&bytes)?;
-        assert_eq!(fields.as_object().unwrap().len(), 3);
+        assert_eq!(fields.as_object().unwrap().len(), 4);
+        assert_eq!(fields["https_discovery"], false);
         assert_eq!(fields["origin"], "https://mail.example");
         assert_eq!(fields["id"], id.to_string());
         assert!(fields["expires"].is_u64());

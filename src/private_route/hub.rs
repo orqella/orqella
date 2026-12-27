@@ -27,12 +27,23 @@ pub(crate) struct Enrollment {
     fingerprint: String,
     #[serde(default)]
     kind: Option<String>,
+    hub_origin: Option<String>,
 }
 
 // Only `orqella open` sessions have this principal. In particular a Serve
 // login exchanged on localhost is still a Serve login.
 fn owner(state: &AppState) -> bool {
     owner_session(state).is_some()
+}
+
+pub(super) fn administrator(state: &AppState, headers: &HeaderMap) -> bool {
+    let mut values = headers.get_all("x-orqella-admin-token").iter();
+    values.next().is_some_and(|h| {
+        !h.is_empty() && http::constant_time_eq(h.as_bytes(), state.admin_token.as_bytes())
+    }) && values.next().is_none()
+        && !headers.contains_key("origin")
+        && !headers.contains_key("cookie")
+        && AUTHENTICATED.try_with(|_| ()).is_err()
 }
 
 pub(super) fn owner_session(state: &AppState) -> Option<Uuid> {
@@ -54,6 +65,7 @@ pub(super) fn enroll_phone(
     state: &Arc<AppState>,
     name: String,
     request: Request,
+    hub_origin: Option<String>,
 ) -> Result<Approval> {
     enroll(
         state,
@@ -62,6 +74,7 @@ pub(super) fn enroll_phone(
             name,
             fingerprint: String::new(),
             kind: Some("mobile".into()),
+            hub_origin,
         },
     )
 }
@@ -178,6 +191,40 @@ mod tests {
         assert_eq!(oversized.status(), StatusCode::PAYLOAD_TOO_LARGE);
         let revision = state.pairing.list()[0].revision;
         let keys = serde_json::json!({"machine_id":source.machine_id,"revision":revision});
+        let discovery = serde_json::json!({"pairing":keys,"destination":"https://mail.example"});
+        let response = app
+            .clone()
+            .oneshot(post(
+                "/api/v1/private/discovery",
+                serde_json::to_vec(&discovery)?,
+            ))
+            .await?;
+        assert_eq!(response.status(), StatusCode::FORBIDDEN);
+        let (tx, mut rx) = tokio::sync::watch::channel(None);
+        state.private_listeners.lock().unwrap().insert(revision, tx);
+        let mut admin = HeaderMap::new();
+        admin.insert("x-orqella-admin-token", state.admin_token.parse()?);
+        let change = |revision| {
+            set_discovery(
+                State(state.clone()),
+                admin.clone(),
+                Json(DiscoveryRequest {
+                    pairing: MailboxRequest {
+                        machine_id: source.machine_id.clone(),
+                        revision,
+                    },
+                    destination: "https://mail.example".into(),
+                }),
+            )
+        };
+        assert_eq!(change(Uuid::new_v4()).await.status(), StatusCode::CONFLICT);
+        assert!(!rx.has_changed()?);
+        assert_eq!(change(revision).await.status(), StatusCode::OK);
+        assert!(matches!(
+            &*rx.borrow_and_update(),
+            Some(discovery::Route::Https { .. })
+        ));
+        assert!(state.session_grant(&session).is_some());
         let response = app
             .oneshot(post(
                 "/api/v1/private/mailbox-keys",
@@ -205,6 +252,8 @@ mod tests {
             .pairing
             .register_bound(&source, "different-token", "", |_| Ok(()))?;
         assert!(prove_binding(&state, &headers, login, &challenge).is_err());
+        assert_eq!(change(revision).await.status(), StatusCode::CONFLICT);
+        assert!(!rx.has_changed()?);
         Ok(())
     }
 
@@ -287,6 +336,7 @@ mod tests {
                     },
                     name: "fixture".into(),
                     kind: None,
+                    hub_origin: None,
                     fingerprint: "wrong".into(),
                 };
                 assert_eq!(
@@ -395,6 +445,10 @@ struct MailboxKeys {
 // credential in the CLI so it never enters a dashboard response or audit.
 fn active_keys(state: &AppState, input: &MailboxRequest) -> Result<MailboxKeys> {
     let _guard = state.pairing_lock.lock().expect("pairing operation");
+    pinned_keys(state, input)
+}
+
+fn pinned_keys(state: &AppState, input: &MailboxRequest) -> Result<MailboxKeys> {
     let id = &input.machine_id;
     ensure!(
         id.len() == 36
@@ -417,6 +471,57 @@ fn active_keys(state: &AppState, input: &MailboxRequest) -> Result<MailboxKeys> 
         client: device.remote,
         hub: hex::encode(public(device.seed)?),
     })
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct DiscoveryRequest {
+    pairing: MailboxRequest,
+    destination: String,
+}
+
+pub(crate) async fn set_discovery(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(input): Json<DiscoveryRequest>,
+) -> Response {
+    if !administrator(&state, &headers) {
+        return StatusCode::FORBIDDEN.into_response();
+    }
+    let Ok(route) = discovery::Route::new(&input.destination) else {
+        return (
+            StatusCode::BAD_REQUEST,
+            "Use a canonical HTTPS DNS origin or local with orqella-freenet installed.",
+        )
+            .into_response();
+    };
+    let _guard = state.pairing_lock.lock().expect("pairing operation");
+    let Ok(keys) = pinned_keys(&state, &input.pairing) else {
+        return (
+            StatusCode::CONFLICT,
+            "Check the active device and revision with private status.",
+        )
+            .into_response();
+    };
+    let listeners = state.private_listeners.lock().expect("private listeners");
+    let Some(tx) = listeners.get(&input.pairing.revision) else {
+        return (
+            StatusCode::CONFLICT,
+            "Check private network settings and restart the hub.",
+        )
+            .into_response();
+    };
+    let id = &input.pairing.machine_id;
+    let key = hex::decode(keys.hub).expect("encoded hub key");
+    if route.save(&state.paths, id, &key).is_err() {
+        return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+    }
+    tx.send_replace(Some(route));
+    state.audit(
+        "private.discovery",
+        serde_json::json!({"machine_id":id,"https":input.destination!="local"}),
+    );
+    Json(serde_json::json!({"saved":true})).into_response()
 }
 
 pub(crate) async fn mailbox_keys(
@@ -480,15 +585,11 @@ pub(crate) async fn approve(
     headers: HeaderMap,
     Json(input): Json<Enrollment>,
 ) -> Response {
-    let admin = headers
-        .get("x-orqella-admin-token")
-        .map(|v| v.as_bytes())
-        .unwrap_or_default();
-    let local = owner(&state)
+    let local = input.hub_origin.is_none()
+        && owner(&state)
         && serde_json::to_vec(&input.request)
             .is_ok_and(|bytes| fingerprint(&bytes) == input.fingerprint);
-    if !local && (admin.is_empty() || !http::constant_time_eq(admin, state.admin_token.as_bytes()))
-    {
+    if !local && !administrator(&state, &headers) {
         return StatusCode::FORBIDDEN.into_response();
     }
     match enroll(&state, input) {
@@ -518,7 +619,10 @@ fn enroll(state: &Arc<AppState>, input: Enrollment) -> Result<Approval> {
     ensure!(!state.pairing.list().iter().any(|d| d.machine_id == id));
     let dir = root(&state.paths)?;
     let net = rtc::Network::load(&state.paths)?;
-    signal::helper()?;
+    if let Some(origin) = &input.hub_origin {
+        invite::check_origin(origin)?;
+    }
+    let route = discovery::Route::new(input.hub_origin.as_deref().unwrap_or("local"))?;
     let device = Device {
         seed: rand::random(),
         remote: request.key,
@@ -545,6 +649,9 @@ fn enroll(state: &Arc<AppState>, input: Enrollment) -> Result<Approval> {
     };
     create(&dir.join(format!("{id}.seq")), &0u64)?;
     create(&dir.join(&id), &device)?;
+    if input.hub_origin.is_some() {
+        route.save(&state.paths, &id, &public(device.seed)?)?;
+    }
     state
         .pairing
         .register_bound(&source, &device.token()?, "", |_| Ok(()))?;
@@ -562,7 +669,6 @@ pub(crate) fn resume(state: &Arc<AppState>) {
     {
         let id = device.machine_id;
         let start = || -> Result<()> {
-            signal::helper()?;
             ensure!(
                 id.len() == 36
                     && id
@@ -593,17 +699,37 @@ fn listen(state: &Arc<AppState>, id: &str, device: Device, net: rtc::Network) ->
     )?);
     let path = root(&state.paths)?.join(format!("{id}.seq"));
     let mut floor = read(&path)?;
+    let route = discovery::Route::load(&state.paths, id, link.key.public_key().as_ref()).ok();
+    if route.is_none() {
+        tracing::warn!(
+            "private discovery paused; check the helper or use private discovery to select a destination"
+        );
+    }
+    let (tx, mut updates) = tokio::sync::watch::channel(route);
+    state
+        .private_listeners
+        .lock()
+        .expect("private listeners")
+        .insert(lease.id, tx);
     let state = state.clone();
     tokio::spawn(async move {
         let mut calls = JoinSet::new();
         let revoked = lease.clone().revoked();
         tokio::pin!(revoked);
         loop {
+            let route = updates.borrow_and_update().clone();
+            let offer = async {
+                match &route {
+                    Some(r) => r.offer(&link, net.port, floor).await,
+                    None => std::future::pending().await,
+                }
+            };
             tokio::select! {
                 biased;
                 _=&mut revoked=>break,
+                changed=updates.changed()=>{ if changed.is_err() {break;} },
                 _=calls.join_next(),if !calls.is_empty()=>{},
-                (seq,offer)=signal::wait(&link,net.port,floor,None)=>{
+                (seq,offer)=offer=>{
                     if advance(&path,seq).is_err(){
                         tracing::warn!("private route suspended: could not save negotiation sequence");
                         break;
@@ -616,14 +742,20 @@ fn listen(state: &Arc<AppState>, id: &str, device: Device, net: rtc::Network) ->
                     let lease=lease.clone();
                     let link=link.clone();
                     let net=net.clone();
+                    let route=route.expect("active discovery");
                     calls.spawn(async move {
-                        if serve(state,lease,link,net,seq,offer).await.is_err(){
+                        if serve(state,lease,link,net,route,seq,offer).await.is_err(){
                             tracing::warn!("private negotiation ended without a usable route");
                         }
                     });
                 }
             }
         }
+        state
+            .private_listeners
+            .lock()
+            .expect("private listeners")
+            .remove(&lease.id);
     });
     Ok(())
 }
@@ -633,6 +765,7 @@ async fn serve(
     lease: PairLease,
     link: Arc<Link>,
     net: rtc::Network,
+    route: discovery::Route,
     seq: u64,
     offer: signal::Signal,
 ) -> Result<()> {
@@ -643,18 +776,19 @@ async fn serve(
         let (tls, certificate) = rtc::server()?;
         let sdp = pc.local(Some(offer.sdp)).await?;
         ensure!(offer.expires > now()? && lease.valid());
-        signal::send(
-            &link,
-            net.port,
-            seq,
-            signal::Signal {
-                nonce,
-                expires: now()? + 60,
-                sdp,
-                certificate: Some(certificate),
-            },
-        )
-        .await?;
+        route
+            .answer(
+                &link,
+                net.port,
+                seq,
+                signal::Signal {
+                    nonce,
+                    expires: now()? + 60,
+                    sdp,
+                    certificate: Some(certificate),
+                },
+            )
+            .await?;
         Ok::<_, anyhow::Error>((pc, incoming, tls))
     })
     .await??;
