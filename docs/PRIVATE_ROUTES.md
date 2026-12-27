@@ -32,6 +32,11 @@ is the optimized build option. See the [adapter protocol and distribution
 notes](../rendezvous/README.md) before sharing builds. A normal Core build
 does not start the adapter or serve the enrollment endpoint.
 
+When upgrading the preview, update the Freenet helpers on both ends of
+discovery together. The [new contract build](../rendezvous/README.md)
+removes machine-specific paths and changes mailbox addresses. Old helpers
+cannot discover new ones. Keep saved pairings and their sequence counters.
+
 ### Check compatibility before sharing a build
 
 The [Linux compatibility check](../tests/private/check) uses the Core
@@ -376,9 +381,9 @@ For relay password replacement see [Rotation and loss](../rendezvous/relay/READM
 - The terminal reports `direct` or `TURN` after mutual authentication. The
   first negotiation has a 55-second deadline. Check node availability, the
   helper beside each executable, clock, approval, matching contract digest,
-   discovery reachability and ICE settings on failure. For “No usable relay”,
-   check the endpoint's TURN port, credentials, protocol, TLS certificate
-   and key exchange support. Use a fresh login after correcting the settings.
+  discovery reachability and ICE settings on failure. For “No usable relay”,
+  check the endpoint's TURN port, credentials, protocol, TLS certificate
+  and key exchange support. Use a fresh login after correcting the settings.
 - An established connection can outlive both Freenet nodes. After a loss the
   gateway renegotiates with backoff. This needs Freenet again. It keeps the
   same origin and existing valid session, discards failed requests and never
@@ -411,6 +416,9 @@ mounts with a dedicated host. Matching builds support same-frame GET links,
 bounded media ranges and selected WebSocket apps. Including Core's web client
 files also enables the hub dashboard, isolated modules and single-use cookie
 handoffs to local apps. Peer apps and dashboard recovery remain unsupported.
+Local module `download.prepare` requests require a separate file choice
+in the pairing tab and a browser with `showSaveFilePicker`. The client
+streams one verified attachment at a time (256 MiB and five minutes maximum).
 Keep app bootstrap files and workers off the pairing origin. Follow the
 website checkout's `private/README.md` for the exact host and file split.
 
@@ -420,6 +428,9 @@ and verifies the generation before sending the existing session cookie.
 The replacement connection serves future requests only. No activation,
 handoff, socket or application request is repeated. A hub restart requires
 a fresh login. Losing the tab or a worker binding can require reopening apps.
+The pairing tab checks existing worker bindings when visible. A lost binding
+never transfers to another document. Copy unsaved work before closing a view
+that has stopped responding.
 
 Inside a private tunnel, `GET /api/v1/services` adds `private_target` for
 eligible mounts without URL userinfo, query or fragment. The value identifies
@@ -472,7 +483,8 @@ Revocation ends future access and cannot undo an operation already accepted.
 
 1. Explicit enrollment and independently operated Freenet nodes or
    pair-scoped HTTPS mailboxes are acceptable.
-2. Users can opt into independently operated relays with onward UDP reachability.
+2. Users can opt into independently operated TURN servers with onward UDP
+   reachability or a dedicated pair relay selected by both endpoints.
 3. A separate, privileged browser profile is the initial client experience.
    Existing saved routes never switch to this identity implicitly.
 4. A trusted single-user Linux machine can dedicate loopback addresses to

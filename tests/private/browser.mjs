@@ -60,7 +60,7 @@ test("browser pairing, mailbox rotation, reconnect, hub restart and revocation",
     const { host, authorization, cookie } = req.headers;
     if (host === `pair.${zone}` && req.method === "GET" && !cookie && !authorization) {
       const path = req.url === "/private/" ? "/private/index.html" : req.url;
-      if (/^\/(assets\/logo\.png|private\/(index\.html|private\.css|(?:private|workspace|storage|wasm_exec)\.js|route\.wasm))$/.test(path)) {
+      if (/^\/(assets\/logo\.png|private\/(index\.html|private\.css|(?:private|workspace|downloads|storage|wasm_exec)\.js|route\.wasm))$/.test(path)) {
         return res.writeHead(200, { "content-type": types[extname(path)] }).end(read("root" + path));
       }
     }
@@ -195,6 +195,7 @@ fleet=false
   };
   await login();
   await page.waitForSelector("#connect:enabled");
+  assert.match(await page.innerText("#status"), /offer may have arrived/);
   assert.deepEqual(attempts, [1]);
   await page.reload();
   await page.click("#restore");
@@ -236,6 +237,7 @@ fleet=false
   };
   await resume("pair");
   await page.waitForSelector("#retry:enabled");
+  assert.match(await page.innerText("#progress"), /Mailbox rejected the credential/);
   assert.deepEqual(offers, [204, 401]);
   assert.deepEqual(attempts, [1, 2, 3]);
   assert.equal(answers, 1);
