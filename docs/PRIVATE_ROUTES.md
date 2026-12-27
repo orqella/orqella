@@ -413,7 +413,9 @@ uses an operator-controlled HTTPS wildcard for the pairing document,
 app dashboard and per-app origins. Installing a new eligible local web app
 requires no new DNS or certificate entry. The dashboard lists configured
 mounts with a dedicated host. Matching builds support same-frame GET links,
-bounded media ranges and selected WebSocket apps. Including Core's web client
+root-relative GET redirects within one app, bounded media ranges, selected
+WebSocket apps and two server-sent event streams (8 MiB and five minutes
+each). No redirect on POST, range or single-use sign-in. Including Core's web client
 files also enables the hub dashboard, isolated modules and single-use cookie
 handoffs to local apps. Peer apps and dashboard recovery remain unsupported.
 Local module `download.prepare` requests require a separate file choice
