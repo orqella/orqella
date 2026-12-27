@@ -200,6 +200,29 @@ online. Retire the old adapter separately to prevent further mailbox use.
   Revoke and re-enroll after loss, interrupted enrollment or a canonical
   host/port change. A stale file alone cannot revive revoked access.
 
+## Standalone browser app preview
+
+The default standalone build lists machines. A separate optional build
+uses an operator-controlled HTTPS wildcard for the pairing document,
+app dashboard and per-app origins. Installing a new eligible local web app
+requires no new DNS or certificate entry. The dashboard lists configured
+mounts with a dedicated host. This preview supports a subset of HTTP apps;
+the main shell, module SDK, handoffs and app WebSockets are not included.
+Keep app bootstrap files and workers off the pairing origin. Follow the
+website checkout's `private/README.md` for the exact host and file split.
+
+Inside a private tunnel, `GET /api/v1/services` adds `private_target` for
+eligible mounts without URL userinfo, query or fragment. The value identifies
+the configured ID, host, upstream URL and proxy options. It is public and
+conveys no access. The preview requires the value, rechecks the catalog at
+launch and sends `X-Orqella-Private-Target` when redeeming an app code and
+using the app grant. Core consumes the condition before proxying, requires
+a matching local mount and checks the actual configuration snapshot before
+dialing. A changed destination stops the request. Other clients can still
+use the existing app grant flow. Never reuse an identical mount and upstream
+address for an unrelated application: configuration alone cannot detect
+a different process listening at that address.
+
 ## Protocol and trust boundaries
 
 Each enrollment has independent ML-DSA-65 keys at both ends and a random

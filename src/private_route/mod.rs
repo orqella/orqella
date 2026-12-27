@@ -45,6 +45,44 @@ pub(crate) fn permits(access: Option<&AccessLease>) -> bool {
     }
 }
 
+// A condition on an already authorized local app request, never a grant.
+// Don't derive public identifiers from URLs containing credentials.
+#[derive(Clone)]
+pub(crate) struct AppTarget(pub String);
+
+pub(crate) fn app_target(mount: &crate::config::ProxyConfig) -> Option<String> {
+    let url = url::Url::parse(&mount.base_url).ok()?;
+    if !url.username().is_empty()
+        || url.password().is_some()
+        || url.query().is_some()
+        || url.fragment().is_some()
+    {
+        return None;
+    }
+    let fields = (
+        "orqella/private-app/1",
+        &mount.id,
+        mount.host.as_deref()?,
+        &mount.base_url,
+        mount.frame,
+        mount.rewrite_origin,
+        mount.websocket,
+    );
+    Some(fingerprint(&serde_json::to_vec(&fields).ok()?))
+}
+
+pub(crate) fn catalog_row(
+    mut row: serde_json::Value,
+    mount: &crate::config::ProxyConfig,
+) -> serde_json::Value {
+    if AUTHENTICATED.try_with(|_| ()).is_ok()
+        && let Some(target) = app_target(mount)
+    {
+        row["private_target"] = target.into();
+    }
+    row
+}
+
 fn now() -> Result<u64> {
     Ok(SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs())
 }

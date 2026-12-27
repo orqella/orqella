@@ -1805,14 +1805,17 @@ async fn services(State(state): State<Arc<AppState>>) -> Response {
         .proxy
         .iter()
         .map(|mount| {
-            json!({
+            let row = json!({
                 "id": mount.id,
                 "title": if mount.title.is_empty() { &mount.id } else { &mount.title },
                 "base_url": crate::config::redact_url_userinfo(&mount.base_url),
                 "host": mount.host,
                 "websocket": mount.websocket,
                 "kind": "web-service",
-            })
+            });
+            #[cfg(feature = "private-route")]
+            let row = crate::private_route::catalog_row(row, mount);
+            row
         })
         .collect();
     Json(services).into_response()

@@ -188,6 +188,16 @@ pub(crate) async fn handle_config(
     rest: String,
     request: Request<Body>,
 ) -> Response {
+    // Compare against the exact snapshot used to dial. Configuration can
+    // change between private dispatch, cookie authorization and this point.
+    #[cfg(feature = "private-route")]
+    if let Some(expected) = request
+        .extensions()
+        .get::<crate::private_route::AppTarget>()
+        && crate::private_route::app_target(&config).as_deref() != Some(expected.0.as_str())
+    {
+        return StatusCode::PRECONDITION_FAILED.into_response();
+    }
     let request_host = request
         .headers()
         .get(header::HOST)
@@ -938,6 +948,44 @@ mod tests {
             frame: false,
             rewrite_origin,
         }
+    }
+
+    #[cfg(feature = "private-route")]
+    #[tokio::test]
+    async fn stale_browser_post_stops_before_dialing_a_replacement() -> anyhow::Result<()> {
+        let home = tempfile::tempdir()?;
+        let state = AppState::new(
+            crate::config::Paths::from_root(home.path())?,
+            Default::default(),
+        )
+        .await?;
+        let original = proxy_config(false);
+        let expected = crate::private_route::app_target(&original).unwrap();
+        let mut changed = original;
+        changed.base_url = "http://127.0.0.1:0".into();
+        let request = Request::post("/p/comfyui/save")
+            .header("host", "comfyui.orqella.localhost")
+            .extension(crate::private_route::AppTarget(expected))
+            .body(Body::from("once"))?;
+        let response = handle_config(state, changed, "save".into(), request).await;
+        assert_eq!(response.status(), StatusCode::PRECONDITION_FAILED);
+        Ok(())
+    }
+
+    #[cfg(feature = "private-route")]
+    #[test]
+    fn private_app_target_survives_rename_but_rejects_replacement() {
+        use crate::private_route::app_target;
+        let mut config = proxy_config(false);
+        let target = app_target(&config).unwrap();
+        config.title = "Renamed".into();
+        assert_eq!(app_target(&config).unwrap(), target);
+        config.base_url = "http://127.0.0.1:8189".into();
+        assert_ne!(app_target(&config).unwrap(), target);
+        config.base_url = "http://user:secret@127.0.0.1:8188".into();
+        assert!(app_target(&config).is_none());
+        config.base_url = "http://127.0.0.1:8188/?secret".into();
+        assert!(app_target(&config).is_none());
     }
 
     #[test]

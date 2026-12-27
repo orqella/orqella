@@ -732,9 +732,23 @@ async fn dispatch(
     {
         return StatusCode::FORBIDDEN.into_response();
     }
+    let target_header = "x-orqella-private-target";
+    if req.headers().get_all(target_header).iter().nth(1).is_some() {
+        return StatusCode::BAD_REQUEST.into_response();
+    }
+    let condition = req.headers_mut().remove(target_header);
     if let Some((mount, node)) = http::app_route_for_state(&state, req.headers()) {
         if req.headers().contains_key("x-orqella-page-host") {
             return StatusCode::FORBIDDEN.into_response();
+        }
+        if let Some(expected) = condition {
+            let Some(target) = state.config().proxy(&mount).and_then(app_target) else {
+                return StatusCode::PRECONDITION_FAILED.into_response();
+            };
+            if node.is_some() || expected != target.as_str() {
+                return StatusCode::PRECONDITION_FAILED.into_response();
+            }
+            req.extensions_mut().insert(AppTarget(target));
         }
         let prefix = node.map(|node| format!("/n/{node}")).unwrap_or_default();
         let Ok(uri) = format!("{prefix}/p/{mount}{}", req.uri()).parse() else {
@@ -745,10 +759,11 @@ async fn dispatch(
         let config = state.config();
         let expected = format!("{}:{}", config.canonical_host(), config.server.port);
         let path = req.uri().path();
-        if req
-            .headers()
-            .get("host")
-            .is_none_or(|v| v != expected.as_str())
+        if condition.is_some()
+            || req
+                .headers()
+                .get("host")
+                .is_none_or(|v| v != expected.as_str())
             || path.starts_with("/api/v1/peer/")
             || path.starts_with("/api/v1/private/")
             || matches!(
