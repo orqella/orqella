@@ -142,7 +142,51 @@ launcher opens the system browser, leaves the current Desktop dashboard
 and startup settings intact, and supervises one private gateway. Stop it
 from settings or exit Desktop. A Serve browser tab runs independently.
 
-## Prepare a lightweight mailbox (Linux preview)
+## Invite a phone by QR (Linux hub preview)
+
+Use a private, unrecorded interactive terminal with `qrencode` on the hub.
+The invitation lasts five minutes, including both comparisons. Keep clocks
+in sync. The mobile app needs a camera; the computer only displays a code.
+The manual flow below stays available.
+
+1. Build the mailbox and place its companion as described below. Use a
+   **new directory and new setup credential per attempt**. On the trusted
+   mailbox host, in a private directory outside backups:
+
+   ```sh
+   umask 077
+   mkdir phone-inbox && openssl rand -hex 32 > phone-inbox/owner
+   oq-mailbox LISTEN_PORT NODE_PORT phone-inbox --invite
+   ```
+
+   Stop if directory creation or credential generation failed. Expose only
+   the [specified paths](../rendezvous/mailbox/WIRE.md#one-time-phone-setup)
+   via an operator-controlled HTTPS proxy supporting TLS 1.3 with
+   X25519MLKEM768. Transfer `owner` privately to the hub (mode 0600).
+   This is a single-use mailbox setup credential. Keep it separate from
+   Orqella's administrator token and the eventual phone credential.
+2. On the hub, run `orqella private invite "My phone" https://mail.example /private/path/owner`.
+   Supply the exact lowercase HTTPS DNS origin with no path or trailing
+   slash. Omit port 443. Do not display the code in a shared terminal.
+3. In Mobile choose **Private network → Scan hub invitation**. Check the
+   mailbox address before sending. Compare the **whole request fingerprint**
+   on both devices. Only if it matches, enter `APPROVE` followed by a space
+   and the final eight characters from the phone. This creates a full
+   dashboard grant immediately.
+4. Compare the **whole approval fingerprint** the hub displays with the
+   value on the phone. Confirm on the phone to connect. Saving the pairing
+   is optional. The first login receives a fresh mailbox credential with
+   the encrypted approval. Future private logins require the value of
+   `phone-inbox/token`; deliver that separately through a trusted channel.
+
+The adapter now serves that pair. Retire both copies of `owner` and stop
+forwarding the temporary setup paths. For a restart, use the same directory
+without `--invite`. Never remove the `started` marker to reuse an invitation.
+If anything fails, check `orqella private status`, revoke any abandoned grant,
+retire the mailbox and start over with fresh state. Cancelling on the
+phone cannot withdraw an approval that the hub already issued.
+
+## Prepare a lightweight mailbox manually (Linux preview)
 
 After approving the phone or browser, run on the hub:
 

@@ -1,4 +1,5 @@
 //! Single-pair, initiating-side adapter. See WIRE.md.
+mod invite;
 use aws_lc_rs::signature::{ML_DSA_65, UnparsedPublicKey};
 use axum::{
     Router,
@@ -66,55 +67,43 @@ fn parse_origin(value: &str) -> Option<HeaderValue> {
     HeaderValue::from_str(value).ok()
 }
 
+fn credential(path: &Path) -> io::Result<String> {
+    private_file(path, false)?;
+    let text = fs::read_to_string(path)?;
+    let token = text.strip_suffix('\n').unwrap_or(&text);
+    if !invite::valid(token.as_bytes()) {
+        return Err(io::Error::other("invalid credential file"));
+    }
+    Ok(format!("Bearer {token}"))
+}
+
 #[tokio::main(worker_threads = 2)]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args: Vec<_> = env::args().collect();
     if !(4..=5).contains(&args.len()) {
-        return Err("usage: oq-mailbox LISTEN_PORT NODE_PORT PAIR_DIR [WEB_ORIGIN]".into());
+        return Err(
+            "usage: oq-mailbox LISTEN_PORT NODE_PORT PAIR_DIR [WEB_ORIGIN|--invite]".into(),
+        );
     }
     let listen: u16 = args[1].parse()?;
     let port: u16 = args[2].parse()?;
     let dir = Path::new(&args[3]);
-    let origin = args
-        .get(4)
-        .map(|s| parse_origin(s).ok_or("invalid HTTPS origin"))
-        .transpose()?;
     let helper = env::current_exe()?.with_file_name("orqella-freenet");
     if port == 0 || port == listen || !helper.is_file() {
         return Err("invalid node port or missing companion".into());
     }
     private_file(dir, true)?;
-    private_file(&dir.join("token"), false)?;
-    let text = fs::read_to_string(dir.join("token"))?;
-    let token = text.strip_suffix('\n').unwrap_or(&text);
-    if token.len() != 64
-        || !token
-            .bytes()
-            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-    {
-        return Err("invalid token file".into());
-    }
-    let key = |name| -> io::Result<Public> {
-        fs::read(dir.join(name))?
-            .try_into()
-            .map_err(|_| io::Error::other("invalid public key"))
+    let app = if args.get(4).is_some_and(|s| s == "--invite") {
+        invite::router(dir, helper, port)?
+    } else {
+        let origin = args
+            .get(4)
+            .map(|s| parse_origin(s).ok_or("invalid HTTPS origin"))
+            .transpose()?;
+        Router::new()
+            .fallback(handle)
+            .with_state(Arc::new(load(dir, helper, port, origin)?))
     };
-    let client = key("client.pub")?;
-    let hub = key("hub.pub")?;
-    if client == hub {
-        return Err("expected distinct public keys".into());
-    }
-    let state = Bridge {
-        helper,
-        port,
-        client,
-        hub,
-        bearer: format!("Bearer {token}"),
-        origin,
-        slots: Semaphore::new(2),
-        budget: Mutex::new(Instant::now()),
-    };
-    let app = Router::new().fallback(handle).with_state(Arc::new(state));
     let listener = TcpListener::bind(("127.0.0.1", listen)).await?;
     let local = listener.local_addr()?;
     if local.port() == port {
@@ -123,6 +112,30 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     println!("listening {local}");
     axum::serve(listener, app).await?;
     Ok(())
+}
+
+fn load(dir: &Path, helper: PathBuf, port: u16, origin: Option<HeaderValue>) -> io::Result<Bridge> {
+    let bearer = credential(&dir.join("token"))?;
+    let key = |name| -> io::Result<Public> {
+        fs::read(dir.join(name))?
+            .try_into()
+            .map_err(|_| io::Error::other("invalid public key"))
+    };
+    let client = key("client.pub")?;
+    let hub = key("hub.pub")?;
+    if client == hub {
+        return Err(io::Error::other("expected distinct public keys"));
+    }
+    Ok(Bridge {
+        helper,
+        port,
+        client,
+        hub,
+        bearer,
+        origin,
+        slots: Semaphore::new(2),
+        budget: Mutex::new(Instant::now()),
+    })
 }
 
 fn single(headers: &HeaderMap, name: HeaderName) -> Option<&HeaderValue> {

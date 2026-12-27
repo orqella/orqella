@@ -3,7 +3,7 @@
 One optional, operator-selected **HTTPS origin**. Provision a separate bearer
 per client/hub pair over a trusted channel. The bridge pins the client's
 offer verification key and the hub's answer verification key (raw ML-DSA-65,
-1,952 bytes each). No keys or port in a request. The hub keeps using its
+1,952 bytes each). No keys or port in a signaling request. The hub keeps using its
 own local node. This interface only serves the initiating side.
 
 Both operations are POST, no query or trailing slash. Send exactly:
@@ -49,6 +49,51 @@ bridge. `PAIR_DIR` (0700) contains `token` (0600, 64 lowercase hex characters,
 optional final LF), `client.pub` and `hub.pub` (raw bytes). One process per
 pair. Omit WEB_ORIGIN to disable browser origins, or supply for example
 `https://client.example` (no trailing slash).
+
+## One-time phone setup
+
+`oq-mailbox LISTEN_PORT NODE_PORT PAIR_DIR --invite` explicitly enables
+native setup for an unused directory containing only `owner` (same format
+and permissions as `token`). Normal mode has no enrollment routes. The
+hub CLI gets a private copy of `owner`. The operator must allow five extra
+exact paths during enrollment. No CORS, Origin, cookies, compression,
+automatic retries or redirects. Use the above POST headers and TLS 1.3
+with X25519MLKEM768. Successful writes and empty polls return 204; data
+returns 200 with `application/octet-stream`. Poll at one-second intervals.
+Bound each request to eight seconds and 16,384 bytes. The setup handler
+admits four concurrent bodies, burst 16, replenished at eight per second.
+
+The QR encodes `OQ1 ORIGIN EXPIRES SECRET` as ASCII, single spaces, no
+newline. ORIGIN is an exact canonical HTTPS DNS origin. EXPIRES is decimal
+Unix seconds, at most 300 seconds ahead. SECRET is a fresh 32-byte AES key
+in lowercase hex. `phone` is lowercase hex SHA-256 of the entire QR string.
+`seal(key, aad, data)` is AES-256-GCM with a fresh random 12-byte nonce
+prepended and 16-byte tag appended. AAD strings use ASCII.
+
+| Path under `/v1/pair/` | Bearer | Body and behavior |
+| --- | --- | --- |
+| `begin` | owner | 64 ASCII bytes of `phone`. Create `started` exclusively, start a monotonic 300-second deadline. |
+| `request` | phone | One `seal(SECRET, "request:" + phone, R)` where R is the raw 1,952-byte device ML-DSA-65 key followed by a fresh 1,184-byte ML-KEM-768 encapsulation key. |
+| `read` | owner | Empty. Poll for the encrypted request. |
+| `finish` | owner | Once after explicit approval: 64 ASCII bytes of the new independent signaling bearer, raw device and hub verification keys in that order, then the encrypted response below. Pin both keys, activate signaling and close owner access. |
+| `receive` | phone | Empty. Poll for the encrypted response; take it once and close phone access. A lost reply requires fresh setup. |
+
+Compare lowercase hex SHA-256 of R on both devices **before** approving.
+The hub encapsulates to the phone's ML-KEM key, obtaining ciphertext C
+(1,088 bytes) and shared secret K. Let A be `approval:` + phone + `:` +
+the compared request digest. The response is
+`seal(SECRET, A, C || seal(K, A, bearer || approval))`, where `||` means
+concatenation. The canonical Core approval has the invitation's expiry or
+earlier. Compare its lowercase hex SHA-256 before first login. The bearer
+is the same 64 ASCII bytes as the prefix of `finish`. The operator sees the
+two public signing keys and bearer during provisioning. The QR key, K,
+plaintext approval and device private keys stay with the endpoints.
+
+Only the signaling files persist beyond setup, along with `started` and
+the operator-supplied `owner` file. Retire the setup credential, remove
+the five setup routes from the proxy and restart in normal mode when
+needed. Failures can leave partial files or a live hub grant. See the
+[hub recovery steps](../../docs/PRIVATE_ROUTES.md#invite-a-phone-by-qr-linux-hub-preview).
 
 ## Operator boundary
 

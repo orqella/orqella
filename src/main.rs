@@ -488,6 +488,12 @@ enum UpdateCommand {
 #[cfg(feature = "private-route")]
 #[derive(Subcommand)]
 enum PrivateCommand {
+    /// Hub: show a five-minute phone invitation on a private terminal.
+    Invite {
+        name: String,
+        origin: String,
+        owner_file: PathBuf,
+    },
     /// Client: create a ten-minute device request.
     Request { output: PathBuf },
     /// Hub: authorize full dashboard access for one verified device.
@@ -546,6 +552,28 @@ async fn private_command(paths: &Paths, config: &Config, command: PrivateCommand
     use reqwest::Method;
     use serde_json::json;
     match command {
+        PrivateCommand::Invite {
+            name,
+            origin,
+            owner_file,
+        } => {
+            let invitation = private_route::Invitation::scan(&origin, &owner_file, &name).await?;
+            let request = invitation.confirm(&name).await?;
+            let approval = daemon_json(
+                paths,
+                config,
+                Method::POST,
+                "/api/v1/private/approve",
+                Some(json!({"request":request,"name":name,"kind":"mobile"})),
+            )
+            .await
+            .context("Check private status and revoke any unexpected grant before restarting.")?;
+            let digest = invitation.publish(approval).await.context(
+                "Delivery uncertain. Revoke the new grant and retire the mailbox before starting over.")?;
+            println!(
+                "Compare this approval fingerprint on the phone before connecting:\n{digest}\nIf the phone did not receive it or the values differ, revoke the grant and retire the mailbox."
+            );
+        }
         PrivateCommand::Request { output } => println!(
             "Request fingerprint: {}",
             private_route::request(paths, &output)?
