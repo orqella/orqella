@@ -44,6 +44,8 @@ mod module_pages;
 mod modules;
 mod pairing;
 mod paths;
+#[cfg(feature = "private-route")]
+pub(crate) mod peer_apps;
 mod peer_routes;
 
 pub(crate) use peer_routes::constant_time_eq;
@@ -782,6 +784,19 @@ pub fn router(state: Arc<AppState>) -> Router {
     {
         router = router
             .route(
+                "/api/v1/apps/target",
+                post(peer_apps::resolve).layer(DefaultBodyLimit::max(1024)),
+            )
+            .route("/api/v1/peer/app-target/{mount}", get(peer_apps::describe))
+            .route(
+                "/api/v1/peer/checked/{pin}/p/{mount}/",
+                any(peer_apps::root),
+            )
+            .route(
+                "/api/v1/peer/checked/{pin}/p/{mount}/{*path}",
+                any(peer_apps::path),
+            )
+            .route(
                 "/api/v1/private/relay",
                 post(crate::private_route::set_relay).layer(DefaultBodyLimit::max(1024)),
             )
@@ -953,7 +968,8 @@ async fn host_and_csrf(
         // independently verified daemon identity before accepting that relay.
         if !origin_allowed_state(&state, origin)
             && !(origin == "null" && module_sandbox_path(path))
-            && !(path.starts_with("/api/v1/peer/proxy/")
+            && !((path.starts_with("/api/v1/peer/proxy/")
+                || path.starts_with("/api/v1/peer/checked/"))
                 && peer_authorized(&state, request.headers()))
         {
             return (StatusCode::FORBIDDEN, "origin is not allowed").into_response();

@@ -256,7 +256,10 @@ pub(crate) async fn handle_config(
         }
         // Privileged path-mode requests do not own an app cookie jar.
         // Authenticated peer routes carry their hub's filtered app cookies.
-        if !host_mode && !parts.uri.path().starts_with("/api/v1/peer/proxy/") {
+        if !host_mode
+            && !parts.uri.path().starts_with("/api/v1/peer/proxy/")
+            && !parts.uri.path().starts_with("/api/v1/peer/checked/")
+        {
             parts.headers.remove(header::COOKIE);
         }
         return match WebSocketUpgrade::from_request_parts(&mut parts, &state).await {
@@ -705,6 +708,9 @@ fn skip_request_header(name: &str) -> bool {
             | "x-orqella-bootstrap"
             | "x-orqella-bridge-token"
             | "x-orqella-peer-token"
+            | "x-orqella-fleet-node"
+            | "x-orqella-fleet-login"
+            | "x-orqella-private-target"
             | "x-orqella-app-mode"
             | "x-orqella-app-handoff"
             | "x-orqella-home"

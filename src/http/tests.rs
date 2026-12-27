@@ -5,6 +5,8 @@ use super::updates::update_target_block;
 use super::*;
 use axum::http::HeaderValue;
 
+#[cfg(all(feature = "private-route", target_os = "linux"))]
+mod checked_apps;
 #[cfg(target_os = "linux")]
 pub(super) mod peer_wss;
 

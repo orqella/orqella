@@ -92,6 +92,8 @@ async fn independent_app_is_scoped_to_the_native_grant_machine_and_verified_devi
         State(state.clone()),
         headers,
         Json(Launch {
+            #[cfg(feature = "private-route")]
+            private_target: None,
             mount: app.mount.clone(),
             node: "local".into(),
             host: app.app_host.clone(),

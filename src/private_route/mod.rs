@@ -19,6 +19,8 @@ pub use client::{
 };
 pub(crate) use discovery::Listeners;
 pub(crate) use graphical::{Pending, invitation, stage};
+#[cfg(all(test, target_os = "linux"))]
+pub(crate) use hub::authenticated_dispatch;
 pub use hub::provision_mailbox;
 pub(crate) use hub::{approve, binding, mailbox_keys, network, resume, save_network};
 pub(crate) use hub::{set_discovery, set_relay};

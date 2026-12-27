@@ -23,6 +23,8 @@ pub(super) struct Launch {
     node: String,
     #[serde(default)]
     handoff: bool,
+    #[cfg(feature = "private-route")]
+    private_target: Option<String>,
 }
 
 #[derive(PartialEq, Eq)]
@@ -30,6 +32,8 @@ struct Target {
     host: String,
     mount: String,
     node: String,
+    #[cfg(feature = "private-route")]
+    checked: Option<peer_apps::Checked>,
 }
 
 struct Grant {
@@ -169,8 +173,37 @@ pub(super) async fn issue(
         mount,
         node,
         handoff,
+        #[cfg(feature = "private-route")]
+        private_target,
     } = launch;
-    let target = Target { host, mount, node };
+    #[cfg(feature = "private-route")]
+    let checked = if let Some(value) = private_target {
+        let Some(AccessLease::Session {
+            pair: Some(pair), ..
+        }) = crate::pairing::current_access()
+        else {
+            return StatusCode::FORBIDDEN.into_response();
+        };
+        if !pair.private_route || !pair.valid() {
+            return StatusCode::FORBIDDEN.into_response();
+        }
+        let Some(condition) = HeaderValue::from_str(&value)
+            .ok()
+            .and_then(|v| peer_apps::check(&state, &node, &mount, &v))
+        else {
+            return StatusCode::PRECONDITION_FAILED.into_response();
+        };
+        Some(condition)
+    } else {
+        None
+    };
+    let target = Target {
+        host,
+        mount,
+        node,
+        #[cfg(feature = "private-route")]
+        checked,
+    };
     let Some(session) =
         cookie_value(&headers, "orqella_session").filter(|s| state.session_valid(s))
     else {
@@ -319,6 +352,8 @@ pub(super) fn check(
         host: host_name(headers).ok_or_else(denied)?.to_ascii_lowercase(),
         mount: mount.to_owned(),
         node: node.unwrap_or("local").to_owned(),
+        #[cfg(feature = "private-route")]
+        checked: request.extensions().get::<peer_apps::Checked>().cloned(),
     };
     let prefix = match node {
         Some(id) => format!("/n/{id}/p/{mount}"),

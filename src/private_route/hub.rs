@@ -1001,7 +1001,7 @@ async fn serve(
                         let app=app.clone();
                         let lease=lease.clone();
                         async move {
-                            let response=AUTHENTICATED.scope(lease.id,dispatch(state,app,lease,req)).await;
+                            let response=authenticated_dispatch(state,app,lease,req).await;
                             Ok::<_,std::convert::Infallible>(response)
                         }
                     });
@@ -1029,6 +1029,17 @@ fn valid_page_host(headers: &HeaderMap) -> bool {
             .is_some_and(|v| {
                 v.len() == 48 && v.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
             })
+}
+
+pub(crate) async fn authenticated_dispatch(
+    state: Arc<AppState>,
+    app: Router,
+    lease: PairLease,
+    req: HttpRequest<hyper::body::Incoming>,
+) -> Response {
+    AUTHENTICATED
+        .scope(lease.id, dispatch(state, app, lease, req))
+        .await
 }
 
 async fn dispatch(
@@ -1074,11 +1085,16 @@ async fn dispatch(
         if req.headers().contains_key("x-orqella-page-host") {
             return StatusCode::FORBIDDEN.into_response();
         }
-        if let Some(expected) = condition {
+        if let (Some(node), Some(expected)) = (&node, &condition) {
+            let Some(target) = http::peer_apps::check(&state, node, &mount, expected) else {
+                return StatusCode::PRECONDITION_FAILED.into_response();
+            };
+            req.extensions_mut().insert(target);
+        } else if let Some(expected) = condition {
             let Some(target) = state.config().proxy(&mount).and_then(app_target) else {
                 return StatusCode::PRECONDITION_FAILED.into_response();
             };
-            if node.is_some() || expected != target.as_str() {
+            if expected != target.as_str() {
                 return StatusCode::PRECONDITION_FAILED.into_response();
             }
             req.extensions_mut().insert(AppTarget(target));

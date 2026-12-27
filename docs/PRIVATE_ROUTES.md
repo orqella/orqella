@@ -424,7 +424,7 @@ root-relative GET redirects within one app, bounded media ranges, selected
 WebSocket apps and two server-sent event streams (8 MiB and five minutes
 each). No redirect on POST, range or single-use sign-in. Including Core's web client
 files also enables the hub dashboard, isolated modules and single-use cookie
-handoffs to local apps. Peer apps remain unsupported.
+handoffs to local or verified peer apps. The app picker remains local.
 **Shells and recovery** can open the embedded dashboard or an eligible
 installation once, including a retained known-good version. This chooser
 does not change preferences or defaults. Switching from an open dashboard
@@ -462,6 +462,26 @@ dialing. A changed destination stops the request. Other clients can still
 use the existing app grant flow. Never reuse an identical mount and upstream
 address for an unrelated application: configuration alone cannot detect
 a different process listening at that address.
+
+For a module's `app.open` on another machine, the trusted tab checks
+`POST /api/v1/apps/target` at resolution and again before requesting the
+grant. Both daemons must include `private-route`. The paired hub sees
+the app traffic. It uses the selected, independently authorized HTTPS
+peer route with certificate verification and hybrid TLS. A LAN HTTP URL,
+ambiguous machine, unsupported destination or denied request fails closed.
+There is no automatic route change. Use the actual machine ID and a
+dedicated host. The peer's frame policy must permit the hub's shell origin.
+
+Only the hub sends peer credentials. It asks `GET /api/v1/peer/app-target/{mount}`
+for the machine ID and configuration fingerprint without app cookies or a
+sign-in URL. The resulting `private_target` binds the route, including the
+pair generation when present, and the peer's machine and mount. Pass it to
+`POST /api/v1/apps/access` and on redemption, HTTP and socket requests.
+The grant rejects omission or substitution. The peer authenticates the hub
+again on `/api/v1/peer/checked/{pin}/p/{mount}/…` and verifies the pin against
+the same immutable configuration it uses to dial. An older peer cannot
+interpret the request as an ordinary proxy operation. After a change, check
+pending actions and request a fresh launch. Peer downloads remain disabled.
 
 ## Protocol and trust boundaries
 
