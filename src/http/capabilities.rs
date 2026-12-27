@@ -27,6 +27,8 @@ fn local() -> Support {
             "private.turn.tcp",
             #[cfg(feature = "private-route")]
             "private.discovery.https",
+            #[cfg(feature = "private-route")]
+            "private.relay.pair",
             #[cfg(all(feature = "private-route", target_os = "linux"))]
             "private.invitation",
             "modules.surfaces",

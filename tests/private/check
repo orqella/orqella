@@ -34,6 +34,15 @@ cargo fmt --all --check
 cargo clippy --locked --workspace --all-targets --features private-route -- -D warnings
 cargo test --locked --workspace --features private-route
 (
+  cd rendezvous/relay
+  test -z "$(gofmt -l .)"
+  bash build "$tmp/relay"
+  (cd "$tmp/relay" && sha256sum -c SHA256SUMS)
+  go test -mod=readonly -race -count=1 -timeout=45s ./...
+  go vet -mod=readonly ./...
+  git diff --exit-code HEAD -- go.mod go.sum
+)
+(
   cd "$mobile/tsnetbridge"
   go mod download
   go test -mod=readonly -race -count=1 ./...

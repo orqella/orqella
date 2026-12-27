@@ -20,9 +20,10 @@ pub use client::{
 pub(crate) use discovery::Listeners;
 pub(crate) use graphical::{Pending, invitation, stage};
 pub use hub::provision_mailbox;
-pub(crate) use hub::set_discovery;
 pub(crate) use hub::{approve, binding, mailbox_keys, network, resume, save_network};
+pub(crate) use hub::{set_discovery, set_relay};
 pub use invite::Invitation;
+pub use rtc::PairRelay;
 pub(crate) use selection::Challenge;
 pub use selection::Choice;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
@@ -166,6 +167,25 @@ fn read<T: DeserializeOwned>(path: &Path) -> Result<T> {
         .read_to_end(&mut data)?;
     ensure!(data.len() <= 32768, "oversized private route file");
     serde_json::from_slice(&data).map_err(|_| anyhow::anyhow!("invalid private route file"))
+}
+
+fn private_credential(file: &Path) -> Result<String> {
+    let input = util::open_read_no_follow(file)?;
+    ensure!(input.metadata()?.is_file());
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        ensure!(
+            input.metadata()?.permissions().mode() & 0o077 == 0,
+            "protect the credential file"
+        );
+    }
+    let mut value = String::new();
+    input.take(66).read_to_string(&mut value)?;
+    if value.ends_with('\n') {
+        value.pop();
+    }
+    Ok(value)
 }
 
 fn create(path: &Path, value: &impl Serialize) -> Result<String> {

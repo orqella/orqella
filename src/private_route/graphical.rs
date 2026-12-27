@@ -41,6 +41,7 @@ pub(crate) enum Action {
         id: Uuid,
         origin: String,
         name: String,
+        relay: Option<String>,
     },
     Read {
         id: Uuid,
@@ -189,9 +190,13 @@ pub(crate) async fn invitation(
     let id = match &action {
         Action::Review => {
             return match &pending.phase {
-                Phase::Ready(setup) => reply(
-                    json!({"id":pending.id,"origin":setup.origin,"expires":pending.expires,"https_discovery":setup.https_discovery}),
-                ),
+                Phase::Ready(setup) => {
+                    let mut info = json!({"id":pending.id,"origin":setup.origin,"expires":pending.expires,"https_discovery":setup.https_discovery});
+                    if let Some(relay) = &setup.pair_relay {
+                        info["relay"] = json!(relay.url);
+                    }
+                    reply(info)
+                }
                 _ => Status::CONFLICT.into_response(),
             };
         }
@@ -227,11 +232,17 @@ pub(crate) async fn invitation(
     }
     let mut pending = slot.take().expect("checked invitation");
     match action {
-        Action::Begin { origin, name, .. } => {
+        Action::Begin {
+            origin,
+            name,
+            relay,
+            ..
+        } => {
             let Phase::Ready(setup) = pending.phase else {
                 unreachable!()
             };
             if origin != setup.origin
+                || relay.as_ref() != setup.pair_relay.as_ref().map(|r| &r.url)
                 || name.trim().is_empty()
                 || name.len() > 80
                 || name.contains(char::is_control)
@@ -294,7 +305,9 @@ pub(crate) async fn invitation(
                 return Status::BAD_REQUEST.into_response();
             };
             let origin = exchange.https_discovery.then(|| exchange.origin.clone());
-            let Ok(approval) = hub::enroll_phone(&state, name, request, origin) else {
+            let Ok(approval) =
+                hub::enroll_phone(&state, name, request, origin, exchange.pair_relay.clone())
+            else {
                 return Status::CONFLICT.into_response();
             };
             let Ok(value) = serde_json::to_value(approval) else {
@@ -328,6 +341,40 @@ mod tests {
                 invitation(State(state.clone()), Json(action)),
             )
             .await
+    }
+
+    #[tokio::test]
+    async fn relay_review_requires_exact_url_and_keeps_password_private() -> Result<()> {
+        let home = tempfile::tempdir()?;
+        let state = AppState::new(Paths::from_root(home.path())?, Default::default()).await?;
+        let login = state.issue_session(None);
+        let url = "turns:relay.example:5349?transport=tcp";
+        let mut staged = setup();
+        let secret = "a".repeat(64);
+        staged.pair_relay = Some(PairRelay {
+            url: url.into(),
+            password: secret.clone(),
+        });
+        staged.validate()?;
+        let pending = Pending::new(&state, Phase::Ready(staged), now()? + 300);
+        let id = pending.id;
+        *state.phone_invitation.lock().await = Some(pending);
+        let reply = call(&state, &login, Action::Review).await;
+        let bytes = axum::body::to_bytes(reply.into_body(), 1024).await?;
+        let data: Value = serde_json::from_slice(&bytes)?;
+        assert_eq!(data["relay"], url);
+        assert!(!data.to_string().contains(&secret));
+        let action = Action::Begin {
+            id,
+            origin: "https://mail.example".into(),
+            name: "phone".into(),
+            relay: None,
+        };
+        assert_eq!(
+            call(&state, &login, action).await.status(),
+            Status::BAD_REQUEST
+        );
+        Ok(())
     }
 
     #[tokio::test]
@@ -374,6 +421,7 @@ mod tests {
         assert!(fields["expires"].is_u64());
         let wrong = Action::Begin {
             id,
+            relay: None,
             origin: "https://other.example".into(),
             name: "phone".into(),
         };

@@ -93,12 +93,66 @@ fn valid_ice_url(raw: &str) -> bool {
         }
     }
     // Existing UDP configurations may omit the port (3478).
-    let name = if host.contains(':') {
-        format!("[{host}]")
-    } else {
-        host.clone()
+    let name = match addr.strip_suffix(&format!(":{}", parsed.port)) {
+        Some(name) => name,
+        None if !raw.ends_with("?transport=tcp") => addr,
+        None => return false,
     };
-    addr == format!("{name}:{}", parsed.port) || (addr == name && !raw.ends_with("?transport=tcp"))
+    if let Ok(std::net::IpAddr::V6(ip)) = literal {
+        // The ICE parser compresses IPv6 and lowercases hex digits.
+        return name
+            .strip_prefix('[')
+            .and_then(|s| s.strip_suffix(']'))
+            .and_then(|s| s.parse::<std::net::Ipv6Addr>().ok())
+            == Some(ip);
+    }
+    name.eq_ignore_ascii_case(host)
+}
+
+/// This secret belongs to the hub alone. Never include it in a phone approval.
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PairRelay {
+    pub(super) url: String,
+    pub(super) password: String,
+}
+
+impl PairRelay {
+    pub fn from_file(url: String, path: &Path) -> Result<Self> {
+        let password = super::private_credential(path)?;
+        let relay = Self { url, password };
+        relay.validate()?;
+        Ok(relay)
+    }
+
+    pub(super) fn validate(&self) -> Result<()> {
+        ensure!(
+            self.url.starts_with("turns:") && valid_ice_url(&self.url),
+            "use turns:HOST:PORT?transport=tcp"
+        );
+        ensure!(
+            self.password.len() == 64
+                && self
+                    .password
+                    .bytes()
+                    .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase()),
+            "use the separate password file for this role from oq-relay init"
+        );
+        Ok(())
+    }
+
+    pub(super) fn network(self, port: u16, role: &str) -> Result<Network> {
+        self.validate()?;
+        Ok(Network {
+            port,
+            relay_only: true,
+            ice_servers: vec![RTCIceServer {
+                urls: vec![self.url],
+                username: role.into(),
+                credential: self.password,
+            }],
+        })
+    }
 }
 
 impl Network {
@@ -435,6 +489,15 @@ mod tests {
             ("turn:127.1:3478?transport=tcp", false),
             ("turn:0x7f000001:3478?transport=tcp", false),
             ("turn:[::1]:3478?transport=tcp", true),
+            (
+                "turn:[2001:0DB8:0000:0000:0000:0000:0000:0001]:3478?transport=tcp",
+                true,
+            ),
+            ("turn:[2001:0DB8::1]", true),
+            ("turn:[::1]:03478", false),
+            ("turn:[::1]:", false),
+            ("turn:ReLaY.Example:3478", true),
+            ("turn:bad..example:3478", false),
             ("turn:127.0.0.1:3478?transport=tcp", true),
             ("turn:relay.invalid", true),
             ("turn:user@relay.invalid:3478", false),

@@ -1,0 +1,26 @@
+#!/usr/bin/env bash
+# Build in an empty, newly created directory. No installer or service changes.
+set -euo pipefail
+out=$(realpath -m "${1:?provide a new output directory}")
+cd "$(dirname "$0")"
+export LC_ALL=C CGO_ENABLED=0 GOOS=linux
+go mod download
+go mod verify
+mkdir -m 700 -- "$out"
+go build -mod=readonly -trimpath -buildvcs=false -o "$out/oq-relay" .
+cp ../../LICENSE README.md "$out/"
+{
+  printf 'Go runtime and standard library (%s)\n\n' "$(go env GOVERSION)"
+  cat "$(go env GOROOT)/LICENSE"
+  go list -mod=readonly -deps \
+    -f '{{with .Module}}{{if not .Main}}{{.Path}} {{.Version}} {{.Dir}}{{end}}{{end}}' . |
+    sort -u | while read -r name version dir; do
+      [[ -n $version && -f "$dir/LICENSE" ]] || { echo "Missing license for $name" >&2; exit 1; }
+      printf '\n%s %s\n\n' "$name" "$version"
+      cat "$dir/LICENSE"
+      for file in NOTICE PATENTS; do
+        if [[ -f "$dir/$file" ]]; then cat "$dir/$file"; fi
+      done
+    done
+} > "$out/NOTICES.txt"
+(cd "$out" && sha256sum LICENSE README.md NOTICES.txt oq-relay > SHA256SUMS)

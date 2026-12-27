@@ -15,3 +15,13 @@ repository and are not covered by the core MIT license. The public website
 source and deployment pipeline are maintained separately and have their own
 license. First-party modules are separate repositories and carry their own
 licenses.
+
+## Optional private connectivity builds
+
+The separate Freenet helper and WASM contract use LGPL-3.0-only dependencies.
+See the [distribution boundary](../rendezvous/README.md#distribution-boundary)
+before packaging. The independent [one-pair relay](../rendezvous/relay/README.md)
+uses Go and Pion. Its build collects dependency licenses, notices and patents
+from the selected modules alongside the project license. Review the resulting
+bundle and any nested licensing obligations before distribution. None of
+these preview builds are included in the standard installer.

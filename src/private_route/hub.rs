@@ -28,6 +28,7 @@ pub(crate) struct Enrollment {
     #[serde(default)]
     kind: Option<String>,
     hub_origin: Option<String>,
+    pair_relay: Option<PairRelay>,
 }
 
 // Only `orqella open` sessions have this principal. In particular a Serve
@@ -66,6 +67,7 @@ pub(super) fn enroll_phone(
     name: String,
     request: Request,
     hub_origin: Option<String>,
+    pair_relay: Option<PairRelay>,
 ) -> Result<Approval> {
     enroll(
         state,
@@ -75,6 +77,7 @@ pub(super) fn enroll_phone(
             fingerprint: String::new(),
             kind: Some("mobile".into()),
             hub_origin,
+            pair_relay,
         },
     )
 }
@@ -204,6 +207,48 @@ mod tests {
         state.private_listeners.lock().unwrap().insert(revision, tx);
         let mut admin = HeaderMap::new();
         admin.insert("x-orqella-admin-token", state.admin_token.parse()?);
+        let relay = |revision, headers, choice| {
+            set_relay(
+                State(state.clone()),
+                headers,
+                Json(RelayRequest {
+                    pairing: MailboxRequest {
+                        machine_id: source.machine_id.clone(),
+                        revision,
+                    },
+                    choice,
+                }),
+            )
+        };
+        let only = || {
+            RelayChoice::Only(PairRelay {
+                url: "turns:relay.example:5349?transport=tcp".into(),
+                password: "b".repeat(64),
+            })
+        };
+        assert_eq!(
+            relay(revision, HeaderMap::new(), only()).await.status(),
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            relay(Uuid::new_v4(), admin.clone(), only()).await.status(),
+            StatusCode::CONFLICT
+        );
+        assert_eq!(
+            relay(revision, admin.clone(), only()).await.status(),
+            StatusCode::OK
+        );
+        let path = root(&state.paths)?.join(&source.machine_id);
+        assert!(read::<Device>(&path).is_err());
+        let default = rtc::Network::load(&state.paths)?;
+        let policy = read::<StoredDevice>(&path)?.network(&device.token()?, &default)?;
+        assert!(policy.relay_only && !default.relay_only && default.ice_servers.is_empty());
+        assert_eq!(policy.ice_servers[0].username, "hub");
+        assert!(
+            read::<StoredDevice>(&path)?
+                .network("different", &default)
+                .is_err()
+        );
         let change = |revision| {
             set_discovery(
                 State(state.clone()),
@@ -243,6 +288,14 @@ mod tests {
         assert!(active_keys(&state, &input).is_err());
         let signature = prove_binding(&state, &headers, login, &challenge)?;
         client.verify(&challenge.message(), &signature)?;
+        assert_eq!(
+            relay(revision, admin.clone(), RelayChoice::Default)
+                .await
+                .status(),
+            StatusCode::OK
+        );
+        assert_eq!(read::<Device>(&path)?.token()?, device.token()?);
+        assert!(state.session_grant(&session).is_some());
         challenge.nonce[0] ^= 1;
         assert!(client.verify(&challenge.message(), &signature).is_err());
         challenge.origin = "https://other.tail.ts.net:9443".into();
@@ -253,6 +306,10 @@ mod tests {
             .register_bound(&source, "different-token", "", |_| Ok(()))?;
         assert!(prove_binding(&state, &headers, login, &challenge).is_err());
         assert_eq!(change(revision).await.status(), StatusCode::CONFLICT);
+        assert_eq!(
+            relay(revision, admin.clone(), only()).await.status(),
+            StatusCode::CONFLICT
+        );
         assert!(!rx.has_changed()?);
         Ok(())
     }
@@ -337,6 +394,7 @@ mod tests {
                     name: "fixture".into(),
                     kind: None,
                     hub_origin: None,
+                    pair_relay: None,
                     fingerprint: "wrong".into(),
                 };
                 assert_eq!(
@@ -352,10 +410,49 @@ mod tests {
 }
 
 #[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct Device {
     seed: [u8; 32],
     remote: String,
     secret: [u8; 32],
+}
+
+// Keep the identity serialization (and therefore the journal token) stable.
+// A legacy daemon cannot open a relay-only record as a direct connection.
+#[derive(Serialize, Deserialize)]
+#[serde(untagged, deny_unknown_fields)]
+enum StoredDevice {
+    Relayed {
+        device: Device,
+        pair_relay: PairRelay,
+    },
+    Original(Device),
+}
+
+impl StoredDevice {
+    fn new(device: Device, relay: Option<PairRelay>) -> Self {
+        match relay {
+            Some(pair_relay) => Self::Relayed { device, pair_relay },
+            None => Self::Original(device),
+        }
+    }
+    fn identity(self) -> Device {
+        match self {
+            Self::Relayed { device, .. } | Self::Original(device) => device,
+        }
+    }
+    fn network(self, token: &str, default: &rtc::Network) -> Result<rtc::Network> {
+        match self {
+            Self::Relayed { device, pair_relay } => {
+                ensure!(device.token()? == token);
+                pair_relay.network(default.port, "hub")
+            }
+            Self::Original(device) => {
+                ensure!(device.token()? == token);
+                Ok(default.clone())
+            }
+        }
+    }
 }
 
 impl Device {
@@ -396,7 +493,7 @@ fn prove_binding(
             && state.tailnet_origin_allowed(&challenge.origin)
     );
     let device_id = format!("rtc-{}", &hex::encode(challenge.device)[..32]);
-    let device: Device = read(&root(&state.paths)?.join(&device_id))?;
+    let device = read::<StoredDevice>(&root(&state.paths)?.join(&device_id))?.identity();
     let lease = state
         .pairing
         .private_lease(&device.token()?)
@@ -449,6 +546,14 @@ fn active_keys(state: &AppState, input: &MailboxRequest) -> Result<MailboxKeys> 
 }
 
 fn pinned_keys(state: &AppState, input: &MailboxRequest) -> Result<MailboxKeys> {
+    let device = active_device(state, input)?;
+    Ok(MailboxKeys {
+        client: device.remote,
+        hub: hex::encode(public(device.seed)?),
+    })
+}
+
+fn active_device(state: &AppState, input: &MailboxRequest) -> Result<Device> {
     let id = &input.machine_id;
     ensure!(
         id.len() == 36
@@ -456,7 +561,7 @@ fn pinned_keys(state: &AppState, input: &MailboxRequest) -> Result<MailboxKeys> 
                 .strip_prefix("rtc-")
                 .is_some_and(|s| s.bytes().all(|b| b.is_ascii_hexdigit()))
     );
-    let device: Device = read(&root(&state.paths)?.join(id))?;
+    let device = read::<StoredDevice>(&root(&state.paths)?.join(id))?.identity();
     let lease = state
         .pairing
         .private_lease(&device.token()?)
@@ -467,10 +572,62 @@ fn pinned_keys(state: &AppState, input: &MailboxRequest) -> Result<MailboxKeys> 
             && lease.id == input.revision
             && lease.valid()
     );
-    Ok(MailboxKeys {
-        client: device.remote,
-        hub: hex::encode(public(device.seed)?),
-    })
+    Ok(device)
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "snake_case")]
+pub(crate) enum RelayChoice {
+    Default,
+    Only(PairRelay),
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct RelayRequest {
+    pairing: MailboxRequest,
+    choice: RelayChoice,
+}
+
+pub(crate) async fn set_relay(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(input): Json<RelayRequest>,
+) -> Response {
+    if !administrator(&state, &headers) {
+        return StatusCode::FORBIDDEN.into_response();
+    }
+    let relay = match input.choice {
+        RelayChoice::Default => None,
+        RelayChoice::Only(relay) if relay.validate().is_ok() => Some(relay),
+        _ => return StatusCode::BAD_REQUEST.into_response(),
+    };
+    let _guard = state.pairing_lock.lock().expect("pairing operation");
+    let Ok(device) = active_device(&state, &input.pairing) else {
+        return (
+            StatusCode::CONFLICT,
+            "Check the active device and revision with private status.",
+        )
+            .into_response();
+    };
+    let id = &input.pairing.machine_id;
+    let enabled = relay.is_some();
+    let save = || -> Result<()> {
+        let dir = root(&state.paths)?;
+        util::write_atomic(
+            &dir.join(id),
+            &serde_json::to_vec(&StoredDevice::new(device, relay))?,
+        )?;
+        util::sync_dir(&dir)
+    };
+    if save().is_err() {
+        return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+    }
+    state.audit(
+        "private.relay",
+        serde_json::json!({"machine_id":id,"override":enabled}),
+    );
+    Json(serde_json::json!({"saved":true})).into_response()
 }
 
 #[derive(Deserialize)]
@@ -586,6 +743,7 @@ pub(crate) async fn approve(
     Json(input): Json<Enrollment>,
 ) -> Response {
     let local = input.hub_origin.is_none()
+        && input.pair_relay.is_none()
         && owner(&state)
         && serde_json::to_vec(&input.request)
             .is_ok_and(|bytes| fingerprint(&bytes) == input.fingerprint);
@@ -622,6 +780,9 @@ fn enroll(state: &Arc<AppState>, input: Enrollment) -> Result<Approval> {
     if let Some(origin) = &input.hub_origin {
         invite::check_origin(origin)?;
     }
+    if let Some(relay) = &input.pair_relay {
+        relay.validate()?;
+    }
     let route = discovery::Route::new(input.hub_origin.as_deref().unwrap_or("local"))?;
     let device = Device {
         seed: rand::random(),
@@ -648,7 +809,9 @@ fn enroll(state: &Arc<AppState>, input: Enrollment) -> Result<Approval> {
         transport: "webrtc".into(),
     };
     create(&dir.join(format!("{id}.seq")), &0u64)?;
-    create(&dir.join(&id), &device)?;
+    let record = StoredDevice::new(device, input.pair_relay);
+    create(&dir.join(&id), &record)?;
+    let device = record.identity();
     if input.hub_origin.is_some() {
         route.save(&state.paths, &id, &public(device.seed)?)?;
     }
@@ -675,7 +838,7 @@ pub(crate) fn resume(state: &Arc<AppState>) {
                         .strip_prefix("rtc-")
                         .is_some_and(|v| v.bytes().all(|b| b.is_ascii_hexdigit()))
             );
-            let record = read(&root(&state.paths)?.join(&id))?;
+            let record = read::<StoredDevice>(&root(&state.paths)?.join(&id))?.identity();
             listen(state, &id, record, rtc::Network::load(&state.paths)?)
         };
         if start().is_err() {
@@ -687,9 +850,11 @@ pub(crate) fn resume(state: &Arc<AppState>) {
 }
 
 fn listen(state: &Arc<AppState>, id: &str, device: Device, net: rtc::Network) -> Result<()> {
+    let token = device.token()?;
+    let record = root(&state.paths)?.join(id);
     let lease = state
         .pairing
-        .private_lease(&device.token()?)
+        .private_lease(&token)
         .filter(|p| p.private_route && p.machine_id == id)
         .context("pair withdrawn")?;
     let link = Arc::new(Link::new(
@@ -741,7 +906,12 @@ fn listen(state: &Arc<AppState>, id: &str, device: Device, net: rtc::Network) ->
                     let state=state.clone();
                     let lease=lease.clone();
                     let link=link.clone();
-                    let net=net.clone();
+                    // Snapshot the relay policy once per new offer. A damaged
+                    // record cannot fall back to direct or another operator.
+                    let Ok(net)=read::<StoredDevice>(&record).and_then(|r|r.network(&token,&net)) else {
+                        tracing::warn!("private negotiation paused: check device relay settings");
+                        continue;
+                    };
                     let route=route.expect("active discovery");
                     calls.spawn(async move {
                         if serve(state,lease,link,net,route,seq,offer).await.is_err(){

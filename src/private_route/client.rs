@@ -315,6 +315,7 @@ pub async fn connect(
     url_file: Option<&Path>,
     open: fn(&str),
     choice: Choice,
+    relay: Option<PairRelay>,
 ) -> Result<()> {
     let dir = profile_dir(paths, name)?;
     ensure!(
@@ -364,6 +365,10 @@ pub async fn connect(
     }
     signal::helper()?;
     let net = rtc::Network::load(paths)?;
+    let net = match relay {
+        Some(relay) => relay.network(net.port, "client")?,
+        None => net,
+    };
     if allow_serve {
         // An unavailable local node can be diagnosed before issuing an
         // offer. A missing or invalid answer might instead be revocation.
@@ -392,11 +397,16 @@ pub async fn connect(
     }
     let mut generation = None;
     let mut delay = 2;
+    // Keep one registration across disconnect, backoff and negotiation.
+    // A stop arriving as a stream fails must not be lost to a reconnect.
+    let stop = tokio::signal::ctrl_c();
+    tokio::pin!(stop);
     loop {
         let first = generation.is_none();
         eprintln!("Negotiating private route…");
         let result = tokio::select! {
-            _=tokio::signal::ctrl_c()=>break,
+            biased;
+            _=&mut stop=>break,
             result=timeout(Duration::from_secs(55),negotiate(&net,link.clone(),&dir,first))=>result,
         };
         let (pc, control, current, code) = match result {
@@ -405,7 +415,7 @@ pub async fn connect(
                 eprintln!(
                     "Private route offline. Retrying connection in {delay}s; requests are discarded."
                 );
-                tokio::select! {_=tokio::signal::ctrl_c()=>break,_=tokio::time::sleep(Duration::from_secs(delay))=>{}}
+                tokio::select! {biased; _=&mut stop=>break,_=tokio::time::sleep(Duration::from_secs(delay))=>{}}
                 delay = (delay * 2).min(120);
                 continue;
             }
@@ -452,7 +462,8 @@ pub async fn connect(
             }
         }
         tokio::select! {
-            _=tokio::signal::ctrl_c()=>break,
+            biased;
+            _=&mut stop=>break,
             _=drive(control,rx)=>{},
             _=async {while !pc.ended(){tokio::time::sleep(Duration::from_secs(2)).await;}}=>{},
         }

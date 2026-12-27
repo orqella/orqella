@@ -96,13 +96,27 @@ For TLS-only operation, set `relay_only: true` and list only `turns:` URLs.
 Relay-only applies to this endpoint's private connection. A missing relay
 stops publication. Auto can still independently select Tailscale.
 
-When both endpoints lack direct UDP, configure a reachable TCP or TLS relay
+For external TURN, when both endpoints lack direct UDP, configure a reachable TCP or TLS relay
 on **each**. Each relay needs onward UDP reachability to the other relay's
 allocated address and permission to send there. With one server, verify
 that it permits traffic between its allocations. These settings affect
 WebRTC only. The Freenet nodes still need their own network path; a firewall
 blocking Freenet can prevent signaling before ICE starts. A hub can instead
 reach an operator's node over HTTPS as described below.
+
+### Relay one pair on a trusted machine
+
+The optional [oq-relay companion](../rendezvous/relay/README.md) connects
+two relay-only endpoints through the same TLS listener. It needs no onward
+UDP. An operator issues distinct passwords for a single hub and client for
+24 hours. Use `private relay MACHINE_ID REVISION URL HUB_PASSWORD_FILE`
+on the hub, or append `--pair-relay URL --relay-password-file FILE` to
+`private approve`, `private invite`, `private stage-invite` or the client's
+`private connect`. Use the appropriate role's file on each machine.
+The client flags last for the gateway process. The hub override persists
+per device; `private relay MACHINE_ID REVISION default` removes it for
+future offers. Existing tunnels stay up. Retire the relay independently.
+Keep password files and device backups private.
 
 ### Use HTTPS discovery on a restricted hub
 

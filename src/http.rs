@@ -782,12 +782,16 @@ pub fn router(state: Arc<AppState>) -> Router {
     {
         router = router
             .route(
+                "/api/v1/private/relay",
+                post(crate::private_route::set_relay).layer(DefaultBodyLimit::max(1024)),
+            )
+            .route(
                 "/api/v1/private/discovery",
                 post(crate::private_route::set_discovery).layer(DefaultBodyLimit::max(1024)),
             )
             .route(
                 "/api/v1/private/stage",
-                post(crate::private_route::stage).layer(DefaultBodyLimit::max(1024)),
+                post(crate::private_route::stage).layer(DefaultBodyLimit::max(1536)),
             )
             .route(
                 "/api/v1/private/invitation",

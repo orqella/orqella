@@ -25,6 +25,7 @@ pub struct Invitation {
     client: reqwest::Client,
     pub(super) origin: String,
     pub(super) https_discovery: bool,
+    pub(super) pair_relay: Option<PairRelay>,
     owner: String,
     pub(super) expires: u64,
     secret: [u8; 32],
@@ -101,25 +102,11 @@ impl Invitation {
 
     pub fn setup(origin: &str, file: &Path) -> Result<Setup> {
         check_origin(origin)?;
-        let input = util::open_read_no_follow(file)?;
-        ensure!(input.metadata()?.is_file());
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            ensure!(
-                input.metadata()?.permissions().mode() & 0o077 == 0,
-                "protect the setup credential file"
-            );
-        }
-        let mut owner = String::new();
-        input.take(66).read_to_string(&mut owner)?;
-        if owner.ends_with('\n') {
-            owner.pop();
-        }
         let setup = Setup {
             origin: origin.into(),
-            owner,
+            owner: private_credential(file)?,
             https_discovery: false,
+            pair_relay: None,
         };
         setup.validate()?;
         Ok(setup)
@@ -131,6 +118,7 @@ impl Invitation {
             origin,
             owner,
             https_discovery,
+            pair_relay,
         } = setup;
         let secret: [u8; 32] = rand::random();
         let expires = now()? + 300;
@@ -139,6 +127,7 @@ impl Invitation {
             client: discovery::client(8)?,
             origin,
             https_discovery,
+            pair_relay,
             owner,
             expires,
             secret,
@@ -171,7 +160,7 @@ impl Invitation {
         Ok(Some(fingerprint(&self.request)))
     }
 
-    pub async fn scan(origin: &str, file: &Path, name: &str) -> Result<Self> {
+    pub async fn scan(setup: Setup, name: &str) -> Result<Self> {
         ensure!(
             !name.trim().is_empty() && name.len() <= 80 && !name.contains(char::is_control),
             "invalid device name"
@@ -180,7 +169,7 @@ impl Invitation {
             std::io::stdin().is_terminal() && std::io::stdout().is_terminal(),
             "use a private interactive terminal"
         );
-        let (mut invite, qr) = Self::prepare(Self::setup(origin, file)?)?;
+        let (mut invite, qr) = Self::prepare(setup)?;
         let mut encoder = Command::new("qrencode")
             .args(["-t", "ANSIUTF8", "-l", "M"])
             .stdin(Stdio::piped())
@@ -290,11 +279,17 @@ pub struct Setup {
     owner: String,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub https_discovery: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pair_relay: Option<PairRelay>,
 }
 
 impl Setup {
     pub(super) fn validate(&self) -> Result<()> {
         check_origin(&self.origin)?;
+        if let Some(relay) = &self.pair_relay {
+            relay.validate()?;
+            ensure!(relay.password != self.owner, "use separate credentials");
+        }
         ensure!(
             self.owner.len() == 64
                 && self

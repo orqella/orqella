@@ -486,6 +486,30 @@ enum UpdateCommand {
 }
 
 #[cfg(feature = "private-route")]
+#[derive(clap::Args)]
+struct RelayArgs {
+    /// Require this dedicated turns:HOST:PORT?transport=tcp relay for the private route.
+    #[arg(long, requires = "relay_password_file")]
+    pair_relay: Option<String>,
+    /// Protected hub.password on the hub, or client.password for connect.
+    #[arg(long, requires = "pair_relay")]
+    relay_password_file: Option<PathBuf>,
+}
+
+#[cfg(feature = "private-route")]
+impl RelayArgs {
+    fn load(self) -> Result<Option<orqella::private_route::PairRelay>> {
+        match (self.pair_relay, self.relay_password_file) {
+            (Some(url), Some(file)) => Ok(Some(orqella::private_route::PairRelay::from_file(
+                url, &file,
+            )?)),
+            (None, None) => Ok(None),
+            _ => bail!("provide both --pair-relay and --relay-password-file"),
+        }
+    }
+}
+
+#[cfg(feature = "private-route")]
 #[derive(Subcommand)]
 enum PrivateCommand {
     /// Hub: authorize one QR invitation in local Settings for five minutes.
@@ -495,6 +519,8 @@ enum PrivateCommand {
         /// Keep using this operator for hub discovery after approval.
         #[arg(long)]
         https_discovery: bool,
+        #[command(flatten)]
+        relay: RelayArgs,
     },
     /// Hub: show a five-minute phone invitation on a private terminal.
     Invite {
@@ -504,6 +530,8 @@ enum PrivateCommand {
         /// Keep using this operator for hub discovery after approval.
         #[arg(long)]
         https_discovery: bool,
+        #[command(flatten)]
+        relay: RelayArgs,
     },
     /// Client: create a ten-minute device request.
     Request { output: PathBuf },
@@ -516,6 +544,8 @@ enum PrivateCommand {
         /// Use a self-hosted HTTPS mailbox for hub discovery.
         #[arg(long)]
         hub_origin: Option<String>,
+        #[command(flatten)]
+        relay: RelayArgs,
     },
     /// Client: import a verified approval under a new profile name.
     Import {
@@ -528,6 +558,8 @@ enum PrivateCommand {
     /// Client: open the dashboard and keep the local gateway running.
     Connect {
         name: String,
+        #[command(flatten)]
+        relay: RelayArgs,
         /// Write the sensitive one-use URL as a private JSON file instead of opening a browser.
         #[arg(long)]
         url_file: Option<PathBuf>,
@@ -553,6 +585,15 @@ enum PrivateCommand {
         revision: uuid::Uuid,
         destination: String,
     },
+    /// Hub: require one TLS relay for this device, or restore the hub default.
+    Relay {
+        machine_id: String,
+        revision: uuid::Uuid,
+        /// turns:HOST:PORT?transport=tcp or default
+        destination: String,
+        /// Required for a relay URL. Omit for default.
+        password_file: Option<PathBuf>,
+    },
     /// Hub: create a new restricted mailbox directory for one active pairing.
     Mailbox {
         machine_id: String,
@@ -576,9 +617,11 @@ async fn private_command(paths: &Paths, config: &Config, command: PrivateCommand
             origin,
             owner_file,
             https_discovery,
+            relay,
         } => {
             let mut setup = private_route::Invitation::setup(&origin, &owner_file)?;
             setup.https_discovery = https_discovery;
+            setup.pair_relay = relay.load()?;
             let result = daemon_json(
                 paths,
                 config,
@@ -597,10 +640,17 @@ async fn private_command(paths: &Paths, config: &Config, command: PrivateCommand
             origin,
             owner_file,
             https_discovery,
+            relay,
         } => {
-            let invitation = private_route::Invitation::scan(&origin, &owner_file, &name).await?;
+            let relay = relay.load()?;
+            let mut setup = private_route::Invitation::setup(&origin, &owner_file)?;
+            setup.pair_relay = relay.clone();
+            let invitation = private_route::Invitation::scan(setup, &name).await?;
             let request = invitation.confirm(&name).await?;
             let mut input = json!({"request":request,"name":name,"kind":"mobile"});
+            if let Some(relay) = relay {
+                input["pair_relay"] = json!(relay);
+            }
             if https_discovery {
                 input["hub_origin"] = origin.into();
             }
@@ -629,12 +679,16 @@ async fn private_command(paths: &Paths, config: &Config, command: PrivateCommand
             name,
             output,
             hub_origin,
+            relay,
         } => {
             if output.try_exists()? {
                 bail!("approval output already exists");
             }
             let request = private_route::verify_file(&input, &fingerprint)?;
             let mut approval = json!({"request":request,"name":name});
+            if let Some(relay) = relay.load()? {
+                approval["pair_relay"] = json!(relay);
+            }
             if let Some(origin) = hub_origin {
                 approval["hub_origin"] = origin.into();
             }
@@ -671,6 +725,7 @@ async fn private_command(paths: &Paths, config: &Config, command: PrivateCommand
         ),
         PrivateCommand::Connect {
             name,
+            relay,
             url_file,
             auto,
             tailscale,
@@ -684,8 +739,18 @@ async fn private_command(paths: &Paths, config: &Config, command: PrivateCommand
             } else {
                 Choice::Private
             };
-            let connect =
-                private_route::connect(paths, &name, url_file.as_deref(), open_url, choice);
+            anyhow::ensure!(
+                !tailscale || relay.pair_relay.is_none(),
+                "a dedicated relay is only for private connections"
+            );
+            let connect = private_route::connect(
+                paths,
+                &name,
+                url_file.as_deref(),
+                open_url,
+                choice,
+                relay.load()?,
+            );
             if supervised {
                 let (tx, closed) = tokio::sync::oneshot::channel();
                 std::thread::spawn(move || {
@@ -713,6 +778,27 @@ async fn private_command(paths: &Paths, config: &Config, command: PrivateCommand
             anyhow::ensure!(reply["saved"] == true, "discovery setting was not saved");
             println!(
                 "Saved {destination} for future offers from {machine_id}. Test a new login to verify connectivity."
+            );
+        }
+        PrivateCommand::Relay {
+            machine_id,
+            revision,
+            destination,
+            password_file,
+        } => {
+            let choice = match (destination.as_str(), password_file) {
+                ("default", None) => json!("default"),
+                ("default", Some(_)) => bail!("omit the password file for default"),
+                (_, None) => bail!("provide the protected hub.password file"),
+                (_, Some(file)) => {
+                    json!({"only":private_route::PairRelay::from_file(destination,&file)?})
+                }
+            };
+            let reply=daemon_json(paths,config,Method::POST,"/api/v1/private/relay",
+                Some(json!({"pairing":{"machine_id":machine_id,"revision":revision},"choice":choice}))).await?;
+            anyhow::ensure!(reply["saved"] == true, "relay setting was not saved");
+            println!(
+                "Saved relay settings for future connections from {machine_id}. Existing sessions are unchanged."
             );
         }
         PrivateCommand::Mailbox {

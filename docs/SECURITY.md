@@ -16,6 +16,14 @@
 
 ## Default posture
 
+- The optional [single-pair relay](../rendezvous/relay/README.md) is
+  separately authorized and independently retired. Both role passwords
+  are transferable. They give access to opposite-role allocations in the
+  same process. Dashboard authority still requires the per-device proofs.
+  No network service starts automatically. Per-device relay changes require
+  the local administrator and current pairing revision. The hub keeps its
+  password in the protected device record; Settings sees only the address.
+
 - Hub-side HTTPS discovery is opt-in per private device. Only the local
   administrator chooses the operator. Each poll and publication requires a
   fresh proof tied to the operator origin, client key, operation and body.
