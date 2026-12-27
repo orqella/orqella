@@ -60,6 +60,8 @@ the repository root. Use two new directories outside the checkout:
 ```sh
 bash rendezvous/review-source /path/to/review /path/to/spdx
 bash /path/to/review/rebuild-review /path/to/build
+# Optional: check optimized Linux binaries in a different, new directory.
+bash /path/to/review/rebuild-review /path/to/optimized release
 ```
 
 Provide the standard `Apache-2.0.txt`, `GPL-3.0-only.txt` and `LGPL-3.0-only.txt` texts in
@@ -88,6 +90,25 @@ procedural macros are included. This inventory cannot establish which
 code was linked, account for nested native dependencies or cover other
 platforms and features. Keep the raw `.jsonl` files local: they contain
 absolute paths.
+
+Each rebuild creates a private `operator-review/` directory under its output.
+It stages the exact helper and mailbox reported by Cargo, the checked contract,
+wire instructions, source revision, build toolchain, license texts and
+`COMPILED.json`. `NOTICE-REVIEW.txt` gathers candidate notices from the
+compiled packages and flags missing files for manual review. It includes
+Rust copyright lines for packages without notice files and checks explicit
+`See third_party/…/LICENSE.` references. This limited pattern cannot identify
+every transitive notice or license requirement. Inspect `REVIEW:` lines,
+including the AWS-LC third-party references and the FlatBuffers and Freenet
+macro packages, against the matching source and upstream material.
+
+From `operator-review/`, run `sha256sum -c SHA256SUMS`. Compare
+`SOURCE-MANIFEST.sha256` with the digest of `SHA256SUMS` in the original
+source review directory. Retain that full directory separately for rebuilding.
+The staged files are for local validation only. They contain neither a
+configuration nor any generated credentials. The `release` argument selects
+optimization only; it does not sign, publish or install anything.
+
 Use a trusted local review directory. The checksum list detects accidental
 changes and does not authenticate a downloaded source bundle. No Freenet
 node, Core, relay, system compiler or installed service is included. This
