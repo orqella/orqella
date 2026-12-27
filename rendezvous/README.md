@@ -104,7 +104,7 @@ absolute paths.
 
 Each rebuild creates a private `operator-review/` directory under its output.
 It stages the exact helper and mailbox reported by Cargo, the checked contract,
-wire instructions, source revision, build toolchain, license texts and
+wire instructions, a loopback-only nginx example, source revision, build toolchain, license texts and
 `COMPILED.json`. `NOTICE-REVIEW.txt` gathers candidate notices from the
 compiled packages and flags missing files for manual review. It includes
 Rust copyright lines for packages without notice files and checks explicit
@@ -116,8 +116,8 @@ macro packages, against the matching source and upstream material.
 From `operator-review/`, run `sha256sum -c SHA256SUMS`. Compare
 `SOURCE-MANIFEST.sha256` with the digest of `SHA256SUMS` in the original
 source review directory. Retain that full directory separately for rebuilding.
-The staged files are for local validation only. They contain neither a
-configuration nor any generated credentials. The `release` argument selects
+The staged files are for local validation only. They contain no active
+configuration or generated credentials. The `release` argument selects
 optimization only; it does not sign, publish or install anything.
 
 Use a trusted local review directory. The checksum list detects accidental

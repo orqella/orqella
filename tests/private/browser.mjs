@@ -11,6 +11,7 @@ import { tmpdir } from "node:os";
 import { extname, join, resolve } from "node:path";
 import test from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
+import { nginxMailbox } from "./nginx.mjs";
 
 const { chromium } = await import(process.env.PLAYWRIGHT_MODULE);
 const [bin, mobile, site] = process.argv.slice(2).map(p => resolve(p));
@@ -49,6 +50,7 @@ test("browser pairing, mailbox rotation, reconnect, backup restore, dashboard re
     "-keyout", "key", "-out", "cert", "-subj", "/CN=*.ci.test", "-addext", "subjectAltName=DNS:*.ci.test"],
   { cwd: dir, stdio: "ignore" });
   const cert = read("cert");
+  const nginx = process.env.OQ_TEST_NGINX;
   const pin = createHash("sha256").update(new X509Certificate(cert).publicKey.export({
     type: "spki", format: "der",
   })).digest("base64");
@@ -70,7 +72,12 @@ test("browser pairing, mailbox rotation, reconnect, backup restore, dashboard re
         return res.writeHead(200, { "content-type": types[extname(path)] }).end(read("root" + path));
       }
     }
-    if (host !== `mail.${zone}` || !adapter || cookie || req.headers.origin !== origin ||
+    if (nginx || host !== `mail.${zone}`) return res.writeHead(403).end();
+    await mailboxRequest(req, res);
+  });
+  async function mailboxRequest(req, res) {
+    const { authorization, cookie } = req.headers;
+    if (!adapter || cookie || req.headers.origin !== origin ||
         !["/v1/offer", "/v1/answer"].includes(req.url)) return res.writeHead(403).end();
     const headers = { origin };
     let body;
@@ -100,7 +107,7 @@ test("browser pairing, mailbox rotation, reconnect, backup restore, dashboard re
       if (req.url === "/v1/answer" && out.status === 200) answers++;
       res.writeHead(out.status, Object.fromEntries(out.headers)).end(Buffer.from(await out.arrayBuffer()));
     } catch { res.writeHead(502).end(); }
-  });
+  }
   server.listen(0, loopback);
   await once(server, "listening");
   zone = `ci.test:${server.address().port}`;
@@ -202,7 +209,9 @@ fleet=false
     };
   }
   const retire = await provision("pair");
-  const mailbox = `https://mail.${zone}`;
+  const mailbox = nginx
+    ? await nginxMailbox({ nginx, dir, env, cert, processes, mailboxRequest, t })
+    : `https://mail.${zone}`;
   await page.fill("#origin", mailbox);
   assert(!await page.isChecked("#remember"));
   await page.check("#remember");

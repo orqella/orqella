@@ -189,6 +189,43 @@ to check TLS and forwarding. Preserve `Cache-Control: no-store`, including on
 errors. Browser checks expect the adapter's exact CORS headers and status
 codes. The hub check takes one challenge slot until expiry.
 
+### Example: one nginx listener
+
+`nginx.conf.example` beside this file is an `http {}` include for a
+**dedicated** nginx instance, one address/port and one pair. It listens
+only on loopback as supplied. It requires the SSL, connection limit and
+request limit modules and a TLS library supporting `X25519MLKEM768`.
+Use a maintained build. The example requires that group for browsers too.
+An incompatible browser will fail the handshake.
+
+1. Keep the node API, helper and adapter private. Use `127.0.0.1:9450`
+   for the adapter or change `proxy_pass` to its exact loopback port.
+   Forward only to a trusted local process. Do not share the host with
+   untrusted local users who could claim a stopped adapter's port.
+2. Review both `listen` directives, `server_name`, `$http_host` comparison,
+   certificate chain and private key locations. Use the canonical DNS name;
+   omit `:443` from the Host comparison on the standard HTTPS port.
+   Keep the TLS policy on **both** servers: group negotiation can use the
+   default server's configuration before selecting the named server.
+   Keep the rejecting default server and do not add other virtual hosts.
+3. The default map enables only client POSTs and preflights. Uncomment
+   the hub line only for `--hub-origin`, and the setup line only while
+   running `--invite`. Remove the setup line after enrollment. The adapter
+   owns CORS; do not add a second policy. Keep the original raw URI check.
+4. Check the complete configuration with `nginx -t` in the isolated
+   instance. Test the intended listener modes with `private check-mailbox`
+   and verify a fresh login. Avoid shared proxy defaults, body capture,
+   request tracing, redirects, retries and extra TLS termination. The sample
+   disables request and error logs for both servers; monitor process health
+   and aggregate status separately. Rate and concurrency limits are per
+   source IP; account for shared NAT. The read and write timeouts bound
+   inactivity, so also bound overall connection lifetimes and resources
+   at the deployment boundary.
+
+The example does not install a service, configure DNS, obtain certificates
+or expose any ports automatically. Keep reviewed copies separate from the
+build output. Never put real keys or pair files in a source tree.
+
 The operator can correlate key identities, selectors, addresses, timestamps
 and traffic volume, deny access and retain sealed records. The bearer controls
 use of this adapter. It confers no approval or dashboard authority. Retire the

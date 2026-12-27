@@ -106,7 +106,7 @@ PY
 stage="$out/operator-review"
 install -m 700 "$out/target/$mode"/{orqella-freenet,oq-mailbox} "$stage/"
 cp "$out/source/rendezvous/register.wasm" "$out/COMPILED.json" \
-   LICENSE REVISION rendezvous/mailbox/WIRE.md licenses/{Apache-2.0,GPL-3.0-only,LGPL-3.0-only}.txt "$stage/"
+   LICENSE REVISION rendezvous/mailbox/{WIRE.md,nginx.conf.example} licenses/{Apache-2.0,GPL-3.0-only,LGPL-3.0-only}.txt "$stage/"
 rustc -Vv > "$stage/TOOLCHAIN"
 cargo -V >> "$stage/TOOLCHAIN"
 sha256sum < SHA256SUMS | cut -d' ' -f1 > "$stage/SOURCE-MANIFEST.sha256"

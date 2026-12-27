@@ -65,6 +65,13 @@ interface for ICE. Run separate real-overlay, relay and physical-device
 tests before release. The [workflow](../.github/workflows/private.yml)
 also checks the Linux Desktop picker. It has no signing or deployment step.
 
+Optionally set `OQ_TEST_NGINX` to an absolute path to a trusted nginx
+executable to run the browser test through the sample mailbox proxy.
+Run as a non-root user with Node, Chromium and nginx builds supporting
+X25519MLKEM768. This mode uses temporary certificates, loopback ports and
+a private nginx prefix. It checks that the default listener rejects
+classical-only TLS and unknown server names before starting a login.
+
 ### Configure the test installations
 
 Use separate `ORQELLA_HOME` directories for test installations. By default,
@@ -337,6 +344,9 @@ can open settings on the existing instance but cannot change its options.
 Check the addresses again if Desktop was already running.
 
 ## Check mailbox forwarding before sharing credentials
+
+For an example proxy configuration and deployment checks, see
+[one nginx listener](../rendezvous/mailbox/WIRE.md#example-one-nginx-listener).
 
 Use the private-route build on a Linux machine that should reach the operator.
 Verify the operator's DNS name independently. Run only the check for the
