@@ -8,9 +8,13 @@ if (input.subarray(0, 4).toString() !== "OQR2" || input.length < 1990 || input.l
 const name = createHash("sha256").update(input.subarray(6, 1990)).digest("hex");
 const file = `${__dirname}/register/${name}`;
 if (input.length > 1990) {
-  // Exactly one delivered offer and one answer in this test.
-  fs.writeFileSync(`${file}.new`, input.subarray(1990), { flag: "wx" });
-  fs.linkSync(`${file}.new`, file);
+  // One stable offer address, independent answer addresses. Count each
+  // sequence once and let concurrent readers see a complete record.
+  const body = input.subarray(1990);
+  const pending = `${file}.${body.readBigUInt64BE(19)}`;
+  fs.writeFileSync(pending, body, { flag: "wx" });
+  fs.linkSync(pending, `${pending}.new`);
+  fs.renameSync(`${pending}.new`, file);
   process.stdout.write(Buffer.alloc(2));
 } else if (fs.existsSync(file)) {
   const body = fs.readFileSync(file);

@@ -16,7 +16,7 @@ const { chromium } = await import(process.env.PLAYWRIGHT_MODULE);
 const [bin, mobile, site] = process.argv.slice(2).map(p => resolve(p));
 const loopback = "127.0.0.1";
 
-test("browser pairing, explicit retry, live access after retirement, revocation", { timeout: 150000 }, async t => {
+test("browser pairing, mailbox rotation, reconnect, hub restart and revocation", { timeout: 180000 }, async t => {
   const dir = mkdtempSync(join(tmpdir(), "oq-private-"));
   const env = { HOME: dir, ORQELLA_HOME: dir, ORQELLA_WEB_DIR: resolve("web"), PATH: "/usr/bin:/bin" };
   const processes = [];
@@ -53,7 +53,7 @@ test("browser pairing, explicit retry, live access after retirement, revocation"
     type: "spki", format: "der",
   })).digest("base64");
   let adapter, origin, zone, answers = 0;
-  const attempts = [];
+  const attempts = [], offers = [];
   const types = { ".js": "text/javascript", ".html": "text/html", ".wasm": "application/wasm",
     ".css": "text/css", ".png": "image/png" };
   server = createServer({ key: read("key"), cert }, async (req, res) => {
@@ -85,6 +85,7 @@ test("browser pairing, explicit retry, live access after retirement, revocation"
     } else return res.writeHead(403).end();
     try {
       const out = await fetch(adapter + req.url, { method: req.method, headers, body, redirect: "error" });
+      if (req.method === "POST" && req.url === "/v1/offer") offers.push(out.status);
       if (req.url === "/v1/answer" && out.status === 200) answers++;
       res.writeHead(out.status, Object.fromEntries(out.headers)).end(Buffer.from(await out.arrayBuffer()));
     } catch { res.writeHead(502).end(); }
@@ -115,14 +116,17 @@ completed=true
 enabled=false
 fleet=false
 `);
-  const daemon = run("orqella", "serve");
-  daemon.stdout.resume();
   const hub = `http://${loopback}:${port}`;
-  for (let i = 0; ; i++) {
-    assert(i < 200 && daemon.exitCode === null, "isolated daemon unavailable");
-    if (await fetch(hub + "/healthz").then(r => r.ok, () => false)) break;
-    await delay(50);
+  async function start() {
+    const daemon = run("orqella", "serve");
+    daemon.stdout.resume();
+    for (let i = 0; ; i++) {
+      assert(i < 200 && daemon.exitCode === null, "isolated daemon unavailable");
+      if (await fetch(hub + "/healthz").then(r => r.ok, () => false)) return daemon;
+      await delay(50);
+    }
   }
+  const daemon = await start();
   browser = await chromium.launch({ executablePath: process.env.CHROMIUM_PATH, args: [
     "--no-proxy-server", "--host-resolver-rules=MAP *.ci.test 127.0.0.1", `--ignore-certificate-errors-spki-list=${pin}`,
   ] });
@@ -167,18 +171,26 @@ fleet=false
   assert(!(await page.inputValue("#approval")));
   const [device] = JSON.parse(cli("status"));
   assert.equal(device.kind, "browser");
-  cli("mailbox", device.machine_id, device.revision, "pair");
-  const box = run("oq-mailbox", "0", "7509", "pair", origin);
-  const stopped = once(box, "exit");
-  const [line] = await once(box.stdout, "data", { signal: AbortSignal.timeout(5000) });
-  assert.match(String(line), /^listening 127\.0\.0\.1:\d+\s*$/);
-  adapter = "http://" + String(line).trim().split(" ")[1];
+  async function provision(name) {
+    cli("mailbox", device.machine_id, device.revision, name);
+    const box = run("oq-mailbox", "0", "7509", name, origin);
+    const stopped = once(box, "exit");
+    const [line] = await once(box.stdout, "data", { signal: AbortSignal.timeout(5000) });
+    assert.match(String(line), /^listening 127\.0\.0\.1:\d+\s*$/);
+    adapter = "http://" + String(line).trim().split(" ")[1];
+    return async () => {
+      adapter = null;
+      execFileSync(join(dir, "oq-mailbox"), ["retire", name], { cwd: dir, env, timeout: 5000 });
+      assert.equal((await stopped)[0], 0);
+    };
+  }
+  const retire = await provision("pair");
   const mailbox = `https://mail.${zone}`;
   await page.fill("#origin", mailbox);
   assert(!await page.isChecked("#remember"));
   await page.check("#remember");
-  const login = async () => {
-    await page.fill("#token", read("pair/token").toString());
+  const login = async (name = "pair") => {
+    await page.fill("#token", read(`${name}/token`).toString());
     await page.click("#connect");
   };
   await login();
@@ -190,18 +202,75 @@ fleet=false
   assert(!(await page.inputValue("#token")));
   assert.equal(await page.inputValue("#origin"), mailbox);
   assert.deepEqual(attempts, [1]);
+  await page.evaluate(() => {
+    const native = window.RTCPeerConnection;
+    window.RTCPeerConnection = class extends native {
+      createDataChannel(...args) {
+        return window.channel = super.createDataChannel(...args);
+      }
+    };
+  });
   await login();
   await page.waitForSelector("#machines p", { timeout: 60000 });
   assert.match(await page.innerText("#machines"), /Online/);
   assert.equal(answers, 1);
-  execFileSync(join(dir, "oq-mailbox"), ["retire", "pair"], { cwd: dir, env, timeout: 5000 });
-  assert.equal((await stopped)[0], 0);
+  await retire();
+  const retireReplacement = await provision("replacement");
+  assert(!read("pair/token").equals(read("replacement/token")));
   await page.click("#refresh");
   await page.waitForSelector("#machines p");
-  cli("revoke", device.machine_id, device.revision);
+  await page.evaluate(() => window.channel.close());
+  await page.click("#resume");
+  assert.equal(await page.innerText("#address"), mailbox);
+  assert(!(await page.inputValue("#credential")));
+  await page.fill("#credential", "bad");
+  await page.click("#retry");
+  assert(!(await page.inputValue("#credential")));
+  await page.click("#cancel");
+  assert.deepEqual(attempts, [1, 2]);
+  const resume = async (name = "replacement") => {
+    await page.click("#resume");
+    await page.fill("#credential", read(`${name}/token`).toString());
+    await page.click("#retry");
+    assert(!(await page.inputValue("#credential")));
+  };
+  await resume("pair");
+  await page.waitForSelector("#retry:enabled");
+  assert.deepEqual(offers, [204, 401]);
+  assert.deepEqual(attempts, [1, 2, 3]);
+  assert.equal(answers, 1);
+  await page.click("#cancel");
+  await resume();
+  await page.waitForSelector("#offline", { state: "hidden", timeout: 60000 });
+  assert.match(await page.innerText("#machines"), /Online/);
+  assert.deepEqual(attempts, [1, 2, 3, 4]);
+  assert.equal(answers, 2);
+  // A restarted hub issues a new generation. The old cookie must never
+  // be sent there, and resumption must never mint another activation.
+  const exited = once(daemon, "exit");
+  daemon.kill();
+  await exited;
+  await start();
+  await resume();
+  await page.waitForFunction(() => document.querySelector("#progress").textContent.includes("session ended"),
+    null, { timeout: 60000 });
+  assert(await page.isDisabled("#retry"));
+  assert.deepEqual(attempts, [1, 2, 3, 4, 5]);
+  await page.click("#end");
+  await page.click("#restore");
+  await login("replacement");
+  await page.waitForSelector("#machines p", { timeout: 60000 });
+  await retireReplacement();
+  await page.click("#refresh");
+  await page.waitForSelector("#machines p");
+  const [current] = JSON.parse(cli("status"));
+  assert.equal(current.machine_id, device.machine_id);
+  assert.notEqual(current.revision, device.revision);
+  cli("revoke", current.machine_id, current.revision);
   await page.click("#refresh");
   await page.waitForFunction(() => document.querySelector("#status").textContent.includes("unavailable"));
-  assert.deepEqual(attempts, [1, 2]);
+  assert.deepEqual(attempts, [1, 2, 3, 4, 5, 6]);
+  assert.deepEqual(offers, [204, 401, 204, 204, 204]);
   await page.click("#reset");
   page.once("dialog", d => d.accept());
   await page.click("#forget");

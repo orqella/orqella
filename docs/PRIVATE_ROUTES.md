@@ -47,10 +47,11 @@ CHROMIUM_PATH=/absolute/path/to/chromium \
   bash tests/private/check /path/to/mobile /path/to/orqella.io
 ```
 
-The check builds and tests the helper, contract, mailbox, daemon and browser
+The check builds and tests the helper, contract, mailbox, relay, daemon and browser
 client. It verifies the contract digest and native notices. A disposable
 owner approves the browser through Settings. The test checks failed
 publication, explicit retry after reload, direct WebRTC authentication,
+mailbox replacement, explicit reconnect, login after a hub restart,
 retirement, revocation and forget. HTTPS fronts bind loopback. The test
 uses a file register in place of Freenet; it needs a usable local network
 interface for ICE. Run separate real-overlay, relay and physical-device
@@ -339,12 +340,36 @@ cargo build --locked --manifest-path rendezvous/mailbox/Cargo.toml
 Place `orqella-freenet` beside the resulting `oq-mailbox`. Run
 `oq-mailbox LISTEN_PORT NODE_PORT PAIR_DIR [WEB_ORIGIN]` behind your own
 HTTPS proxy. Follow the [wire and deployment contract](../rendezvous/mailbox/WIRE.md).
-To rotate credentials, retire the old mailbox and export to a new directory.
+Use a fresh directory for each replacement.
 Revocation on the hub ends dashboard access even if the adapter remains
 online. Disable forwarding and run `oq-mailbox retire PAIR_DIR` separately.
 This stops a running adapter of this version and prevents restart, leaving
 its private files intact. Older versions must be stopped manually. See the
 [retirement procedure](../rendezvous/mailbox/WIRE.md#stop-and-retire-a-mailbox).
+
+## Rotate credentials or respond to a lost device
+
+**Lost device or exposed pairing keys:** revoke the grant first. On the hub
+run `orqella private status`, match the device ID and use its current revision
+with `orqella private revoke MACHINE_ID REVISION`. A restart changes revisions.
+Check the inventory again if the revision is stale. Confirm the grant is gone.
+Retire every mailbox and dedicated relay for the device on their respective
+hosts. Rotate any shared external TURN credentials separately. Review the
+device's independent Tailscale access and any signed-in app accounts too.
+Pair the replacement as a new device. Forgetting a profile or changing a
+mailbox credential alone leaves the device grant active.
+
+**Only the mailbox credential changed:** keep the same verified pairing
+and exact HTTPS origin. Prepare a new directory with `private mailbox`
+and the same public pins from the current grant. Never copy an old `token`, `owner`
+or invitation marker. Disable forwarding, retire the old directory and
+confirm the old process stopped. Start the replacement on the same overlay
+with the original browser origin and hub discovery options, without
+`--invite`. Restore forwarding to that adapter only. Send the new `token`
+privately to the device owner. An established tunnel can continue throughout;
+check a new connection before relying on the change. If a key, approval or
+device may also have been exposed, follow the lost-device procedure above.
+For relay password replacement see [Rotation and loss](../rendezvous/relay/README.md#rotation-and-loss).
 
 ## Operation and recovery
 
@@ -382,10 +407,19 @@ The default standalone build lists machines. A separate optional build
 uses an operator-controlled HTTPS wildcard for the pairing document,
 app dashboard and per-app origins. Installing a new eligible local web app
 requires no new DNS or certificate entry. The dashboard lists configured
-mounts with a dedicated host. This preview supports a subset of HTTP apps;
-the main shell, module SDK, handoffs and app WebSockets are not included.
+mounts with a dedicated host. Matching builds support same-frame GET links,
+bounded media ranges and selected WebSocket apps. Including Core's web client
+files also enables the hub dashboard, isolated modules and single-use cookie
+handoffs to local apps. Peer apps and dashboard recovery remain unsupported.
 Keep app bootstrap files and workers off the pairing origin. Follow the
 website checkout's `private/README.md` for the exact host and file split.
+
+After a tunnel loss the pairing tab offers **Reconnect**. Enter the mailbox
+credential again. The client uses its original mailbox address and ICE policy
+and verifies the generation before sending the existing session cookie.
+The replacement connection serves future requests only. No activation,
+handoff, socket or application request is repeated. A hub restart requires
+a fresh login. Losing the tab or a worker binding can require reopening apps.
 
 Inside a private tunnel, `GET /api/v1/services` adds `private_target` for
 eligible mounts without URL userinfo, query or fragment. The value identifies
