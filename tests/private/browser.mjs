@@ -103,7 +103,10 @@ test("browser pairing, mailbox rotation, reconnect, backup restore, dashboard re
   execFileSync("bash", [join(site, "private/build"), join(mobile, "tsnetbridge"), join(dir, "root"), join(dir, "frames")],
     { stdio: "inherit", env: { ...process.env, ORQELLA_PRIVATE_ZONE: zone, ORQELLA_PRIVATE_CORE: process.cwd() } });
   assert(read("root/private/PRIVATE-NOTICES.txt").length > 1000);
-  assert(read("frames/module/module-sw.js").equals(readFileSync("web-client/module-sw.js")));
+  const worker = readFileSync("web-client/module-sw.js", "utf8");
+  assert(worker.includes("form-action 'self'; frame-ancestors "));
+  assert.equal(read("frames/module/module-sw.js").toString(),
+    worker.replaceAll("form-action 'self'; frame-ancestors ", "form-action 'none'; frame-ancestors "));
 
   const probe = socket().listen(0, loopback);
   await once(probe, "listening");

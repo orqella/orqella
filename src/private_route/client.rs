@@ -198,6 +198,7 @@ async fn drive(control: rtc::Secure, mut requests: mpsc::Receiver<Open>) {
 
 async fn negotiate(
     net: &rtc::Network,
+    mailbox: Option<&mailbox::Mailbox>,
     link: Arc<Link>,
     dir: &Path,
     activate: bool,
@@ -212,21 +213,21 @@ async fn negotiate(
     let first = pc.open().await?;
     let sdp = pc.local(None).await?;
     tracing::debug!("private candidates gathered");
-    signal::send(
-        &link,
-        net.port,
-        seq,
-        signal::Signal {
-            nonce,
-            sdp,
-            expires: now()? + 60,
-            certificate: None,
-        },
-    )
-    .await
-    .map_err(|_| anyhow::anyhow!("could not publish offer on the local Freenet node"))?;
-    tracing::debug!("private offer published");
-    let (_, answer) = signal::wait(&link, net.port, seq - 1, Some(nonce)).await;
+    let offer = signal::Signal {
+        nonce,
+        sdp,
+        expires: now()? + 60,
+        certificate: None,
+    };
+    let answer = if let Some(mailbox) = mailbox {
+        mailbox.exchange(&link, seq, offer).await?
+    } else {
+        signal::send(&link, net.port, seq, offer)
+            .await
+            .map_err(|_| anyhow::anyhow!("could not publish offer on the local Freenet node"))?;
+        tracing::debug!("private offer published");
+        signal::wait(&link, net.port, seq - 1, Some(nonce)).await.1
+    };
     tracing::debug!("authenticated private answer received");
     let tls = rtc::client(answer.certificate.context("missing certificate")?)?;
     pc.answer(answer.sdp).await?;
@@ -316,6 +317,7 @@ pub async fn connect(
     open: fn(&str),
     choice: Choice,
     relay: Option<PairRelay>,
+    mailbox: Option<(&str, &Path)>,
 ) -> Result<()> {
     let dir = profile_dir(paths, name)?;
     ensure!(
@@ -363,13 +365,19 @@ pub async fn connect(
             allow_serve = true;
         }
     }
-    signal::helper()?;
     let net = rtc::Network::load(paths)?;
     let net = match relay {
         Some(relay) => relay.network(net.port, "client")?,
         None => net,
     };
-    if allow_serve {
+    // A preferred verified Serve login never needs the mailbox credential.
+    let mailbox = mailbox
+        .map(|(origin, path)| mailbox::Mailbox::load(origin, path, &net))
+        .transpose()?;
+    if mailbox.is_none() {
+        signal::helper()?;
+    }
+    if allow_serve && mailbox.is_none() {
         // An unavailable local node can be diagnosed before issuing an
         // offer. A missing or invalid answer might instead be revocation.
         let node = tokio::net::TcpStream::connect((std::net::Ipv4Addr::LOCALHOST, net.port));
@@ -407,10 +415,14 @@ pub async fn connect(
         let result = tokio::select! {
             biased;
             _=&mut stop=>break,
-            result=timeout(Duration::from_secs(55),negotiate(&net,link.clone(),&dir,first))=>result,
+            result=timeout(Duration::from_secs(55),negotiate(&net,mailbox.as_ref(),link.clone(),&dir,first))=>result,
         };
         let (pc, control, current, code) = match result {
             Ok(Ok(value)) => value,
+            Ok(Err(e)) if e.is::<mailbox::Failure>() => return Err(e),
+            Err(_) if mailbox.is_some() => bail!(
+                "Private connection timed out. Publication may have succeeded. Check mailbox, hub and ICE settings before a fresh login."
+            ),
             _ if !first => {
                 eprintln!(
                     "Private route offline. Retrying connection in {delay}s; requests are discarded."
@@ -428,6 +440,9 @@ pub async fn connect(
             }
             // Upstream errors can contain endpoint addresses and SDP.
             Ok(Err(e)) if e.is::<rtc::RelayUnavailable>() => bail!(rtc::RelayUnavailable),
+            Ok(Err(_)) if mailbox.is_some() => {
+                bail!("Private connection failed. Check the pairing, clock and ICE settings.")
+            }
             Ok(Err(_)) => bail!(
                 "Private connection failed. Check the local Freenet node, helper, pairing, clock and ICE settings."
             ),

@@ -560,6 +560,12 @@ enum PrivateCommand {
         name: String,
         #[command(flatten)]
         relay: RelayArgs,
+        /// Use this exact HTTPS mailbox origin for private discovery during this run.
+        #[arg(long, requires = "mailbox_token_file", conflicts_with = "tailscale")]
+        mailbox_origin: Option<String>,
+        /// Private file containing only this pair's mailbox bearer.
+        #[arg(long, requires = "mailbox_origin")]
+        mailbox_token_file: Option<PathBuf>,
         /// Write the sensitive one-use URL as a private JSON file instead of opening a browser.
         #[arg(long)]
         url_file: Option<PathBuf>,
@@ -726,6 +732,8 @@ async fn private_command(paths: &Paths, config: &Config, command: PrivateCommand
         PrivateCommand::Connect {
             name,
             relay,
+            mailbox_origin,
+            mailbox_token_file,
             url_file,
             auto,
             tailscale,
@@ -750,6 +758,7 @@ async fn private_command(paths: &Paths, config: &Config, command: PrivateCommand
                 open_url,
                 choice,
                 relay.load()?,
+                mailbox_origin.as_deref().zip(mailbox_token_file.as_deref()),
             );
             if supervised {
                 let (tx, closed) = tokio::sync::oneshot::channel();
@@ -3278,6 +3287,20 @@ fn check_interactions(path: &Path, manifest: &modules::Manifest, preview: bool) 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(feature = "private-route")]
+    #[test]
+    fn private_mailbox_requires_both_flags_and_a_private_route() {
+        let base = ["orqella", "private", "connect", "desk"];
+        let origin = ["--mailbox-origin", "https://mail.example"];
+        let file = ["--mailbox-token-file", "token"];
+        assert!(Cli::try_parse_from(base.into_iter().chain(origin)).is_err());
+        assert!(Cli::try_parse_from(base.into_iter().chain(file)).is_err());
+        let args = base.into_iter().chain(origin).chain(file);
+        assert!(Cli::try_parse_from(args.clone()).is_ok());
+        assert!(Cli::try_parse_from(args.clone().chain(["--auto"])).is_ok());
+        assert!(Cli::try_parse_from(args.chain(["--tailscale"])).is_err());
+    }
 
     #[test]
     fn cli_parses_core_commands_and_defaults() {

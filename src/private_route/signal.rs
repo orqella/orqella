@@ -21,7 +21,7 @@ pub(super) struct Signal {
 
 // Offer mailbox is stable so a hub can subscribe. Answer addresses are
 // attempt-specific: a restart must never depend on a stale cached answer.
-fn selector(answer: Option<[u8; 32]>) -> [u8; 32] {
+pub(super) fn selector(answer: Option<[u8; 32]>) -> [u8; 32] {
     answer
         .map(|nonce| Sha256::digest(nonce).into())
         .unwrap_or_default()

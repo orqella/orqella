@@ -4,6 +4,7 @@ mod discovery;
 mod graphical;
 mod hub;
 mod invite;
+mod mailbox;
 mod rtc;
 mod selection;
 mod signal;

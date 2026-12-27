@@ -126,10 +126,11 @@ enum Operation {
     Publish(Vec<u8>),
 }
 
-async fn binary(mut response: reqwest::Response, max: usize) -> Result<Vec<u8>> {
+pub(super) async fn binary(mut response: reqwest::Response, max: usize) -> Result<Vec<u8>> {
     ensure!(
         response.status() == 200
             && !response.headers().contains_key("content-encoding")
+            && response.headers().get_all("content-type").iter().count() == 1
             && response
                 .headers()
                 .get("content-type")

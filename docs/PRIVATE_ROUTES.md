@@ -69,8 +69,10 @@ also checks the Linux Desktop picker. It has no signing or deployment step.
 
 Use separate `ORQELLA_HOME` directories for test installations. By default,
 start a local Freenet node on each Linux machine on the same overlay; restrict the native WebSocket
-API to loopback. The default port is 7509. The helper never starts a node or
-joins a network on your behalf. Start the hub with `orqella serve` and leave
+API to loopback. The default port is 7509. Either endpoint can instead
+choose HTTPS discovery independently. Only the operator then needs a node
+and helper for that endpoint. The helper never starts a node or joins a
+network on your behalf. Start the hub with `orqella serve` and leave
 the dashboard enabled. The client only needs the `private` command.
 
 Optional `<config_dir>/private-network.json` (portable: `config/`):
@@ -130,9 +132,9 @@ Keep password files and device backups private.
 
 Choose this per device when outbound UDP is unavailable or you want to
 run the node elsewhere. The hub needs no local node or `orqella-freenet`
-companion for these pairings. The operator still needs both. Mobile and
-browser clients can use the same operator or an independent mailbox on
-the same overlay. The Linux client gateway still needs a local node.
+companion for these pairings. The operator still needs both. Linux, Mobile
+and browser clients can use the same operator or an independent mailbox
+on the same overlay.
 
 1. On the operator machine, append `--hub-origin https://mail.example` to
    the mailbox command, after any browser origin or `--invite`. Keep it
@@ -218,6 +220,40 @@ Never take a fingerprint from the same untrusted transfer as the file.
    For automation, `--url-file PATH` writes a one-use URL as a JSON string
    to a new private file. Open it promptly and delete it. Never log it.
 
+### Use HTTPS discovery on a Linux client
+
+After import, [prepare a mailbox](#prepare-a-lightweight-mailbox-manually-linux-preview)
+for this device. Verify the exact operator origin independently **before**
+giving it a bearer. Use the canonical HTTPS DNS origin without a trailing
+slash, path, query or fragment. The operator sees your IP address, public
+pins, timing and sealed records. It can interrupt discovery. The HTTPS
+endpoint must support TLS 1.3 with X25519MLKEM768 and a trusted certificate.
+
+```sh
+orqella private connect desk --mailbox-origin https://mail.example \
+  --mailbox-token-file /private/token
+```
+
+Supply only the pair's `token` (64 lowercase hex characters, optional final
+newline) in an owner-only regular file outside the profile and backups.
+Use a separate secret for TURN. Never pass a secret on the command line.
+The gateway reads the file once for private access, keeps the bearer in
+memory for reconnects, and saves neither the bearer nor the mailbox address.
+The caller manages the file. Start a new invocation to use a rotated token.
+
+These flags replace the local discovery helper for this run only. They
+work with `--auto` and the dedicated relay flags, and conflict with
+`--tailscale`. The Desktop picker still uses local private discovery.
+Neither the hub's discovery setting nor the client's ICE policy changes.
+If both ends lack UDP, configure HTTPS discovery and a reachable TLS relay
+at **both** ends. An established session can continue after discovery stops.
+
+The client reserves a new sequence before publication. It sends one offer
+and polls only for that offer's answer. It follows no redirects. A mailbox
+error or timeout stops the gateway, including during reconnect. Check the
+origin, credential, operator and hub settings before starting a new login.
+An unconfirmed offer may have reached the hub. Never reuse an activation.
+
 ## Link the same hub for Auto (Linux preview)
 
 After private import, use the exact HTTPS Serve origin of a hub that also
@@ -243,7 +279,8 @@ for this linked profile. It tries the other route once if the pinned node
 is offline, the local Freenet port is unreachable, or the data channel
 times out after a verified answer. Missing peers, refused logins, bad proofs,
 ambiguous publication, missing answers and failed mutual authentication
-stop the attempt. A missing helper is a configuration error. No open
+stop the attempt. A missing helper is a configuration error for local
+discovery only. Mailbox failures never trigger a route change. No open
 session, pending operation, handoff or cookie changes transport.
 `private connect desk` stays private. `--tailscale` requires the link and
 uses only Serve. Revoking the private pairing disables linked launches;
@@ -323,7 +360,7 @@ phone cannot withdraw an approval that the hub already issued.
 
 ## Prepare a lightweight mailbox manually (Linux preview)
 
-After approving the phone or browser, run on the hub:
+After approving the Linux client, phone or browser, run on the hub:
 
 ```sh
 orqella private status
@@ -392,7 +429,9 @@ For relay password replacement see [Rotation and loss](../rendezvous/relay/READM
   check the endpoint's TURN port, credentials, protocol, TLS certificate
   and key exchange support. Use a fresh login after correcting the settings.
 - An established connection can outlive both Freenet nodes. After a loss the
-  gateway renegotiates with backoff. This needs Freenet again. It keeps the
+  gateway renegotiates with backoff. This needs discovery again, through
+  the original path. Mailbox failures stop the gateway as described above.
+  During a successful reconnect it keeps the
   same origin and existing valid session, discards failed requests and never
   replays a POST, socket message or handoff. A lost reply leaves the result
   unknown: check the destination before submitting again.
@@ -425,6 +464,10 @@ WebSocket apps and two server-sent event streams (8 MiB and five minutes
 each). No redirect on POST, range or single-use sign-in. Including Core's web client
 files also enables the hub dashboard, isolated modules and single-use cookie
 handoffs to local or verified peer apps. The app picker remains local.
+JavaScript form handlers can now cancel a submission and use the request
+bridge. Before upgrading, set `form-action 'none'` on the module bootstrap
+host and deploy the private build's matching module worker. This blocks
+native GET and POST submissions while allowing validation and submit events.
 **Shells and recovery** can open the embedded dashboard or an eligible
 installation once, including a retained known-good version. This chooser
 does not change preferences or defaults. Switching from an open dashboard

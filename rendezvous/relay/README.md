@@ -66,8 +66,10 @@ orqella private connect PROFILE --pair-relay 'turns:relay.example:5349?transport
   --relay-password-file /private/client.password
 ```
 
-The Linux gateway still needs a local node for discovery. Mobile, browsers
-and the hub can use restricted HTTPS mailboxes. A relay does not forward
+For [Linux client HTTPS discovery](../../docs/PRIVATE_ROUTES.md#use-https-discovery-on-a-linux-client)
+append `--mailbox-origin https://mail.example --mailbox-token-file /private/token`.
+Use a separate mailbox bearer. Configure discovery independently on the hub.
+Mobile and browser clients can also use restricted HTTPS mailboxes. A relay does not forward
 discovery requests. Auto may separately open an independently verified
 Tailscale route. Use explicit private access to test this relay.
 
