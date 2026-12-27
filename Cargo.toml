@@ -21,7 +21,7 @@ orqella-desktop-gateway = { path = "client/crates/orqella-desktop-gateway", opti
 orqella-desktop-transport = { path = "client/crates/orqella-desktop-transport", optional = true }
 rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs"], optional = true }
 tokio-rustls = { version = "0.26", default-features = false, optional = true }
-webrtc = { version = "=0.17.3", optional = true }
+webrtc = { version = "=0.17.5", optional = true }
 tokio-util = { version = "0.7", features = ["compat"], optional = true }
 yamux = { version = "0.13", optional = true }
 anyhow = "1"

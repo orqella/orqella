@@ -23,6 +23,8 @@ fn local() -> Support {
         features: [
             #[cfg(feature = "private-route")]
             "private.enrollment",
+            #[cfg(feature = "private-route")]
+            "private.turn.tcp",
             "modules.surfaces",
             "modules.lifecycle",
             "modules.lifecycle.release-review",

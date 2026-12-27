@@ -417,6 +417,7 @@ pub async fn connect(
                 return Ok(());
             }
             // Upstream errors can contain endpoint addresses and SDP.
+            Ok(Err(e)) if e.is::<rtc::RelayUnavailable>() => bail!(rtc::RelayUnavailable),
             Ok(Err(_)) => bail!(
                 "Private connection failed. Check the local Freenet node, helper, pairing, clock and ICE settings."
             ),

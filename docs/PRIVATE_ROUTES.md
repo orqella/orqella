@@ -2,7 +2,7 @@
 
 This opt-in source build lets an explicitly approved Linux client open an
 Orqella dashboard in a local browser. It requires a reachable Freenet overlay
-and a working UDP path between the devices or through a TURN relay. It has
+and a direct UDP path or a working TURN configuration. It has
 no Orqella-operated service, Iroh dependency, account or default ICE provider.
 Running nodes and relaying traffic can still cost bandwidth and money.
 
@@ -51,12 +51,30 @@ Optional `<config_dir>/private-network.json` (portable: `config/`):
 Without ICE servers only directly reachable candidates are available. For
 networks that need address discovery, add an object with `urls` containing
 `stun:HOST:PORT`, and empty strings for `username` and `credential`. For an
-independently operated relay use `turn:HOST:PORT?transport=udp` and its
-username and credential. These are literal JSON fields; substitute real values
-locally. Restrict the file to its owner. Restart the hub and reconnect after
-changes. `relay_only: true` requires a configured TURN server and applies to
-the endpoint on which it is set. **UDP-blocked networks are unsupported.**
-ICE chooses a usable candidate automatically within the authorized route.
+relay, enter its URL and separate `username` and `credential` fields. Keep
+the file private to its owner. Restart the hub and reconnect after changes.
+
+| URL | Endpoint to operator-controlled relay |
+| --- | --- |
+| `turns:HOST:PORT?transport=tcp` | TLS over TCP. Core requires a certificate trusted by the OS for `HOST` and TLS 1.3 with `X25519MLKEM768`. |
+| `turn:HOST:PORT?transport=tcp` | Plain TCP. Use only where unencrypted relay control traffic is acceptable. |
+| `turn:HOST:PORT?transport=udp` | Plain UDP. Existing `turn:HOST:PORT` settings also select UDP. |
+
+Use a DNS name or an IP address (bracket IPv6). Prefer TLS. Neither plain
+transport hides relay authentication exchanges, addresses or traffic timing.
+The inner authenticated tunnel remains mandatory on all paths. Use separate
+short-lived credentials for each endpoint. Configuring several servers or
+allowing direct connections permits ICE to choose any usable configured path.
+For TLS-only operation, set `relay_only: true` and list only `turns:` URLs.
+Relay-only applies to this endpoint's private connection. A missing relay
+stops publication. Auto can still independently select Tailscale.
+
+When both endpoints lack direct UDP, configure a reachable TCP or TLS relay
+on **each**. Each relay needs onward UDP reachability to the other relay's
+allocated address and permission to send there. With one server, verify
+that it permits traffic between its allocations. These settings affect
+WebRTC only. The Freenet nodes still need their own network path; a firewall
+blocking Freenet can prevent signaling before ICE starts.
 
 ## Approve from the hub dashboard
 
@@ -74,7 +92,9 @@ or a paired dashboard session cannot grant this access. The CLI retains
 its separate local admin-token approval path.
 
 **Discovery & relay settings** replaces the entire network file. The UI
-supports one UDP TURN server; use the file for multiple servers or STUN.
+supports one TURN server; use the file for multiple servers or STUN. The
+transport selector requires the `private.turn.tcp` capability. Use the
+matching shell before editing a TCP or TLS configuration.
 The dashboard shows configured URLs only. Re-enter credentials when saving.
 Restart the hub for existing paired listeners to use new settings. These
 settings apply to the hub; they do not configure the client's ICE policy or
@@ -221,7 +241,9 @@ online. Retire the old adapter separately to prevent further mailbox use.
 - The terminal reports `direct` or `TURN` after mutual authentication. The
   first negotiation has a 55-second deadline. Check node availability, the
   helper beside each executable, clock, approval, matching contract digest,
-  UDP reachability and ICE settings on failure.
+   discovery reachability and ICE settings on failure. For “No usable relay”,
+   check the endpoint's TURN port, credentials, protocol, TLS certificate
+   and key exchange support. Use a fresh login after correcting the settings.
 - An established connection can outlive both Freenet nodes. After a loss the
   gateway renegotiates with backoff. This needs Freenet again. It keeps the
   same origin and existing valid session, discards failed requests and never
@@ -306,7 +328,7 @@ Revocation ends future access and cannot undo an operation already accepted.
 
 1. Manual enrollment and independent Freenet nodes, one possibly hosted by
    the client's mailbox operator, are acceptable.
-2. Users can opt into an independently operated UDP relay where needed.
+2. Users can opt into independently operated relays with onward UDP reachability.
 3. A separate, privileged browser profile is the initial client experience.
    Existing saved routes never switch to this identity implicitly.
 4. A trusted single-user Linux machine can dedicate loopback addresses to

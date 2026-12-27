@@ -4329,9 +4329,9 @@ dependencies = [
 
 [[package]]
 name = "webrtc"
-version = "0.17.3"
+version = "0.17.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d1ec22fdd71074f9c11702d5a50e3abe8503a056af0cd63ae0dcd5498f1f54af"
+checksum = "98a6d6fdee4c5e360a9b84920c51680aafe20b24e04d966e8ab03e82504b7813"
 dependencies = [
  "arc-swap",
  "async-trait",
@@ -4344,10 +4344,10 @@ dependencies = [
  "portable-atomic",
  "rand 0.9.5",
  "rcgen 0.13.2",
- "regex",
  "ring",
  "rtcp",
  "rtp",
+ "rustls",
  "sdp",
  "serde",
  "serde_json",

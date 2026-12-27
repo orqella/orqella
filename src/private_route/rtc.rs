@@ -41,6 +41,66 @@ pub(crate) struct Network {
     pub relay_only: bool,
 }
 
+fn valid_ice_url(raw: &str) -> bool {
+    // The ICE parser supplies defaults and normalizes URLs. Check the original
+    // authority as well, before using it for DNS, TLS or the settings response.
+    if raw.len() > 512
+        || !raw.is_ascii()
+        || raw.contains(['/', '#', '\\', '@', '%'])
+        || raw.bytes().any(|b| b.is_ascii_control() || b == b' ')
+    {
+        return false;
+    }
+    let Some((scheme, rest)) = raw.split_once(':') else {
+        return false;
+    };
+    let (addr, query) = rest
+        .split_once('?')
+        .map_or((rest, None), |(a, q)| (a, Some(q)));
+    if !matches!(
+        (scheme, query),
+        ("stun", None)
+            | ("turn", None | Some("transport=udp" | "transport=tcp"))
+            | ("turns", Some("transport=tcp"))
+    ) {
+        return false;
+    }
+    let Ok(parsed) = webrtc::ice::url::Url::parse_url(raw) else {
+        return false;
+    };
+    let host = &parsed.host;
+    if host.is_empty() || host.len() > 253 || parsed.port == 0 {
+        return false;
+    }
+    let literal = host.parse::<std::net::IpAddr>();
+    if literal.is_err() {
+        let last = host.rsplit('.').next().unwrap_or_default();
+        if last.bytes().all(|b| b.is_ascii_digit())
+            || last
+                .to_ascii_lowercase()
+                .strip_prefix("0x")
+                .is_some_and(|v| v.bytes().all(|b| b.is_ascii_hexdigit()))
+            || !host.split('.').all(|label| {
+                (1..=63).contains(&label.len())
+                    && !label.starts_with('-')
+                    && !label.ends_with('-')
+                    && label
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+            })
+        {
+            return false;
+        }
+    }
+    // Existing UDP configurations may omit the port (3478).
+    let name = if host.contains(':') {
+        format!("[{host}]")
+    } else {
+        host.clone()
+    };
+    addr == format!("{name}:{}", parsed.port) || (addr == name && !raw.ends_with("?transport=tcp"))
+}
+
 impl Network {
     pub fn load(paths: &Paths) -> Result<Self> {
         let path = paths.config_dir.join("private-network.json");
@@ -67,24 +127,20 @@ impl Network {
         for server in &net.ice_servers {
             ensure!(!server.urls.is_empty(), "empty ICE server list");
             for url in &server.urls {
-                let relay = url.starts_with("turn:");
                 ensure!(
-                    (relay || url.starts_with("stun:"))
-                        && webrtc::ice::url::Url::parse_url(url)
-                            .is_ok_and(|u| !u.host.is_empty() && u.port != 0)
-                        && !url.contains(['/', '#', '\\'])
-                        && !url.contains('@')
-                        && !url.contains(char::is_whitespace)
-                        && url
-                            .split_once('?')
-                            .is_none_or(|(_, q)| q == "transport=udp"),
-                    "expected STUN or TURN over UDP without embedded credentials"
+                    valid_ice_url(url),
+                    "invalid STUN or TURN address or transport"
                 );
-                if relay {
+                if !url.starts_with("stun:") {
                     turn = true;
                     ensure!(
-                        !server.username.is_empty() && !server.credential.is_empty(),
-                        "missing TURN credentials"
+                        !server.username.trim().is_empty()
+                            && server.username.len() <= 256
+                            && !server.credential.is_empty()
+                            && server.credential.len() <= 512
+                            && !server.username.contains(['\0', '\r', '\n'])
+                            && !server.credential.contains(['\0', '\r', '\n']),
+                        "invalid TURN credentials"
                     );
                 }
             }
@@ -97,7 +153,35 @@ impl Network {
     }
 }
 
-pub(super) struct Peer(pub Arc<RTCPeerConnection>);
+#[derive(Debug)]
+pub(super) struct RelayUnavailable;
+
+impl std::fmt::Display for RelayUnavailable {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(
+            "No usable relay. Check the TURN address, transport, certificate and credentials.",
+        )
+    }
+}
+impl std::error::Error for RelayUnavailable {}
+
+fn check_candidates(sdp: &str, relay_only: bool) -> Result<()> {
+    let mut found = false;
+    for line in sdp.lines().filter_map(|l| l.strip_prefix("a=candidate:")) {
+        let mut fields = line.split_ascii_whitespace();
+        if relay_only && (fields.nth(6) != Some("typ") || fields.next() != Some("relay")) {
+            return Err(RelayUnavailable.into());
+        }
+        found = true;
+    }
+    if relay_only && !found {
+        return Err(RelayUnavailable.into());
+    }
+    ensure!(found, "no usable ICE candidates");
+    Ok(())
+}
+
+pub(super) struct Peer(Arc<RTCPeerConnection>, bool);
 impl Drop for Peer {
     fn drop(&mut self) {
         let pc = self.0.clone();
@@ -111,6 +195,14 @@ impl Peer {
     pub async fn new(net: &Network) -> Result<Self> {
         let mut settings = SettingEngine::default();
         settings.detach_data_channels();
+        if net
+            .ice_servers
+            .iter()
+            .flat_map(|s| &s.urls)
+            .any(|u| u.starts_with("turns:"))
+        {
+            settings.set_turn_tls_config(Some(Arc::new(crate::update::hub_tls()?)));
+        }
         let api = APIBuilder::new().with_setting_engine(settings).build();
         let pc = api
             .new_peer_connection(RTCConfiguration {
@@ -123,7 +215,7 @@ impl Peer {
                 ..Default::default()
             })
             .await?;
-        Ok(Self(Arc::new(pc)))
+        Ok(Self(Arc::new(pc), net.relay_only))
     }
 
     pub fn incoming(&self) -> oneshot::Receiver<DuplexStream> {
@@ -163,7 +255,7 @@ impl Peer {
             .await
             .context("no local description")?
             .sdp;
-        ensure!(sdp.contains("a=candidate:"), "no usable ICE candidates");
+        check_candidates(&sdp, self.1)?;
         Ok(sdp)
     }
 
@@ -328,7 +420,23 @@ mod tests {
         for (url, valid) in [
             ("stun:relay.invalid:3478", false),
             ("turns:relay.invalid:5349", false),
-            ("turn:relay.invalid:3478?transport=tcp", false),
+            ("turn:relay.invalid:3478?transport=tcp", true),
+            ("turns:relay.invalid:5349?transport=tcp", true),
+            ("turns:relay.invalid:5349?transport=udp", false),
+            ("turn:relay.invalid?transport=tcp", false),
+            (
+                "turns:relay.invalid:5349?transport=tcp&transport=udp",
+                false,
+            ),
+            ("turn:relay.invalid:3478?transport=tcp#fragment", false),
+            ("turn:relay.invalid:3478/path?transport=tcp", false),
+            ("turn:relay.invalid:3478?transport=%74cp", false),
+            ("turn:relay.invalid:03478?transport=tcp", false),
+            ("turn:127.1:3478?transport=tcp", false),
+            ("turn:0x7f000001:3478?transport=tcp", false),
+            ("turn:[::1]:3478?transport=tcp", true),
+            ("turn:127.0.0.1:3478?transport=tcp", true),
+            ("turn:relay.invalid", true),
             ("turn:user@relay.invalid:3478", false),
             ("turn://relay.invalid:3478", false),
             ("turn:relay.invalid:0", false),
@@ -341,9 +449,21 @@ mod tests {
                     "ice_servers":[{"urls":[url],"username":"fixture","credential":"fixture"}]
                 }))?,
             )?;
-            assert_eq!(Network::load(&paths).is_ok(), valid);
+            assert_eq!(Network::load(&paths).is_ok(), valid, "{url}");
         }
         Ok(())
+    }
+    #[test]
+    fn relay_only_checks_every_outgoing_candidate_before_publication() {
+        let relay = "a=candidate:1 1 udp 1 192.0.2.1 1234 typ relay raddr 0.0.0.0 rport 0\r\n";
+        let host = "a=candidate:2 1 udp 1 192.0.2.2 5678 typ host\r\n";
+        assert!(check_candidates(relay, true).is_ok());
+        assert!(check_candidates(host, false).is_ok());
+        for sdp in ["", "a=candidate:malformed", host, &format!("{relay}{host}")] {
+            let err = check_candidates(sdp, true).unwrap_err();
+            assert!(err.is::<RelayUnavailable>());
+            assert!(!err.is::<super::super::selection::Unreachable>());
+        }
     }
     #[tokio::test]
     async fn both_peers_must_prove_identity_on_the_same_connection() -> Result<()> {
