@@ -56,7 +56,8 @@ The check builds and tests the helper, contract, mailbox, relay, daemon and brow
 client. It verifies the contract digest and native notices. A disposable
 owner approves the browser through Settings. The test checks failed
 publication, explicit retry after reload, direct WebRTC authentication,
-mailbox replacement, explicit reconnect, login after a hub restart,
+mailbox replacement, explicit reconnect, restore before and after revocation,
+login after a hub restart,
 temporary dashboard selection, recovery, retirement, revocation and forget.
 HTTPS fronts bind loopback. The test
 uses a file register in place of Freenet; it needs a usable local network
@@ -364,6 +365,11 @@ hosts. Rotate any shared external TURN credentials separately. Review the
 device's independent Tailscale access and any signed-in app accounts too.
 Pair the replacement as a new device. Forgetting a profile or changing a
 mailbox credential alone leaves the device grant active.
+
+**Restoring a backup:** review active grants before restoring data to a
+hub. Current private approvals stay with the installation, including any
+approved since the backup. Portable backups cannot recover lost pairing
+keys or authorize another hub. See [Private devices](RECOVERY.md#private-devices).
 
 **Only the mailbox credential changed:** keep the same verified pairing
 and exact HTTPS origin. Prepare a new directory with `private mailbox`

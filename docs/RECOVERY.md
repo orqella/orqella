@@ -53,6 +53,21 @@ normally. A fresh installation has no local revocation history. Keep this
 file in place; if damaged, recover it from a trusted copy of this hub's
 data before restarting. It isn't included in portable backups.
 
+### Private devices
+
+Private WebRTC approvals, keys, negotiation counters and per-device network
+settings stay on the hub. Stop the daemon before restoring. A restore on
+the same installation keeps its current active private approvals, even
+those added after the backup. Those devices will have access to restored
+data after signing in again. Revoke lost devices **before** restoring.
+
+The restore skips private approvals in older ZIPs. A fresh destination
+requires new pairing. If the machine IDs differ or either ID is missing
+while local approvals are active, restore stops. Use a separate Orqella
+home or review and revoke those approvals locally first. Do not transplant
+the `private-route` directory or roll back its counters. See
+[private access recovery](PRIVATE_ROUTES.md#rotate-credentials-or-respond-to-a-lost-device).
+
 ### Dashboard releases
 
 Open **Shells and recovery** or press **Ctrl+Shift+.** (**⌘+Shift+.** on

@@ -2789,6 +2789,9 @@ fn backup_create(paths: &Paths, output: Option<PathBuf>, omit_damaged_shells: bo
         eprintln!("partial backup · omitted {release}");
     }
     println!("backup written to {}", written.display());
+    if paths.data_dir.join("private-route").exists() {
+        println!("private     Device approvals, keys and counters stay on this hub.");
+    }
     println!(
         "warning: this archive contains live peer credentials, identity keys, and module data; store it like a password."
     );
@@ -2922,6 +2925,11 @@ async fn restore_reviewed(
         );
     }
 
+    if paths.data_dir.join("private-route").exists() {
+        println!(
+            "private     Currently approved private devices will have access to restored data. Revoke lost devices before restoring."
+        );
+    }
     if !yes && existing_local_state(paths) {
         print!(
             "Restore shell choices and replace the current Orqella config, themes, modules, and module data with this backup? [y/N] "
@@ -2975,6 +2983,13 @@ async fn restore_reviewed(
         println!(
             "pairings    {} revoked or replaced on this hub stayed blocked. Pair again to grant access.",
             report.blocked_pairings
+        );
+    }
+    if report.kept_private != 0 || report.skipped_private != 0 {
+        println!(
+            "private     {} kept; {} skipped. Review private access on this hub.",
+            count_label(report.kept_private, "local approval", "local approvals"),
+            count_label(report.skipped_private, "archive entry", "archive entries")
         );
     }
     if !report.shell_notes.is_empty() {

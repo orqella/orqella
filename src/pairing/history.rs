@@ -168,6 +168,15 @@ pub(crate) fn backup_snapshot(path: &Path, config: &[u8]) -> Result<Option<Vec<u
     if stale_route || data.block(&history) != 0 {
         bail!("Finish revoking paired devices before creating a backup.");
     }
+    // The identity, discovery policy and counters in private-route stay
+    // on the hub. A portable copy of just the grant would be misleading.
+    if data.devices.iter().any(|d| d.transport == "webrtc") {
+        data.devices.retain(|d| d.transport != "webrtc");
+        if data.devices.is_empty() {
+            return Ok(None);
+        }
+        bytes = serde_json::to_vec_pretty(&data)?;
+    }
     Ok((!bytes.is_empty()).then_some(bytes))
 }
 
@@ -183,6 +192,8 @@ impl History {
 #[derive(Default)]
 pub(crate) struct RestoreChanges {
     pub blocked_pairings: usize,
+    pub kept_private: usize,
+    pub skipped_private: usize,
     pub protected_secret: bool,
     pub removed_routes: bool,
 }
@@ -206,14 +217,43 @@ pub(crate) fn reconcile_restore(
         history.save(path)?;
     }
     let mut incoming = PairingData::read(staged)?;
+    // Older backups can contain grants, even when their corresponding
+    // keys have since disappeared. Only the destination can supply these.
+    let before = incoming.devices.len();
+    incoming.devices.retain(|d| d.transport != "webrtc");
+    let skipped_private = before - incoming.devices.len();
+    local.block(&history);
+    local
+        .devices
+        .retain(|d| d.transport == "webrtc" && d.revoked_at.is_none());
+    let kept_private = local.devices.len();
+    if kept_private != 0 {
+        let id = destination
+            .and_then(|cfg| cfg.get("machine_id")?.as_str())
+            .filter(|id| !id.trim().is_empty());
+        if id.is_none() || config.get("machine_id").and_then(toml::Value::as_str) != id {
+            bail!(
+                "Cannot verify the same hub identity with active private devices. Use a separate home or revoke private access on this hub first."
+            );
+        }
+        if incoming.devices.len() + kept_private > super::MAX_PAIRED_DEVICES {
+            bail!("Too many paired devices to retain local private access.");
+        }
+        incoming.devices.extend(local.devices);
+        incoming
+            .validate()
+            .context("backup conflicts with a local private pairing")?;
+    }
     // Only use incoming fingerprints to filter this archive. Never let an
     // untrusted restore write new denials into the destination's history.
     let retired = incoming.retire_unbound(&mut history);
     let mut changes = RestoreChanges {
         blocked_pairings: retired + incoming.block(&history),
+        kept_private,
+        skipped_private,
         ..Default::default()
     };
-    if changes.blocked_pairings > 0 {
+    if changes.blocked_pairings > 0 || kept_private != 0 || skipped_private != 0 {
         write_atomic(staged, &serde_json::to_vec_pretty(&incoming)?)?;
     }
     if config

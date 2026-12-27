@@ -16,7 +16,7 @@ const { chromium } = await import(process.env.PLAYWRIGHT_MODULE);
 const [bin, mobile, site] = process.argv.slice(2).map(p => resolve(p));
 const loopback = "127.0.0.1";
 
-test("browser pairing, mailbox rotation, reconnect, restart, dashboard recovery and revocation", { timeout: 180000 }, async t => {
+test("browser pairing, mailbox rotation, reconnect, backup restore, dashboard recovery and revocation", { timeout: 180000 }, async t => {
   const dir = mkdtempSync(join(tmpdir(), "oq-private-"));
   const env = { HOME: dir, ORQELLA_HOME: dir, ORQELLA_WEB_DIR: resolve("web"), PATH: "/usr/bin:/bin" };
   const processes = [];
@@ -133,6 +133,9 @@ fleet=false
     }
   }
   const daemon = await start();
+  const backup = (...args) => execFileSync(join(dir, "orqella"), ["backup", ...args],
+    { cwd: dir, env, encoding: "utf8", timeout: 15000, stdio: ["ignore", "pipe", "pipe"] });
+  backup("create", "before.zip");
   browser = await chromium.launch({ executablePath: process.env.CHROMIUM_PATH, args: [
     "--no-proxy-server", "--host-resolver-rules=MAP *.ci.test 127.0.0.1", `--ignore-certificate-errors-spki-list=${pin}`,
   ] });
@@ -258,6 +261,13 @@ fleet=false
   const exited = once(daemon, "exit");
   daemon.kill();
   await exited;
+  // Restoring a snapshot taken before enrollment must keep the latest
+  // counter and local approval together. A subsequent login checks the keys.
+  const sequence = () => Number(read(`data/private-route/${device.machine_id}.seq`));
+  assert.equal(sequence(), 4);
+  backup("create", "approved.zip");
+  assert.match(backup("restore", "before.zip", "--yes"), /1 local approval kept/);
+  assert.equal(sequence(), 4);
   // Use a separate, locally generated dashboard in the disposable hub.
   // A nonempty registry makes Core serve its controller on initial launch.
   delete env.ORQELLA_WEB_DIR;
@@ -278,7 +288,7 @@ fleet=false
   shell("change", previous.revision, JSON.stringify({ action: "confirm", key: previous.default, generation: good }));
   const initial = install("0.2.0");
   assert.match(initial.default, /^[0-9a-f]{64}$/);
-  await start();
+  const restarted = await start();
   await resume();
   await page.waitForFunction(() => document.querySelector("#progress").textContent.includes("session ended"),
     null, { timeout: 60000 });
@@ -350,4 +360,13 @@ fleet=false
   page.once("dialog", d => d.accept());
   await page.click("#forget");
   await page.waitForFunction(() => document.querySelector("#saved").hidden && !document.querySelector("#start").disabled);
+  const stopped = once(restarted, "exit");
+  restarted.kill();
+  await stopped;
+  assert.equal(sequence(), 6);
+  backup("restore", "approved.zip", "--yes");
+  assert.equal(sequence(), 6);
+  await start();
+  assert.deepEqual(JSON.parse(cli("status")), []);
+  assert.deepEqual(attempts, [1, 2, 3, 4, 5, 6]);
 });
