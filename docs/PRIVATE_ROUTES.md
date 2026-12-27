@@ -55,7 +55,7 @@ CHROMIUM_PATH=/absolute/path/to/chromium \
 The check builds and tests the helper, contract, mailbox, relay, daemon and browser
 client. It verifies the contract digest and native notices. A disposable
 owner approves the browser through Settings. The test checks failed
-publication, explicit retry after reload, direct WebRTC authentication,
+publication, a failed answer poll without retry, explicit login after reload, direct WebRTC authentication,
 mailbox replacement, explicit reconnect, restore before and after revocation,
 login after a hub restart,
 temporary dashboard selection, recovery, retirement, revocation and forget.
@@ -336,6 +336,39 @@ the options or change the profile, addresses or paths. A second launch
 can open settings on the existing instance but cannot change its options.
 Check the addresses again if Desktop was already running.
 
+## Check mailbox forwarding before sharing credentials
+
+Use the private-route build on a Linux machine that should reach the operator.
+Verify the operator's DNS name independently. Run only the check for the
+listener you configured. An operator may expose different origins for the
+client and hub.
+
+```sh
+# Before starting a QR invitation, with --invite on the adapter:
+orqella private check-mailbox https://mail.example --invite
+# After provisioning, check the active client interface:
+orqella private check-mailbox https://mail.example
+# If browser access is enabled, use the pairing page's exact origin:
+orqella private check-mailbox https://mail.example --web-origin https://pair.example
+# With active pins and --hub-origin on the adapter:
+orqella private check-mailbox https://mail.example --hub
+```
+
+Each check uses the native TLS 1.3 policy with X25519MLKEM768 and a
+five-second timeout per request. It bypasses environment proxies and stops
+on redirects. The invitation and client checks send an empty, unauthenticated
+POST to `/v1/pair/read` or `/v1/answer` and expect 401. Browser mode also
+checks the exact CORS response on that 401 and sends OPTIONS for both client
+paths. Forward the adapter's headers and status unchanged, including `no-store`,
+204 for the allowed site and 403 for `null` and unrelated origins. Hub mode
+requests one challenge and discards it. It occupies one slot for 15 seconds.
+
+No local profile or daemon is required. These commands never start an
+invitation, publish a record, use the helper, authenticate a device or
+check end-to-end reachability. The operator sees the checking machine's
+address and, in browser mode, the supplied site. A proxy can synthesize
+responses. Check the pairing fingerprints and test a real login separately.
+
 ## Invite a phone by QR (Linux hub preview)
 
 Use a private screen on the hub. The invitation lasts five minutes,
@@ -354,7 +387,8 @@ camera; the computer only displays a code. Manual enrollment stays available.
    Stop if directory creation or credential generation failed. Expose only
    the [specified paths](../rendezvous/mailbox/WIRE.md#one-time-phone-setup)
    via an operator-controlled HTTPS proxy supporting TLS 1.3 with
-   X25519MLKEM768. Transfer `owner` privately to the hub (mode 0600).
+   X25519MLKEM768. Run `private check-mailbox HTTPS_ORIGIN --invite`
+   before transferring `owner` privately to the hub (mode 0600).
    This is a single-use mailbox setup credential. Keep it separate from
    Orqella's administrator token and the eventual phone credential.
 2. On the hub, supply the exact lowercase HTTPS DNS origin with no path or

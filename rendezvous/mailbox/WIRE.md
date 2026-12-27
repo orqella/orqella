@@ -21,7 +21,8 @@ Content-Type: application/octet-stream
   the pinned hub for this selector, max 16,384 bytes. **204** empty = no
   answer yet. Short poll with up to 3 s server wait. A matching explicit
   `NotFound` and an elapsed poll both return 204. A helper failure returns
-  **502**; older helpers can also return this for a miss. Retry *reads only*
+  **502**. Stop on 502. Upgrade older helpers that also returned this for
+  a miss before updating clients. Repeat *reads only* after 204
   with 250 ms → 500 ms → 1 s capped backoff,
   within the existing negotiation deadline; allow 5 s per read, 12 s per
   offer. No OQR2 magic, port, length prefix, JSON or base64 on HTTP.
@@ -38,6 +39,9 @@ nonce, expiry and certificate per Core `signal::open`. Treat the bridge as
 untrusted for session security. Do not send enrollment files, seeds, link
 secret, plaintext SDP, cookies or application data. Use certificate validation,
 no redirects, no credentials from ambient storage, no caching or logging.
+Native clients require TLS 1.3 with X25519MLKEM768. Serve uncompressed
+responses with a single Content-Type on data, including through proxies.
+Browsers use their platform TLS stack.
 Browser: configure the exact HTTPS frontend Origin for CORS; preflight
 OPTIONS requires no bearer. Native: omit Origin. HTTP loopback is for
 isolated tests and the private proxy hop only.
@@ -172,12 +176,18 @@ Keep both executables, the loopback ports and configuration under a trusted
 account. Allow only the two client paths plus any explicitly enabled hub
 and temporary enrollment paths through a trusted TLS reverse proxy.
 Validate the hostname, preserve method, path, Origin, preflight headers,
-Authorization, content type and raw bytes. Strip cookies. Disable retries,
+Authorization, content type and raw bytes. Reject requests with cookies.
+The adapter also rejects them, including on browser preflights. Disable retries,
 redirects, compression, caching and sensitive request logging. Bound headers,
 body size, connection counts and duration. Do not expose the node API or
 daemon. The client interface allows two concurrent operations per process and a
 burst of twelve replenished at four per second; enforce network limits at
 the proxy too. Only one client and hub key pair is allowed per process.
+
+Use [Core's credential-free checks](../../docs/PRIVATE_ROUTES.md#check-mailbox-forwarding-before-sharing-credentials)
+to check TLS and forwarding. Preserve `Cache-Control: no-store`, including on
+errors. Browser checks expect the adapter's exact CORS headers and status
+codes. The hub check takes one challenge slot until expiry.
 
 The operator can correlate key identities, selectors, addresses, timestamps
 and traffic volume, deny access and retain sealed records. The bearer controls

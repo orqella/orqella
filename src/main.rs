@@ -512,6 +512,19 @@ impl RelayArgs {
 #[cfg(feature = "private-route")]
 #[derive(Subcommand)]
 enum PrivateCommand {
+    /// Check an operator's HTTPS mailbox before providing any credentials.
+    CheckMailbox {
+        origin: String,
+        /// Check an invitation listener before starting enrollment.
+        #[arg(long, conflicts_with_all = ["web_origin", "hub"])]
+        invite: bool,
+        /// Check CORS for this exact pairing site on an active mailbox.
+        #[arg(long, conflicts_with = "hub")]
+        web_origin: Option<String>,
+        /// Check only the active hub discovery challenge endpoint.
+        #[arg(long)]
+        hub: bool,
+    },
     /// Hub: authorize one QR invitation in local Settings for five minutes.
     StageInvite {
         origin: String,
@@ -619,6 +632,7 @@ async fn private_command(paths: &Paths, config: &Config, command: PrivateCommand
     use reqwest::Method;
     use serde_json::json;
     match command {
+        PrivateCommand::CheckMailbox { .. } => unreachable!("mailbox checks precede hub setup"),
         PrivateCommand::StageInvite {
             origin,
             owner_file,
@@ -878,6 +892,33 @@ async fn main() -> Result<()> {
         .init();
 
     let cli = Cli::parse();
+    #[cfg(feature = "private-route")]
+    if let Some(Command::Private {
+        command:
+            PrivateCommand::CheckMailbox {
+                origin,
+                invite,
+                web_origin,
+                hub,
+            },
+    }) = &cli.command
+    {
+        use orqella::private_route::{MailboxCheck, check_mailbox};
+        let check = if *invite {
+            MailboxCheck::Invitation
+        } else if *hub {
+            MailboxCheck::Hub
+        } else if let Some(site) = web_origin {
+            MailboxCheck::Browser(site)
+        } else {
+            MailboxCheck::Client
+        };
+        let result = check_mailbox(origin, check).await?;
+        println!(
+            "{result} No credentials sent. Pairing, overlay delivery and ICE remain unchecked."
+        );
+        return Ok(());
+    }
     if let Some(Command::Skill { install, dir }) = &cli.command {
         if *install {
             install_skill(dir.as_deref())?;

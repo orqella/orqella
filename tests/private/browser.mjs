@@ -52,7 +52,7 @@ test("browser pairing, mailbox rotation, reconnect, backup restore, dashboard re
   const pin = createHash("sha256").update(new X509Certificate(cert).publicKey.export({
     type: "spki", format: "der",
   })).digest("base64");
-  let adapter, origin, zone, answers = 0;
+  let adapter, origin, zone, answers = 0, failedPolls = 0;
   const attempts = [], offers = [];
   const types = { ".js": "text/javascript", ".html": "text/html", ".wasm": "application/wasm",
     ".css": "text/css", ".png": "image/png" };
@@ -87,6 +87,11 @@ test("browser pairing, mailbox rotation, reconnect, backup restore, dashboard re
         attempts.push(Number(body.readBigUInt64BE(19)));
         // An ambiguous publication must consume a sequence and stop.
         if (attempts.length === 1) return res.writeHead(502, { "access-control-allow-origin": origin }).end();
+      } else if (attempts.length === 6) {
+        // This offer reached the real mailbox. A helper error on the read
+        // must end this attempt without polling or publishing again.
+        failedPolls++;
+        return res.writeHead(502, { "access-control-allow-origin": origin }).end("untrusted operator error");
       }
     } else return res.writeHead(403).end();
     try {
@@ -300,6 +305,12 @@ fleet=false
   await page.click("#end");
   await page.click("#restore");
   await login("replacement");
+  await page.waitForSelector("#connect:enabled", { timeout: 15000 });
+  assert.match(await page.innerText("#status"), /Mailbox answer unavailable/);
+  assert.doesNotMatch(await page.innerText("#status"), /untrusted operator error/);
+  assert.equal(failedPolls, 1);
+  assert.deepEqual(attempts, [1, 2, 3, 4, 5, 6]);
+  await login("replacement");
   await page.waitForSelector("#machines p", { timeout: 60000 });
   await retireReplacement();
   await page.click("#shell");
@@ -357,8 +368,8 @@ fleet=false
   cli("revoke", current.machine_id, current.revision);
   await page.click("#refresh");
   await page.waitForFunction(() => document.querySelector("#status").textContent.includes("unavailable"));
-  assert.deepEqual(attempts, [1, 2, 3, 4, 5, 6]);
-  assert.deepEqual(offers, [204, 401, 204, 204, 204]);
+  assert.deepEqual(attempts, [1, 2, 3, 4, 5, 6, 7]);
+  assert.deepEqual(offers, [204, 401, 204, 204, 204, 204]);
   await page.click("#reset");
   page.once("dialog", d => d.accept());
   await page.click("#forget");
@@ -366,10 +377,10 @@ fleet=false
   const stopped = once(restarted, "exit");
   restarted.kill();
   await stopped;
-  assert.equal(sequence(), 6);
+  assert.equal(sequence(), 7);
   backup("restore", "approved.zip", "--yes");
-  assert.equal(sequence(), 6);
+  assert.equal(sequence(), 7);
   await start();
   assert.deepEqual(JSON.parse(cli("status")), []);
-  assert.deepEqual(attempts, [1, 2, 3, 4, 5, 6]);
+  assert.deepEqual(attempts, [1, 2, 3, 4, 5, 6, 7]);
 });

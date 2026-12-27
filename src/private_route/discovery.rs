@@ -126,6 +126,10 @@ enum Operation {
     Publish(Vec<u8>),
 }
 
+pub(super) fn empty(response: &reqwest::Response) -> bool {
+    response.status() == 204 && !response.headers().contains_key("content-encoding")
+}
+
 pub(super) async fn binary(mut response: reqwest::Response, max: usize) -> Result<Vec<u8>> {
     ensure!(
         response.status() == 200
@@ -141,6 +145,7 @@ pub(super) async fn binary(mut response: reqwest::Response, max: usize) -> Resul
         ensure!(bytes.len() + chunk.len() <= max);
         bytes.extend(chunk);
     }
+    ensure!(!bytes.is_empty());
     Ok(bytes)
 }
 
@@ -178,7 +183,7 @@ async fn exchange(
     .concat();
     let body = [nonce, link.sign(&msg)?, payload].concat();
     let response = post(action).body(body).send().await?;
-    if response.status() == 204 {
+    if empty(&response) {
         return Ok(None);
     }
     ensure!(code == 1);

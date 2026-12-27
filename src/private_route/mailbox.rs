@@ -26,6 +26,150 @@ const ANSWER: Failure =
     Failure("Mailbox answer unavailable. Check the operator node and hub discovery settings.");
 const INVALID: Failure = Failure("Invalid mailbox answer. Check the pairing, pins and clocks.");
 
+#[derive(Clone, Copy)]
+pub enum MailboxCheck<'a> {
+    Invitation,
+    Hub,
+    Client,
+    Browser(&'a str),
+}
+
+/// Operator diagnostics use the same TLS and redirect policy as login. No
+/// identity, bearer, invitation state or local daemon is needed.
+pub async fn check_mailbox(origin: &str, check: MailboxCheck<'_>) -> Result<&'static str> {
+    invite::check_origin(origin)?;
+    if let MailboxCheck::Browser(web) = check {
+        invite::check_origin(web)?;
+        ensure!(web != origin, "Use a separate origin for the pairing site.");
+    }
+    let client = discovery::client(5)?;
+    check_listener(&client, origin, check).await
+}
+
+async fn diagnostic(request: reqwest::RequestBuilder) -> Result<reqwest::Response> {
+    let response = request.send().await.map_err(|e| {
+        if e.is_timeout() {
+            Failure("Mailbox check timed out. Check reachability and proxy timeouts.")
+        } else if e.is_connect() {
+            Failure("Mailbox connection failed. Check DNS, port, certificate and TLS 1.3 with X25519MLKEM768.")
+        } else {
+            Failure("Mailbox check failed. Check the HTTPS listener and proxy.")
+        }
+    })?;
+    match response.status().as_u16() {
+        300..=399 => bail!("Mailbox redirected the check. Configure the exact origin and paths."),
+        429 => bail!("Mailbox busy. Wait before checking again."),
+        500..=599 => bail!("Mailbox service error. Check the proxy and adapter."),
+        _ => {}
+    }
+    let headers = response.headers();
+    ensure!(
+        !headers.contains_key("set-cookie")
+            && !headers.contains_key("content-encoding")
+            && headers
+                .get_all("cache-control")
+                .iter()
+                .any(|h| h.to_str().is_ok_and(|s| {
+                    s.split(',')
+                        .any(|v| v.trim().eq_ignore_ascii_case("no-store"))
+                })),
+        "Expected no-store with no cookies or compression. Check the mailbox proxy."
+    );
+    Ok(response)
+}
+
+fn single(response: &reqwest::Response, name: &'static str, value: &str) -> bool {
+    let mut values = response.headers().get_all(name).iter();
+    values.next().is_some_and(|v| v == value) && values.next().is_none()
+}
+
+async fn check_listener(
+    client: &reqwest::Client,
+    origin: &str,
+    check: MailboxCheck<'_>,
+) -> Result<&'static str> {
+    use MailboxCheck::*;
+    let path = match check {
+        Hub => "hub/challenge",
+        Invitation => "pair/read",
+        Client | Browser(_) => "answer",
+    };
+    let mut request = client
+        .post(format!("{origin}/v1/{path}"))
+        .header("content-type", "application/octet-stream")
+        .body(Vec::new());
+    if let Browser(site) = check {
+        request = request.header("origin", site);
+    }
+    let response = diagnostic(request).await?;
+    if matches!(check, Hub) {
+        ensure!(
+            discovery::binary(response, 32)
+                .await
+                .is_ok_and(|data| data.len() == 32),
+            "Expected a hub challenge. Check --hub-origin, active pins and challenge forwarding."
+        );
+        return Ok("HTTPS hub challenge received.");
+    }
+    ensure!(
+        response.status() == 401,
+        "Expected a credential requirement at /v1/{path}. Check the mailbox mode and proxy."
+    );
+    if matches!(check, Invitation) {
+        return Ok("HTTPS invitation read requires authorization.");
+    }
+    let Browser(web) = check else {
+        return Ok("HTTPS answer poll requires authorization.");
+    };
+    ensure!(
+        single(&response, "access-control-allow-origin", web)
+            && !response
+                .headers()
+                .contains_key("access-control-allow-credentials"),
+        "Expected the pairing site's exact origin on the answer response. Check CORS forwarding."
+    );
+    for path in ["offer", "answer"] {
+        let options = |site: &str| {
+            client
+                .request(reqwest::Method::OPTIONS, format!("{origin}/v1/{path}"))
+                .header("origin", site)
+                .header("access-control-request-method", "POST")
+                .header(
+                    "access-control-request-headers",
+                    "authorization,content-type",
+                )
+        };
+        let response = diagnostic(options(web)).await?;
+        let headers = response.headers();
+        ensure!(
+            discovery::empty(&response)
+                && single(&response, "access-control-allow-origin", web)
+                && single(&response, "access-control-allow-methods", "POST")
+                && single(
+                    &response,
+                    "access-control-allow-headers",
+                    "Authorization, Content-Type"
+                )
+                && !headers.contains_key("access-control-allow-credentials"),
+            "Unexpected /v1/{path} preflight. Check WEB_ORIGIN and preserve the adapter's CORS headers."
+        );
+        let other = if web == "https://other.invalid" {
+            "https://different.invalid"
+        } else {
+            "https://other.invalid"
+        };
+        for denied_site in ["null", other] {
+            let denied = diagnostic(options(denied_site)).await?;
+            ensure!(
+                denied.status() == 403
+                    && !denied.headers().contains_key("access-control-allow-origin"),
+                "Expected /v1/{path} to refuse other origins. Check CORS forwarding."
+            );
+        }
+    }
+    Ok("HTTPS answer access and both browser preflights checked.")
+}
+
 impl Mailbox {
     pub(super) fn load(origin: &str, path: &Path, net: &rtc::Network) -> Result<Self> {
         invite::check_origin(origin)?;
@@ -72,7 +216,7 @@ impl Mailbox {
                 "Mailbox access denied. Check the pair and operator pins.",
             )),
             429 => Err(Failure("Mailbox busy. Wait before starting a new login.")),
-            204 if !response.headers().contains_key("content-encoding") => Ok(response),
+            204 if discovery::empty(&response) => Ok(response),
             200 if !offer => Ok(response),
             _ => Err(failure),
         }
@@ -115,6 +259,87 @@ mod tests {
         response::IntoResponse,
     };
     use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[tokio::test]
+    async fn operator_check_never_sends_credentials_or_an_offer() -> Result<()> {
+        use MailboxCheck::*;
+        use axum::http::Method;
+        const SITE: &str = "https://pair.example";
+        let count = Arc::new(AtomicUsize::new(0));
+        let calls = count.clone();
+        let app = Router::new().fallback(
+            move |method: Method, uri: Uri, headers: HeaderMap, body: Bytes| {
+                calls.fetch_add(1, Ordering::SeqCst);
+                async move {
+                    assert!(body.is_empty());
+                    assert!(
+                        !headers.contains_key("authorization") && !headers.contains_key("cookie")
+                    );
+                    let origin = headers.get("origin").and_then(|v| v.to_str().ok());
+                    let mut response = match (method, uri.path(), origin) {
+                        (Method::POST, "/v1/hub/challenge", None) => vec![1u8; 32].into_response(),
+                        (Method::POST, "/v1/pair/read" | "/v1/answer", None) => {
+                            StatusCode::UNAUTHORIZED.into_response()
+                        }
+                        (Method::POST, "/v1/answer", Some(SITE)) => (
+                            StatusCode::UNAUTHORIZED,
+                            [("access-control-allow-origin", SITE)],
+                        )
+                            .into_response(),
+                        (Method::OPTIONS, "/v1/offer" | "/v1/answer", Some(SITE)) => {
+                            assert_eq!(headers["access-control-request-method"], "POST");
+                            assert_eq!(
+                                headers["access-control-request-headers"],
+                                "authorization,content-type"
+                            );
+                            (
+                                StatusCode::NO_CONTENT,
+                                [
+                                    ("access-control-allow-origin", SITE),
+                                    ("access-control-allow-methods", "POST"),
+                                    (
+                                        "access-control-allow-headers",
+                                        "Authorization, Content-Type",
+                                    ),
+                                ],
+                            )
+                                .into_response()
+                        }
+                        (Method::OPTIONS, "/v1/offer" | "/v1/answer", Some(_)) => {
+                            StatusCode::FORBIDDEN.into_response()
+                        }
+                        (Method::POST, "/v1/answer", Some(_)) => (
+                            StatusCode::UNAUTHORIZED,
+                            [("access-control-allow-origin", "*")],
+                            "untrusted operator response",
+                        )
+                            .into_response(),
+                        _ => panic!("unexpected mailbox request"),
+                    };
+                    response
+                        .headers_mut()
+                        .insert("cache-control", "no-store".parse().unwrap());
+                    response
+                }
+            },
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let origin = format!("http://{}", listener.local_addr()?);
+        let task = tokio::spawn(axum::serve(listener, app).into_future());
+        let client = discovery::client(2)?;
+        for check in [Client, Invitation, Hub, Browser(SITE)] {
+            check_listener(&client, &origin, check).await?;
+        }
+        assert_eq!(count.load(Ordering::SeqCst), 10);
+        let failure = check_listener(&client, &origin, Browser("https://wrong.example"))
+            .await
+            .unwrap_err();
+        assert!(failure.to_string().contains("exact origin"));
+        assert!(!failure.to_string().contains("untrusted"));
+        assert_eq!(count.load(Ordering::SeqCst), 11);
+        task.abort();
+        Ok(())
+    }
 
     #[tokio::test]
     async fn requires_exact_origin_private_token_and_distinct_relay_secret() -> Result<()> {
@@ -194,7 +419,7 @@ mod tests {
                         )
                             .into_response(),
                         1 => (StatusCode::UNAUTHORIZED, "untrusted diagnosis").into_response(),
-                        2 | 5 | 7 | 9 => StatusCode::NO_CONTENT.into_response(),
+                        2 | 5 | 7 | 9 | 11 => StatusCode::NO_CONTENT.into_response(),
                         _ => panic!("unexpected publication"),
                     };
                 }
@@ -205,6 +430,7 @@ mod tests {
                     4 | 6 => reply.into_response(),
                     8 => vec![0u8; 16385].into_response(),
                     10 => ([("content-encoding", "gzip")], reply).into_response(),
+                    12 => StatusCode::BAD_GATEWAY.into_response(),
                     _ => panic!("unexpected answer request"),
                 }
             }
@@ -227,7 +453,9 @@ mod tests {
             let err = mailbox.exchange(&client, seq, offer()).await.err().unwrap();
             assert_eq!(err.to_string(), INVALID.to_string());
         }
-        assert_eq!(calls.load(Ordering::SeqCst), 11);
+        let err = mailbox.exchange(&client, 11, offer()).await.err().unwrap();
+        assert_eq!(err.to_string(), ANSWER.to_string());
+        assert_eq!(calls.load(Ordering::SeqCst), 13);
         task.abort();
         Ok(())
     }

@@ -71,7 +71,7 @@ pub(super) fn check_origin(origin: &str) -> Result<()> {
 impl Invitation {
     async fn post(&self, path: &str, body: Vec<u8>) -> Result<Option<Vec<u8>>> {
         ensure!(now()? < self.expires, "invitation expired");
-        let mut response = self
+        let response = self
             .client
             .post(format!("{}/v1/pair/{path}", self.origin))
             .bearer_auth(&self.owner)
@@ -79,23 +79,11 @@ impl Invitation {
             .body(body)
             .send()
             .await?;
-        if response.status() == 204 {
+        if discovery::empty(&response) {
             return Ok(None);
         }
-        ensure!(
-            path == "read"
-                && response.status() == 200
-                && response
-                    .headers()
-                    .get("content-type")
-                    .is_some_and(|h| h == "application/octet-stream"),
-            "mailbox refused invitation operation"
-        );
-        let mut bytes = Vec::new();
-        while let Some(chunk) = response.chunk().await? {
-            ensure!(bytes.len() + chunk.len() <= REQUEST + 28);
-            bytes.extend(chunk);
-        }
+        ensure!(path == "read", "mailbox refused invitation operation");
+        let bytes = discovery::binary(response, REQUEST + 28).await?;
         ensure!(bytes.len() == REQUEST + 28);
         Ok(Some(bytes))
     }
@@ -305,6 +293,42 @@ impl Setup {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn rejects_encoded_acknowledgements_and_ambiguous_invitation_records() -> Result<()> {
+        use axum::{Router, http::StatusCode, response::IntoResponse};
+        let router = Router::new()
+            .route(
+                "/v1/pair/begin",
+                axum::routing::post(|| async {
+                    (StatusCode::NO_CONTENT, [("content-encoding", "gzip")])
+                }),
+            )
+            .route(
+                "/v1/pair/read",
+                axum::routing::post(|| async {
+                    let mut response = vec![1u8; REQUEST + 28].into_response();
+                    response
+                        .headers_mut()
+                        .append("content-type", "text/plain".parse().unwrap());
+                    response
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let (mut invitation, _) = Invitation::prepare(Setup {
+            origin: "https://mail.example".into(),
+            owner: "a".repeat(64),
+            https_discovery: false,
+            pair_relay: None,
+        })?;
+        invitation.origin = format!("http://{}", listener.local_addr()?);
+        let task = tokio::spawn(axum::serve(listener, router).into_future());
+        assert!(invitation.begin().await.is_err());
+        assert!(invitation.post("read", vec![]).await.is_err());
+        task.abort();
+        Ok(())
+    }
+
     #[test]
     fn only_exact_mailbox_origins() {
         assert!(check_origin("https://mail.example:9444").is_ok());

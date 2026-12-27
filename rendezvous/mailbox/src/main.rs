@@ -238,6 +238,9 @@ async fn dispatch(bridge: &Bridge, request: Request, browser: bool) -> Result<Re
         _ => return Err(Status::NOT_FOUND),
     };
     let headers = request.headers();
+    if headers.contains_key(COOKIE) {
+        return Err(Status::BAD_REQUEST);
+    }
     if browser
         && request.method() == Method::OPTIONS
         && single(headers, ACCESS_CONTROL_REQUEST_METHOD).is_some_and(|m| m == "POST")
@@ -392,6 +395,36 @@ mod tests {
             assert!(single(&headers, name.clone()).is_some());
             headers.append(name.clone(), HeaderValue::from_static("two"));
             assert!(single(&headers, name).is_none());
+        }
+    }
+
+    #[tokio::test]
+    async fn client_paths_reject_ambient_cookies_before_authorization() {
+        let bridge = Bridge {
+            helper: PathBuf::new(),
+            port: 7509,
+            client: [1; 1952],
+            hub: [2; 1952],
+            bearer: "Bearer fixture".into(),
+            origin: parse_origin("https://client.example"),
+            slots: Semaphore::new(2),
+            budget: Mutex::new(Instant::now()),
+            discovery: None,
+        };
+        for path in ["/v1/offer", "/v1/answer"] {
+            for method in [Method::POST, Method::OPTIONS] {
+                let req = axum::http::Request::builder()
+                    .uri(path)
+                    .method(method)
+                    .header(COOKIE, "ambient=1")
+                    .header(ACCESS_CONTROL_REQUEST_METHOD, "POST")
+                    .body(axum::body::Body::empty())
+                    .unwrap();
+                assert_eq!(
+                    dispatch(&bridge, req, true).await.unwrap_err(),
+                    Status::BAD_REQUEST
+                );
+            }
         }
     }
 

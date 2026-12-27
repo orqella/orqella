@@ -26,6 +26,7 @@ pub use hub::provision_mailbox;
 pub(crate) use hub::{approve, binding, mailbox_keys, network, resume, save_network};
 pub(crate) use hub::{set_discovery, set_relay};
 pub use invite::Invitation;
+pub use mailbox::{MailboxCheck, check_mailbox};
 pub use rtc::PairRelay;
 pub(crate) use selection::Challenge;
 pub use selection::Choice;
