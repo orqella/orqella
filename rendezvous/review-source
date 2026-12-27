@@ -13,7 +13,7 @@ mkdir -- "$out"
 git archive HEAD -- "${paths[@]}" | tar -x -C "$out"
 git rev-parse HEAD > "$out/REVISION"
 mkdir "$out/licenses" "$out/.cargo"
-cp "$texts"/{LGPL-3.0-only,GPL-3.0-only}.txt "$out/licenses/"
+cp "$texts"/{Apache-2.0,LGPL-3.0-only,GPL-3.0-only}.txt "$out/licenses/"
 mv "$out/rendezvous/rebuild-review" "$out/"
 cd "$out"
 rustc -Vv > TOOLCHAIN
@@ -42,9 +42,12 @@ for project in (root, root / "contract", root / "mailbox"):
         if key not in packages:
             meta = tomllib.loads((folder / "Cargo.toml").read_text())["package"]
             notices = sorted(str(p) for p in folder.rglob("*") if p.is_file() and
-                             p.name.lower().startswith(("license", "licence", "copying",
+                             p.name.lower().startswith(("license", "licence", "copying", "authors",
                                                         "copyright", "notice", "patents", "unlicense")))
+            sources = sorted(str(p) for p in folder.rglob("*.rs") if p.is_file() and
+                             b"copyright " in p.read_bytes()[:4096].lower()) if not notices else []
             packages[key] = {"license": meta.get("license"), "license_file": meta.get("license-file"),
+                             "repository": meta.get("repository"), "copyright_sources": sources,
                              "checksum": crate["checksum"], "projects": [], "notices": notices}
         packages[key]["projects"].append(str(project))
 if set(packages) != {p.name for p in Path("vendor").iterdir()}:
@@ -52,7 +55,7 @@ if set(packages) != {p.name for p in Path("vendor").iterdir()}:
 Path("REVIEW.json").write_text(json.dumps(packages, sort_keys=True, indent=2) + "\n")
 print(f"{len(packages)} locked dependencies. Review declarations and nested licenses manually.")
 for key, item in sorted(packages.items()):
-    if not item["notices"] or not item["license"] or "LGPL" in item["license"]:
+    if not item["notices"] or not item["license"] or "LGPL" in item["license"] or " AND " in item["license"]:
         print("Review:", key, item["license"], len(item["notices"]), "candidate notice files")
 PY
 find . -type f ! -path ./SHA256SUMS -print0 | LC_ALL=C sort -z | xargs -0 sha256sum > SHA256SUMS

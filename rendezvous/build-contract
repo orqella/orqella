@@ -9,8 +9,13 @@ sysroot=$(rustc --print sysroot)
 flags=("--remap-path-prefix=$crates=/crates" "--remap-path-prefix=$sysroot=/toolchain")
 export CARGO_ENCODED_RUSTFLAGS
 CARGO_ENCODED_RUSTFLAGS=$(IFS=$'\x1f'; echo "${flags[*]}")
-cargo build --manifest-path "$root/contract/Cargo.toml" --target-dir "$target" \
-  --locked --release --target wasm32-unknown-unknown
+build=(cargo build --manifest-path "$root/contract/Cargo.toml" --target-dir "$target"
+  --locked --release --target wasm32-unknown-unknown)
+if [[ -n ${3:-} ]]; then
+  "${build[@]}" --message-format=json-render-diagnostics > "$3"
+else
+  "${build[@]}"
+fi
 contract="$target/wasm32-unknown-unknown/release/orqella_contact_contract.wasm"
 expected=25f1455ec2c94cb61f3295dfbbebf6032dcc13bc92930f05f5fc3f8c327ce94f
 [[ $(sha256sum < "$contract") == "$expected  -" ]] || {

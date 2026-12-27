@@ -10,6 +10,48 @@ mkdir -- "$out"
 export CARGO_HOME="$out/cargo" CARGO_TARGET_DIR="$out/target" CARGO_NET_OFFLINE=true
 mkdir "$CARGO_HOME" "$out/source"
 cp -R rendezvous "$out/source/"
-bash "$out/source/rendezvous/build-contract" "$CARGO_TARGET_DIR" "$PWD/vendor"
-cargo build --frozen --manifest-path "$out/source/rendezvous/Cargo.toml"
-cargo build --frozen --manifest-path "$out/source/rendezvous/mailbox/Cargo.toml"
+bash "$out/source/rendezvous/build-contract" "$CARGO_TARGET_DIR" "$PWD/vendor" "$out/contract.jsonl"
+cargo build --frozen --manifest-path "$out/source/rendezvous/Cargo.toml" \
+  --message-format=json-render-diagnostics > "$out/helper.jsonl"
+cargo build --frozen --manifest-path "$out/source/rendezvous/mailbox/Cargo.toml" \
+  --message-format=json-render-diagnostics > "$out/mailbox.jsonl"
+
+# Cargo reports build scripts and procedural macros too. Keep those visible;
+# this is evidence of compilation, not proof that any code was linked.
+python3 - "$out" <<'PY'
+import json
+from pathlib import Path
+import sys
+
+out = Path(sys.argv[1])
+vendor = Path("vendor").resolve()
+packages = json.loads(Path("REVIEW.json").read_text())
+for item in packages.values():
+    item["compiled"] = {}
+for name, project in [("contract", "rendezvous/contract"), ("helper", "rendezvous"), ("mailbox", "rendezvous/mailbox")]:
+    local = out / "source" / project / "Cargo.toml"
+    complete = False
+    seen = set()
+    with (out / f"{name}.jsonl").open() as lines:
+        for line in lines:
+            message = json.loads(line)
+            if message["reason"] != "compiler-artifact":
+                continue
+            manifest = Path(message["manifest_path"]).resolve()
+            if manifest == local:
+                complete = True
+                continue
+            key = manifest.parent.name
+            if manifest != vendor / key / "Cargo.toml" or key not in packages or project not in packages[key]["projects"]:
+                raise SystemExit(f"unexpected {name} dependency: {key}")
+            built = packages[key]["compiled"]
+            built[name] = sorted(set(built.get(name, [])) | set(message["target"]["kind"]))
+            seen.add(key)
+    if not complete or not seen:
+        raise SystemExit(f"incomplete {name} artifact report")
+    print(f"{name}: {len(seen)} compiled dependency packages")
+(out / "COMPILED.json").write_text(json.dumps(packages, sort_keys=True, indent=2) + "\n")
+for key, item in packages.items():
+    if not item["notices"]:
+        print(f"{key}: no notice file; compiled for {', '.join(item['compiled']) or 'none of these builds'}")
+PY

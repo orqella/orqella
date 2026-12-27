@@ -62,7 +62,7 @@ bash rendezvous/review-source /path/to/review /path/to/spdx
 bash /path/to/review/rebuild-review /path/to/build
 ```
 
-Provide the standard `GPL-3.0-only.txt` and `LGPL-3.0-only.txt` texts in
+Provide the standard `Apache-2.0.txt`, `GPL-3.0-only.txt` and `LGPL-3.0-only.txt` texts in
 the second argument to `review-source` (default `/usr/share/licenses/spdx`).
 If the local Cargo cache lacks a target-specific crate, fetch all three
 locked dependency sets first with `cargo fetch --locked --manifest-path`
@@ -72,13 +72,22 @@ and each of `rendezvous/Cargo.toml`, `rendezvous/contract/Cargo.toml` and
 The first script exports the committed adapter, contract and mailbox
 sources, their lockfiles, vendored dependencies, license texts, toolchain
 versions and checksums. `REVIEW.json` indexes manifest declarations and
-possible notice files, including those nested inside crates. Inspect
+possible notice files, including those nested inside crates. For crates
+without notice files it also lists Rust files with a copyright line in
+the first 4 KiB. Inspect
 license exceptions, copyright headers and missing notices manually. The
 lockfiles include optional dependencies and other target platforms.
 
 The second script verifies the files and builds from a separate copy with
 an empty Cargo home. It checks the exact release contract digest before
 embedding that contract in a debug helper and builds the debug mailbox.
+`COMPILED.json` in the build directory adds the Cargo target kinds observed
+for each package in those three builds. An empty `compiled` object means
+the package did not appear in their compiler output. Build scripts and
+procedural macros are included. This inventory cannot establish which
+code was linked, account for nested native dependencies or cover other
+platforms and features. Keep the raw `.jsonl` files local: they contain
+absolute paths.
 Use a trusted local review directory. The checksum list detects accidental
 changes and does not authenticate a downloaded source bundle. No Freenet
 node, Core, relay, system compiler or installed service is included. This
