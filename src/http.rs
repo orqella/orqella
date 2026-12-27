@@ -780,10 +780,15 @@ pub fn router(state: Arc<AppState>) -> Router {
         );
     #[cfg(feature = "private-route")]
     {
-        router = router.route(
-            "/api/v1/private/approve",
-            post(crate::private_route::approve),
-        );
+        router = router
+            .route(
+                "/api/v1/private/approve",
+                post(crate::private_route::approve),
+            )
+            .route(
+                "/api/v1/private/network",
+                get(crate::private_route::network).post(crate::private_route::save_network),
+            );
     }
     router = mcp::mount(Arc::clone(&state), router);
     router

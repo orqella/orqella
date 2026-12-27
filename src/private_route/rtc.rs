@@ -31,14 +31,14 @@ pub(super) fn multiplex(io: Secure, mode: yamux::Mode) -> yamux::Connection<Comp
     yamux::Connection::new(io.compat(), config, mode)
 }
 
-#[derive(Clone, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(super) struct Network {
+pub(crate) struct Network {
     pub port: u16,
     #[serde(default)]
-    ice_servers: Vec<RTCIceServer>,
+    pub ice_servers: Vec<RTCIceServer>,
     #[serde(default)]
-    relay_only: bool,
+    pub relay_only: bool,
 }
 
 impl Network {
@@ -53,6 +53,12 @@ impl Network {
                 relay_only: false,
             }
         };
+        net.validate()?;
+        Ok(net)
+    }
+
+    pub fn validate(&self) -> Result<()> {
+        let net = self;
         ensure!(
             net.port != 0 && (!net.relay_only || !net.ice_servers.is_empty()),
             "invalid private network settings"
@@ -64,6 +70,9 @@ impl Network {
                 let relay = url.starts_with("turn:");
                 ensure!(
                     (relay || url.starts_with("stun:"))
+                        && webrtc::ice::url::Url::parse_url(url)
+                            .is_ok_and(|u| !u.host.is_empty() && u.port != 0)
+                        && !url.contains(['/', '#', '\\'])
                         && !url.contains('@')
                         && !url.contains(char::is_whitespace)
                         && url
@@ -84,7 +93,7 @@ impl Network {
             !net.relay_only || turn,
             "relay-only mode needs a TURN server"
         );
-        Ok(net)
+        Ok(())
     }
 }
 
@@ -321,6 +330,8 @@ mod tests {
             ("turns:relay.invalid:5349", false),
             ("turn:relay.invalid:3478?transport=tcp", false),
             ("turn:user@relay.invalid:3478", false),
+            ("turn://relay.invalid:3478", false),
+            ("turn:relay.invalid:0", false),
             ("turn:relay.invalid:3478?transport=udp", true),
         ] {
             std::fs::write(

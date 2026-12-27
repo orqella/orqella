@@ -21,6 +21,8 @@ fn local() -> Support {
         broker: shells::BROKER_PROTOCOL,
         dashboard_document: shells::DASHBOARD_DOCUMENT_VERSION,
         features: [
+            #[cfg(feature = "private-route")]
+            "private.enrollment",
             "modules.surfaces",
             "modules.lifecycle",
             "modules.lifecycle.release-review",

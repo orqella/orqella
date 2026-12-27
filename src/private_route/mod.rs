@@ -11,7 +11,7 @@ use crate::{
 use anyhow::{Context, Result, bail, ensure};
 use aws_lc_rs::signature::{self, KeyPair, PqdsaKeyPair};
 pub use client::{connect, import, profiles, request, save_approval, verify_file};
-pub(crate) use hub::{approve, resume};
+pub(crate) use hub::{approve, network, resume, save_network};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use sha2::{Digest, Sha256};
 use std::{

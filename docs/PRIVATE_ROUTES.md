@@ -9,8 +9,10 @@ Running nodes and relaying traffic can still cost bandwidth and money.
 **A private approval grants full dashboard access outside Tailscale ACLs.**
 Only approve devices you trust with that authority. The existing local,
 Tailscale, direct and fleet paths keep their existing authorization rules.
-This build adds a CLI browser gateway. The Desktop machine picker, hosted
-Connect gateway and mobile apps do not negotiate this route.
+This build adds a CLI browser gateway and owner controls. The Desktop
+machine picker and hosted Connect gateway keep their existing transports.
+Separate Mobile and standalone browser previews can use a restricted
+mailbox for signaling. They need their own builds and explicit enrollment.
 
 ## Build and prepare both machines
 
@@ -56,7 +58,29 @@ changes. `relay_only: true` requires a configured TURN server and applies to
 the endpoint on which it is set. **UDP-blocked networks are unsupported.**
 ICE chooses a usable candidate automatically within the authorized route.
 
-## Pair once
+## Approve from the hub dashboard
+
+Open this hub locally with `orqella open`. In **Settings → General →
+Private network**, choose **Pair a device**. Name the device, choose its
+type, paste the complete request, and check the entire fingerprint against
+the requesting device. Approve only after that comparison. The grant is
+live immediately. Return the secret privately, verify the approval fingerprint
+independently, then clear the approval. Use **Review or revoke** if delivery
+fails, if a client loses its keys, or when a preview session ends.
+
+The shell requires API 1 and `private.enrollment`. A local owner session is
+required for `/api/v1/private/network` and dashboard approval. A Serve login
+or a paired dashboard session cannot grant this access. The CLI retains
+its separate local admin-token approval path.
+
+**Discovery & relay settings** replaces the entire network file. The UI
+supports one UDP TURN server; use the file for multiple servers or STUN.
+The dashboard shows configured URLs only. Re-enter credentials when saving.
+Restart the hub for existing paired listeners to use new settings. These
+settings apply to the hub; they do not configure the client's ICE policy or
+give it access to a mailbox.
+
+## Pair once from the CLI
 
 The commands below use the feature-enabled executable. Choose unused file
 paths and a new profile name. Each request and approval expires in ten

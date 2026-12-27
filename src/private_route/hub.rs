@@ -19,9 +19,162 @@ use tokio_util::compat::FuturesAsyncReadCompatExt;
 use tower::ServiceExt;
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 pub(crate) struct Enrollment {
     request: Request,
     name: String,
+    #[serde(default)]
+    fingerprint: String,
+    #[serde(default)]
+    kind: Option<String>,
+}
+
+// Only `orqella open` sessions have this principal. In particular a Serve
+// login exchanged on localhost is still a Serve login.
+fn owner(state: &AppState) -> bool {
+    matches!(crate::pairing::current_access(),
+        Some(AccessLease::Session { id, pair: None, home: None, card: None, .. })
+            if state.session_principal(id) == Some(Sha256::digest(b"local-owner-v1").into()))
+}
+
+pub(crate) async fn network(State(state): State<Arc<AppState>>) -> Response {
+    if !owner(&state) {
+        return StatusCode::FORBIDDEN.into_response();
+    }
+    let Ok(net) = rtc::Network::load(&state.paths) else {
+        return StatusCode::UNPROCESSABLE_ENTITY.into_response();
+    };
+    let urls: Vec<_> = net.ice_servers.iter().flat_map(|s| &s.urls).collect();
+    (
+        [("cache-control", "no-store")],
+        Json(serde_json::json!({
+            "port": net.port, "urls": urls, "relay_only": net.relay_only,
+            "helper": signal::helper().is_ok()
+        })),
+    )
+        .into_response()
+}
+
+pub(crate) async fn save_network(
+    State(state): State<Arc<AppState>>,
+    Json(net): Json<rtc::Network>,
+) -> Response {
+    if !owner(&state) {
+        return StatusCode::FORBIDDEN.into_response();
+    }
+    let _guard = state.pairing_lock.lock().expect("pairing operation");
+    let Ok(bytes) = serde_json::to_vec(&net) else {
+        return StatusCode::BAD_REQUEST.into_response();
+    };
+    if bytes.len() > 32768 || net.validate().is_err() {
+        return StatusCode::BAD_REQUEST.into_response();
+    }
+    if util::write_atomic(&state.paths.config_dir.join("private-network.json"), &bytes).is_err() {
+        return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+    }
+    state.audit(
+        "private.network",
+        serde_json::json!({"relay_only": net.relay_only}),
+    );
+    Json(serde_json::json!({"saved": true})).into_response()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::pairing::REQUEST_ACCESS;
+
+    #[test]
+    fn delegated_page_hint_is_a_single_virtual_host() {
+        let mut h = HeaderMap::new();
+        let host = format!("{}.pages.orqella.invalid", "a".repeat(48));
+        for invalid in [
+            "localhost",
+            "bad.pages.orqella.invalid",
+            &format!("{host}:9477"),
+        ] {
+            h.insert("x-orqella-page-host", invalid.parse().unwrap());
+            assert!(!valid_page_host(&h));
+        }
+        h.insert("x-orqella-page-host", host.parse().unwrap());
+        assert!(valid_page_host(&h));
+        h.append("x-orqella-page-host", host.parse().unwrap());
+        assert!(!valid_page_host(&h));
+    }
+
+    #[tokio::test]
+    async fn only_owner_may_manage_network_and_credentials_are_write_only() -> Result<()> {
+        let home = tempfile::tempdir()?;
+        let state = AppState::new(Paths::from_root(home.path())?, Default::default()).await?;
+        let local = state.issue_session(None);
+        let remote = state.issue_serve_session("test@example.invalid");
+        let config = || {
+            serde_json::from_value::<rtc::Network>(serde_json::json!({
+                "port":7509,"relay_only":true,
+                "ice_servers":[{"urls":["turn:relay.example:3478?transport=udp"],
+                "username":"hidden_user","credential":"hidden_credential"}]
+            }))
+            .unwrap()
+        };
+        for token in ["", &remote] {
+            let access = state.session_grant(token);
+            REQUEST_ACCESS
+                .scope(access, async {
+                    assert_eq!(
+                        network(State(state.clone())).await.status(),
+                        StatusCode::FORBIDDEN
+                    );
+                    assert_eq!(
+                        save_network(State(state.clone()), Json(config()))
+                            .await
+                            .status(),
+                        StatusCode::FORBIDDEN
+                    );
+                })
+                .await;
+        }
+        let access = state.session_grant(&local);
+        REQUEST_ACCESS
+            .scope(access, async {
+                assert_eq!(
+                    save_network(State(state.clone()), Json(config()))
+                        .await
+                        .status(),
+                    StatusCode::OK
+                );
+                let response = network(State(state.clone())).await;
+                assert_eq!(response.status(), StatusCode::OK);
+                let bytes = axum::body::to_bytes(response.into_body(), 4096)
+                    .await
+                    .unwrap();
+                let text = std::str::from_utf8(&bytes).unwrap();
+                assert!(text.contains("relay.example") && !text.contains("hidden_"));
+                let mut bad = config();
+                bad.ice_servers.clear();
+                assert_eq!(
+                    save_network(State(state.clone()), Json(bad)).await.status(),
+                    StatusCode::BAD_REQUEST
+                );
+                assert!(rtc::Network::load(&state.paths).unwrap().relay_only);
+                let input = Enrollment {
+                    request: Request {
+                        key: "00".into(),
+                        expires: 1,
+                    },
+                    name: "fixture".into(),
+                    kind: None,
+                    fingerprint: "wrong".into(),
+                };
+                assert_eq!(
+                    approve(State(state.clone()), HeaderMap::new(), Json(input))
+                        .await
+                        .status(),
+                    StatusCode::FORBIDDEN
+                );
+            })
+            .await;
+        Ok(())
+    }
 }
 
 #[derive(Serialize, Deserialize)]
@@ -48,7 +201,11 @@ pub(crate) async fn approve(
         .get("x-orqella-admin-token")
         .map(|v| v.as_bytes())
         .unwrap_or_default();
-    if admin.is_empty() || !http::constant_time_eq(admin, state.admin_token.as_bytes()) {
+    let local = owner(&state)
+        && serde_json::to_vec(&input.request)
+            .is_ok_and(|bytes| fingerprint(&bytes) == input.fingerprint);
+    if !local && (admin.is_empty() || !http::constant_time_eq(admin, state.admin_token.as_bytes()))
+    {
         return StatusCode::FORBIDDEN.into_response();
     }
     match enroll(&state, input) {
@@ -94,10 +251,12 @@ fn enroll(state: &Arc<AppState>, input: Enrollment) -> Result<Approval> {
         host: config.canonical_host().into(),
         port: config.server.port,
     };
+    let kind = input.kind.unwrap_or_else(|| "desktop".into());
+    ensure!(matches!(kind.as_str(), "desktop" | "mobile" | "browser"));
     let source = PairingSource {
         machine_id: id.clone(),
         name: input.name,
-        kind: "desktop".into(),
+        kind,
         url: None,
         transport: "webrtc".into(),
     };
@@ -268,6 +427,23 @@ async fn serve(
     Ok(())
 }
 
+// The native page proxy sends the dashboard authority and a virtual host.
+// pages::resolve independently validates the live grant and pairing generation.
+fn valid_page_host(headers: &HeaderMap) -> bool {
+    let mut values = headers.get_all("x-orqella-page-host").iter();
+    let Some(host) = values.next() else {
+        return true;
+    };
+    values.next().is_none()
+        && host
+            .to_str()
+            .ok()
+            .and_then(|v| v.strip_suffix(".pages.orqella.invalid"))
+            .is_some_and(|v| {
+                v.len() == 48 && v.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+            })
+}
+
 async fn dispatch(
     state: Arc<AppState>,
     app: Router,
@@ -279,6 +455,7 @@ async fn dispatch(
         || !state.config().server.dashboard
         || req.uri().authority().is_some()
         || req.method() == axum::http::Method::CONNECT
+        || !valid_page_host(req.headers())
     {
         return StatusCode::FORBIDDEN.into_response();
     }
@@ -286,7 +463,6 @@ async fn dispatch(
         "x-orqella-admin-token",
         "x-orqella-bootstrap",
         "x-orqella-peer-token",
-        "x-orqella-page-host",
         "x-orqella-home",
         "forwarded",
         "x-forwarded-for",
@@ -303,6 +479,9 @@ async fn dispatch(
         return StatusCode::FORBIDDEN.into_response();
     }
     if let Some((mount, node)) = http::app_route_for_state(&state, req.headers()) {
+        if req.headers().contains_key("x-orqella-page-host") {
+            return StatusCode::FORBIDDEN.into_response();
+        }
         let prefix = node.map(|node| format!("/n/{node}")).unwrap_or_default();
         let Ok(uri) = format!("{prefix}/p/{mount}{}", req.uri()).parse() else {
             return StatusCode::BAD_REQUEST.into_response();
