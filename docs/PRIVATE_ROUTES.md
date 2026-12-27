@@ -430,6 +430,11 @@ installation once, including a retained known-good version. This chooser
 does not change preferences or defaults. Switching from an open dashboard
 requires confirmation and closes that view. Copy any drafts first.
 Use the hub locally for repairs and administration.
+When the browser reports a frozen tab, the pairing page interrupts app
+requests, launches, sockets and downloads. Check pending actions after
+returning. A surviving connection accepts new requests. A disconnected
+session still requires explicit reconnection. Save drafts before leaving
+the tab; the browser may discard it entirely.
 Local module `download.prepare` requests require a separate file choice
 in the pairing tab and a browser with `showSaveFilePicker`. The client
 streams one verified attachment at a time (256 MiB and five minutes maximum).
