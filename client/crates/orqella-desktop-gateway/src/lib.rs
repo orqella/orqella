@@ -1200,6 +1200,11 @@ async fn spawn_shell_listener(
         app = app.route("/__orqella/native/test-download", any(test_download));
     }
     let app = app.fallback(any(proxy)).with_state(state);
+    #[cfg(target_os = "android")]
+    let app = app.layer(axum::middleware::from_fn_with_state(
+        android_cookies().0.clone(),
+        android_guard,
+    ));
     serve_listener(bind, port, app).await
 }
 
@@ -1209,7 +1214,79 @@ async fn spawn_app_listener(
     state: Arc<ProxyState>,
 ) -> Result<(SocketAddr, oneshot::Sender<()>, JoinHandle<()>)> {
     let app = Router::new().fallback(any(proxy)).with_state(state);
+    #[cfg(target_os = "android")]
+    let app = app.layer(axum::middleware::from_fn_with_state(
+        android_cookies().1.clone(),
+        android_guard,
+    ));
     serve_listener(bind, port, app).await
+}
+
+// Android shares loopback across UIDs. This lab runs exactly one gateway
+// with one app origin per process. Never publish these values to JavaScript.
+#[cfg(target_os = "android")]
+pub fn android_cookies() -> &'static (String, String) {
+    static LOCAL: std::sync::OnceLock<(String, String)> = std::sync::OnceLock::new();
+    LOCAL.get_or_init(|| {
+        let token = || format!("oq_local={}", Uuid::new_v4().simple());
+        (token(), token())
+    })
+}
+
+#[cfg(target_os = "android")]
+async fn android_guard(
+    State(expected): State<String>,
+    mut request: Request,
+    next: axum::middleware::Next,
+) -> Response {
+    if !take_local_cookie(request.headers_mut(), &expected) {
+        return StatusCode::FORBIDDEN.into_response();
+    }
+    next.run(request).await
+}
+
+#[cfg(any(target_os = "android", test))]
+fn take_local_cookie(headers: &mut HeaderMap, expected: &str) -> bool {
+    let mut keep = Vec::new();
+    let mut found = false;
+    for value in headers.get_all(COOKIE) {
+        let Ok(value) = value.to_str() else {
+            return false;
+        };
+        for cookie in value.split(';').map(str::trim) {
+            if cookie.starts_with("oq_local=") {
+                if found || cookie != expected {
+                    return false;
+                }
+                found = true;
+            } else {
+                keep.push(cookie);
+            }
+        }
+    }
+    let upstream = keep.join("; ");
+    headers.remove(COOKIE);
+    if !upstream.is_empty() {
+        let Ok(value) = HeaderValue::from_str(&upstream) else {
+            return false;
+        };
+        headers.insert(COOKIE, value);
+    }
+    found
+}
+
+#[test]
+fn local_webview_gate_denies_missing_duplicate_and_foreign_cookies() {
+    for cookie in ["", "oq_local=other", "oq_local=one; oq_local=one"] {
+        let mut headers = HeaderMap::new();
+        headers.insert(COOKIE, HeaderValue::from_static(cookie));
+        assert!(!take_local_cookie(&mut headers, "oq_local=one"));
+    }
+    let mut headers = HeaderMap::new();
+    headers.append(COOKIE, HeaderValue::from_static("session=a; oq_local=one"));
+    headers.append(COOKIE, HeaderValue::from_static("other=b"));
+    assert!(take_local_cookie(&mut headers, "oq_local=one"));
+    assert_eq!(headers[COOKIE], "session=a; other=b");
 }
 
 async fn serve_listener(

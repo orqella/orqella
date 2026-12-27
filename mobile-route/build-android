@@ -1,0 +1,24 @@
+#!/usr/bin/env bash
+# Build the two PIE executables in the lab APK's extracted native directory.
+set -euo pipefail
+dest=$(realpath "$1")/routeLab/src/main
+test -f "$dest/AndroidManifest.xml"
+cd "$(dirname "$0")/.."
+unset CARGO_TARGET_DIR
+abi=${2:-armeabi-v7a}
+case "$abi" in
+  armeabi-v7a) triple=armv7-linux-androideabi ;;
+  arm64-v8a) triple=aarch64-linux-android ;;
+  *) echo 'expected armeabi-v7a or arm64-v8a' >&2; exit 1 ;;
+esac
+contract=rendezvous/contract/target/wasm32-unknown-unknown/release/orqella_contact_contract.wasm
+cargo build --manifest-path rendezvous/contract/Cargo.toml --target wasm32-unknown-unknown --release --locked
+sha256sum -c <<SUM
+0cb8a29514fb0a82b7b1ea09ca0797dade3d7db8b9fa36097063509362bd7b95  $contract
+SUM
+install -m644 "$contract" rendezvous/register.wasm
+export CARGO_PROFILE_DEV_DEBUG=0
+(cd rendezvous && cargo ndk -t "$abi" -P 26 build --locked)
+(cd mobile-route && cargo ndk -t "$abi" -P 26 build --locked)
+install -Dm755 "rendezvous/target/$triple/debug/orqella-freenet" "$dest/jniLibs/$abi/liborqella_freenet.so"
+install -Dm755 "mobile-route/target/$triple/debug/orqella-mobile-route" "$dest/jniLibs/$abi/liborqella_route.so"

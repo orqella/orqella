@@ -1,16 +1,16 @@
 //! Optional, explicitly paired native WebRTC access.
 mod client;
+#[cfg(not(target_os = "android"))]
 mod hub;
 mod rtc;
 mod signal;
-use crate::{
-    config::Paths,
-    pairing::{AccessLease, PairLease},
-    util,
-};
+#[cfg(not(target_os = "android"))]
+use crate::pairing::{AccessLease, PairLease};
+use crate::{config::Paths, util};
 use anyhow::{Context, Result, bail, ensure};
 use aws_lc_rs::signature::{self, KeyPair, PqdsaKeyPair};
 pub use client::{connect, import, profiles, request, save_approval, verify_file};
+#[cfg(not(target_os = "android"))]
 pub(crate) use hub::{approve, resume};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use sha2::{Digest, Sha256};
@@ -24,13 +24,16 @@ use tokio::time::timeout;
 use uuid::Uuid;
 
 const SIG: usize = 3309;
+#[cfg(not(target_os = "android"))]
 tokio::task_local! {static AUTHENTICATED: Uuid;}
 
+#[cfg(not(target_os = "android"))]
 pub(crate) fn matches_route(lease: Option<&PairLease>) -> bool {
     let route = AUTHENTICATED.try_with(|id| *id).ok();
     route == lease.filter(|p| p.private_route).map(|p| p.id)
 }
 
+#[cfg(not(target_os = "android"))]
 pub(crate) fn permits(access: Option<&AccessLease>) -> bool {
     match access {
         Some(AccessLease::Session { pair, .. }) => matches_route(pair.as_ref()),

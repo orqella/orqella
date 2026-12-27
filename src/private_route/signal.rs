@@ -77,8 +77,11 @@ fn open(link: &Link, bytes: &[u8], floor: u64, answer: Option<[u8; 32]>) -> Resu
 }
 
 pub(super) fn helper() -> Result<PathBuf> {
-    let path = std::env::current_exe()?
-        .with_file_name(format!("orqella-freenet{}", std::env::consts::EXE_SUFFIX));
+    #[cfg(target_os = "android")]
+    let name = "liborqella_freenet.so";
+    #[cfg(not(target_os = "android"))]
+    let name = &format!("orqella-freenet{}", std::env::consts::EXE_SUFFIX);
+    let path = std::env::current_exe()?.with_file_name(name);
     ensure!(path.is_file(), "install orqella-freenet next to orqella");
     Ok(path)
 }
