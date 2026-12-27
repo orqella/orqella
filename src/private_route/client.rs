@@ -196,12 +196,23 @@ async fn drive(control: rtc::Secure, mut requests: mpsc::Receiver<Open>) {
     .await
 }
 
+#[derive(Debug)]
+struct UnconfirmedOffer;
+
+impl std::fmt::Display for UnconfirmedOffer {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Private offer unconfirmed. Check the local Freenet node, connected peers and helper before a fresh login.")
+    }
+}
+impl std::error::Error for UnconfirmedOffer {}
+
 async fn negotiate(
     net: &rtc::Network,
     mailbox: Option<&mailbox::Mailbox>,
     link: Arc<Link>,
     dir: &Path,
     activate: bool,
+    publishing: &mut bool,
 ) -> Result<(rtc::Peer, rtc::Secure, Uuid, String)> {
     let path = dir.join("sequence");
     let seq = read::<u64>(&path)?
@@ -222,9 +233,13 @@ async fn negotiate(
     let answer = if let Some(mailbox) = mailbox {
         mailbox.exchange(&link, seq, offer).await?
     } else {
+        // The overall negotiation deadline can cancel the helper before
+        // its own timeout. A lost acknowledgement must also stop recovery.
+        *publishing = true;
         signal::send(&link, net.port, seq, offer)
             .await
-            .map_err(|_| anyhow::anyhow!("could not publish offer on the local Freenet node"))?;
+            .map_err(|_| UnconfirmedOffer)?;
+        *publishing = false;
         tracing::debug!("private offer published");
         signal::wait(&link, net.port, seq - 1, Some(nonce)).await.1
     };
@@ -316,7 +331,7 @@ pub async fn connect(
     url_file: Option<&Path>,
     open: fn(&str),
     choice: Choice,
-    relay: Option<PairRelay>,
+    relay: Option<(&str, &Path)>,
     mailbox: Option<(&str, &Path)>,
 ) -> Result<()> {
     let dir = profile_dir(paths, name)?;
@@ -365,12 +380,12 @@ pub async fn connect(
             allow_serve = true;
         }
     }
+    // A preferred verified Serve login needs neither private credential.
     let net = rtc::Network::load(paths)?;
     let net = match relay {
-        Some(relay) => relay.network(net.port, "client")?,
+        Some((url, file)) => PairRelay::from_file(url.into(), file)?.network(net.port, "client")?,
         None => net,
     };
-    // A preferred verified Serve login never needs the mailbox credential.
     let mailbox = mailbox
         .map(|(origin, path)| mailbox::Mailbox::load(origin, path, &net))
         .transpose()?;
@@ -411,15 +426,19 @@ pub async fn connect(
     tokio::pin!(stop);
     loop {
         let first = generation.is_none();
+        let mut publishing = false;
         eprintln!("Negotiating private route…");
         let result = tokio::select! {
             biased;
             _=&mut stop=>break,
-            result=timeout(Duration::from_secs(55),negotiate(&net,mailbox.as_ref(),link.clone(),&dir,first))=>result,
+            result=timeout(Duration::from_secs(55),negotiate(&net,mailbox.as_ref(),link.clone(),&dir,first,&mut publishing))=>result,
         };
         let (pc, control, current, code) = match result {
             Ok(Ok(value)) => value,
-            Ok(Err(e)) if e.is::<mailbox::Failure>() => return Err(e),
+            Err(_) if publishing => bail!(UnconfirmedOffer),
+            Ok(Err(e)) if e.is::<mailbox::Failure>() || e.is::<UnconfirmedOffer>() => {
+                return Err(e);
+            }
             Err(_) if mailbox.is_some() => bail!(
                 "Private connection timed out. Publication may have succeeded. Check mailbox, hub and ICE settings before a fresh login."
             ),

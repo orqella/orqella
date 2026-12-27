@@ -113,6 +113,14 @@ async fn mailbox(
     Ok(child)
 }
 
+async fn acknowledged(mut output: impl tokio::io::AsyncRead + Unpin) -> Result<()> {
+    ensure!(
+        output.read_u16().await? == 0 && output.read(&mut [0]).await? == 0,
+        "invalid register acknowledgement"
+    );
+    Ok(())
+}
+
 pub(super) async fn send(link: &Link, port: u16, seq: u64, signal: Signal) -> Result<()> {
     let state = seal(link, seq, &signal)?;
     timeout(Duration::from_secs(12), async {
@@ -123,11 +131,8 @@ pub(super) async fn send(link: &Link, port: u16, seq: u64, signal: Signal) -> Re
             &state,
         )
         .await?;
-        let output = child.stdout.as_mut().context("helper output")?;
-        ensure!(
-            output.read_u16().await? == 0 && child.wait().await?.success(),
-            "no register acknowledgement"
-        );
+        acknowledged(child.stdout.take().context("helper output")?).await?;
+        ensure!(child.wait().await?.success(), "no register acknowledgement");
         Ok(())
     })
     .await?
@@ -182,6 +187,21 @@ pub(super) async fn wait(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[tokio::test]
+    async fn only_one_exact_empty_frame_acknowledges_a_write() {
+        assert!(acknowledged(&[0, 0][..]).await.is_ok());
+        for bytes in [
+            &[][..],
+            &[0],
+            &[0, 1],
+            &[255, 255],
+            &[0, 0, 0],
+            &[0, 0, 0, 0],
+        ] {
+            assert!(acknowledged(bytes).await.is_err());
+        }
+    }
+
     #[test]
     fn rejects_wrong_sender_direction_key_expiry_replay_and_substitution() -> Result<()> {
         let a = Link::new([1; 32], public([2; 32])?, [3; 32])?;

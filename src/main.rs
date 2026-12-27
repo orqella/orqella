@@ -757,7 +757,10 @@ async fn private_command(paths: &Paths, config: &Config, command: PrivateCommand
                 url_file.as_deref(),
                 open_url,
                 choice,
-                relay.load()?,
+                relay
+                    .pair_relay
+                    .as_deref()
+                    .zip(relay.relay_password_file.as_deref()),
                 mailbox_origin.as_deref().zip(mailbox_token_file.as_deref()),
             );
             if supervised {

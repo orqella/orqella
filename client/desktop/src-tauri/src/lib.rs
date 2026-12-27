@@ -996,7 +996,7 @@ pub fn run() {
     let (launched, launch_events) = tokio::sync::oneshot::channel();
     let app = tauri::Builder::default()
         .manage(state)
-        .manage(private_picker::Launcher::default())
+        .manage(private_picker::Launcher::startup())
         .plugin(tauri_plugin_single_instance::init(|app, argv, _cwd| {
             handle_deep_links(app, &argv);
         }))

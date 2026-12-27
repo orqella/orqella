@@ -59,7 +59,7 @@
     .machine > div { flex: 1 1 15rem; min-width: 0; }
     .machine:first-of-type { border-top: 0; }
     .machine b { display: block; font-size: 14px; }
-    #privateChoices b { flex: 1 1 8rem; min-width: 0; overflow-wrap: anywhere; }
+    #privateChoices .machine > div { overflow-wrap: anywhere; }
     .machine small { display: block; color: var(--muted); margin-top: 3px; }
     details { margin-top: 16px; }
     details summary { cursor: pointer; color: var(--muted); font-size: 13px; }
@@ -431,6 +431,10 @@
         privateTimer = setTimeout(() => privatePicker("status"), 1500);
         return;
       }
+      if (result.problem) {
+        status.textContent = result.problem;
+        return;
+      }
       if (result.finished != null) {
         status.textContent = result.finished ? "The client exited. Check your browser." : "Connection ended. Check authorization and network settings before trying again.";
       } else if (action === "stop") {
@@ -445,7 +449,17 @@
         row.className = "machine";
         const label = document.createElement("b");
         label.textContent = hub.name;
-        row.append(label);
+        const details = document.createElement("div");
+        details.append(label);
+        const discovery = document.createElement("small");
+        discovery.textContent = result.mailbox ? `Private discovery: ${result.mailbox}` : "Private discovery: local Freenet";
+        details.append(discovery);
+        if (result.relay) {
+          const relay = document.createElement("small");
+          relay.textContent = `Required private relay: ${result.relay}`;
+          details.append(relay);
+        }
+        row.append(details);
         for (const method of hub.linked ? ["Auto", "Private", "Tailscale"] : ["Private"]) {
           const button = document.createElement("button");
           button.textContent = method;

@@ -250,7 +250,8 @@ The caller manages the file. Start a new invocation to use a rotated token.
 
 These flags replace the local discovery helper for this run only. They
 work with `--auto` and the dedicated relay flags, and conflict with
-`--tailscale`. The Desktop picker still uses local private discovery.
+`--tailscale`. The optional [Linux Desktop picker](#desktop-private-route-options)
+can pass the same settings to its supervised gateway.
 Neither the hub's discovery setting nor the client's ICE policy changes.
 If both ends lack UDP, configure HTTPS discovery and a reachable TLS relay
 at **both** ends. An established session can continue after discovery stops.
@@ -260,6 +261,9 @@ and polls only for that offer's answer. It follows no redirects. A mailbox
 error or timeout stops the gateway, including during reconnect. Check the
 origin, credential, operator and hub settings before starting a new login.
 An unconfirmed offer may have reached the hub. Never reuse an activation.
+With local discovery, a missing or malformed helper acknowledgement also
+stops the gateway during recovery. Check `orqella-freenet wait-peer PORT`
+on the network node before starting a fresh login.
 
 ## Link the same hub for Auto (Linux preview)
 
@@ -293,7 +297,9 @@ session, pending operation, handoff or cookie changes transport.
 uses only Serve. Revoking the private pairing disables linked launches;
 ordinary independently authorized Tailscale access remains separate.
 
-For the optional Desktop launcher build `orqella-desktop` with
+### Desktop private route options
+
+For the optional Linux Desktop launcher build `orqella-desktop` with
 `--features private-picker` from `client/`. Place the feature-enabled
 `orqella` and `orqella-freenet` beside the Desktop executable in a trusted
 directory. Use the same OS owner and disallow group and other writes.
@@ -301,6 +307,34 @@ In Desktop settings choose **Private network → Show paired hubs**. The
 launcher opens the system browser, leaves the current Desktop dashboard
 and startup settings intact, and supervises one private gateway. Stop it
 from settings or exit Desktop. A Serve browser tab runs independently.
+
+By default the picker uses local Freenet discovery and the configured ICE
+policy. To choose an HTTPS mailbox, a dedicated TLS relay, or both, quit
+Desktop completely and start a new instance with the exact imported profile
+name. Supply each address with its own **absolute** private credential file
+path. Omit both flags for an option you do not need. For example:
+
+```sh
+orqella-desktop --settings --private-profile desk \
+  --mailbox-origin https://mail.example --mailbox-token-file /private/token \
+  --pair-relay 'turns:relay.example:443?transport=tcp' \
+  --relay-password-file /private/client.password
+```
+
+Use lowercase DNS names. Keep the files in a trusted private directory
+outside the profile and backups. Other local processes may see the command
+line, including the **paths**. Never put credential values in arguments.
+The private picker lists only the named profile for that Desktop process.
+Verify the displayed addresses before choosing **Private** or **Auto**.
+Only the private route uses those settings. A preferred and verified
+Tailscale launch reads neither file. The Core gateway checks the files
+when it needs private access. The settings page receives neither paths
+nor credentials. No private connection starts just from passing flags.
+
+Start a new gateway to read rotated credentials. Quit Desktop to clear
+the options or change the profile, addresses or paths. A second launch
+can open settings on the existing instance but cannot change its options.
+Check the addresses again if Desktop was already running.
 
 ## Invite a phone by QR (Linux hub preview)
 

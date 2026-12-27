@@ -35,7 +35,7 @@ through EOF: ASCII `OQR2`, local API port (u16), ML-DSA-65 verification key
 (1,952 bytes), selector (32 bytes), then optionally one sealed register value
 (at most 16,384 bytes). No state means GET with subscription. Otherwise PUT
 the supplied state. Each reply is a u16 size followed by that many bytes.
-PUT succeeds on an empty frame and successful exit. A subscription can yield
+PUT succeeds on exactly one empty frame, EOF and successful exit. A subscription can yield
 several frames, including a notification before its GET result. Core independently
 authenticates and decrypts each record. For GET only, length `0xffff` with
 no payload, EOF and successful exit indicates an explicit `NotFound` for

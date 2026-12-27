@@ -20,7 +20,8 @@ signing or hardware.
 
 The optional Linux `private-picker` feature adds a supervised browser
 launcher to bundled settings. It needs an independently built private Core
-client alongside Desktop. See [pairing, Auto and installation](../docs/PRIVATE_ROUTES.md#link-the-same-hub-for-auto-linux-preview).
+client alongside Desktop. See [pairing and Auto](../docs/PRIVATE_ROUTES.md#link-the-same-hub-for-auto-linux-preview)
+and [per-launch mailbox and relay options](../docs/PRIVATE_ROUTES.md#desktop-private-route-options).
 Existing local and Tailscale dashboard windows keep their saved routes.
 
 ## What you need
