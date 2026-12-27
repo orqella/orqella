@@ -191,10 +191,9 @@ from settings or exit Desktop. A Serve browser tab runs independently.
 
 ## Invite a phone by QR (Linux hub preview)
 
-Use a private, unrecorded interactive terminal with `qrencode` on the hub.
-The invitation lasts five minutes, including both comparisons. Keep clocks
-in sync. The mobile app needs a camera; the computer only displays a code.
-The manual flow below stays available.
+Use a private screen on the hub. The invitation lasts five minutes,
+including both comparisons. Keep clocks in sync. The mobile app needs a
+camera; the computer only displays a code. Manual enrollment stays available.
 
 1. Build the mailbox and place its companion as described below. Use a
    **new directory and new setup credential per attempt**. On the trusted
@@ -211,9 +210,29 @@ The manual flow below stays available.
    X25519MLKEM768. Transfer `owner` privately to the hub (mode 0600).
    This is a single-use mailbox setup credential. Keep it separate from
    Orqella's administrator token and the eventual phone credential.
-2. On the hub, run `orqella private invite "My phone" https://mail.example /private/path/owner`.
-   Supply the exact lowercase HTTPS DNS origin with no path or trailing
-   slash. Omit port 443. Do not display the code in a shared terminal.
+2. On the hub, supply the exact lowercase HTTPS DNS origin with no path or
+   trailing slash. Omit port 443. Choose one of the following:
+
+   **Settings** (Linux, `/usr/bin/qrencode` and a compatible Shell):
+
+   ```sh
+   orqella private stage-invite https://mail.example /private/path/owner
+   orqella open
+   ```
+
+   The command stages one setup credential in daemon memory for five
+   minutes. It does not contact the mailbox. In **Settings → General →
+   Private network → Invite a phone**, compare the displayed origin with the
+   operator's address, name the phone and select **Show QR code**. This
+   starts a new five-minute timer. Keep this page open. Only the local
+   owner session that started this invitation can finish it. The Shell
+   receives a sensitive QR image and fingerprints. It never receives the
+   mailbox credentials or plaintext approval in this flow. Use a trusted
+   Shell and browser profile. Closing the page can leave the invitation
+   pending until expiry. Never reuse a mailbox after starting an attempt.
+
+   **Terminal** (interactive, unrecorded, with `qrencode` in a trusted
+   `PATH`): `orqella private invite "My phone" https://mail.example /private/path/owner`.
 3. In Mobile choose **Private network → Scan hub invitation**. Check the
    mailbox address before sending. Compare the **whole request fingerprint**
    on both devices. Only if it matches, enter `APPROVE` followed by a space

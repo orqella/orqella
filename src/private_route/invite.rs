@@ -1,5 +1,5 @@
-//! Interactive hub CLI only. No QR secret or mailbox setup authority goes
-//! through dashboard JavaScript, argv, URL parameters or the daemon.
+//! Shared invitation protocol. Only the administrator CLI reads an owner
+//! file. Never return its contents to the dashboard or pass secrets in URLs.
 use super::*;
 use aws_lc_rs::{aead, kem};
 use std::{
@@ -25,7 +25,7 @@ pub struct Invitation {
     client: reqwest::Client,
     origin: String,
     owner: String,
-    expires: u64,
+    pub(super) expires: u64,
     secret: [u8; 32],
     phone: String,
     request: Vec<u8>,
@@ -99,15 +99,7 @@ impl Invitation {
         Ok(Some(bytes))
     }
 
-    pub async fn scan(origin: &str, file: &Path, name: &str) -> Result<Self> {
-        ensure!(
-            !name.trim().is_empty() && name.len() <= 80 && !name.contains(char::is_control),
-            "invalid device name"
-        );
-        ensure!(
-            std::io::stdin().is_terminal() && std::io::stdout().is_terminal(),
-            "use a private interactive terminal"
-        );
+    pub fn setup(origin: &str, file: &Path) -> Result<Setup> {
         check_origin(origin)?;
         let input = util::open_read_no_follow(file)?;
         ensure!(input.metadata()?.is_file());
@@ -124,17 +116,21 @@ impl Invitation {
         if owner.ends_with('\n') {
             owner.pop();
         }
-        ensure!(
-            owner.len() == 64
-                && owner
-                    .bytes()
-                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)),
-            "invalid setup credential"
-        );
+        let setup = Setup {
+            origin: origin.into(),
+            owner,
+        };
+        setup.validate()?;
+        Ok(setup)
+    }
+
+    pub(super) fn prepare(setup: Setup) -> Result<(Self, String)> {
+        setup.validate()?;
+        let Setup { origin, owner } = setup;
         let secret: [u8; 32] = rand::random();
         let expires = now()? + 300;
         let qr = format!("OQ1 {origin} {expires} {}", hex::encode(secret));
-        let mut invite = Self {
+        let invite = Self {
             client: reqwest::Client::builder()
                 .tls_backend_preconfigured(crate::update::hub_tls()?)
                 .no_proxy()
@@ -142,13 +138,49 @@ impl Invitation {
                 .retry(reqwest::retry::never())
                 .timeout(Duration::from_secs(8))
                 .build()?,
-            origin: origin.into(),
+            origin,
             owner,
             expires,
             secret,
             phone: fingerprint(qr.as_bytes()),
             request: vec![],
         };
+        Ok((invite, qr))
+    }
+
+    pub(super) async fn begin(&self) -> Result<()> {
+        self.post("begin", self.phone.as_bytes().to_vec()).await?;
+        Ok(())
+    }
+
+    pub(super) async fn receive(&mut self) -> Result<Option<String>> {
+        ensure!(self.request.is_empty());
+        let Some(mut data) = self.post("read", vec![]).await? else {
+            return Ok(None);
+        };
+        let (iv, body) = data.split_at_mut(12);
+        self.request = gcm(&self.secret)?
+            .open_in_place(
+                aead::Nonce::try_assume_unique_for_key(iv)?,
+                aead::Aad::from(format!("request:{}", self.phone).as_bytes()),
+                body,
+            )?
+            .to_vec();
+        ensure!(self.request.len() == REQUEST && now()? < self.expires);
+        kem::EncapsulationKey::new(&kem::ML_KEM_768, &self.request[DEVICE..])?;
+        Ok(Some(fingerprint(&self.request)))
+    }
+
+    pub async fn scan(origin: &str, file: &Path, name: &str) -> Result<Self> {
+        ensure!(
+            !name.trim().is_empty() && name.len() <= 80 && !name.contains(char::is_control),
+            "invalid device name"
+        );
+        ensure!(
+            std::io::stdin().is_terminal() && std::io::stdout().is_terminal(),
+            "use a private interactive terminal"
+        );
+        let (mut invite, qr) = Self::prepare(Self::setup(origin, file)?)?;
         let mut encoder = Command::new("qrencode")
             .args(["-t", "ANSIUTF8", "-l", "M"])
             .stdin(Stdio::piped())
@@ -165,9 +197,7 @@ impl Invitation {
             output.status.success() && !output.stdout.is_empty(),
             "could not render QR code"
         );
-        invite
-            .post("begin", invite.phone.as_bytes().to_vec())
-            .await?;
+        invite.begin().await?;
         std::io::stdout().write_all(b"\x1b[?1049h\x1b[2J\x1b[H")?;
         let _screen = Screen;
         println!(
@@ -178,19 +208,9 @@ impl Invitation {
         loop {
             let reply = tokio::select! {
                 _ = tokio::signal::ctrl_c() => bail!("invitation cancelled"),
-                result = invite.post("read", vec![]) => result?,
+                result = invite.receive() => result?,
             };
-            if let Some(mut data) = reply {
-                let (iv, body) = data.split_at_mut(12);
-                invite.request = gcm(&secret)?
-                    .open_in_place(
-                        aead::Nonce::try_assume_unique_for_key(iv)?,
-                        aead::Aad::from(format!("request:{}", invite.phone).as_bytes()),
-                        body,
-                    )?
-                    .to_vec();
-                ensure!(invite.request.len() == REQUEST);
-                kem::EncapsulationKey::new(&kem::ML_KEM_768, &invite.request[DEVICE..])?;
+            if reply.is_some() {
                 return Ok(invite);
             }
             tokio::select! {
@@ -217,14 +237,23 @@ impl Invitation {
             _=tokio::time::sleep(Duration::from_secs(remaining))=>bail!("invitation expired"),
             line=rx=>line??,
         };
+        Ok(serde_json::to_value(
+            self.checked_request(&digest, line.trim())?,
+        )?)
+    }
+
+    pub(super) fn checked_request(&self, digest: &str, typed: &str) -> Result<Request> {
         ensure!(
-            line.trim() == format!("APPROVE {}", &digest[56..]) && now()? < self.expires,
+            self.request.len() == REQUEST
+                && fingerprint(&self.request) == digest
+                && typed == format!("APPROVE {}", &digest[56..])
+                && now()? < self.expires,
             "cancelled or expired"
         );
-        Ok(serde_json::to_value(Request {
+        Ok(Request {
             key: hex::encode(&self.request[..DEVICE]),
             expires: self.expires,
-        })?)
+        })
     }
 
     pub async fn publish(self, value: serde_json::Value) -> Result<String> {
@@ -251,6 +280,28 @@ impl Invitation {
         )
         .await?;
         Ok(fingerprint(&data))
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Setup {
+    pub(super) origin: String,
+    owner: String,
+}
+
+impl Setup {
+    pub(super) fn validate(&self) -> Result<()> {
+        check_origin(&self.origin)?;
+        ensure!(
+            self.owner.len() == 64
+                && self
+                    .owner
+                    .bytes()
+                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)),
+            "invalid setup credential"
+        );
+        Ok(())
     }
 }
 

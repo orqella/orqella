@@ -25,6 +25,8 @@ fn local() -> Support {
             "private.enrollment",
             #[cfg(feature = "private-route")]
             "private.turn.tcp",
+            #[cfg(all(feature = "private-route", target_os = "linux"))]
+            "private.invitation",
             "modules.surfaces",
             "modules.lifecycle",
             "modules.lifecycle.release-review",

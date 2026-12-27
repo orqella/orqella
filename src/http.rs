@@ -782,6 +782,14 @@ pub fn router(state: Arc<AppState>) -> Router {
     {
         router = router
             .route(
+                "/api/v1/private/stage",
+                post(crate::private_route::stage).layer(DefaultBodyLimit::max(1024)),
+            )
+            .route(
+                "/api/v1/private/invitation",
+                post(crate::private_route::invitation).layer(DefaultBodyLimit::max(1024)),
+            )
+            .route(
                 "/api/v1/private/mailbox-keys",
                 post(crate::private_route::mailbox_keys),
             )

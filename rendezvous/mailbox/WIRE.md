@@ -61,7 +61,10 @@ and use a new name. Never share the directory between devices.
 `oq-mailbox LISTEN_PORT NODE_PORT PAIR_DIR --invite` explicitly enables
 native setup for an unused directory containing only `owner` (same format
 and permissions as `token`). Normal mode has no enrollment routes. The
-hub CLI gets a private copy of `owner`. The operator must allow five extra
+hub CLI gets a private copy of `owner`. It can use it directly or stage it
+once in the local daemon for the Settings workflow. The dashboard cannot
+supply a credential file path or change the staged origin. Both workflows
+use this same wire protocol. The operator must allow five extra
 exact paths during enrollment. No CORS, Origin, cookies, compression,
 automatic retries or redirects. Use the above POST headers and TLS 1.3
 with X25519MLKEM768. Successful writes and empty polls return 204; data

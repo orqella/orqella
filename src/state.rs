@@ -91,6 +91,8 @@ pub struct AppState {
     pub(crate) app_access: Mutex<crate::http::app_access::Access>,
     ws_tokens: RwLock<HashMap<String, Vec<SocketGrant>>>,
     pub(crate) pairing_lock: Mutex<()>,
+    #[cfg(feature = "private-route")]
+    pub(crate) phone_invitation: tokio::sync::Mutex<Option<crate::private_route::Pending>>,
     /// Validated peer embed declarations from the latest dashboard inventory.
     /// Public module bootstraps never start peer requests.
     pub(crate) peer_frames: RwLock<HashMap<String, PeerFramePolicy>>,
@@ -251,6 +253,8 @@ impl AppState {
             app_access: Mutex::default(),
             ws_tokens: RwLock::new(HashMap::new()),
             pairing_lock: Mutex::new(()),
+            #[cfg(feature = "private-route")]
+            phone_invitation: Default::default(),
             peer_frames: RwLock::new(HashMap::new()),
             audit_lock: Mutex::new(()),
             update_lock: tokio::sync::Mutex::new(()),

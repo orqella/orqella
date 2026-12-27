@@ -32,9 +32,38 @@ pub(crate) struct Enrollment {
 // Only `orqella open` sessions have this principal. In particular a Serve
 // login exchanged on localhost is still a Serve login.
 fn owner(state: &AppState) -> bool {
-    matches!(crate::pairing::current_access(),
-        Some(AccessLease::Session { id, pair: None, home: None, card: None, .. })
-            if state.session_principal(id) == Some(Sha256::digest(b"local-owner-v1").into()))
+    owner_session(state).is_some()
+}
+
+pub(super) fn owner_session(state: &AppState) -> Option<Uuid> {
+    match crate::pairing::current_access() {
+        Some(AccessLease::Session {
+            id,
+            pair: None,
+            home: None,
+            card: None,
+            ..
+        }) if state.session_principal(id) == Some(Sha256::digest(b"local-owner-v1").into()) => {
+            Some(id)
+        }
+        _ => None,
+    }
+}
+
+pub(super) fn enroll_phone(
+    state: &Arc<AppState>,
+    name: String,
+    request: Request,
+) -> Result<Approval> {
+    enroll(
+        state,
+        Enrollment {
+            request,
+            name,
+            fingerprint: String::new(),
+            kind: Some("mobile".into()),
+        },
+    )
 }
 
 pub(crate) async fn network(State(state): State<Arc<AppState>>) -> Response {

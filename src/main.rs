@@ -488,6 +488,8 @@ enum UpdateCommand {
 #[cfg(feature = "private-route")]
 #[derive(Subcommand)]
 enum PrivateCommand {
+    /// Hub: authorize one QR invitation in local Settings for five minutes.
+    StageInvite { origin: String, owner_file: PathBuf },
     /// Hub: show a five-minute phone invitation on a private terminal.
     Invite {
         name: String,
@@ -552,6 +554,21 @@ async fn private_command(paths: &Paths, config: &Config, command: PrivateCommand
     use reqwest::Method;
     use serde_json::json;
     match command {
+        PrivateCommand::StageInvite { origin, owner_file } => {
+            let setup = private_route::Invitation::setup(&origin, &owner_file)?;
+            let result = daemon_json(
+                paths,
+                config,
+                Method::POST,
+                "/api/v1/private/stage",
+                Some(serde_json::to_value(setup)?),
+            )
+            .await?;
+            anyhow::ensure!(result["staged"] == true, "invitation was not staged");
+            println!(
+                "Open this hub with orqella open. Within five minutes, select Settings → General → Private network → Invite a phone and check {origin}."
+            );
+        }
         PrivateCommand::Invite {
             name,
             origin,

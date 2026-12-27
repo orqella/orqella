@@ -16,6 +16,15 @@
 
 ## Default posture
 
+- In a private-route build, `private stage-invite` sends a setup credential
+  from a protected local file to the administrator-only loopback API.
+  One staging slot expires after five minutes. The dashboard cannot choose
+  the file or destination. Only a local-owner session can show the sensitive
+  QR image; starting replaces the staging ID with a new session-bound ID.
+  Expiry, cancellation or a failed exchange requires a new attempt. Keep the
+  QR and both screens private, compare both full fingerprints and revoke any
+  abandoned grant. Delivery failure after approval does not undo a grant.
+
 - Bind to `127.0.0.1` only.
 - Remote access is expected through the user's Tailscale tailnet or a private network.
 - In a `private-route` build an explicit local administrator approval grants a
