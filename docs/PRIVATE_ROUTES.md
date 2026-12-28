@@ -567,7 +567,9 @@ login. Start a new handoff after updating; never reuse a pairing path.
 The matching private browser permits WebAssembly compilation in an app
 frame if the app's own policy also allows it. One full GET at a time can
 receive a 200 `application/wasm` response up to 40 MiB after decompression.
-Other app responses retain the 8 MiB limit. JavaScript string evaluation
+Full app GETs with a path ending in `.wasm` have a 60-second deadline on
+the matching worker and bridge. The suffix alone never raises the byte
+limit. Other app responses retain the 8 MiB limit. JavaScript string evaluation
 and app-created workers remain blocked. Features requiring workers may
 be unavailable even when the workspace opens.
 
