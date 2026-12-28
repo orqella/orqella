@@ -6,6 +6,8 @@ on:
       - "tests/private/**"
       - "Cargo.*"
       - "client/**"
+      - "contracts/shell/**"
+      - "shell-kit/**"
       - "rendezvous/**"
       - "src/**"
       - "web"
@@ -67,6 +69,12 @@ jobs:
           CHROMIUM_PATH=$(node --input-type=module -e 'console.log((await import(process.env.PLAYWRIGHT_MODULE)).chromium.executablePath())')
           export CHROMIUM_PATH
           bash core/tests/private/check mobile website
+      - name: Verify the private dashboard contract against the feature build
+        working-directory: core
+        run: |
+          python3 -m pip install --target "$RUNNER_TEMP/kit-schema" jsonschema==4.25.1
+          export ORQELLA_TEST_DAEMON="$PWD/target/debug/orqella"
+          PYTHONPATH="$RUNNER_TEMP/kit-schema" node --test shell-kit/conformance/check-http.mjs
 
   desktop:
     name: Private Desktop picker (Linux)

@@ -63,7 +63,16 @@ HTTPS fronts bind loopback. The test
 uses a file register in place of Freenet; it needs a usable local network
 interface for ICE. Run separate real-overlay, relay and physical-device
 tests before release. The [workflow](../.github/workflows/private.yml)
-also checks the Linux Desktop picker. It has no signing or deployment step.
+also checks the Linux Desktop picker and validates the private settings
+schema against a disposable feature build. To repeat the latter with
+Python `jsonschema==4.25.1` available after the compatibility check:
+
+```sh
+ORQELLA_TEST_DAEMON="$PWD/target/debug/orqella" \
+  node --test shell-kit/conformance/check-http.mjs
+```
+
+The workflow has no signing or deployment step.
 
 Optionally set `OQ_TEST_NGINX` to an absolute path to a trusted nginx
 executable to run the browser test through the sample mailbox proxy.

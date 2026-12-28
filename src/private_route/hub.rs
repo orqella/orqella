@@ -207,6 +207,29 @@ mod tests {
         state.private_listeners.lock().unwrap().insert(revision, tx);
         let mut admin = HeaderMap::new();
         admin.insert("x-orqella-admin-token", state.admin_token.parse()?);
+        for extra in [
+            None,
+            Some("origin"),
+            Some("cookie"),
+            Some("x-orqella-admin-token"),
+        ] {
+            let mut headers = admin.clone();
+            if let Some(name) = extra {
+                headers.append(name, "unexpected".parse()?);
+            }
+            let response = mailbox_keys(
+                State(state.clone()),
+                headers,
+                Json(serde_json::from_value(keys.clone())?),
+            )
+            .await;
+            let expected = if extra.is_none() {
+                StatusCode::OK
+            } else {
+                StatusCode::FORBIDDEN
+            };
+            assert_eq!(response.status(), expected);
+        }
         let relay = |revision, headers, choice| {
             set_relay(
                 State(state.clone()),
@@ -330,6 +353,38 @@ mod tests {
         assert!(valid_page_host(&h));
         h.append("x-orqella-page-host", host.parse().unwrap());
         assert!(!valid_page_host(&h));
+    }
+
+    #[tokio::test]
+    async fn private_settings_limit_wire_bytes_before_json_decoding() -> Result<()> {
+        let home = tempfile::tempdir()?;
+        let state = AppState::new(Paths::from_root(home.path())?, Default::default()).await?;
+        let app = http::router(state.clone());
+        for (route, limit) in [
+            ("mailbox-keys", 1024),
+            ("approve", 8192),
+            ("network", 65536),
+        ] {
+            for size in [limit, limit + 1] {
+                let request = HttpRequest::post(format!("/api/v1/private/{route}"))
+                    .header("host", "orqella.localhost:9477")
+                    .header("x-orqella-admin-token", state.admin_token.as_str())
+                    .header("content-type", "application/json")
+                    .header("x-orqella", "1")
+                    .body(Body::from(vec![b' '; size]))?;
+                let expected = if size == limit {
+                    StatusCode::BAD_REQUEST
+                } else {
+                    StatusCode::PAYLOAD_TOO_LARGE
+                };
+                assert_eq!(
+                    app.clone().oneshot(request).await?.status(),
+                    expected,
+                    "{route}"
+                );
+            }
+        }
+        Ok(())
     }
 
     #[tokio::test]
@@ -686,10 +741,7 @@ pub(crate) async fn mailbox_keys(
     headers: HeaderMap,
     Json(input): Json<MailboxRequest>,
 ) -> Response {
-    let Some(admin) = headers.get("x-orqella-admin-token") else {
-        return StatusCode::FORBIDDEN.into_response();
-    };
-    if admin.is_empty() || !http::constant_time_eq(admin.as_bytes(), state.admin_token.as_bytes()) {
+    if !administrator(&state, &headers) {
         return StatusCode::FORBIDDEN.into_response();
     }
     match active_keys(&state, &input) {

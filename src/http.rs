@@ -814,7 +814,7 @@ pub fn router(state: Arc<AppState>) -> Router {
             )
             .route(
                 "/api/v1/private/mailbox-keys",
-                post(crate::private_route::mailbox_keys),
+                post(crate::private_route::mailbox_keys).layer(DefaultBodyLimit::max(1024)),
             )
             .route(
                 "/__orqella/private-binding",
@@ -822,11 +822,13 @@ pub fn router(state: Arc<AppState>) -> Router {
             )
             .route(
                 "/api/v1/private/approve",
-                post(crate::private_route::approve),
+                post(crate::private_route::approve).layer(DefaultBodyLimit::max(8192)),
             )
             .route(
                 "/api/v1/private/network",
-                get(crate::private_route::network).post(crate::private_route::save_network),
+                get(crate::private_route::network)
+                    .post(crate::private_route::save_network)
+                    .layer(DefaultBodyLimit::max(65536)),
             );
     }
     router = mcp::mount(Arc::clone(&state), router);

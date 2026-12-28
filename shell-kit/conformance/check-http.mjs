@@ -84,7 +84,20 @@ token = "fixture"`] });
   assert.equal(unlocked.status, 200);
   headers.Cookie = unlocked.headers.get("set-cookie").split(";")[0];
   headers["X-Orqella-Session-Revision"] = (await sample("session.status")).session_revision;
-  for (const id of ["hub.info", "config.get", "products.list", "shell.status", "daemon.status",
+  const features = (await sample("hub.info")).platform.local.features;
+  if (features.includes("private.enrollment")) {
+    const initial = await sample("private.network");
+    const urls = ["turns:relay.example:5349?transport=tcp"];
+    await sample("private.saveNetwork", { body: { port: initial.port, relay_only: true,
+      ice_servers: [{ urls, username: "fixture", credential: "fixture" }] } });
+    const settings = await sample("private.network");
+    assert.deepEqual(Object.keys(settings).sort(), ["helper", "port", "relay_only", "urls"]);
+    assert.deepEqual(settings.urls, urls);
+    assert.equal(settings.relay_only, true);
+    await sample("private.saveNetwork", { body: { port: initial.port } });
+    assert.deepEqual((await sample("private.network")).urls, []);
+  }
+  for (const id of ["config.get", "products.list", "shell.status", "daemon.status",
     "nodes.list", "peers.list", "services.list", "modules.detail", "modules.list", "builds.list",
     "themes.status", "history.list", "recents.list", "pairing.list", "keys.list", "audit.list",
     "tailnet.status", "tailnet.peers", "directories.list", "system.get", "daemon.fleet", "shell.fleet"]) {

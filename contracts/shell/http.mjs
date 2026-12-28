@@ -383,6 +383,32 @@ bind("pairing.connect", row({ target: row({ machine_id: id, name: string, url: i
   input({ code: id, target_url: id }, { source_url: nullable(string), transport: id }));
 bind("pairing.revoke", row({ ok, machine_id: id, revision: uuid }), input({ machine_id: id, revision: uuid }), "pairing.disconnect");
 bind("pairing.revokeAll", row({ ok, revoked: count }));
+// Only the local-owner subset belongs in the dashboard client. Operator
+// credentials and per-device discovery/relay overrides stay in the CLI.
+const port = integer(1, 65535);
+const deviceName = bytes({ ...id, pattern: "\\S" }, 80);
+const publicKey = { ...string, pattern: "^[a-f0-9]{3904}$" };
+const ice = input({ urls: array(bytes(id, 512), { minItems: 1 }), username: bytes(string, 256),
+  credential: bytes(string, 512) });
+bind("private.network", row({ port, urls: strings, relay_only: bool, helper: bool }), null, "private.enrollment");
+bind("private.saveNetwork", row({ saved: ok }), input({ port }, {
+  ice_servers: array(ice), relay_only: bool,
+}), "private.enrollment");
+bind("private.approve", row({ device: digest, key: publicKey, expires: integer(1), host: id, port,
+  secret: array(integer(0, 255), { minItems: 32, maxItems: 32 }) }),
+input({ request: input({ key: publicKey, expires: integer(1) }), fingerprint: digest, name: deviceName },
+  { kind: choice("desktop", "browser", "mobile") }), "private.enrollment");
+bind("private.invitation", union(
+  row({ id: uuid, origin: id, expires: integer(1), https_discovery: bool }, { relay: id }),
+  row({ id: uuid, expires: integer(1), image: id }),
+  row({ fingerprint: nullable(digest) }), row({ cancelled: ok }),
+), union(
+  input({ action: literal("review") }),
+  input({ action: literal("begin"), id: uuid, origin: id, name: deviceName }, { relay: id }),
+  input({ action: choice("read", "cancel"), id: uuid }),
+  input({ action: literal("approve"), id: uuid, fingerprint: digest,
+    confirmation: { ...string, pattern: "^APPROVE [a-f0-9]{8}$" } }),
+), "private.invitation");
 bind("tailnet.status tailnet.enable tailnet.disable", ref("Direct"));
 bind("tailnet.peers", array(record));
 bind("tailnet.identity", row({ source_ip: string, serve_name: string, serve_login: string, identity: nullable(record) }, { error: string }));

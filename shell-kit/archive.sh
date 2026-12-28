@@ -15,6 +15,16 @@ cp -R kit.js kit.d.ts surfaces.js surfaces.d.ts broker.js broker.d.ts origins.js
   ../docs/THEME.md ../docs/SIGNING.md ../docs/RECOVERY.md ../docs/WINDOWS_SIGNING.md ../LICENSE ../NOTICE PROVENANCE.md "$tmp/"
 cp kit.js "$tmp/starter/"
 cp -R ../docs/shell "$tmp/shell"
+# Recovery includes operator instructions. Keep the cross-links usable
+# offline and identify checkout-only scripts without shipping executables.
+mkdir -p "$tmp/rendezvous/mailbox" "$tmp/rendezvous/relay"
+sed -e 's|(\.\./rendezvous/|(rendezvous/|g' \
+    -e 's|\[\([^]]*\)\](\.\./\(tests/private/[^)]*\))|\1 (Core: \2)|g' \
+    -e 's|\[workflow\](\.\./\.github/workflows/private.yml)|workflow (Core: .github/workflows/private.yml)|g' \
+    ../docs/PRIVATE_ROUTES.md > "$tmp/PRIVATE_ROUTES.md"
+for file in README.md mailbox/WIRE.md relay/README.md; do
+  sed 's|/docs/PRIVATE_ROUTES.md|/PRIVATE_ROUTES.md|g' "../rendezvous/$file" > "$tmp/rendezvous/$file"
+done
 # The extracted runtime guide sits beside the canonical reference pages.
 for file in SHELL RELEASE; do
   sed 's|([.][.]/shell-kit/README[.]md|(README.md|g' "../docs/$file.md" > "$tmp/$file.md"

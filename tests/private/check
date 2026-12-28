@@ -52,6 +52,7 @@ cargo test --locked --workspace --features private-route
   bash private-notices native | cmp - ../adapter/PRIVATE-NOTICES.txt
 )
 export ORQELLA_TEST_DAEMON="$CARGO_TARGET_DIR/debug/orqella" ORQELLA_SDK="$PWD/src/assets/sdk.js"
+node --test shell-kit/conformance/client.test.mjs
 run_browser_tests() {
   local root=$1
   shift
