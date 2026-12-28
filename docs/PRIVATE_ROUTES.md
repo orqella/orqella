@@ -574,7 +574,7 @@ and app-created workers remain blocked. Features requiring workers may
 be unavailable even when the workspace opens.
 
 The browser allows eight concurrent app requests. It can hold up to 256
-reads before dispatch. Script, style and font loads can wait up to 30
+reads before dispatch. Script, style, font and image loads can wait up to 30
 seconds for a slot. Fetch and XHR reads can wait up to 15 seconds.
 Submissions, sign-in handoffs, navigations, streams and range reads do
 not enter this queue. Disconnecting or navigating discards waiting reads.
