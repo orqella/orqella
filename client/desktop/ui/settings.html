@@ -116,6 +116,13 @@
     </details>
   </section>
 
+  <section id="connectionSection" hidden>
+    <div class="row spread">
+      <div><h2>Connection</h2><p id="connection" role="status" aria-live="polite">Checking…</p></div>
+      <button id="disconnect">Disconnect</button>
+    </div>
+  </section>
+
   <section id="privateSection" hidden>
     <h2>Private network</h2>
     <p>Open a paired hub in your browser. Your current Desktop dashboard stays open.</p>
@@ -123,13 +130,6 @@
     <p id="privateStatus" class="status" role="status"></p>
     <button id="privateList">Show paired hubs</button>
     <button id="privateStop" hidden>Stop private gateway</button>
-  </section>
-
-  <section id="connectionSection" hidden>
-    <div class="row spread">
-      <div><h2>Connection</h2><p id="connection" role="status" aria-live="polite">Checking…</p></div>
-      <button id="disconnect">Disconnect</button>
-    </div>
   </section>
 
   <section id="updatesSection">
