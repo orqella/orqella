@@ -18,6 +18,14 @@ export CARGO_HOME="$out/cargo" CARGO_TARGET_DIR="$out/target" CARGO_NET_OFFLINE=
 mkdir "$CARGO_HOME" "$out/source"
 cp -R rendezvous "$out/source/"
 bash "$out/source/rendezvous/build-contract" "$CARGO_TARGET_DIR" "$PWD/vendor" "$out/contract.jsonl"
+# Keep local directory names out of native Rust diagnostics too. Set these
+# only after the register build, which has its own protocol-critical flags.
+paths=("--remap-path-prefix=$PWD/vendor=/crates"
+       "--remap-path-prefix=$out/source=/source"
+       "--remap-path-prefix=$CARGO_TARGET_DIR=/target"
+       "--remap-path-prefix=$(rustc --print sysroot)=/toolchain")
+export CARGO_ENCODED_RUSTFLAGS
+CARGO_ENCODED_RUSTFLAGS=$(IFS=$'\x1f'; echo "${paths[*]}")
 cargo build --frozen "${flags[@]}" --manifest-path "$out/source/rendezvous/Cargo.toml" \
   --message-format=json-render-diagnostics > "$out/helper.jsonl"
 cargo build --frozen "${flags[@]}" --manifest-path "$out/source/rendezvous/mailbox/Cargo.toml" \

@@ -103,7 +103,12 @@ and preserve the upstream bytes. Keep the vendored crates unchanged.
 
 The second script verifies the files and builds from a separate copy with
 an empty Cargo home. It checks the exact release contract digest before
-embedding that contract in a debug helper and builds the debug mailbox.
+embedding that contract in the helper. Both native builds default to debug.
+They remap Rust source, vendor, target and toolchain paths to avoid embedding
+local directory names in diagnostics. To check reproducibility, rebuild two
+copies of the same export in different directories using the same toolchain,
+platform and `release` mode. Compare `operator-review/SHA256SUMS` and check
+each directory separately. Only the register digest is a protocol requirement.
 `COMPILED.json` in the build directory adds the Cargo target kinds observed
 for each package in those three builds. An empty `compiled` object means
 the package did not appear in their compiler output. Build scripts and
