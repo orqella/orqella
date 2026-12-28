@@ -136,3 +136,70 @@ Use a trusted local review directory. The checksum list detects accidental
 changes and does not authenticate a downloaded source bundle. No Freenet
 node, Core, relay, system compiler or installed service is included. This
 is a local rebuild check; distribution review is still required.
+
+### Rebuild with locally modified Freenet libraries
+
+For a replacement build, first verify the original export as above. Keep it
+intact. From its root, open a fresh Bash session for these steps:
+
+```bash
+set -euo pipefail
+umask 077
+work=$(mktemp -d)
+work=$(realpath "$work")
+echo "$work"
+mkdir "$work"/{local,source,cargo}
+cp -R rendezvous "$work/source/"
+cp -R vendor/{freenet-macros-0.3.2,freenet-stdlib-0.12.4} "$work/local/"
+export CARGO_HOME="$work/cargo" CARGO_TARGET_DIR="$work/target" CARGO_NET_OFFLINE=true
+src="$work/source/rendezvous"
+for dir in "$src" "$src/contract"; do
+  cat >> "$dir/Cargo.toml" <<TOML
+
+[patch.crates-io]
+freenet-macros = { path = "$work/local/freenet-macros-0.3.2" }
+freenet-stdlib = { path = "$work/local/freenet-stdlib-0.12.4" }
+TOML
+done
+```
+
+Make the library changes in `"$work/local"` and keep both versions compatible
+with the manifests. Stay in the export root so its `.cargo/config.toml` selects
+the offline vendor tree. Resolve each modified manifest once:
+
+```bash
+for dir in "$src" "$src/contract"; do
+  cargo metadata --offline --format-version 1 --manifest-path "$dir/Cargo.toml" >/dev/null
+done
+```
+
+Compare each new `Cargo.lock` with its exported counterpart. For a change
+without new dependencies, expect only the two local packages to lose their
+registry source and checksum. Review any other differences before building.
+Normalize both library paths as in `build-contract`:
+
+```bash
+flags=("--remap-path-prefix=$work/local=/crates" "--remap-path-prefix=$PWD/vendor=/crates"
+       "--remap-path-prefix=$(rustc --print sysroot)=/toolchain")
+CARGO_ENCODED_RUSTFLAGS=$(IFS=$'\x1f'; echo "${flags[*]}") \
+  cargo build --frozen --release --target wasm32-unknown-unknown --manifest-path "$src/contract/Cargo.toml"
+wasm="$CARGO_TARGET_DIR/wasm32-unknown-unknown/release/orqella_contact_contract.wasm"
+sha256sum "$wasm"
+```
+
+Compare the digest with `build-contract`. Different contract bytes select
+different mailboxes. A changed contract requires a separately coordinated
+protocol and matching helpers on both ends. Keep it isolated from existing
+pairings. After reviewing the result, embed that local contract and rebuild:
+
+```bash
+install -m 600 "$wasm" "$src/register.wasm"
+cargo build --frozen --manifest-path "$src/Cargo.toml"
+cargo test --frozen --manifest-path "$src/contract/Cargo.toml"
+cargo test --frozen --manifest-path "$src/Cargo.toml"
+```
+
+The modified helper is `"$CARGO_TARGET_DIR/debug/orqella-freenet"`. Test it
+in a fresh environment. The original checksums and compiled-package report
+apply only to the original build. Record the changes and review the modified
+source, outputs and notices separately.

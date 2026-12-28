@@ -110,7 +110,7 @@ Optional `<config_dir>/private-network.json` (portable: `config/`):
 
 Without ICE servers only directly reachable candidates are available. For
 networks that need address discovery, add an object with `urls` containing
-`stun:HOST:PORT`, and empty strings for `username` and `credential`. For an
+`stun:HOST:PORT`, and empty strings for `username` and `credential`. For a
 relay, enter its URL and separate `username` and `credential` fields. Keep
 the file private to its owner. Restart the hub and reconnect after changes.
 
