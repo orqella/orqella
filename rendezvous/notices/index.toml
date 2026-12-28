@@ -1,0 +1,45 @@
+# The crate revision is from .cargo_vcs_info.json in the locked archive.
+# Files are verbatim copies from the indicated repository and commit.
+[flatbuffers]
+crate = "flatbuffers-24.12.23"
+revision = "a2cd1ea3b6d3fee220106b5fed3f7ce8da9eb757"
+path = "LICENSE"
+sha256 = "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30"
+
+[freenet-macros]
+crate = "freenet-macros-0.3.2"
+revision = "d0551de2e7942180fc5014bdecd08e10fa49887e"
+path = "LICENSE.md"
+sha256 = "cdf5f28bf70c9d6d8246e63d7804320a24af14b1b79fc3a94049ec8fbc761329"
+
+[valuable]
+crate = "valuable-0.1.1"
+revision = "9efc29b6e58cef28f6566a47aa7e142a55fead77"
+path = "LICENSE"
+sha256 = "ed60d479b8fd1f64e9cbc3de449a16a53ac1b3d1b6aeb9bf9d190a8e93061b44"
+
+# https://github.com/aws/aws-lc-rs/tree/e322e42f8a70793b80699be5cfba8addb5ab66f1/aws-lc-sys/aws-lc
+# is a gitlink to aws/aws-lc at the revision below. Its root LICENSE is
+# byte-identical to aws-lc-sys-0.48.0/aws-lc/LICENSE.
+[aws]
+crate = "aws-lc-sys-0.48.0"
+revision = "e322e42f8a70793b80699be5cfba8addb5ab66f1"
+submodule = "https://github.com/aws/aws-lc/tree/aadfbaa4c5d9ca44715cba9848157354c56c21bb"
+license_sha256 = "977c541bd25ffe36975dde25c028c0cd15ddf3d08243983b58e8a6a3d9447523"
+
+[aws.files.s2n-bignum]
+path = "third_party/s2n-bignum/s2n-bignum-imported/LICENSE"
+sha256 = "41c6380384dc6065456d01405ef0b43e5fe39ba1bccc4ec67801cc66142728e5"
+
+[aws.files.jitterentropy]
+path = "third_party/jitterentropy/jitterentropy-library/LICENSE"
+sha256 = "088d208b9d22530691f1e9406a85dd7f6f5a42e3cf23d3d6df6582408e3840f7"
+
+# AWS-LC lists these in its test and build tooling section.
+[aws.files.googletest]
+path = "third_party/googletest/LICENSE"
+sha256 = "9702de7e4117a8e2b20dafab11ffda58c198aede066406496bef670d40a22138"
+
+[aws.files.wycheproof]
+path = "third_party/wycheproof_testvectors/LICENSE"
+sha256 = "58d1e17ffe5109a7ae296caafcadfdbe6a7d176f0bc4ab01e12a689b0499d8bd"

@@ -91,6 +91,16 @@ the first 4 KiB. Inspect
 license exceptions, copyright headers and missing notices manually. The
 lockfiles include optional dependencies and other target platforms.
 
+`rendezvous/notices/index.toml` records upstream supplements for files
+absent from the locked packages. The source review checks the crate
+revisions against `.cargo_vcs_info.json`, checks the supplemental file
+digests and verifies the AWS-LC parent license and its references. The
+FlatBuffers, Freenet macros and Valuable texts come from the roots of
+their respective repositories. Four more come from the exact AWS-LC
+submodule revision; AWS-LC places GoogleTest and Wycheproof under testing
+and build tooling. On updates, check the gitlink and source paths again
+and preserve the upstream bytes. Keep the vendored crates unchanged.
+
 The second script verifies the files and builds from a separate copy with
 an empty Cargo home. It checks the exact release contract digest before
 embedding that contract in a debug helper and builds the debug mailbox.
@@ -108,10 +118,12 @@ wire instructions, a loopback-only nginx example, source revision, build toolcha
 `COMPILED.json`. `NOTICE-REVIEW.txt` gathers candidate notices from the
 compiled packages and flags missing files for manual review. It includes
 Rust copyright lines for packages without notice files and checks explicit
-`See third_party/…/LICENSE.` references. This limited pattern cannot identify
-every transitive notice or license requirement. Inspect `REVIEW:` lines,
-including the AWS-LC third-party references and the FlatBuffers and Freenet
-macro packages, against the matching source and upstream material.
+`See third_party/…/LICENSE.` references. Supplemental texts appear separately
+with pinned source URLs for compiled packages. The source review also
+retains supplements for packages absent from compiler output. Inspect
+`REVIEW:` lines and compare the inventory with the matching source and
+upstream licenses. Even a report without warnings cannot establish that all
+transitive notices, corresponding source and relinking obligations are met.
 
 From `operator-review/`, run `sha256sum -c SHA256SUMS`. Compare
 `SOURCE-MANIFEST.sha256` with the digest of `SHA256SUMS` in the original

@@ -83,8 +83,12 @@ with (stage / "NOTICE-REVIEW.txt").open("xb") as report:
         if not item["compiled"]:
             continue
         note(f"\n=== {key} / {item['license']} / {', '.join(item['compiled'])} ===")
+        supplements = item.get("supplements", [])
         if not item["notices"]:
-            note("REVIEW: no packaged notice found. Check the manifest and source headers.")
+            if not any(s["reference"] is None for s in supplements):
+                note("REVIEW: no packaged notice found. Check the manifest and source headers.")
+            else:
+                note("No packaged notice. Repository license supplied separately below.")
             for source in item["copyright_sources"]:
                 for line in Path(source).read_bytes()[:4096].splitlines():
                     if b"copyright " in line.lower():
@@ -98,9 +102,13 @@ with (stage / "NOTICE-REVIEW.txt").open("xb") as report:
                 # A crate and its nested source can repeat the same
                 # notice. Resolve each reference against both locations.
                 references.setdefault((data.rstrip(), ref), []).append(Path(path).parent / ref.decode())
-        for targets in references.values():
-            if not any(target.is_file() for target in targets):
+        supplied = {s["reference"] for s in supplements}
+        for (_, ref), targets in references.items():
+            if ref.decode() not in supplied and not any(target.is_file() for target in targets):
                 note(f"REVIEW: missing referenced file {max(targets, key=lambda p: len(p.parts))}")
+        for supplement in supplements:
+            note(f"\n--- Upstream supplement: {supplement['url']} ---")
+            report.write(Path(supplement["file"]).read_bytes() + b"\n")
 PY
 
 stage="$out/operator-review"
