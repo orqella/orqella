@@ -552,6 +552,12 @@ handoffs to local or verified peer apps. The app picker remains local.
 For setup-managed OpenCode handoffs, update the destination daemon too.
 Older receipts omit the mount marker and the private client refuses the
 login. Start a new handoff after updating; never reuse a pairing path.
+The matching private browser permits WebAssembly compilation in an app
+frame if the app's own policy also allows it. One full GET at a time can
+receive a 200 `application/wasm` response up to 40 MiB after decompression.
+Other app responses retain the 8 MiB limit. JavaScript string evaluation
+and app-created workers remain blocked. Features requiring workers may
+be unavailable even when the workspace opens.
 
 The browser allows eight concurrent app requests. During startup it can
 hold up to 256 ordinary reads for up to 15 seconds before dispatch.
