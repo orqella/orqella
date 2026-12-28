@@ -549,6 +549,15 @@ WebSocket apps and two server-sent event streams (8 MiB and five minutes
 each). No redirect on POST, range or single-use sign-in. Including Core's web client
 files also enables the hub dashboard, isolated modules and single-use cookie
 handoffs to local or verified peer apps. The app picker remains local.
+For setup-managed OpenCode handoffs, update the destination daemon too.
+Older receipts omit the mount marker and the private client refuses the
+login. Start a new handoff after updating; never reuse a pairing path.
+
+The browser allows eight concurrent app requests. During startup it can
+hold up to 256 ordinary reads for up to 15 seconds before dispatch.
+Submissions, sign-in handoffs, navigations, streams and range reads do
+not enter this queue. Disconnecting or navigating discards waiting reads.
+
 JavaScript form handlers can now cancel a submission and use the request
 bridge. Before upgrading, set `form-action 'none'` on the module bootstrap
 host and deploy the private build's matching module worker. This blocks

@@ -161,6 +161,16 @@ host = "opencode.orqella.localhost"
   await page.waitForFunction(() => window.__orqellaSessionReady);
   for (const node of ["local", "peer"]) {
     const open = code => launch(page, code && "/auth/connect/" + code, "opencode", node);
+    const receipt = async code => {
+      const [response, launched] = await Promise.all([
+        page.waitForResponse(r => new URL(r.url()).pathname === "/auth/connect/" + code && r.status() === 200),
+        open(code),
+      ]);
+      assert.equal(launched, true);
+      // The private app client checks the mount on the receipt itself,
+      // before accepting any upstream cookie or confirming delivery.
+      assert.equal(response.headers()["x-orqella-proxy"], "opencode");
+    };
     assert.equal(await open(""), true);
     const frame = page.frames().find(f => f.url().includes(node === "local" ? "opencode.orqella" : "opencode.peer"));
     await frame.evaluate(async () => {
@@ -169,7 +179,7 @@ host = "opencode.orqella.localhost"
     });
     await frame.goto(new URL("/", frame.url()).href);
     assert.match(await frame.content(), /cached root/);
-    assert.equal(await open("fixture"), true);
+    await receipt("fixture");
     assert.deepEqual(seen.splice(0), [["/panel", undefined], ["/auth/connect/fixture", undefined], ["/panel", "login=paired"]]);
     assert.equal(await open("rejected"), "handoff_failed");
     assert.equal(await open("truncated"), "handoff_failed");
@@ -178,7 +188,7 @@ host = "opencode.orqella.localhost"
     assert.deepEqual(seen.splice(0).map(([path]) => path), [
       "/auth/connect/rejected", "/auth/connect/truncated", "/auth/connect/missing", "/auth/connect/fragment",
     ]);
-    assert.equal(await open("rune"), true);
+    await receipt("rune");
     const active = page.frames().filter(f => f.url() === new URL("/panel", frame.url()).href).at(-1);
     assert.equal(await active.evaluate(async () => (await fetch("/api/info")).status), 200);
     assert.equal(await active.evaluate(() => document.cookie.includes("opencode_session_")), false);

@@ -445,6 +445,9 @@ async fn proxy_http(
             header::REFERRER_POLICY,
             HeaderValue::from_static("no-referrer"),
         );
+        // A synthesized receipt is still a response from this mount.
+        // The private client checks it before accepting the sign-in cookie.
+        mark_app_response(receipt.headers_mut(), &config);
         return receipt;
     }
     if config.frame
@@ -453,19 +456,23 @@ async fn proxy_http(
     {
         out_headers.insert(header::CONTENT_SECURITY_POLICY, policy);
     }
-    out_headers.insert(
-        "x-orqella-proxy",
-        HeaderValue::from_str(&config.id).unwrap_or_else(|_| HeaderValue::from_static("proxy")),
-    );
-    // Keep each app origin origin-keyed. App hosts are subdomains of the shell
-    // host in the browser path, and macOS app hosts share `orqella.local`.
-    out_headers.insert("origin-agent-cluster", HeaderValue::from_static("?1"));
+    mark_app_response(&mut out_headers, &config);
     *response.headers_mut().expect("response builder") = out_headers;
     response
         .body(Body::from_stream(stream))
         .unwrap_or_else(|_| {
             (StatusCode::BAD_GATEWAY, "could not build proxy response").into_response()
         })
+}
+
+fn mark_app_response(headers: &mut HeaderMap, config: &ProxyConfig) {
+    headers.insert(
+        "x-orqella-proxy",
+        HeaderValue::from_str(&config.id).unwrap_or_else(|_| HeaderValue::from_static("proxy")),
+    );
+    // Keep each app origin origin-keyed. App hosts are subdomains of the shell
+    // host in the browser path, and macOS app hosts share `orqella.local`.
+    headers.insert("origin-agent-cluster", HeaderValue::from_static("?1"));
 }
 
 async fn proxy_websocket(

@@ -66,9 +66,11 @@ temporary sign-in view closes. The Rune web client's normal browser redirect
 would only start pairing in JavaScript after the page loads. The proxy returns
 an inert receipt and a host-only HttpOnly app session cookie, also used by
 approved Home Screen icons. Older servers can still set a cookie and redirect
-to `/`. Either response requires clean EOF, then the usual load and hub
-confirmation. Unexpected pairing responses fail without retry. Ordinary app
-navigation is unchanged.
+to `/`. Both exchanges produce a receipt with the same `X-Orqella-Proxy`
+mount marker as ordinary app responses. The private browser checks the
+marker before accepting the cookie. Either response requires clean EOF,
+then the usual load and hub confirmation. Unexpected pairing responses
+fail without retry. Ordinary app navigation is unchanged.
 
 ## Shell bundles
 
