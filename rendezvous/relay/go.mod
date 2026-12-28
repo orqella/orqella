@@ -1,6 +1,6 @@
 module github.com/orqella/orqella/rendezvous/relay
 
-go 1.27.4
+go 1.27.5
 
 require (
 	github.com/pion/logging v0.2.4
