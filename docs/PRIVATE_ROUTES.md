@@ -537,8 +537,11 @@ For relay password replacement see [Rotation and loss](../rendezvous/relay/READM
   It is an authorization inventory, not a live connection indicator.
   Use `orqella private revoke MACHINE_ID REVISION` to withdraw a grant and
   terminate live access. Do this for lost devices, abandoned approvals, or
-  failed transfers. A disconnected client cannot distinguish revocation from
-  an unreachable hub. Stop it with Ctrl-C.
+  failed transfers. The hub stops serving the revoked session immediately
+  and requests an SCTP stream reset before tearing down the transport. If
+  the reset is lost, the client may continue to show the old connection
+  until its network timeout. A disconnected client cannot distinguish
+  revocation from an unreachable hub. Stop it with Ctrl-C.
 - `<data_dir>/private-route/` contains signing seeds, signaling secrets,
   counters and origin assignments. Protect it as a credential. Never clone it,
   reset the counters or roll it back. Ordinary backups omit these files and

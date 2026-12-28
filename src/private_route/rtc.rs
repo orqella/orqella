@@ -235,11 +235,24 @@ fn check_candidates(sdp: &str, relay_only: bool) -> Result<()> {
     Ok(())
 }
 
-pub(super) struct Peer(Arc<RTCPeerConnection>, bool);
+pub(super) struct Peer {
+    pc: Arc<RTCPeerConnection>,
+    relay_only: bool,
+    incoming_channel: Arc<std::sync::OnceLock<std::sync::Weak<RTCDataChannel>>>,
+}
 impl Drop for Peer {
     fn drop(&mut self) {
-        let pc = self.0.clone();
+        let pc = self.pc.clone();
+        let channel = self.incoming_channel.get().and_then(|dc| dc.upgrade());
         tokio::spawn(async move {
+            // The hub can lose its TURN allocation before SCTP sends the
+            // reset queued by pc.close(). Stop the channel first. Keep the
+            // transport alive briefly for the reset, never the HTTP handlers.
+            if let Some(dc) = channel
+                && let Ok(Ok(())) = timeout(Duration::from_millis(250), dc.close()).await
+            {
+                tokio::time::sleep(Duration::from_millis(300)).await;
+            }
             let _ = pc.close().await;
         });
     }
@@ -269,19 +282,26 @@ impl Peer {
                 ..Default::default()
             })
             .await?;
-        Ok(Self(Arc::new(pc), net.relay_only))
+        Ok(Self {
+            pc: Arc::new(pc),
+            relay_only: net.relay_only,
+            incoming_channel: Default::default(),
+        })
     }
 
     pub fn incoming(&self) -> oneshot::Receiver<DuplexStream> {
         let (tx, rx) = oneshot::channel();
         let tx = std::sync::Mutex::new(Some(tx));
-        self.0.on_data_channel(Box::new(move |dc| {
+        let accepted = self.incoming_channel.clone();
+        self.pc.on_data_channel(Box::new(move |dc| {
             let tx = tx.lock().expect("first channel").take();
+            let accepted = accepted.clone();
             Box::pin(async move {
                 let Some(tx) = tx.filter(|_| dc.label() == LABEL) else {
                     let _ = dc.close().await;
                     return;
                 };
+                let _ = accepted.set(Arc::downgrade(&dc));
                 let channel = opened(dc);
                 tokio::spawn(async move {
                     if let Ok(Ok(io)) = timeout(Duration::from_secs(10), channel).await {
@@ -295,40 +315,40 @@ impl Peer {
 
     pub async fn local(&self, offer: Option<String>) -> Result<String> {
         let desc = if let Some(offer) = offer {
-            self.0.set_remote_description(Sdp::offer(offer)?).await?;
-            self.0.create_answer(None).await?
+            self.pc.set_remote_description(Sdp::offer(offer)?).await?;
+            self.pc.create_answer(None).await?
         } else {
-            self.0.create_offer(None).await?
+            self.pc.create_offer(None).await?
         };
-        let mut ready = self.0.gathering_complete_promise().await;
-        self.0.set_local_description(desc).await?;
+        let mut ready = self.pc.gathering_complete_promise().await;
+        self.pc.set_local_description(desc).await?;
         ready.recv().await;
         let sdp = self
-            .0
+            .pc
             .local_description()
             .await
             .context("no local description")?
             .sdp;
-        check_candidates(&sdp, self.1)?;
+        check_candidates(&sdp, self.relay_only)?;
         Ok(sdp)
     }
 
     pub async fn answer(&self, sdp: String) -> Result<()> {
-        self.0.set_remote_description(Sdp::answer(sdp)?).await?;
+        self.pc.set_remote_description(Sdp::answer(sdp)?).await?;
         Ok(())
     }
 
     pub async fn open(&self) -> Result<oneshot::Receiver<DuplexStream>> {
-        Ok(opened(self.0.create_data_channel(LABEL, None).await?))
+        Ok(opened(self.pc.create_data_channel(LABEL, None).await?))
     }
 
     pub fn ended(&self) -> bool {
-        matches!(self.0.connection_state(), State::Closed | State::Failed)
+        matches!(self.pc.connection_state(), State::Closed | State::Failed)
     }
     pub async fn route(&self) -> &'static str {
         use webrtc::ice_transport::ice_candidate_type::RTCIceCandidateType::Relay;
         match self
-            .0
+            .pc
             .sctp()
             .transport()
             .ice_transport()

@@ -374,7 +374,11 @@ fleet=false
   const [current] = JSON.parse(cli("status"));
   assert.equal(current.machine_id, device.machine_id);
   assert.notEqual(current.revision, device.revision);
+  // Revocation must wake an idle client without a new request or ICE failure.
+  assert(await page.isHidden("#offline"));
   cli("revoke", current.machine_id, current.revision);
+  await page.waitForSelector("#offline", { state: "visible", timeout: 4000 });
+  assert.match(await page.innerText("#status"), /unavailable/);
   await page.click("#refresh");
   await page.waitForFunction(() => document.querySelector("#status").textContent.includes("unavailable"));
   assert.deepEqual(attempts, [1, 2, 3, 4, 5, 6, 7]);
