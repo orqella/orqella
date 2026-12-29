@@ -300,6 +300,12 @@ async fn dispatch(bridge: &Bridge, request: Request, browser: bool) -> Result<Re
     };
     match timeout(wait, op).await {
         Err(_) if offer => Err(Status::GATEWAY_TIMEOUT),
+        Ok(Ok(None)) if offer => {
+            if let Some(hub) = &bridge.discovery {
+                hub.confirmed_offer(sequence(state));
+            }
+            Ok(Status::NO_CONTENT.into_response())
+        }
         Err(_) | Ok(Ok(None)) => Ok(Status::NO_CONTENT.into_response()),
         Ok(Err(_)) => Err(Status::BAD_GATEWAY),
         Ok(Ok(Some(record))) => Ok(record.into_response()),

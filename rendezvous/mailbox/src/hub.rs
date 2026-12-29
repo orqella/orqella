@@ -2,6 +2,7 @@
 //! A phone bearer never authorizes a poll or answer publication.
 use super::*;
 use std::collections::HashMap;
+use tokio::sync::watch;
 
 const PROOF: &[u8] = b"orqella/mailbox-hub/1\0";
 const CHALLENGE: usize = 32;
@@ -44,6 +45,7 @@ pub(super) struct Discovery {
     slots: Semaphore,
     budget: Mutex<Instant>,
     challenges: Mutex<HashMap<[u8; CHALLENGE], Instant>>,
+    confirmed: watch::Sender<u64>,
 }
 
 impl Discovery {
@@ -53,7 +55,37 @@ impl Discovery {
             slots: Semaphore::new(3),
             budget: Mutex::new(Instant::now()),
             challenges: Mutex::default(),
+            confirmed: watch::Sender::new(0),
         }
+    }
+
+    pub(super) fn confirmed_offer(&self, sequence: u64) {
+        self.confirmed.send_if_modified(|last| {
+            if sequence <= *last {
+                return false;
+            }
+            *last = sequence;
+            true
+        });
+    }
+
+    // A live subscription may miss an update. After a newer local PUT is
+    // acknowledged, allow one fresh GET within this same authenticated poll.
+    // A hint never supplies a record, advances the floor or retries a write.
+    async fn poll<F: Future<Output = io::Result<Option<Vec<u8>>>>>(
+        &self,
+        floor: u64,
+        mut read: impl FnMut() -> F,
+    ) -> io::Result<Option<Vec<u8>>> {
+        let mut updates = self.confirmed.subscribe();
+        let prior = *updates.borrow_and_update();
+        tokio::select! {
+            biased;
+            result = read() => return result,
+            _ = updates.wait_for(|seq| *seq > floor.max(prior)) => {}
+        }
+        // Drop the previous read (and its kill-on-drop helper) first.
+        read().await
     }
 
     fn issue(&self) -> Result<[u8; CHALLENGE], Status> {
@@ -154,7 +186,9 @@ pub(super) async fn dispatch(bridge: &Bridge, req: Request) -> Result<Response, 
     let payload = hub.authenticate(bridge, op, &body)?;
     if op == 1 {
         let floor = u64::from_be_bytes(payload.try_into().map_err(|_| Status::BAD_REQUEST)?);
-        let read = mailbox(bridge, &bridge.client, &ZERO, &[], Some(floor));
+        let read = hub.poll(floor, || {
+            mailbox(bridge, &bridge.client, &ZERO, &[], Some(floor))
+        });
         return match timeout(Duration::from_secs(15), read).await {
             Ok(Ok(Some(record))) => Ok(record.into_response()),
             Ok(Ok(None)) | Err(_) => Ok(Status::NO_CONTENT.into_response()),
@@ -262,6 +296,110 @@ mod tests {
             d.issue().unwrap();
         }
         assert_eq!(d.issue(), Err(Status::TOO_MANY_REQUESTS));
+    }
+
+    #[tokio::test]
+    async fn confirmed_offer_refreshes_a_waiting_poll_only_once() {
+        let (bridge, _) = bridge();
+        let d = bridge.discovery.as_ref().unwrap();
+        let active = Arc::new(());
+        let mut reads = 0;
+        let poll = d.poll(4, || {
+            reads += 1;
+            let n = reads;
+            assert_eq!(Arc::strong_count(&active), 1);
+            let guard = active.clone();
+            async move {
+                let _guard = guard;
+                d.confirmed_offer(4 + n);
+                if n == 1 {
+                    std::future::pending::<()>().await;
+                }
+                tokio::task::yield_now().await;
+                Ok(Some(vec![7]))
+            }
+        });
+        assert_eq!(
+            timeout(Duration::from_secs(1), poll)
+                .await
+                .unwrap()
+                .unwrap(),
+            Some(vec![7])
+        );
+        assert_eq!(reads, 2);
+        assert_eq!(Arc::strong_count(&active), 1);
+    }
+
+    #[tokio::test]
+    async fn ignore_prior_duplicate_stale_and_other_pair_notifications() {
+        let d = Discovery::new(ORIGIN_URL.into());
+        let other = Discovery::new(ORIGIN_URL.into());
+        d.confirmed_offer(3);
+        for floor in [1, 4] {
+            let mut reads = 0;
+            let result = d
+                .poll(floor, || {
+                    reads += 1;
+                    async {
+                        other.confirmed_offer(floor + 10);
+                        d.confirmed_offer(2);
+                        d.confirmed_offer(3);
+                        d.confirmed_offer(floor);
+                        tokio::task::yield_now().await;
+                        Ok(None)
+                    }
+                })
+                .await;
+            assert!(result.unwrap().is_none());
+            assert_eq!(reads, 1);
+        }
+    }
+
+    #[tokio::test]
+    async fn ready_helper_error_wins_over_a_racing_notification() {
+        let d = Discovery::new(ORIGIN_URL.into());
+        let mut reads = 0;
+        let result = d
+            .poll(0, || {
+                reads += 1;
+                d.confirmed_offer(1);
+                std::future::ready(Err(io::Error::other("invalid output")))
+            })
+            .await;
+        assert!(result.is_err());
+        assert_eq!(reads, 1);
+    }
+
+    #[tokio::test]
+    async fn refused_or_unconfirmed_offer_cannot_wake_a_poll() {
+        let (mut bridge, _) = bridge();
+        let client = PqdsaKeyPair::from_seed(&ML_DSA_65_SIGNING, &[2; 32]).unwrap();
+        bridge.client = client.public_key().as_ref().try_into().unwrap();
+        let mut record = vec![0; HEAD + 28 + SIG];
+        record[..DOMAIN.len()].copy_from_slice(DOMAIN);
+        record[DOMAIN.len() + 7] = 1;
+        let (message, sig) = record.split_at_mut(HEAD + 28);
+        client.sign(message, sig).unwrap();
+        let mut corrupt = record.clone();
+        *corrupt.last_mut().unwrap() ^= 1;
+        let updates = bridge.discovery.as_ref().unwrap().confirmed.subscribe();
+        // The valid request reaches a deliberately absent helper.
+        for (auth, body, expected) in [
+            ("Bearer other", record.clone(), Status::UNAUTHORIZED),
+            ("Bearer test", corrupt, Status::FORBIDDEN),
+            ("Bearer test", record, Status::BAD_GATEWAY),
+        ] {
+            let req = Request::post("/v1/offer")
+                .header(CONTENT_TYPE, "application/octet-stream")
+                .header(AUTHORIZATION, auth)
+                .body(Body::from(body))
+                .unwrap();
+            assert_eq!(
+                crate::dispatch(&bridge, req, false).await.unwrap_err(),
+                expected
+            );
+            assert!(!updates.has_changed().unwrap());
+        }
     }
 
     #[tokio::test]

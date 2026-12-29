@@ -82,7 +82,13 @@ responses use 200 with the same content type. Empty success uses 204.
    the first pinned, signed zero-selector client register above this floor,
    or 204 for an explicit miss or elapsed 15-second poll. Helper errors
    return 502. Core still authenticates, decrypts, checks expiry and advances
-   its floor durably before responding.
+   its floor durably before responding. If this same adapter acknowledges
+   a newer signed offer while the poll is waiting, it can replace the
+   waiting subscription with one fresh GET under the original deadline.
+   The adapter tracks only the highest acknowledged sequence in memory
+   for this hint. The GET still needs a pinned, signed record above the
+   hub's floor. No offer or answer is republished. Separate operators
+   and local hub subscriptions receive no such hint.
 3. `/v1/hub/publish`: same framing with a **fresh** challenge. Payload is
    a complete sealed register v2 answer signed by the pinned hub key, with
    positive sequence and nonzero selector. Return 204 on acknowledgement,
