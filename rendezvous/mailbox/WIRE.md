@@ -104,8 +104,10 @@ Keep the existing sequence floors, credentials and grants intact.
 If a poll returns 200 but `/v1/hub/publish` times out, check the primary
 node's path to its neighbors. A second reader can deliver the offer even
 when the primary has lost its only connection. Both endpoints can still
-report a peer through `wait-peer`. Compare local connection views where
-you control both nodes. A missing answer on another node leaves the
+report a peer through `wait-peer`. Use `orqella-freenet check-ring PORT`
+on the local node to compare transport and ring entries after a restart.
+Even a match on both nodes cannot confirm a publication. Compare local
+connection views where you control both nodes. A missing answer on another node leaves the
 original publication uncertain. Never replay the answer through either
 node. Restore connectivity and use a new negotiation.
 

@@ -28,6 +28,24 @@ prints no addresses and does not start a node. It cannot establish that
 the other device is reachable. Skip this optional check for local-only
 nodes. Never use it to decide whether to repeat a previous publication.
 
+`orqella-freenet check-ring 7509` takes one additional diagnostic sample
+on the local network node. It compares `ConnectedPeers` with the ring
+connections in `NodeDiagnostics`. It requests network information only,
+with a fixed unrelated contract filter because an empty filter would
+enumerate hosted contracts. It reads no stdin, emits no peer data, and
+has a two-second timeout.
+
+| Exit | Meaning |
+| --- | --- |
+| 0 | At least one peer ID and socket address appear together in both local views. |
+| 2 | The queries succeeded but had no matching connection, including empty views. |
+| 1 | Invalid arguments, timeout or an unusable response. |
+
+The samples are successive and can differ during a connection change.
+A match can be for a different neighbor than the one you need. It says
+nothing about the freshness of a particular register. Use the check
+manually during maintenance; regular GETs and PUTs never run it.
+
 With no arguments the helper implements the normal register protocol:
 
 One operation per process, binary stdin/stdout, integers big-endian. Read

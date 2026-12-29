@@ -99,6 +99,17 @@ seconds for a peer and sends no offers. Success means the local node
 lists at least one peer. Its neighbor may already have dropped the
 connection. Skip this check on endpoints using HTTPS discovery.
 
+After a restart, the node may list a transport connection before it
+has a corresponding entry in the routing ring. On a network node,
+`orqella-freenet check-ring 7509 </dev/null` checks once for a neighbor
+with the same ID and address in both local views. Use your configured
+loopback port. Exit 0 means a match, 2 means no match and 1 means the
+check failed. It takes up to two seconds and prints no peer information.
+If the only neighbor is missing from the ring, give the node time to
+rejoin and repeat the read-only check. Keep its data and keys intact.
+This optional [diagnostic](../rendezvous/README.md#adapter-protocol)
+does not test delivery or start a login.
+
 If offers stop arriving or answer writes time out, check the discovery
 nodes before changing ICE settings. On a private overlay where you
 operate both ends of a link, compare their connection lists locally.
