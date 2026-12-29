@@ -95,8 +95,17 @@ If you start network nodes on demand, check each local node before the
 first login. Run `orqella-freenet wait-peer 7509 </dev/null` with the
 configured port and check for exit status 0. A node can open its loopback
 port before it joins the overlay. This optional check waits up to 25
-seconds for a peer and sends no offers. A successful check does not
-guarantee delivery. Skip it on endpoints using HTTPS discovery.
+seconds for a peer and sends no offers. Success means the local node
+lists at least one peer. Its neighbor may already have dropped the
+connection. Skip this check on endpoints using HTTPS discovery.
+
+If offers stop arriving or answer writes time out, check the discovery
+nodes before changing ICE settings. On a private overlay where you
+operate both ends of a link, compare their connection lists locally.
+For a node with only one route through a gateway, check that the gateway
+still lists that node too. Restore a working path in both directions
+before starting a fresh login. Never forward the node API, publish
+peer lists, or resend a write whose result is unknown.
 
 Optional `<config_dir>/private-network.json` (portable: `config/`):
 
@@ -232,6 +241,12 @@ paths and a new profile name. Each request and approval expires in ten
 minutes; keep the clocks synchronized. Compare the complete printed SHA-256
 fingerprints over a separate authenticated channel, for example in person.
 Never take a fingerprint from the same untrusted transfer as the file.
+
+If a newly created request or approval is rejected, check the time on
+both devices. Even a small clock difference can make the file appear to
+have more than ten minutes left. Do not edit the expiry or resubmit an
+approval. Check `orqella private status` on the hub and revoke any
+abandoned grant before starting over with a fresh request.
 
 1. On the client, `orqella private request request.json`. Send the request
    file to the operator and verify its fingerprint independently.

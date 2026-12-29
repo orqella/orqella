@@ -92,6 +92,14 @@ record) returns 502. Outstanding helpers are cancelled when the poll ends.
 All publications and phone answer reads still use `NODE_PORT` only.
 No new listener, service, enrollment step or credential is required.
 
+If a poll returns 200 but `/v1/hub/publish` times out, check the primary
+node's path to its neighbors. A second reader can deliver the offer even
+when the primary has lost its only connection. Both endpoints can still
+report a peer through `wait-peer`. Compare local connection views where
+you control both nodes. A missing answer on another node leaves the
+original publication uncertain. Never replay the answer through either
+node. Restore connectivity and use a new negotiation.
+
 All requests: POST, `Content-Type: application/octet-stream`, exact path
 without query. No Authorization, Cookie, Origin or Content-Encoding. Data
 responses use 200 with the same content type. Empty success uses 204.
