@@ -108,7 +108,11 @@ impl Route {
         answer: signal::Signal,
     ) -> Result<()> {
         let Self::Https { origin, client } = self else {
-            return signal::send(link, port, seq, answer).await;
+            ensure!(matches!(
+                signal::send(link, port, seq, answer).await?,
+                signal::Publication::Confirmed
+            ));
+            return Ok(());
         };
         ensure!(answer.certificate.is_some());
         let record = signal::seal(link, seq, &answer)?;

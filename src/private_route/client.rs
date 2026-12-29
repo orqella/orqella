@@ -233,15 +233,27 @@ async fn negotiate(
     let answer = if let Some(mailbox) = mailbox {
         mailbox.exchange(&link, seq, offer).await?
     } else {
-        // The overall negotiation deadline can cancel the helper before
-        // its own timeout. A lost acknowledgement must also stop recovery.
+        // Keep the terminal publication guard until either the helper
+        // acknowledges the offer or the hub authenticates that exact offer.
         *publishing = true;
-        signal::send(&link, net.port, seq, offer)
+        match signal::send(&link, net.port, seq, offer)
             .await
-            .map_err(|_| UnconfirmedOffer)?;
-        *publishing = false;
-        tracing::debug!("private offer published");
-        signal::wait(&link, net.port, seq - 1, Some(nonce)).await.1
+            .map_err(|_| UnconfirmedOffer)?
+        {
+            signal::Publication::Confirmed => {
+                *publishing = false;
+                tracing::debug!("private offer published");
+                signal::wait(&link, net.port, seq - 1, Some(nonce)).await.1
+            }
+            signal::Publication::Silent => {
+                tracing::debug!("checking original answer after silent local offer");
+                let answer = signal::recover_answer(&link, net.port, seq, nonce)
+                    .await
+                    .map_err(|_| UnconfirmedOffer)?;
+                *publishing = false;
+                answer
+            }
+        }
     };
     tracing::debug!("authenticated private answer received");
     let tls = rtc::client(answer.certificate.context("missing certificate")?)?;

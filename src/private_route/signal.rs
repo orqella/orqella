@@ -113,17 +113,29 @@ async fn mailbox(
     Ok(child)
 }
 
-async fn acknowledged(mut output: impl tokio::io::AsyncRead + Unpin) -> Result<()> {
+async fn acknowledged(
+    mut output: impl tokio::io::AsyncRead + Unpin,
+    waiting_for_first_byte: &mut bool,
+) -> Result<()> {
+    *waiting_for_first_byte = true;
+    let first = output.read_u8().await?;
+    *waiting_for_first_byte = false;
     ensure!(
-        output.read_u16().await? == 0 && output.read(&mut [0]).await? == 0,
+        first == 0 && output.read_u8().await? == 0 && output.read(&mut [0]).await? == 0,
         "invalid register acknowledgement"
     );
     Ok(())
 }
 
-pub(super) async fn send(link: &Link, port: u16, seq: u64, signal: Signal) -> Result<()> {
+pub(super) enum Publication {
+    Confirmed,
+    Silent,
+}
+
+pub(super) async fn send(link: &Link, port: u16, seq: u64, signal: Signal) -> Result<Publication> {
     let state = seal(link, seq, &signal)?;
-    timeout(Duration::from_secs(12), async {
+    let mut waiting = false;
+    let result = timeout(Duration::from_secs(12), async {
         let mut child = mailbox(
             port,
             link.key.public_key().as_ref(),
@@ -131,9 +143,51 @@ pub(super) async fn send(link: &Link, port: u16, seq: u64, signal: Signal) -> Re
             &state,
         )
         .await?;
-        acknowledged(child.stdout.take().context("helper output")?).await?;
+        acknowledged(child.stdout.take().context("helper output")?, &mut waiting).await?;
         ensure!(child.wait().await?.success(), "no register acknowledgement");
-        Ok(())
+        Ok(Publication::Confirmed)
+    })
+    .await;
+    match result {
+        // Only a timeout after the entire frame was handed to the helper
+        // and before any reply byte is eligible for read-only recovery.
+        Err(_) if waiting => Ok(Publication::Silent),
+        other => other?,
+    }
+}
+
+// A silent PUT is still unconfirmed. Retry only a clean, explicit miss
+// from the helper, and never ignore an invalid response or reopen a PUT.
+pub(super) async fn recover_answer(
+    link: &Link,
+    port: u16,
+    seq: u64,
+    nonce: [u8; 32],
+) -> Result<Signal> {
+    let selector = Some(nonce);
+    let mut delay = Duration::from_millis(250);
+    timeout(Duration::from_secs(15), async {
+        loop {
+            let answer = timeout(Duration::from_secs(5), async {
+                let mut child = mailbox(port, &link.remote, selector, &[]).await?;
+                let mut output = child.stdout.take().context("helper output")?;
+                let size = output.read_u16().await?;
+                if size == u16::MAX {
+                    ensure!(output.read(&mut [0]).await? == 0 && child.wait().await?.success());
+                    return Ok::<_, anyhow::Error>(None);
+                }
+                ensure!((1..=16384).contains(&size));
+                let mut bytes = vec![0; usize::from(size)];
+                output.read_exact(&mut bytes).await?;
+                Ok(Some(open(link, &bytes, seq - 1, selector)?.1))
+            })
+            .await??;
+            if let Some(answer) = answer {
+                return Ok(answer);
+            }
+            tokio::time::sleep(delay).await;
+            delay = (delay * 2).min(Duration::from_secs(1));
+        }
     })
     .await?
 }
@@ -238,7 +292,9 @@ mod tests {
 
     #[tokio::test]
     async fn only_one_exact_empty_frame_acknowledges_a_write() {
-        assert!(acknowledged(&[0, 0][..]).await.is_ok());
+        let mut waiting = false;
+        assert!(acknowledged(&[0, 0][..], &mut waiting).await.is_ok());
+        assert!(!waiting);
         for bytes in [
             &[][..],
             &[0],
@@ -247,8 +303,27 @@ mod tests {
             &[0, 0, 0],
             &[0, 0, 0, 0],
         ] {
-            assert!(acknowledged(bytes).await.is_err());
+            assert!(acknowledged(bytes, &mut waiting).await.is_err());
         }
+    }
+
+    #[tokio::test]
+    async fn only_silence_before_the_first_byte_can_recover() -> Result<()> {
+        for prefix in [&[][..], &[0], &[0, 0]] {
+            let (mut input, output) = tokio::io::duplex(8);
+            input.write_all(prefix).await?;
+            let mut waiting = false;
+            assert!(
+                timeout(
+                    Duration::from_millis(20),
+                    acknowledged(output, &mut waiting)
+                )
+                .await
+                .is_err()
+            );
+            assert_eq!(waiting, prefix.is_empty());
+        }
+        Ok(())
     }
 
     #[test]

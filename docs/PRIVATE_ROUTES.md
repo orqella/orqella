@@ -281,9 +281,15 @@ seconds within the original negotiation deadline. Only an empty answer
 stop the gateway, including during reconnect. Check the
 origin, credential, operator and hub settings before starting a new login.
 An unconfirmed offer may have reached the hub. Never reuse an activation.
-With local discovery, a missing or malformed helper acknowledgement also
-stops the gateway during recovery. Check `orqella-freenet wait-peer PORT`
-on the network node before starting a fresh login.
+With local discovery, if the helper receives the entire offer but sends
+no bytes before the 12-second publication deadline, the gateway checks
+only that offer's answer for up to 15 seconds within the original 55 seconds.
+Each read gets at most five seconds. Only an explicit, clean register miss
+permits another read. An invalid answer, partial acknowledgement, early
+EOF, helper failure or unresolved timeout stops the gateway, including on
+reconnect. No offer is repeated or alternate route selected on uncertainty.
+Hub answer writes still require acknowledgement. Check
+`orqella-freenet wait-peer PORT` before starting a fresh login.
 
 ## Link the same hub for Auto (Linux preview)
 
