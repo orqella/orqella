@@ -52,7 +52,7 @@ Browser: configure the exact HTTPS frontend Origin for CORS; preflight
 OPTIONS requires no bearer. Native: omit Origin. HTTP loopback is for
 isolated tests and the private proxy hop only.
 
-Integration launch (Linux): `oq-mailbox LISTEN_PORT NODE_PORT PAIR_DIR [WEB_ORIGIN] [--hub-origin HTTPS_ORIGIN]`.
+Integration launch (Linux): `oq-mailbox LISTEN_PORT NODE_PORT PAIR_DIR [WEB_ORIGIN] [--hub-origin HTTPS_ORIGIN [--offer-reader SECOND_NODE_PORT]]`.
 `LISTEN_PORT=0` selects a free loopback port; stdout prints
 `listening 127.0.0.1:<port>`. Place trusted `orqella-freenet` next to the
 bridge. `PAIR_DIR` (0700) contains `token` (0600, 64 lowercase hex characters,
@@ -70,6 +70,27 @@ installs the pins. Include the same `--hub-origin` on each subsequent start.
 Require the proxy to verify the incoming hostname, support TLS 1.3 with
 X25519MLKEM768, accept up to 19,725 bytes and allow 20 seconds per request.
 Disable redirects and retries at every layer. Never expose a general node API.
+
+**Optional second offer reader (experimental).** If a local node repeatedly
+serves an old offer, an operator running two independent nodes on the same
+overlay may append `--offer-reader SECOND_NODE_PORT` after `--hub-origin
+HTTPS_ORIGIN`. Supply a distinct, nonzero, canonical decimal loopback API
+port on each start, including `--invite` when used. The operator must
+control both nodes. This shares the client's public register identifier
+and polling activity with another node and can double the number of live
+subscription helpers per poll. A failed second helper can fail the poll.
+Omit the option to keep one node. This setting is local to the process;
+no peer or HTTP request can choose a port.
+
+Only an authenticated `/v1/hub/poll` can start this extra subscription.
+It starts once after two seconds pending or immediately on an explicit
+primary miss. Both readers use the same pinned key, zero selector,
+sequence floor and shared 15-second deadline. A miss leaves the other
+read active. The first verified record above the floor finishes the poll;
+this is not a freshness quorum. An observed error (including an invalid
+record) returns 502. Outstanding helpers are cancelled when the poll ends.
+All publications and phone answer reads still use `NODE_PORT` only.
+No new listener, service, enrollment step or credential is required.
 
 All requests: POST, `Content-Type: application/octet-stream`, exact path
 without query. No Authorization, Cookie, Origin or Content-Encoding. Data

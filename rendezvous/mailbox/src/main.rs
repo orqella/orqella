@@ -104,19 +104,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             _ => {}
         }
     }
-    let hub_origin = if (6..=7).contains(&args.len()) && args[args.len() - 2] == "--hub-origin" {
-        let origin = args.pop().unwrap();
-        args.pop();
-        if !hub::valid_origin(&origin) {
-            return Err("expected canonical HTTPS hub mailbox DNS origin without a path".into());
-        }
-        Some(origin)
-    } else {
-        None
-    };
+    let discovery = hub::options(&mut args)?;
     if !(4..=5).contains(&args.len()) {
         return Err(
-            "usage: oq-mailbox init PAIR_DIR | retire PAIR_DIR | LISTEN_PORT NODE_PORT PAIR_DIR [WEB_ORIGIN|--invite] [--hub-origin HTTPS_ORIGIN]".into(),
+            "usage: oq-mailbox init PAIR_DIR | retire PAIR_DIR | LISTEN_PORT NODE_PORT PAIR_DIR [WEB_ORIGIN|--invite] [--hub-origin HTTPS_ORIGIN [--offer-reader NODE_PORT]]".into(),
         );
     }
     let listen: u16 = args[1].parse()?;
@@ -126,9 +117,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     if port == 0 || port == listen || !helper.is_file() {
         return Err("invalid node port or missing companion".into());
     }
+    let reader = discovery.as_ref().and_then(|config| config.reader);
+    if reader == Some(port) || reader == Some(listen) {
+        return Err("offer reader requires a distinct loopback node port".into());
+    }
     let lease = lifecycle::Lease::acquire(dir)?;
     let app = if args.get(4).is_some_and(|s| s == "--invite") {
-        invite::router(dir, helper, port, hub_origin)?
+        invite::router(dir, helper, port, discovery)?
     } else {
         let origin = args
             .get(4)
@@ -136,11 +131,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             .transpose()?;
         Router::new()
             .fallback(handle)
-            .with_state(Arc::new(load(dir, helper, port, origin, hub_origin)?))
+            .with_state(Arc::new(load(dir, helper, port, origin, discovery)?))
     };
     let listener = TcpListener::bind(("127.0.0.1", listen)).await?;
     let local = listener.local_addr()?;
-    if local.port() == port {
+    if local.port() == port || reader == Some(local.port()) {
         return Err("node and listener ports conflict".into());
     }
     println!("listening {local}");
@@ -156,7 +151,7 @@ fn load(
     helper: PathBuf,
     port: u16,
     origin: Option<HeaderValue>,
-    hub_origin: Option<String>,
+    discovery: Option<hub::Config>,
 ) -> io::Result<Bridge> {
     let bearer = credential(&dir.join("token"))?;
     let key = |name| -> io::Result<Public> {
@@ -183,7 +178,7 @@ fn load(
         origin,
         slots: Semaphore::new(2),
         budget: Mutex::new(Instant::now()),
-        discovery: hub_origin.map(hub::Discovery::new),
+        discovery: discovery.map(hub::Discovery::new),
     })
 }
 
@@ -280,16 +275,16 @@ async fn dispatch(bridge: &Bridge, request: Request, browser: bool) -> Result<Re
     .await
     .map_err(|_| Status::REQUEST_TIMEOUT)?
     .map_err(|_| Status::PAYLOAD_TOO_LARGE)?;
-    let (key, selector, state): (&Public, &[u8], &[u8]) = if offer {
+    let operation = if offer {
         verify(&bridge.client, &ZERO, &body)?;
-        (&bridge.client, &ZERO, &body)
+        Operation::PublishOffer(&body)
     } else {
         if body.len() != 32 || body[..] == ZERO {
             return Err(Status::BAD_REQUEST);
         }
-        (&bridge.hub, &body, &[])
+        Operation::Answer(&body)
     };
-    let op = mailbox(bridge, key, selector, state, None);
+    let op = mailbox(bridge, operation);
     // A client's five-second answer deadline includes DNS, fresh TLS and
     // both network legs. Leave room for those even on a slow mobile link.
     // Only a read can report an elapsed poll as an empty miss.
@@ -302,7 +297,7 @@ async fn dispatch(bridge: &Bridge, request: Request, browser: bool) -> Result<Re
         Err(_) if offer => Err(Status::GATEWAY_TIMEOUT),
         Ok(Ok(None)) if offer => {
             if let Some(hub) = &bridge.discovery {
-                hub.confirmed_offer(sequence(state));
+                hub.confirmed_offer(sequence(&body));
             }
             Ok(Status::NO_CONTENT.into_response())
         }
@@ -326,13 +321,24 @@ fn verify(key: &Public, selector: &[u8], record: &[u8]) -> Result<(), Status> {
         .map_err(|_| Status::FORBIDDEN)
 }
 
-async fn mailbox(
-    bridge: &Bridge,
-    key: &Public,
-    selector: &[u8],
-    state: &[u8],
-    after: Option<u64>,
-) -> io::Result<Option<Vec<u8>>> {
+enum Operation<'a> {
+    PublishOffer(&'a [u8]),
+    PublishAnswer(&'a [u8], &'a [u8]),
+    Answer(&'a [u8]),
+    Offer { port: u16, floor: u64 },
+}
+
+async fn mailbox(bridge: &Bridge, operation: Operation<'_>) -> io::Result<Option<Vec<u8>>> {
+    // Only a zero-selector GET can use a different node. No plaintext,
+    // bearer, challenge or proof is passed to either helper.
+    let (port, key, selector, state, after): (_, _, &[u8], &[u8], _) = match operation {
+        Operation::PublishOffer(record) => (bridge.port, &bridge.client, &ZERO, record, None),
+        Operation::PublishAnswer(selector, record) => {
+            (bridge.port, &bridge.hub, selector, record, None)
+        }
+        Operation::Answer(selector) => (bridge.port, &bridge.hub, selector, &[], None),
+        Operation::Offer { port, floor } => (port, &bridge.client, &ZERO, &[], Some(floor)),
+    };
     let mut child = Command::new(&bridge.helper)
         .env_clear()
         .kill_on_drop(true)
@@ -342,7 +348,7 @@ async fn mailbox(
         .spawn()?;
     let mut input = child.stdin.take().unwrap();
     input.write_all(b"OQR2").await?;
-    input.write_u16(bridge.port).await?;
+    input.write_u16(port).await?;
     input.write_all(key).await?;
     input.write_all(selector).await?;
     input.write_all(state).await?;

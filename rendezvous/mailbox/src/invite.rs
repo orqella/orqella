@@ -10,7 +10,7 @@ struct Setup {
     dir: PathBuf,
     helper: PathBuf,
     port: u16,
-    hub_origin: Option<String>,
+    discovery: Option<hub::Config>,
     active: OnceLock<Arc<Bridge>>,
     slots: Semaphore,
     state: Mutex<Exchange>,
@@ -37,7 +37,7 @@ pub(super) fn router(
     dir: &Path,
     helper: PathBuf,
     port: u16,
-    hub_origin: Option<String>,
+    discovery: Option<hub::Config>,
 ) -> io::Result<Router> {
     for file in ["started", "client.pub", "hub.pub", "token"] {
         if dir.join(file).try_exists()? {
@@ -48,7 +48,7 @@ pub(super) fn router(
         dir: dir.into(),
         helper,
         port,
-        hub_origin,
+        discovery,
         active: OnceLock::new(),
         slots: Semaphore::new(4),
         state: Mutex::new(Exchange::new(credential(&dir.join("owner"))?)),
@@ -195,7 +195,7 @@ async fn exchange(setup: &Setup, req: Request) -> Result<Response, Status> {
                     setup.helper.clone(),
                     setup.port,
                     None,
-                    setup.hub_origin.clone(),
+                    setup.discovery.clone(),
                 )
             };
             let bridge = install().map_err(|_| Status::INTERNAL_SERVER_ERROR)?;
@@ -239,7 +239,7 @@ mod tests {
             dir,
             helper: "unused".into(),
             port: 1234,
-            hub_origin: None,
+            discovery: None,
             active: OnceLock::new(),
             slots: Semaphore::new(4),
             state: Mutex::new(Exchange::new(format!("Bearer {}", "a".repeat(64)))),

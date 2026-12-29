@@ -6,6 +6,44 @@ use tokio::sync::watch;
 
 const PROOF: &[u8] = b"orqella/mailbox-hub/1\0";
 const CHALLENGE: usize = 32;
+const READER_DELAY: Duration = Duration::from_secs(2);
+
+#[derive(Clone)]
+pub(super) struct Config {
+    origin: String,
+    pub(super) reader: Option<u16>,
+}
+
+pub(super) fn options(args: &mut Vec<String>) -> Result<Option<Config>, &'static str> {
+    let Some(start) =
+        args.iter().enumerate().skip(4).find_map(|(i, s)| {
+            matches!(s.as_str(), "--hub-origin" | "--offer-reader").then_some(i)
+        })
+    else {
+        return Ok(None);
+    };
+    let (origin, reader) = match &args[start..] {
+        [flag, origin] if flag == "--hub-origin" => (origin, None),
+        [flag, origin, extra, raw] if flag == "--hub-origin" && extra == "--offer-reader" => {
+            let port = raw
+                .parse::<u16>()
+                .ok()
+                .filter(|p| *p != 0 && p.to_string() == *raw)
+                .ok_or("invalid offer reader port")?;
+            (origin, Some(port))
+        }
+        _ => return Err("expected --hub-origin HTTPS_ORIGIN [--offer-reader NODE_PORT]"),
+    };
+    if !valid_origin(origin) {
+        return Err("expected canonical HTTPS hub mailbox DNS origin without a path");
+    }
+    let config = Config {
+        origin: origin.clone(),
+        reader,
+    };
+    args.truncate(start);
+    Ok(Some(config))
+}
 
 pub(super) fn valid_origin(origin: &str) -> bool {
     let Some(authority) = origin.strip_prefix("https://") else {
@@ -42,6 +80,7 @@ pub(super) fn valid_origin(origin: &str) -> bool {
 
 pub(super) struct Discovery {
     origin: String,
+    reader: Option<u16>,
     slots: Semaphore,
     budget: Mutex<Instant>,
     challenges: Mutex<HashMap<[u8; CHALLENGE], Instant>>,
@@ -49,9 +88,10 @@ pub(super) struct Discovery {
 }
 
 impl Discovery {
-    pub(super) fn new(origin: String) -> Self {
+    pub(super) fn new(config: Config) -> Self {
         Self {
-            origin,
+            origin: config.origin,
+            reader: config.reader,
             slots: Semaphore::new(3),
             budget: Mutex::new(Instant::now()),
             challenges: Mutex::default(),
@@ -138,6 +178,38 @@ impl Discovery {
     }
 }
 
+// A second local node may have received an update that the primary
+// subscription missed. Keep the original live and let an explicit miss
+// on either node defer to the other. Errors remain terminal.
+type ReadResult = io::Result<Option<Vec<u8>>>;
+async fn read_offer(
+    primary: impl Future<Output = ReadResult>,
+    secondary: impl Future<Output = ReadResult>,
+    delay: Duration,
+) -> ReadResult {
+    tokio::pin!(primary);
+    tokio::select! {
+        biased;
+        result = &mut primary => return match result? {
+            Some(record) => Ok(Some(record)),
+            None => secondary.await,
+        },
+        _ = tokio::time::sleep(delay) => {}
+    }
+    tokio::pin!(secondary);
+    tokio::select! {
+        biased;
+        result = &mut primary => match result? {
+            Some(record) => Ok(Some(record)),
+            None => secondary.await,
+        },
+        result = &mut secondary => match result? {
+            Some(record) => Ok(Some(record)),
+            None => primary.await,
+        },
+    }
+}
+
 pub(super) async fn dispatch(bridge: &Bridge, req: Request) -> Result<Response, Status> {
     let hub = bridge.discovery.as_ref().ok_or(Status::NOT_FOUND)?;
     let op = match req.uri().path_and_query().map(|p| p.as_str()) {
@@ -186,9 +258,14 @@ pub(super) async fn dispatch(bridge: &Bridge, req: Request) -> Result<Response, 
     let payload = hub.authenticate(bridge, op, &body)?;
     if op == 1 {
         let floor = u64::from_be_bytes(payload.try_into().map_err(|_| Status::BAD_REQUEST)?);
-        let read = hub.poll(floor, || {
-            mailbox(bridge, &bridge.client, &ZERO, &[], Some(floor))
-        });
+        let subscribe = |port| mailbox(bridge, Operation::Offer { port, floor });
+        let primary = hub.poll(floor, || subscribe(bridge.port));
+        let read = async {
+            match hub.reader {
+                Some(port) => read_offer(primary, subscribe(port), READER_DELAY).await,
+                None => primary.await,
+            }
+        };
         return match timeout(Duration::from_secs(15), read).await {
             Ok(Ok(Some(record))) => Ok(record.into_response()),
             Ok(Ok(None)) | Err(_) => Ok(Status::NO_CONTENT.into_response()),
@@ -200,7 +277,7 @@ pub(super) async fn dispatch(bridge: &Bridge, req: Request) -> Result<Response, 
         return Err(Status::BAD_REQUEST);
     }
     verify(&bridge.hub, selector, payload)?;
-    let write = mailbox(bridge, &bridge.hub, selector, payload, None);
+    let write = mailbox(bridge, Operation::PublishAnswer(selector, payload));
     match timeout(Duration::from_secs(9), write).await {
         Ok(Ok(None)) => Ok(Status::NO_CONTENT.into_response()),
         Err(_) => Err(Status::GATEWAY_TIMEOUT),
@@ -216,6 +293,138 @@ mod tests {
 
     const ORIGIN_URL: &str = "https://box.example:9445";
 
+    fn discovery() -> Discovery {
+        Discovery::new(Config {
+            origin: ORIGIN_URL.into(),
+            reader: None,
+        })
+    }
+
+    #[test]
+    fn offer_reader_is_an_explicit_hub_only_loopback_port() {
+        let args = |s: &str| {
+            format!("oq-mailbox 9000 7509 pair {s}")
+                .split_whitespace()
+                .map(String::from)
+                .collect::<Vec<_>>()
+        };
+        for extra in ["", "--invite", "https://browser.example"] {
+            let mut plain = args(extra);
+            assert!(options(&mut plain).unwrap().is_none());
+            for suffix in ["", "--offer-reader 7510"] {
+                let mut input = args(&format!("{extra} --hub-origin {ORIGIN_URL} {suffix}"));
+                let config = options(&mut input).unwrap().unwrap();
+                assert_eq!(input, plain);
+                assert_eq!(config.origin, ORIGIN_URL);
+                assert_eq!(config.reader, (!suffix.is_empty()).then_some(7510));
+            }
+        }
+        for bad in [
+            "",
+            "0",
+            "07510",
+            "+7510",
+            "65536",
+            "host:7510",
+            "7510 --offer-reader 7511",
+        ] {
+            assert!(
+                options(&mut args(&format!(
+                    "--hub-origin {ORIGIN_URL} --offer-reader {bad}"
+                )))
+                .is_err()
+            );
+        }
+        assert!(options(&mut args("--offer-reader 7510")).is_err());
+        assert!(
+            options(&mut args(
+                "--hub-origin http://box.example --offer-reader 7510"
+            ))
+            .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn fast_primary_never_polls_another_node_and_errors_stop() {
+        let unused = || async { panic!("unexpected second read") };
+        let hit = || async { Ok(Some(vec![7])) };
+        let invalid = || async { Err(io::Error::other("invalid record")) };
+        assert_eq!(
+            read_offer(hit(), unused(), Duration::ZERO).await.unwrap(),
+            Some(vec![7])
+        );
+        assert!(
+            read_offer(invalid(), unused(), Duration::ZERO)
+                .await
+                .is_err()
+        );
+        assert!(
+            read_offer(std::future::pending(), invalid(), Duration::ZERO)
+                .await
+                .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn an_explicit_miss_does_not_discard_the_other_read() {
+        let miss = || async { Ok(None) };
+        let hit = || async { Ok(Some(vec![8])) };
+        let answer = timeout(
+            Duration::from_secs(1),
+            read_offer(miss(), hit(), READER_DELAY),
+        )
+        .await;
+        assert_eq!(answer.unwrap().unwrap(), Some(vec![8]));
+        assert!(
+            read_offer(miss(), miss(), READER_DELAY)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        let (signal, mut ready) = watch::channel(false);
+        let primary = async {
+            ready.changed().await.unwrap();
+            hit().await
+        };
+        let secondary = async {
+            signal.send(true).unwrap();
+            miss().await
+        };
+        assert_eq!(
+            read_offer(primary, secondary, Duration::ZERO)
+                .await
+                .unwrap(),
+            Some(vec![8])
+        );
+    }
+
+    #[tokio::test]
+    async fn silent_primary_is_retired_on_recovery_or_cancellation() {
+        let active = Arc::new(());
+        let held = || {
+            let guard = active.clone();
+            async move {
+                let _guard = guard;
+                std::future::pending().await
+            }
+        };
+        let alternate = async { Ok(Some(vec![9])) };
+        assert_eq!(
+            read_offer(held(), alternate, Duration::ZERO).await.unwrap(),
+            Some(vec![9])
+        );
+        assert_eq!(Arc::strong_count(&active), 1);
+        assert!(
+            timeout(
+                Duration::from_millis(30),
+                read_offer(held(), held(), Duration::ZERO)
+            )
+            .await
+            .is_err()
+        );
+        assert_eq!(Arc::strong_count(&active), 1);
+    }
+
     fn bridge() -> (Bridge, PqdsaKeyPair) {
         let key = PqdsaKeyPair::from_seed(&ML_DSA_65_SIGNING, &[1; 32]).unwrap();
         let bridge = Bridge {
@@ -227,7 +436,7 @@ mod tests {
             origin: None,
             slots: Semaphore::new(2),
             budget: Mutex::new(Instant::now()),
-            discovery: Some(Discovery::new(ORIGIN_URL.into())),
+            discovery: Some(discovery()),
         };
         (bridge, key)
     }
@@ -332,8 +541,8 @@ mod tests {
 
     #[tokio::test]
     async fn ignore_prior_duplicate_stale_and_other_pair_notifications() {
-        let d = Discovery::new(ORIGIN_URL.into());
-        let other = Discovery::new(ORIGIN_URL.into());
+        let d = discovery();
+        let other = discovery();
         d.confirmed_offer(3);
         for floor in [1, 4] {
             let mut reads = 0;
@@ -357,7 +566,7 @@ mod tests {
 
     #[tokio::test]
     async fn ready_helper_error_wins_over_a_racing_notification() {
-        let d = Discovery::new(ORIGIN_URL.into());
+        let d = discovery();
         let mut reads = 0;
         let result = d
             .poll(0, || {

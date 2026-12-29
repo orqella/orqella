@@ -166,7 +166,11 @@ on the same overlay.
    through a trusted certificate and a TLS 1.3 proxy with X25519MLKEM768.
    The operator learns the hub's address, public identifiers, connection
    timing and polling activity, and can interrupt discovery. A shared
-   operator can correlate both endpoints.
+   operator can correlate both endpoints. If an operator already runs
+   two local nodes on the same overlay and sees stale offers, see the
+   [experimental second offer reader](../rendezvous/mailbox/WIRE.md#optional-https-discovery-for-the-hub).
+   It is off by default and only affects signed hub polls. Both nodes can
+   observe polling activity. The phone needs no changes.
 2. For a new phone, append `--https-discovery` to the `stage-invite` or
    `invite` command below. This explicitly selects the invitation origin
    for ongoing hub discovery. For manual CLI approval use `--hub-origin
