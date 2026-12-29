@@ -992,13 +992,13 @@ async fn serve(
     offer: signal::Signal,
 ) -> Result<()> {
     let nonce = offer.nonce;
-    let (pc, incoming, tls) = timeout(Duration::from_secs(30), async {
+    let (pc, incoming, tls, publication) = timeout(Duration::from_secs(30), async {
         let pc = rtc::Peer::new(&net).await?;
         let incoming = pc.incoming();
         let (tls, certificate) = rtc::server()?;
         let sdp = pc.local(Some(offer.sdp)).await?;
         ensure!(offer.expires > now()? && lease.valid());
-        route
+        let publication = route
             .answer(
                 &link,
                 net.port,
@@ -1011,18 +1011,36 @@ async fn serve(
                 },
             )
             .await?;
-        Ok::<_, anyhow::Error>((pc, incoming, tls))
+        Ok::<_, anyhow::Error>((pc, incoming, tls, publication))
     })
     .await??;
-    tracing::debug!("published private answer");
-    let first = timeout(Duration::from_secs(40), incoming)
+    let authenticate = async {
+        let first = timeout(Duration::from_secs(40), incoming)
+            .await?
+            .context("ICE unavailable")?;
+        timeout(
+            Duration::from_secs(10),
+            rtc::accept(first, &tls, &link, nonce),
+        )
         .await?
-        .context("ICE unavailable")?;
-    let mut control = timeout(
-        Duration::from_secs(10),
-        rtc::accept(first, &tls, &link, nonce),
-    )
-    .await??;
+    };
+    let mut control = match publication {
+        signal::Publication::Confirmed => {
+            tracing::debug!("published private answer");
+            authenticate.await?
+        }
+        signal::Publication::Silent => {
+            // A delivered answer can open this channel before the writer
+            // times out. Only the original nonce-bound mutual proof counts.
+            // No other negotiation, discovery request or activation here.
+            ensure!(offer.expires > now()? && lease.valid());
+            tracing::debug!("waiting for private proof after unconfirmed answer");
+            let control = timeout(Duration::from_secs(15), authenticate).await??;
+            ensure!(offer.expires > now()?);
+            tracing::debug!("authenticated original client after unconfirmed answer");
+            control
+        }
+    };
     ensure!(lease.valid() && state.config().server.dashboard);
     control.write_u128(lease.id.as_u128()).await?;
     match timeout(Duration::from_secs(5), control.read_u8()).await?? {

@@ -122,6 +122,10 @@ responses use 200 with the same content type. Empty success uses 204.
    a complete sealed register v2 answer signed by the pinned hub key, with
    positive sequence and nonzero selector. Return 204 on acknowledgement,
    502 on helper failure or 504 on nine-second timeout. **Never retry**.
+   After an unencoded 504 on this final operation only, the hub may wait
+   up to 15 seconds for the original client's nonce-bound mutual proof
+   on the existing WebRTC channel. Ignore the response body and require
+   a current offer and valid grant. The 504 itself confirms nothing.
 
 The 3,309-byte ML-DSA-65 signature uses the paired hub signing key over
 the concatenation below. `00` and `op` denote individual bytes.

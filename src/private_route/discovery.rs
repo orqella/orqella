@@ -84,12 +84,12 @@ impl Route {
         loop {
             let poll = exchange(client, origin, link, Operation::Poll(floor));
             match timeout(Duration::from_secs(25), poll).await {
-                Ok(Ok(Some(bytes))) => {
+                Ok(Ok(Reply::Offer(bytes))) => {
                     if let Ok(offer) = signal::open(link, &bytes, floor, None) {
                         return offer;
                     }
                 }
-                Ok(Ok(None)) => delay = 1,
+                Ok(Ok(Reply::Empty)) => delay = 1,
                 _ if delay == 1 => tracing::warn!(
                     "private HTTPS discovery unavailable; check hub origin, mailbox pins, TLS and operator node"
                 ),
@@ -106,23 +106,29 @@ impl Route {
         port: u16,
         seq: u64,
         answer: signal::Signal,
-    ) -> Result<()> {
-        let Self::Https { origin, client } = self else {
-            ensure!(matches!(
-                signal::send(link, port, seq, answer).await?,
-                signal::Publication::Confirmed
-            ));
-            return Ok(());
-        };
+    ) -> Result<signal::Publication> {
         ensure!(answer.certificate.is_some());
+        let Self::Https { origin, client } = self else {
+            return signal::send(link, port, seq, answer).await;
+        };
         let record = signal::seal(link, seq, &answer)?;
-        timeout(
+        match timeout(
             Duration::from_secs(14),
             exchange(client, origin, link, Operation::Publish(record)),
         )
-        .await??;
-        Ok(())
+        .await??
+        {
+            Reply::Empty => Ok(signal::Publication::Confirmed),
+            Reply::PublishTimeout => Ok(signal::Publication::Silent),
+            Reply::Offer(_) => bail!("unexpected hub publication response"),
+        }
     }
+}
+
+enum Reply {
+    Empty,
+    Offer(Vec<u8>),
+    PublishTimeout,
 }
 
 enum Operation {
@@ -158,7 +164,7 @@ async fn exchange(
     origin: &str,
     link: &Link,
     op: Operation,
-) -> Result<Option<Vec<u8>>> {
+) -> Result<Reply> {
     let post = |path: &str| {
         client
             .post(format!("{origin}/v1/hub/{path}"))
@@ -188,15 +194,112 @@ async fn exchange(
     let body = [nonce, link.sign(&msg)?, payload].concat();
     let response = post(action).body(body).send().await?;
     if empty(&response) {
-        return Ok(None);
+        return Ok(Reply::Empty);
+    }
+    // Only the final publish response qualifies. A failed challenge,
+    // transport failure, encoded response or failed poll never does.
+    if code == 2 && response.status() == 504 && !response.headers().contains_key("content-encoding")
+    {
+        return Ok(Reply::PublishTimeout);
     }
     ensure!(code == 1);
-    Ok(Some(binary(response, 16384).await?))
+    Ok(Reply::Offer(binary(response, 16384).await?))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use axum::{
+        Router,
+        http::{StatusCode, Uri},
+        response::IntoResponse,
+    };
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[tokio::test]
+    async fn only_an_unencoded_publish_timeout_allows_waiting_for_the_original_peer() -> Result<()>
+    {
+        let link = Link::new([2; 32], public([1; 32])?, [3; 32])?;
+        for mode in [
+            "ok",
+            "timeout",
+            "encoded",
+            "challenge",
+            "poll",
+            "failure",
+            "denied",
+            "unexpected",
+            "cancel",
+        ] {
+            let calls = Arc::new(AtomicUsize::new(0));
+            let count = calls.clone();
+            let router = Router::new().fallback(move |uri: Uri| {
+                let n = count.fetch_add(1, Ordering::SeqCst);
+                async move {
+                    if n == 0 {
+                        assert_eq!(uri, "/v1/hub/challenge");
+                        if mode == "challenge" {
+                            return StatusCode::GATEWAY_TIMEOUT.into_response();
+                        }
+                        return vec![1u8; 32].into_response();
+                    }
+                    assert_eq!(
+                        uri.path(),
+                        if mode == "poll" {
+                            "/v1/hub/poll"
+                        } else {
+                            "/v1/hub/publish"
+                        }
+                    );
+                    match mode {
+                        "ok" => StatusCode::NO_CONTENT.into_response(),
+                        "timeout" | "poll" => {
+                            (StatusCode::GATEWAY_TIMEOUT, "ignored").into_response()
+                        }
+                        "encoded" => (StatusCode::GATEWAY_TIMEOUT, [("content-encoding", "gzip")])
+                            .into_response(),
+                        "failure" => StatusCode::BAD_GATEWAY.into_response(),
+                        "denied" => StatusCode::FORBIDDEN.into_response(),
+                        "unexpected" => vec![1u8; 32].into_response(),
+                        "cancel" => std::future::pending().await,
+                        _ => panic!("unexpected request"),
+                    }
+                }
+            });
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+            let origin = format!("http://{}", listener.local_addr()?);
+            let task = tokio::spawn(axum::serve(listener, router).into_future());
+            let client = client(2)?;
+            if mode == "poll" {
+                assert!(
+                    exchange(&client, &origin, &link, Operation::Poll(1))
+                        .await
+                        .is_err()
+                );
+            } else {
+                let route = Route::Https { origin, client };
+                let answer = signal::Signal {
+                    nonce: rand::random(),
+                    expires: now()? + 60,
+                    sdp: "answer".into(),
+                    certificate: Some("pin".into()),
+                };
+                let send = route.answer(&link, 0, 1, answer);
+                match mode {
+                    "ok" => assert!(matches!(send.await?, signal::Publication::Confirmed)),
+                    "timeout" => assert!(matches!(send.await?, signal::Publication::Silent)),
+                    "cancel" => assert!(timeout(Duration::from_millis(500), send).await.is_err()),
+                    _ => assert!(send.await.is_err()),
+                }
+            }
+            task.abort();
+            assert_eq!(
+                calls.load(Ordering::SeqCst),
+                if mode == "challenge" { 1 } else { 2 }
+            );
+        }
+        Ok(())
+    }
 
     #[tokio::test]
     async fn settings_pin_the_hub_and_do_not_save_credentials() -> Result<()> {

@@ -319,8 +319,15 @@ Each read gets at most five seconds. Only an explicit, clean register miss
 permits another read. An invalid answer, partial acknowledgement, early
 EOF, helper failure or unresolved timeout stops the gateway, including on
 reconnect. No offer is repeated or alternate route selected on uncertainty.
-Hub answer writes still require acknowledgement. Check
-`orqella-freenet wait-peer PORT` before starting a fresh login.
+
+The hub publishes an answer once. If the local helper received the entire
+answer but sent no bytes within 12 seconds, or the final HTTPS publish
+returned an unencoded 504, the client may already have the answer. The
+hub allows up to 15 seconds for that same client to complete mutual
+authentication on the original channel. The offer must still be current
+and the grant valid. A failed challenge, transport error, malformed reply
+or other HTTP error ends the attempt. Check both nodes and their connection
+lists before starting a fresh login.
 
 ## Link the same hub for Auto (Linux preview)
 
