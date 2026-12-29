@@ -273,8 +273,12 @@ If both ends lack UDP, configure HTTPS discovery and a reachable TLS relay
 at **both** ends. An established session can continue after discovery stops.
 
 The client reserves a new sequence before publication. It sends one offer
-and polls only for that offer's answer. It follows no redirects. A mailbox
-error or timeout stops the gateway, including during reconnect. Check the
+and polls only for that offer's answer. It follows no redirects. If the
+mailbox returns an unencoded HTTP 504 on the offer, the hub may still
+receive it. The gateway checks for the same signed answer for up to 15
+seconds within the original negotiation deadline. Only an empty answer
+204 permits another read. Other mailbox errors or an unanswered timeout
+stop the gateway, including during reconnect. Check the
 origin, credential, operator and hub settings before starting a new login.
 An unconfirmed offer may have reached the hub. Never reuse an activation.
 With local discovery, a missing or malformed helper acknowledgement also

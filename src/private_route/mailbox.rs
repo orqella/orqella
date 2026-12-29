@@ -217,6 +217,7 @@ impl Mailbox {
             )),
             429 => Err(Failure("Mailbox busy. Wait before starting a new login.")),
             204 if discovery::empty(&response) => Ok(response),
+            504 if offer && !response.headers().contains_key("content-encoding") => Ok(response),
             200 if !offer => Ok(response),
             _ => Err(failure),
         }
@@ -229,8 +230,22 @@ impl Mailbox {
         offer: signal::Signal,
     ) -> Result<signal::Signal> {
         let record = signal::seal(link, seq, &offer)?;
-        self.post(true, record).await?;
-        let nonce = Some(offer.nonce);
+        let uncertain = self.post(true, record).await?.status() == 504;
+        let answer = self.read_answer(link, seq, offer.nonce);
+        if uncertain {
+            // The record can reach the hub even after the writer stops
+            // waiting for its node. Only read the original selector. The
+            // caller's negotiation deadline and cancellation still apply.
+            timeout(Duration::from_secs(15), answer)
+                .await
+                .map_err(|_| PUBLICATION)?
+        } else {
+            answer.await
+        }
+    }
+
+    async fn read_answer(&self, link: &Link, seq: u64, nonce: [u8; 32]) -> Result<signal::Signal> {
+        let nonce = Some(nonce);
         let selector = signal::selector(nonce);
         let mut delay = 250;
         loop {
@@ -375,6 +390,101 @@ mod tests {
         ] {
             util::write_atomic(&path, bad.as_bytes())?;
             assert!(Mailbox::load(origin, &path, &net).is_err());
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn timed_out_publication_only_polls_its_own_authenticated_answer() -> Result<()> {
+        let client = Link::new([1; 32], public([2; 32])?, [3; 32])?;
+        let hub = Link::new([2; 32], public([1; 32])?, [3; 32])?;
+        for (i, mode) in [
+            "late", "invalid", "502", "504", "denied", "encoded", "cancel",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let seq = i as u64 + 1;
+            let nonce = rand::random();
+            let offer = signal::Signal {
+                nonce,
+                expires: now()? + 60,
+                sdp: "offer".into(),
+                certificate: None,
+            };
+            let mut reply = signal::seal(
+                &hub,
+                seq,
+                &signal::Signal {
+                    nonce,
+                    expires: now()? + 60,
+                    sdp: "answer".into(),
+                    certificate: Some("pin".into()),
+                },
+            )?;
+            if mode == "invalid" {
+                *reply.last_mut().unwrap() ^= 1;
+            }
+            let calls = Arc::new(AtomicUsize::new(0));
+            let count = calls.clone();
+            let router = Router::new().fallback(move |uri: Uri, bytes: Bytes| {
+                let n = count.fetch_add(1, Ordering::SeqCst);
+                let reply = reply.clone();
+                async move {
+                    if n == 0 {
+                        assert_eq!(uri, "/v1/offer");
+                        let mut response =
+                            (StatusCode::GATEWAY_TIMEOUT, "untrusted").into_response();
+                        if mode == "encoded" {
+                            response
+                                .headers_mut()
+                                .insert("content-encoding", "gzip".parse().unwrap());
+                        }
+                        return response;
+                    }
+                    assert_eq!(uri, "/v1/answer");
+                    assert_eq!(&bytes[..], &signal::selector(Some(nonce)));
+                    match mode {
+                        "late" if n == 1 => StatusCode::NO_CONTENT.into_response(),
+                        "late" | "invalid" => reply.into_response(),
+                        "502" => StatusCode::BAD_GATEWAY.into_response(),
+                        "504" => StatusCode::GATEWAY_TIMEOUT.into_response(),
+                        "denied" => StatusCode::FORBIDDEN.into_response(),
+                        "cancel" => std::future::pending().await,
+                        _ => panic!("unexpected read"),
+                    }
+                }
+            });
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+            let mailbox = Mailbox {
+                origin: format!("http://{}", listener.local_addr()?),
+                token: "fixture".into(),
+                client: discovery::client(2)?,
+            };
+            let task = tokio::spawn(axum::serve(listener, router).into_future());
+            let exchange = mailbox.exchange(&client, seq, offer);
+            if mode == "cancel" {
+                assert!(timeout(Duration::from_millis(500), exchange).await.is_err());
+            } else if mode == "late" {
+                assert_eq!(exchange.await?.sdp, "answer");
+            } else {
+                let err = exchange.await.err().unwrap();
+                assert!(err.is::<Failure>());
+                let expected = match mode {
+                    "encoded" => PUBLICATION.0,
+                    "invalid" => INVALID.0,
+                    "denied" => "Mailbox access denied",
+                    _ => ANSWER.0,
+                };
+                assert!(err.to_string().starts_with(expected));
+            }
+            let expected = match mode {
+                "encoded" => 1,
+                "late" => 3,
+                _ => 2,
+            };
+            assert_eq!(calls.load(Ordering::SeqCst), expected, "{mode}");
+            task.abort();
         }
         Ok(())
     }

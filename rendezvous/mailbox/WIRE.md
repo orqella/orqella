@@ -16,10 +16,16 @@ Content-Type: application/octet-stream
 * `/v1/offer` — body = one **raw signed, sealed register v2 record** from
   `signal::seal`, zero selector, positive sequence, max 16,384 bytes.
   **204** empty = helper acknowledged publication. No delivery guarantee.
+  An unencoded **504** leaves delivery uncertain. A client may ignore
+  its body and poll `/v1/answer` for the original attempt only, for up
+  to 15 seconds within the negotiation deadline. Never resend the offer.
+  Only a fully verified answer permits negotiation to continue.
 * `/v1/answer` — body = **32 raw bytes** of SHA-256(attempt nonce), nonzero.
   **200** `application/octet-stream` = one raw signed, sealed v2 record from
   the pinned hub for this selector, max 16,384 bytes. **204** empty = no
-  answer yet. Short poll with up to 3 s server wait. A matching explicit
+  answer yet. This adapter waits up to 1.5 s on the helper, leaving
+  3.5 s of the client's five-second budget for connection setup and
+  transfer. Older adapters may wait up to 3 s. A matching explicit
   `NotFound` and an elapsed poll both return 204. A helper failure returns
   **502**. Stop on 502. Upgrade older helpers that also returned this for
   a miss before updating clients. Repeat *reads only* after 204

@@ -290,7 +290,15 @@ async fn dispatch(bridge: &Bridge, request: Request, browser: bool) -> Result<Re
         (&bridge.hub, &body, &[])
     };
     let op = mailbox(bridge, key, selector, state, None);
-    match timeout(Duration::from_secs(if offer { 9 } else { 3 }), op).await {
+    // A client's five-second answer deadline includes DNS, fresh TLS and
+    // both network legs. Leave room for those even on a slow mobile link.
+    // Only a read can report an elapsed poll as an empty miss.
+    let wait = if offer {
+        Duration::from_secs(9)
+    } else {
+        Duration::from_millis(1500)
+    };
+    match timeout(wait, op).await {
         Err(_) if offer => Err(Status::GATEWAY_TIMEOUT),
         Err(_) | Ok(Ok(None)) => Ok(Status::NO_CONTENT.into_response()),
         Ok(Err(_)) => Err(Status::BAD_GATEWAY),
