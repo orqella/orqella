@@ -515,6 +515,9 @@ enum PrivateCommand {
     /// Check an operator's HTTPS mailbox before providing any credentials.
     CheckMailbox {
         origin: String,
+        /// Also check this operator's turns:HOST:PORT?transport=tcp listener without credentials.
+        #[arg(long)]
+        pair_relay: Option<String>,
         /// Check an invitation listener before starting enrollment.
         #[arg(long, conflicts_with_all = ["web_origin", "hub"])]
         invite: bool,
@@ -529,6 +532,9 @@ enum PrivateCommand {
     StageInvite {
         origin: String,
         owner_file: PathBuf,
+        /// First check the invitation listener and optional relay without credentials.
+        #[arg(long)]
+        check: bool,
         /// Keep using this operator for hub discovery after approval.
         #[arg(long)]
         https_discovery: bool,
@@ -540,6 +546,9 @@ enum PrivateCommand {
         name: String,
         origin: String,
         owner_file: PathBuf,
+        /// First check the invitation listener and optional relay without credentials.
+        #[arg(long)]
+        check: bool,
         /// Keep using this operator for hub discovery after approval.
         #[arg(long)]
         https_discovery: bool,
@@ -636,12 +645,16 @@ async fn private_command(paths: &Paths, config: &Config, command: PrivateCommand
         PrivateCommand::StageInvite {
             origin,
             owner_file,
+            check,
             https_discovery,
             relay,
         } => {
             let mut setup = private_route::Invitation::setup(&origin, &owner_file)?;
             setup.https_discovery = https_discovery;
             setup.pair_relay = relay.load()?;
+            if check {
+                setup.check_listeners().await?;
+            }
             let result = daemon_json(
                 paths,
                 config,
@@ -659,12 +672,16 @@ async fn private_command(paths: &Paths, config: &Config, command: PrivateCommand
             name,
             origin,
             owner_file,
+            check,
             https_discovery,
             relay,
         } => {
             let relay = relay.load()?;
             let mut setup = private_route::Invitation::setup(&origin, &owner_file)?;
             setup.pair_relay = relay.clone();
+            if check {
+                setup.check_listeners().await?;
+            }
             let invitation = private_route::Invitation::scan(setup, &name).await?;
             let request = invitation.confirm(&name).await?;
             let mut input = json!({"request":request,"name":name,"kind":"mobile"});
@@ -897,13 +914,14 @@ async fn main() -> Result<()> {
         command:
             PrivateCommand::CheckMailbox {
                 origin,
+                pair_relay,
                 invite,
                 web_origin,
                 hub,
             },
     }) = &cli.command
     {
-        use orqella::private_route::{MailboxCheck, check_mailbox};
+        use orqella::private_route::{MailboxCheck, check_listeners};
         let check = if *invite {
             MailboxCheck::Invitation
         } else if *hub {
@@ -913,7 +931,10 @@ async fn main() -> Result<()> {
         } else {
             MailboxCheck::Client
         };
-        let result = check_mailbox(origin, check).await?;
+        let result = check_listeners(origin, check, pair_relay.as_deref()).await?;
+        if pair_relay.is_some() {
+            println!("Relay TLS verified. TURN authorization and allocation remain unchecked.");
+        }
         println!(
             "{result} No credentials sent. Pairing, overlay delivery and ICE remain unchecked."
         );
@@ -3331,6 +3352,36 @@ fn check_interactions(path: &Path, manifest: &modules::Manifest, preview: bool) 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(feature = "private-route")]
+    #[test]
+    fn listener_check_needs_no_password_but_invitation_does() {
+        let url = "turns:relay.example:5349?transport=tcp";
+        let probe = [
+            "orqella",
+            "private",
+            "check-mailbox",
+            "https://mail.example",
+            "--invite",
+            "--pair-relay",
+            url,
+        ];
+        let password = ["--relay-password-file", "hub.password"];
+        assert!(Cli::try_parse_from(probe).is_ok());
+        assert!(Cli::try_parse_from(probe.into_iter().chain(password)).is_err());
+        for verb in ["stage-invite", "invite"] {
+            let mut args = vec!["orqella", "private", verb];
+            if verb == "invite" {
+                args.push("Phone");
+            }
+            args.extend(["https://mail.example", "owner", "--check"]);
+            assert!(Cli::try_parse_from(&args).is_ok());
+            args.extend(["--pair-relay", url]);
+            assert!(Cli::try_parse_from(&args).is_err());
+            args.extend(password);
+            assert!(Cli::try_parse_from(&args).is_ok());
+        }
+    }
 
     #[cfg(feature = "private-route")]
     #[test]

@@ -7,7 +7,7 @@ texts=${2:-/usr/share/licenses/spdx}
 texts=$(realpath "$texts")
 cd "$(dirname "$0")/.."
 [[ $out != "$PWD" && $out != "$PWD/"* ]] || exit 1
-paths=(LICENSE rendezvous/{Cargo.toml,Cargo.lock,README.md,build-contract,rebuild-review,src,notices,contract/{Cargo.toml,Cargo.lock,src},mailbox/{Cargo.toml,Cargo.lock,src,WIRE.md,nginx.conf.example}})
+paths=(LICENSE rendezvous/{Cargo.toml,Cargo.lock,README.md,build-contract,rebuild-review,src,notices,contract/{Cargo.toml,Cargo.lock,src},mailbox/{Cargo.toml,Cargo.lock,src,WIRE.md,nginx.conf.example,prepare-phone}})
 git diff --quiet HEAD -- "${paths[@]}" || { echo "Commit adapter changes before review" >&2; exit 1; }
 mkdir -- "$out"
 git archive HEAD -- "${paths[@]}" | tar -x -C "$out"

@@ -103,6 +103,40 @@ requests, burst 16 replenished at eight per second, with a two-second
 body timeout. Rate-limit challenges at the proxy. This operator can observe
 the hub address and polling schedule and can deny discovery to a pair.
 
+## Prepare one phone offline
+
+For a dedicated Linux operator with one native phone, the reviewed
+`operator-review` folder includes `prepare-phone`. Verify both operator
+and optional relay builds separately. Run as an unprivileged operator
+inside a trusted, owned 0700 directory outside backups:
+
+```sh
+bash /path/to/operator-review/prepare-phone phone1 mail.example \
+  --https-discovery --relay /path/to/relay-build/oq-relay
+```
+
+Use the actual DNS name, without `https://` or a port. This template
+assumes HTTPS on 9445 and an adapter on loopback port 9450. Choose a
+new name for every attempt. Omit `--https-discovery` if the hub runs
+its own node. Omit `--relay` to prepare only the mailbox. For separate
+operators, different ports or browser access, use the manual steps below.
+
+The script creates `phone1/mailbox` and, if requested, `phone1/relay`.
+It uses the services' own initializers. It never prints the credentials,
+starts a process listening on the network or changes the system proxy.
+Use the relay's separate instructions to serve it and deliver its two
+role passwords. Relay authorization expires 24 hours after preparation.
+
+Review **both** `invite.conf` and `active.conf` using the [nginx checklist](#example-one-nginx-listener).
+They remain on loopback until you explicitly set a listener and certificate.
+Use only one include at a time. Follow the printed commands with your local
+node port and reviewed binaries. Replace `invite.conf` with `active.conf`
+once the phone has received and verified the approval. Switching earlier
+blocks the one-time `receive` request. On failure, check for a partial
+directory, retire initialized services and start fresh. Retire a relay
+with `oq-relay retire phone1/relay` and the mailbox with
+`oq-mailbox retire phone1/mailbox`. Revoke the grant separately on the hub.
+
 ## One-time phone setup
 
 Run `oq-mailbox init PAIR_DIR` inside a trusted private parent directory on

@@ -37,13 +37,26 @@ pub enum MailboxCheck<'a> {
 /// Operator diagnostics use the same TLS and redirect policy as login. No
 /// identity, bearer, invitation state or local daemon is needed.
 pub async fn check_mailbox(origin: &str, check: MailboxCheck<'_>) -> Result<&'static str> {
+    check_listeners(origin, check, None).await
+}
+
+pub async fn check_listeners(
+    origin: &str,
+    check: MailboxCheck<'_>,
+    relay: Option<&str>,
+) -> Result<&'static str> {
     invite::check_origin(origin)?;
     if let MailboxCheck::Browser(web) = check {
         invite::check_origin(web)?;
         ensure!(web != origin, "Use a separate origin for the pairing site.");
     }
+    let relay = relay.map(PairRelay::endpoint).transpose()?;
     let client = discovery::client(5)?;
-    check_listener(&client, origin, check).await
+    let result = check_listener(&client, origin, check).await?;
+    if let Some(endpoint) = relay {
+        PairRelay::check_listener(endpoint).await?;
+    }
+    Ok(result)
 }
 
 async fn diagnostic(request: reqwest::RequestBuilder) -> Result<reqwest::Response> {

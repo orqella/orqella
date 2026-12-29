@@ -118,6 +118,40 @@ pub struct PairRelay {
 }
 
 impl PairRelay {
+    /// Check the operator's endpoint without a role password or TURN allocation.
+    /// Only a locally supplied CLI destination may be probed.
+    pub(super) async fn check_listener(endpoint: webrtc::ice::url::Url) -> Result<()> {
+        let name = endpoint
+            .host
+            .clone()
+            .try_into()
+            .context("invalid relay name")?;
+        let tls = TlsConnector::from(Arc::new(crate::update::hub_tls()?));
+        timeout(Duration::from_secs(5), async {
+            let stream = tokio::net::TcpStream::connect((endpoint.host.as_str(), endpoint.port))
+                .await
+                .map_err(|_| {
+                    anyhow::anyhow!("Relay connection failed. Check DNS and the TCP port.")
+                })?;
+            tls.connect(name, stream).await.map_err(|_| {
+                anyhow::anyhow!(
+                    "Relay TLS failed. Check the certificate, TLS 1.3 and X25519MLKEM768."
+                )
+            })?;
+            Ok(())
+        })
+        .await
+        .context("Relay check timed out. Check the TCP listener and forwarding.")?
+    }
+
+    pub(super) fn endpoint(url: &str) -> Result<webrtc::ice::url::Url> {
+        ensure!(
+            url.starts_with("turns:") && valid_ice_url(url),
+            "use turns:HOST:PORT?transport=tcp"
+        );
+        Ok(webrtc::ice::url::Url::parse_url(url)?)
+    }
+
     pub fn from_file(url: String, path: &Path) -> Result<Self> {
         let password = super::private_credential(path)?;
         let relay = Self { url, password };
@@ -126,10 +160,7 @@ impl PairRelay {
     }
 
     pub(super) fn validate(&self) -> Result<()> {
-        ensure!(
-            self.url.starts_with("turns:") && valid_ice_url(&self.url),
-            "use turns:HOST:PORT?transport=tcp"
-        );
+        Self::endpoint(&self.url)?;
         ensure!(
             self.password.len() == 64
                 && self

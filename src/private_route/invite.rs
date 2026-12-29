@@ -272,6 +272,19 @@ pub struct Setup {
 }
 
 impl Setup {
+    /// Optional CLI preflight. Validate both protected inputs before any
+    /// network activity. Never send either secret or consume the invitation.
+    pub async fn check_listeners(&self) -> Result<()> {
+        self.validate()?;
+        mailbox::check_listeners(
+            &self.origin,
+            MailboxCheck::Invitation,
+            self.pair_relay.as_ref().map(|r| r.url.as_str()),
+        )
+        .await?;
+        Ok(())
+    }
+
     pub(super) fn validate(&self) -> Result<()> {
         check_origin(&self.origin)?;
         if let Some(relay) = &self.pair_relay {
@@ -327,6 +340,23 @@ mod tests {
         assert!(invitation.post("read", vec![]).await.is_err());
         task.abort();
         Ok(())
+    }
+
+    #[test]
+    fn preflight_rejects_reused_setup_password_before_contact() {
+        let setup = Setup {
+            origin: "https://mail.invalid".into(),
+            owner: "a".repeat(64),
+            https_discovery: true,
+            pair_relay: Some(PairRelay {
+                url: "turns:relay.invalid:5349?transport=tcp".into(),
+                password: "a".repeat(64),
+            }),
+        };
+        assert_eq!(
+            setup.validate().unwrap_err().to_string(),
+            "use separate credentials"
+        );
     }
 
     #[test]

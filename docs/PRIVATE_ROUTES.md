@@ -369,6 +369,9 @@ client and hub.
 ```sh
 # Before starting a QR invitation, with --invite on the adapter:
 orqella private check-mailbox https://mail.example --invite
+# Check both listeners from this machine before accepting any password:
+orqella private check-mailbox https://mail.example --invite \
+  --pair-relay 'turns:relay.example:5349?transport=tcp'
 # After provisioning, check the active client interface:
 orqella private check-mailbox https://mail.example
 # If browser access is enabled, use the pairing page's exact origin:
@@ -392,13 +395,46 @@ check end-to-end reachability. The operator sees the checking machine's
 address and, in browser mode, the supplied site. A proxy can synthesize
 responses. Check the pairing fingerprints and test a real login separately.
 
+With `--pair-relay`, the command validates both addresses before contacting
+either operator. After the mailbox check succeeds it connects to the exact
+relay over TCP and verifies its TLS certificate and key exchange, with a
+separate five-second limit. It sends no TURN request or credential. Any TLS
+listener with a matching certificate can pass this step. Check the service,
+role passwords and connectivity from the phone with an actual login.
+
 ## Invite a phone by QR (Linux hub preview)
 
 Use a private screen on the hub. The invitation lasts five minutes,
 including both comparisons. Keep clocks in sync. The mobile app needs a
 camera; the computer only displays a code. Manual enrollment stays available.
 
-1. Build the mailbox and place its companion as described below. Use a
+**If your operator already provided an invitation and a dedicated relay:**
+check the two addresses first. Keep the `owner` file and `hub.password`
+on the hub, mode 0600. Of the relay files, give only `client.password`
+to the phone owner. Later logins also need the mailbox `token` (step 4).
+For a hub using HTTPS discovery through this same operator, run:
+
+```sh
+orqella private stage-invite https://mail.example /private/owner \
+  --check --https-discovery --pair-relay 'turns:relay.example:5349?transport=tcp' \
+  --relay-password-file /private/hub.password
+```
+
+Omit `--https-discovery` for the hub's local Freenet node. Omit **both**
+relay flags to keep the hub's existing ICE policy. In Settings, check the
+mailbox and any relay, then follow the fingerprint steps below. On Android,
+choose **Use an Orqella pair relay**, enter `relay.example:5349` and select the client
+password file separately. A private grant gives full dashboard access
+independently of Tailscale ACLs.
+
+`--check` is optional for both `stage-invite` and `invite`. It performs the
+credential-free checks above before staging or beginning enrollment. A
+failed check leaves the setup credential unused. Without `--check`, staging
+contacts only the local daemon. If enrollment has begun, retire the mailbox
+after any failure and check for an abandoned grant.
+
+1. Operators can [prepare one phone offline](../rendezvous/mailbox/WIRE.md#prepare-one-phone-offline)
+   or build the mailbox and place its companion as described below. Use a
    **new directory and new setup credential per attempt**. On the trusted
    mailbox host, in a private directory outside backups:
 
@@ -425,7 +461,7 @@ camera; the computer only displays a code. Manual enrollment stays available.
    ```
 
    The command stages one setup credential in daemon memory for five
-   minutes. It does not contact the mailbox. In **Settings → General →
+   minutes. In **Settings → General →
    Private network → Invite a phone**, compare the displayed origin with the
    operator's address, name the phone and select **Show QR code**. This
    starts a new five-minute timer. Keep this page open. Only the local

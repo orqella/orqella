@@ -1,0 +1,73 @@
+#!/usr/bin/env bash
+# Supply a reviewed operator folder, relay and optional nginx executable.
+set -euo pipefail
+umask 077
+operator=$(realpath "$1")
+relay=$(realpath "$2")
+nginx=
+if [[ $# == 3 ]]; then nginx=$(realpath "$3"); fi
+[[ $EUID != 0 && $# -le 3 && -x $relay ]]
+scratch=$(mktemp -d)
+trap 'rm -rf -- "$scratch"' EXIT
+cd "$scratch"
+prepare() { bash "$operator/prepare-phone" "$@" >output 2>&1; }
+reject() {
+  if prepare "$@"; then echo 'Unsafe setup accepted' >&2; exit 1; fi
+}
+host=mail.ci.test
+for invalid in '127.0.0.1' 'mail..test' '.test' 'host:9445' 'mail.TEST' 'a.0xff' 'mail.test;' 'mail.test/path' 'name@mail.test'; do
+  reject unexpected "$invalid"
+  [[ ! -e unexpected ]]
+done
+reject ../escape "$host"
+reject unexpected "$host" --relay ./oq-relay
+reject unexpected "$host" --https-discovery --https-discovery
+mkdir shared
+chmod 755 shared
+(cd shared; reject unexpected "$host")
+[[ ! -e shared/unexpected && ! -e unexpected ]]
+mkdir -p alternate/local
+CDPATH="$scratch/alternate" prepare local "$host"
+[[ ! -e alternate/local/mailbox ]]
+[[ ! -e local/relay && ! -e local/mailbox/started ]]
+prepare remote "$host" --https-discovery --relay "$relay"
+[[ ! -e remote/mailbox/started && -f remote/relay/oq-relay.expires ]]
+if grep -Eq '[a-f0-9]{64}' output; then exit 1; fi
+for file in local/mailbox/owner remote/mailbox/owner remote/relay/{hub,client}.password; do
+  [[ $(stat -c %a "$file") == 600 && $(stat -c %s "$file") == 64 ]]
+done
+if cmp -s remote/relay/{hub,client}.password || cmp -s local/mailbox/owner remote/mailbox/owner; then exit 1; fi
+cp remote/mailbox/owner original
+reject remote "$host"
+cmp -s remote/mailbox/owner original
+ln -s remote alias
+reject alias "$host"
+echo "PASS fresh private directories, separate credentials, no disclosure, invalid inputs, repeats and symlinks refused"
+if [[ -n $nginx ]]; then
+  openssl req -x509 -newkey rsa:2048 -noenc -keyout key -out cert -days 1 \
+    -config /dev/null -subj /CN="$host" -addext subjectAltName=DNS:"$host" -quiet
+fi
+for dir in local remote; do
+  for mode in invite active; do
+    conf="$dir/$mode.conf"
+    [[ $(grep -Fc "listen 127.0.0.1:9445 ssl" "$conf") == 2 ]]
+    grep -Fq "server_name $host;" "$conf"
+    grep -Fq "if (\$http_host != $host:9445)" "$conf"
+    grep -Fq '~^POST:/v1/(offer|answer)$ 1;' "$conf"
+    if grep -q 'OPTIONS' "$conf"; then exit 1; fi
+    if grep -Fq '/v1/hub/' "$conf"; then [[ $dir == remote ]]; else [[ $dir == local ]]; fi
+    if grep -Fq '/v1/pair/' "$conf"; then [[ $mode == invite ]]; else [[ $mode == active ]]; fi
+    if [[ -n $nginx ]]; then
+      {
+        echo 'pid nginx.pid; events {} http { access_log off;'
+        echo 'client_body_temp_path body; proxy_temp_path proxy; fastcgi_temp_path fastcgi; scgi_temp_path scgi; uwsgi_temp_path uwsgi;'
+        sed -e 's@/etc/nginx/oq-mail/fullchain.pem@cert@' -e 's@/etc/nginx/oq-mail/key.pem@key@' "$conf"
+        echo '}'
+      } > nginx.conf
+      "$nginx" -e stderr -p "$PWD/" -c nginx.conf -t
+    fi
+  done
+  "$operator/oq-mailbox" retire "$dir/mailbox" >/dev/null
+done
+"$relay" retire remote/relay >/dev/null
+echo 'PASS scoped native proxy templates and independent retirement'

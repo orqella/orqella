@@ -119,7 +119,8 @@ absolute paths.
 
 Each rebuild creates a private `operator-review/` directory under its output.
 It stages the exact helper and mailbox reported by Cargo, the checked contract,
-wire instructions, a loopback-only nginx example, source revision, build toolchain, license texts and
+wire instructions, a loopback-only nginx example, the optional offline
+[phone setup script](mailbox/WIRE.md#prepare-one-phone-offline), source revision, build toolchain, license texts and
 `COMPILED.json`. `NOTICE-REVIEW.txt` gathers candidate notices from the
 compiled packages and flags missing files for manual review. It includes
 Rust copyright lines for packages without notice files and checks explicit
