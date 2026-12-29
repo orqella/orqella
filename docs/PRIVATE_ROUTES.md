@@ -107,6 +107,18 @@ still lists that node too. Restore a working path in both directions
 before starting a fresh login. Never forward the node API, publish
 peer lists, or resend a write whose result is unknown.
 
+After a gateway restart, a private network can show stale connections
+even when the gateway kept its identity. If you operate the whole network,
+pause new logins and let pending negotiations finish or expire. Compare
+both connection lists again. If the gateway still has no neighbors while
+the dependent nodes list it, check reachability and the configured gateway
+identity first. In a maintenance window you can restart the affected
+Freenet nodes with their existing data directories and keys. Leave
+Orqella pairings and mailbox credentials in place. Confirm that each link
+appears at both ends on successive checks before starting a fresh login.
+On a shared network, coordinate with the node operators. An established
+WebRTC session can continue while discovery is unavailable.
+
 Optional `<config_dir>/private-network.json` (portable: `config/`):
 
 ```json
