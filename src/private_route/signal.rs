@@ -168,25 +168,74 @@ pub(super) async fn wait(
     floor: u64,
     answer: Option<[u8; 32]>,
 ) -> (u64, Signal) {
-    let mut delay = 250;
+    // A live helper can miss an update while still holding the old GET
+    // open. Fetch a fresh snapshot well within the client's 55s attempt.
+    // Only replace the read; never repeat a publication or lower the floor.
+    let (limit, max_backoff) = if answer.is_some() { (5, 1) } else { (15, 5) };
+    wait_for_record(
+        Duration::from_secs(limit),
+        Duration::from_secs(max_backoff),
+        || subscribe(link, port, floor, answer),
+    )
+    .await
+}
+
+async fn wait_for_record<F: Future<Output = Result<(u64, Signal)>>>(
+    limit: Duration,
+    max_backoff: Duration,
+    mut read: impl FnMut() -> F,
+) -> (u64, Signal) {
+    let mut delay = Duration::from_millis(250);
     loop {
-        let limit = if answer.is_some() { 5 } else { 90 };
-        if let Ok(Ok(record)) = timeout(
-            Duration::from_secs(limit),
-            subscribe(link, port, floor, answer),
-        )
-        .await
-        {
+        if let Ok(Ok(record)) = timeout(limit, read()).await {
             return record;
         }
-        tokio::time::sleep(Duration::from_millis(delay)).await;
-        delay = (delay * 2).min(if answer.is_some() { 1000 } else { 5000 });
+        tokio::time::sleep(delay).await;
+        delay = (delay * 2).min(max_backoff);
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[tokio::test]
+    async fn silent_subscription_is_dropped_before_reading_a_fresh_verified_offer() -> Result<()> {
+        let sender = Link::new([1; 32], public([2; 32])?, [3; 32])?;
+        let receiver = Link::new([2; 32], public([1; 32])?, [3; 32])?;
+        let offer = Signal {
+            expires: now()? + 60,
+            nonce: [4; 32],
+            sdp: "example".into(),
+            certificate: None,
+        };
+        let stale = seal(&sender, 1, &offer)?;
+        let fresh = seal(&sender, 2, &offer)?;
+        let active = Arc::new(());
+        let mut reads = 0;
+        let result = wait_for_record(Duration::from_millis(20), Duration::from_secs(5), || {
+            reads += 1;
+            let first = reads == 1;
+            assert_eq!(Arc::strong_count(&active), 1, "overlapping subscriptions");
+            let guard = active.clone();
+            let record = if first { &stale } else { &fresh };
+            let receiver = &receiver;
+            async move {
+                let _guard = guard;
+                let result = open(receiver, record, 1, None);
+                if first {
+                    assert!(result.is_err());
+                    return std::future::pending().await;
+                }
+                result
+            }
+        });
+        let (sequence, signal) = timeout(Duration::from_secs(3), result).await?;
+        assert_eq!(reads, 2);
+        assert_eq!(sequence, 2);
+        assert_eq!(signal.nonce, offer.nonce);
+        Ok(())
+    }
+
     #[tokio::test]
     async fn only_one_exact_empty_frame_acknowledges_a_write() {
         assert!(acknowledged(&[0, 0][..]).await.is_ok());

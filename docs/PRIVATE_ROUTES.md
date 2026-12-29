@@ -691,6 +691,14 @@ own register. Core verifies the sender, direction, sequence, expiry and answer
 nonce independently of the node and WASM. The client persists its sequence
 before publication; the hub persists its floor before answering.
 
+When using a local node, the hub renews its offer subscription after
+15 seconds without a usable offer, with backoff from 250 ms to five
+seconds. This gives a fresh read of the register if the node missed a
+notification. Each read checks the same saved sequence floor. It cannot
+recover a write the node never received. Renewal starts a new local
+helper, including for idle pairings. It never resubmits the offer or
+extends the client's 55-second negotiation deadline.
+
 The signed answer pins an ephemeral TLS certificate. WebRTC provides ICE,
 DTLS and an ordered SCTP data channel. Inside it Core requires TLS 1.3 with
 `X25519MLKEM768` and mutual role-specific ML-DSA-65 signatures over a TLS
