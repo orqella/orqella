@@ -119,6 +119,17 @@ appears at both ends on successive checks before starting a fresh login.
 On a shared network, coordinate with the node operators. An established
 WebRTC session can continue while discovery is unavailable.
 
+A restarted node can still serve an older offer even when both connection
+lists agree. Check delivery with a fresh login from a disposable test
+pairing. Leave working sessions connected. If the client sees an offer
+acknowledgment but the hub keeps getting empty polls, check the hub's
+discovery node. Do not reset the pairing, lower its sequence floor or
+repeat the offer. For HTTPS hub discovery, operators who already control
+another node on the same overlay can evaluate the
+[second offer reader](../rendezvous/mailbox/WIRE.md#optional-https-discovery-for-the-hub).
+It can supply a newer signed offer while the primary still serves an
+old one. The primary must still be able to publish the answer.
+
 Optional `<config_dir>/private-network.json` (portable: `config/`):
 
 ```json

@@ -92,6 +92,15 @@ record) returns 502. Outstanding helpers are cancelled when the poll ends.
 All publications and phone answer reads still use `NODE_PORT` only.
 No new listener, service, enrollment step or credential is required.
 
+After restarting the hub-side node, check the two directions separately.
+The client may receive 204 for a new offer while that node keeps returning
+the old record. Two reciprocal connection lists do not rule this out.
+With a second reader enabled, a successful exchange can also leave the
+primary's copy stale. Before removing the extra reader, test repeated
+fresh logins on a disposable pair using only the primary. Include a
+pair used before the restart: a new register can miss this failure.
+Keep the existing sequence floors, credentials and grants intact.
+
 If a poll returns 200 but `/v1/hub/publish` times out, check the primary
 node's path to its neighbors. A second reader can deliver the offer even
 when the primary has lost its only connection. Both endpoints can still
