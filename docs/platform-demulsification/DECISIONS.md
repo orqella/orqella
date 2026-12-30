@@ -45,8 +45,26 @@ Explicit disconnect, owner revocation and relevant identity/permission changes
 stop renewal or require fresh review. Closing a window is not revocation.
 Application-owned sign-out remains separate from Orqella approval.
 
+## D004 — target full PWA independence, allow evidence-based deferral
+
+**Accepted by the owner, 30 December 2026.**
+
+Aim for a PWA to cold-launch with Orqella Mobile closed even without a system
+Tailscale route. Investigate an independently owned browser connection rather
+than keeping the native app alive as the default workaround.
+
+The owner permits reasonable deferral if scope or complexity grows
+disproportionately. Bring back the findings and proposed reduced scope before
+changing the release promise. This is an implementation target, not evidence
+that current PWAs support that mode.
+
+Physical Android/iPhone cold-start, suspension and termination experiments
+remain required before claiming support. Independently reachable routes and
+native shortcuts continue through implementation while browser-owned transport
+is investigated.
+
 ## Decisions still needed
 
-- Which mobile/PWA transport modes receive the independent-launch promise,
-  informed by physical-device experiments.
+- Final supported mobile/PWA transport matrix, informed by physical-device
+  experiments and D004's scope/complexity review.
 - Release/distribution actions after implementation and platform acceptance.
