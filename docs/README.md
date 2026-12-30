@@ -29,6 +29,7 @@ For everyday use, see the [dashboard guides](https://orqella.io/docs/).
 - [Origins without /etc/hosts](ORIGINS_WITHOUT_HOSTS.md) — design note for browser app origins.
 - [Security](SECURITY.md) — threat model and platform guarantees.
 - [Signing](SIGNING.md) — module package signing and publisher trust.
+- [Disconnected sharing lab](SHARING_LAB.md) — signed mirrors and encrypted task rooms.
 - [Release checklist](RELEASE.md) — packaging and smoke tests.
 - [Clean-machine validation](CLEAN_VM_VALIDATION.md) — fresh Linux, macOS, and
   Windows validation guide.

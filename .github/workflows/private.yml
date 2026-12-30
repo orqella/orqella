@@ -4,6 +4,7 @@ on:
     paths:
       - ".github/workflows/private.yml"
       - "tests/private/**"
+      - "examples/review_mirror.rs"
       - "Cargo.*"
       - "client/**"
       - "contracts/shell/**"
@@ -20,6 +21,19 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  sharing-protocol:
+    name: Disconnected sharing protocol
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with:
+          node-version: "26.13.1"
+      - run: node --test tests/private/sharing/protocol.test.mjs
+
   operator-review:
     name: Rebuild private operator packages and check notices (no distribution)
     runs-on: ubuntu-24.04
