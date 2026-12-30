@@ -143,11 +143,13 @@ impl Page {
     }
 }
 
-async fn inventory(state: Arc<AppState>, node: &str) -> Option<Vec<Value>> {
+async fn inventory(state: Arc<AppState>, node: &str, expected: Option<&str>) -> Option<Vec<Value>> {
     let response = module_pages::node_modules(
         State(state),
         Path(node.to_owned()),
-        Query(module_pages::InventoryQuery::default()),
+        Query(module_pages::InventoryQuery {
+            expected_machine: expected.map(str::to_owned),
+        }),
     )
     .await;
     if response.status() != StatusCode::OK {
@@ -160,7 +162,7 @@ async fn inventory(state: Arc<AppState>, node: &str) -> Option<Vec<Value>> {
 }
 
 async fn selected(state: Arc<AppState>, launch: &Launch, card: bool) -> Option<Value> {
-    let entries = inventory(state, &launch.node).await?;
+    let entries = inventory(state, &launch.node, None).await?;
     let mut matches = entries.into_iter().filter(|m| m["id"] == launch.module);
     let entry = matches.next()?;
     (matches.next().is_none()

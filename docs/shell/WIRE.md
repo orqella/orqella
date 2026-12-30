@@ -94,9 +94,16 @@ installation are checked. The envelope is bound to its originating session
 and the current instance, version and permission revision. It is stored only
 in daemon memory.
 
+After Kit's instance chooser, also send
+`expected: { instance, grants }` from the checked instance-open result.
+Preparation rejects a changed installation or grant set rather than adopting
+a new result between the chooser and envelope creation. Keep one
+`createInstanceHost` per mounted document; never share its reference map
+between board cards or separate windows.
+
 The destination sends `{ target: { node, machine, module }, code }` to
 `POST /api/v1/views/module/entry/consume`, receiving `{ path, binding }`, where
-`binding` contains `instance`, nullable `resume`, `version` and `permissions`
+`binding` contains `instance`, nullable `resume`, `version`, `grants` and `permissions`
 (the permission revision). Compare these fields against the fresh inventory
 before mounting; a later retry must keep that same expectation. Consumption
 is single-use and rechecks the current target and installation. Another session

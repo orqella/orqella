@@ -405,3 +405,44 @@ Verification:
 Remaining: instance services, draft guards/history, native window/connection
 ownership, durable scoped renewal, cross-repository integration and physical
 device acceptance. No milestone or PWA-independence gate is marked complete.
+
+## 30 December 2026 — Surface Host instance APIs
+
+Every mounted module document now owns a separate Kit `createInstanceHost`.
+Opted-in pages advertise instance navigation and support pick/list/open plus
+typed query and confirmed action exports using the existing contracts.
+Module-visible references stay document-local, expire on relisting or grant
+changes, and never become peer-route identifiers. The existing private-copy
+review and per-action confirmation remain in Kit.
+
+The checked instance/grant expectation from selection is carried into module
+entry preparation. A changed instance or grant set cannot be silently replaced
+by a fresh envelope. Envelope consumption and pre-mount inventory compare the
+same grant set. Paired instance inventory and source-access watches now bind
+the actual response to the expected durable machine identity.
+
+Picking/opening offers an independent destination link, keeping the caller and
+its draft alive. Queries/actions use the existing server-checked export path;
+there is no new write retry or command forwarding. Optional host-managed tab
+presentation is not advertised yet and remains the next host-services item.
+
+Verification against isolated real daemons:
+
+- `instance-host.test.mjs` and `host-services.test.mjs`: **7 passed**.
+- Existing `instances.test.mjs` and `surface-host.test.mjs`: **7 passed**.
+- The three new instance journeys passed again after adding a destination-grant
+  change between chooser approval and launch preparation. All runs had zero
+  failures and zero skips.
+- Coverage includes private reference isolation across documents, cancellation,
+  machine aliases, retained source/destination drafts through peer restart,
+  closing Home/source, changed installation and grant selection, replacement
+  identity, reference retirement, and an accepted action with a lost reply that
+  executes exactly once.
+- Kit packaging passed **255 operations, 127 dashboard paths**, dependency/export
+  checks and offline links. JavaScript syntax and whitespace checks passed.
+- Formatting and strict workspace Clippy passed. `cargo test --workspace`:
+  **520 passed, 0 failed, 2 ignored** (existing pinned Minisign 2 CLI checks).
+
+Remaining: host-managed instance tabs, draft/history handling, native connection
+ownership, durable scoped renewal, cross-repository integration and physical
+device acceptance. No milestone is marked complete.

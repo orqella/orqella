@@ -117,7 +117,7 @@ const direct = { installed: true, enabled: true, running: true, serve_configured
   serve_url: "https://studio.example:9443", peers: [], error: null };
 export const responses = {
   "views.moduleEntry": [{ code: "synthetic", expires_in_secs: 30 }, { code: "synthetic" }],
-  "views.moduleConsume": [{ path: "/?session=example", binding: { instance: revision, resume: null, version: "1.0.0", permissions: digest } }, { path: "/" }],
+  "views.moduleConsume": [{ path: "/?session=example", binding: { instance: revision, resume: null, version: "1.0.0", permissions: digest, grants: {} } }, { path: "/" }],
   "apps.destination": [appDestination, { ...appDestination, expected: {} }],
   "apps.entry": [{ code: "synthetic", expires_in_secs: 30 }, { code: "synthetic" }],
   "apps.consume": [{ ...appDestination, path: "/work", handoff: "/login" }, { ...appDestination, expected: null }],

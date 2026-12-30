@@ -1,6 +1,6 @@
 import { createSession, shellReady } from "./kit.js";
 import { readDestination, destinationPath } from "./destinations.js";
-import { mount, createMicrophone, createFullscreen, createDownload, openExternal } from "./surfaces.js";
+import { mount, createMicrophone, createFullscreen, createDownload, createInstanceHost, openExternal } from "./surfaces.js";
 import { createBoard } from "./board.js";
 import { createApp } from "./app.js";
 import { createServices } from "./services.js";
@@ -185,6 +185,7 @@ async function start() {
             theme: { ...info.themes.find(theme => theme.id === info.config.theme), stamp: info.theme_stamp },
             handlers: {
               ...services,
+              instances: createInstanceHost(hub.request, services["modules.open"]),
               "app.open": offerApp,
               "external.open": (request, context) => external(request, context, cardView?.frame),
               "shell.fullscreen": fullscreen.request,
@@ -228,6 +229,8 @@ async function start() {
       (destination.node === "local" || module.node_scope !== "hub"));
     if (moduleBinding && (!module || module.instance_id !== moduleBinding.instance ||
         module.version !== moduleBinding.version || module.permission_revision !== moduleBinding.permissions ||
+        Object.keys(module.grant_ids || {}).length !== Object.keys(moduleBinding.grants).length ||
+        Object.entries(moduleBinding.grants).some(([name, id]) => module.grant_ids?.[name] !== id) ||
         (module.resume_id ?? null) !== moduleBinding.resume)) {
       moduleLaunchFailed = true;
       message("This launch destination changed. Get a fresh link from the initiating app.");
@@ -244,6 +247,7 @@ async function start() {
       theme: { ...info.themes.find(theme => theme.id === info.config.theme), stamp: info.theme_stamp },
       handlers: {
         ...services,
+        instances: createInstanceHost(hub.request, services["modules.open"]),
         "app.open": offerApp,
         "external.open": external,
         "shell.fullscreen": fullscreen.request,

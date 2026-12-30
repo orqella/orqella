@@ -17,6 +17,7 @@ export function createServices({ hub, destination, offer, offerApp, external }) 
       method: "POST", signal, body: {
         target: { node: descriptor.node, machine: descriptor.machine, module: descriptor.module },
         path: payload.path || "/",
+        ...(payload.expected && { expected: { instance: payload.expected.instance, grants: payload.expected.grants } }),
       },
     });
     signal.throwIfAborted();

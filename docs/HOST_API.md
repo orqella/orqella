@@ -483,9 +483,10 @@ the current installation; `local` is still relative to that installation.
 The trusted host resolves the following calls against its own hub:
 
 * `instances.pick` opens a machine chooser without exposing inventory to the
-  module. Cancel returns `{cancelled:true}`. A switch opens the destination's
-  entry page, disposing the caller. Save work before offering to switch;
-  don't rely on receiving a successful reply.
+  module. Cancel returns `{cancelled:true}`. The built-in Surface Host offers
+  an independent destination link and retains the caller's document. Other
+  hosts may replace the caller when switching. Save work before offering to
+  switch; don't rely on receiving a successful reply.
 * `instances.list` (`instances.read`) returns an array of
   `{ref,name,current,state}` for this module. References are opaque and
   expire on another list, document replacement or a grant change. Private

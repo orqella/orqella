@@ -26,6 +26,14 @@ pub(in crate::http) struct Target {
 pub(in crate::http) struct Prepare {
     target: Target,
     path: String,
+    expected: Option<Expected>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Expected {
+    instance: uuid::Uuid,
+    grants: std::collections::BTreeMap<String, uuid::Uuid>,
 }
 
 #[derive(Deserialize)]
@@ -66,6 +74,7 @@ async fn instance(state: &Arc<AppState>, target: &Target) -> Option<Value> {
     Some(json!({
         "instance": row["instance_id"], "resume": row["resume_id"],
         "version": row["version"], "permissions": row["permission_revision"],
+        "grants": row["grant_ids"],
     }))
 }
 
@@ -88,6 +97,12 @@ pub(in crate::http) async fn prepare(
     let Some(instance) = instance(&state, &input.target).await else {
         return module_pages::unverified_destination();
     };
+    if input.expected.as_ref().is_some_and(|expected| {
+        instance["instance"] != json!(expected.instance)
+            || instance["grants"] != json!(expected.grants)
+    }) {
+        return module_pages::unverified_destination();
+    }
     let mut access = state.app_access.lock().expect("app grants");
     access
         .module_entries

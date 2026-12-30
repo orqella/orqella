@@ -347,9 +347,11 @@ bind("apps.entry", row({ code: id, expires_in_secs: integer(1) }),
 bind("apps.consume", ref("BoundAppDestination"), input({ code: id, node: moduleId, mount: moduleId, machine: moduleId }), "apps.destinations.v1");
 const moduleEntryTarget = input({ node: moduleId, machine: moduleId, module: moduleId });
 bind("views.moduleEntry", row({ code: id, expires_in_secs: integer(1) }),
-  input({ target: moduleEntryTarget, path: appPath }), "modules.entries.v1");
+  input({ target: moduleEntryTarget, path: appPath }, {
+    expected: input({ instance: uuid, grants: map(uuid) }),
+  }), "modules.entries.v1");
 bind("views.moduleConsume", row({ path: appPath, binding: row({
-  instance: uuid, resume: nullable(digest), version: id, permissions: id,
+  instance: uuid, resume: nullable(digest), version: id, permissions: id, grants: map(uuid),
 }) }),
   input({ target: moduleEntryTarget, code: id }), "modules.entries.v1");
 const preview = { origin: { ...id, pattern: "^http://[a-f0-9]{48}\\.pages\\.orqella\\.invalid$" },

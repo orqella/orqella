@@ -105,13 +105,34 @@ or browser storage. Closing the source after obtaining its link is supported.
 A failed or consumed launch never silently opens the module root.
 Hook app viewers use the existing bound-app entry and handoff flow.
 
+## Instance services
+
+Each mounted document owns its own Kit `createInstanceHost`. Opted-in pages
+receive `context.instances.navigation = 1` and can use `instances.pick`,
+`list`, `open`, `query` and `act` under the existing permissions and typed
+export contract. Board cards and detail pages do not share reference maps.
+Machine names never become route keys; module-visible references are opaque
+and expire on relisting, document replacement or grant changes.
+
+Pick/open uses the existing chooser and server-reviewed instance/grant
+expectation. The independent module envelope must match that expectation
+before preparation, and consumption plus fresh inventory recheck it again.
+Opening an instance offers a separate destination, preserving the caller's
+document. It does not transfer drafts or commands to the other machine.
+Queries and confirmed actions use the existing Kit/daemon protocol; a lost
+reply is never retried. Paired instance inventory and access watches bind
+the actual peer response to the expected durable identity.
+
+The optional host-managed tab presentation channel remains separate work.
+`context.instances.tabs` is not advertised by this host yet.
+
 ## Remaining before feature discovery
 
 Do **not** advertise `views.destinations.v1` until the complete entry contract
 is implemented and accepted. Current callers must still use feature discovery.
 Direct test entries support local/verified remote modules, boards and forwarded apps.
 
-- Instance tabs and remaining host services.
+- Host-managed instance tabs and remaining host services.
 - Native client launch/connection ownership and default Home launcher behavior.
 - Durable scoped approval and renewal under D003.
 - History restoration, renderer-loss checkpoints and close/reload draft guards.

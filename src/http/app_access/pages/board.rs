@@ -63,7 +63,7 @@ pub(super) async fn source(
         }
         Some(peer)
     };
-    let entries = inventory(state.clone(), node).await?;
+    let entries = inventory(state.clone(), node, None).await?;
     if peer
         .as_ref()
         .is_some_and(|p| !launches::same_route(state, node, p))
