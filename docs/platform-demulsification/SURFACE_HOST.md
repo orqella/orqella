@@ -2,10 +2,11 @@
 
 ## Implemented slice
 
-Core embeds `surface-host/index.html` and `surface-host/host.js`. The fixed
-`/__orqella/view/v1` entry uses the existing session protocol and hosts one
-local or verified remote module through Shell Kit. It is independent of the active dashboard,
-the Home document, Focus installation and live dashboard overrides.
+Core embeds `surface-host/index.html`, `host.js` and `board.js`. The fixed
+`/__orqella/view/v1` entry uses the existing session protocol and hosts a
+local/verified remote module or a saved board through Shell Kit. It is
+independent of the active dashboard, the Home document, Focus installation
+and live dashboard overrides.
 
 `shell-kit/destinations.js` owns versioned descriptors and bookmark paths for
 modules, boards and forwarded apps. Descriptors bind the serving hub and,
@@ -35,13 +36,35 @@ The daemon serves fixed assets from `/__orqella/view-assets/`; unknown asset
 names return 404. The entry uses the existing shell CSP, recovery shortcut and
 no-referrer policy. Static assets contain no session data.
 
+## Independent boards
+
+A board entry reads the shared version 3 workspace through Kit's
+`readWorkspace` and `dashboardCards`. Local card keys bind to the bookmarked
+hub; remote keys bind to their durable machine ID. Inventory and continuity
+reads carry that expectation exactly as module entries do. Unavailable owners
+retain their named slots and never borrow a same-name local module.
+
+Desktop columns, sizes, positions and order are projected into the available
+width; narrow screens use the saved mobile order and heights. Layout changes
+use CSS placement without moving or remounting iframe elements, and never
+write the projected layout back. Refresh reads shared board changes every
+three seconds after the preceding read completes, on visibility return and
+on **Refresh board**. Failed reads retain existing documents. Confirmed card
+removal or board deletion disposes the affected views; terminal session loss
+clears all of them.
+
+**Open** and the card's `module.open` show its page above the retained board.
+**Back to board** closes that page and restores the same overview documents.
+The page uses the card's verified owner and normal Kit hosting services.
+Editing the board still lives in Home; draft guards and detail-history
+restoration remain part of the pending host-services work.
+
 ## Remaining before feature discovery
 
 Do **not** advertise `views.destinations.v1` until the complete entry contract
 is implemented and accepted. Current callers must still use feature discovery.
-Direct test entries support local and verified remote modules.
+Direct test entries support local and verified remote modules and boards.
 
-- Independent board hosting with existing per-card targets and layouts.
 - Forwarded app hosting with one-time in-memory handoff delivery.
 - Folder picker, app/hook navigation, instance tabs and other host services.
 - Native client launch/connection ownership and default Home launcher behavior.

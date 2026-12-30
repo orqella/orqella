@@ -1,6 +1,7 @@
 import { createSession, shellReady } from "./kit.js";
 import { readDestination } from "./destinations.js";
 import { mount, createMicrophone, createFullscreen, createDownload, openExternal } from "./surfaces.js";
+import { createBoard } from "./board.js";
 
 const main = document.querySelector("main");
 const status = document.querySelector("#status");
@@ -9,7 +10,7 @@ const retry = document.querySelector("#retry");
 const dialog = document.querySelector("dialog");
 const microphone = createMicrophone();
 const fullscreen = createFullscreen();
-let view, destination, starting = false, ended = false;
+let view, board, destination, starting = false, ended = false;
 
 function message(text, action = "") {
   notice.hidden = !text;
@@ -18,6 +19,8 @@ function message(text, action = "") {
   retry.hidden = !action;
 }
 function closeView() {
+  board?.dispose();
+  board = undefined;
   view?.dispose();
   view = undefined;
   main.replaceChildren();
@@ -27,7 +30,15 @@ const hub = createSession({
   transport(path, options) {
     // Bind initial inventory and every permission/continuity refresh to the
     // same bookmark identity. A reconnect never adopts a replacement machine.
-    if (destination?.kind === "module") {
+    if (destination?.kind === "board") {
+      const url = new URL(path, location.origin);
+      const match = url.pathname.match(/^\/api\/v1\/nodes\/([^/]+)\/(?:modules|module-access)$/);
+      if (match) {
+        const node = decodeURIComponent(match[1]);
+        url.searchParams.set("expected_machine", node === "local" ? destination.hub : node);
+        path = url.pathname + url.search;
+      }
+    } else if (destination?.kind === "module") {
       const root = `/api/v1/nodes/${encodeURIComponent(destination.node)}`;
       const url = new URL(path, location.origin);
       if ([`${root}/modules`, `${root}/module-access`].includes(url.pathname)) {
@@ -50,10 +61,10 @@ const hub = createSession({
   },
 });
 
-function external({ url }, { signal }) {
+function external({ url }, { signal }, frame = view?.frame) {
   if (dialog.open) throw new Error("Dismiss the previous link first.");
   return openExternal(url, {
-    signal, frame: view?.frame, adapter: hub.adapter,
+    signal, frame, adapter: hub.adapter,
     offer(prompt) {
       const open = dialog.querySelector("#externalOpen");
       const cancel = dialog.querySelector("#externalCancel");
@@ -72,7 +83,7 @@ function external({ url }, { signal }) {
 }
 
 async function start() {
-  if (starting || ended || view) return;
+  if (starting || ended || view || board) return;
   starting = true;
   try {
     // connect consumes one-time bootstrap fragments before parsing bookmarks.
@@ -80,13 +91,40 @@ async function start() {
     destination = readDestination(location.href);
     // Land one surface at a time. Do not advertise views.destinations.v1 until
     // board and forwarded-app entry plus host services are complete.
-    if (destination.kind !== "module") {
+    if (!["module", "board"].includes(destination.kind)) {
       message("This destination is not supported by the built-in host yet.");
       return;
     }
     const info = await hub.describe();
     if (destination.hub !== info.config.machine_id) {
       message("This bookmark belongs to a different hub. Open it on the original computer.");
+      return;
+    }
+    if (ended || hub.state.phase !== "authorized") return;
+    if (destination.kind === "board") {
+      board = createBoard({
+        root: main, hub, id: destination.board, message, ready: shellReady,
+        mountCard(container, { node, module, surface, path, open, event }) {
+          let cardView;
+          cardView = mount(container, {
+            hub, node, module, surface, path, standalone: true, microphone,
+            theme: { ...info.themes.find(theme => theme.id === info.config.theme), stamp: info.theme_stamp },
+            handlers: {
+              "external.open": (request, context) => external(request, context, cardView?.frame),
+              "shell.fullscreen": fullscreen.request,
+              download: createDownload(),
+              "module.open"({ path }) {
+                if (!module.has_page) throw new Error("This card has no page.");
+                setTimeout(() => { if (cardView?.frame.isConnected) open(path); }, 0);
+                return { ok: true };
+              },
+            },
+            onEvent({ type }) { event(type); },
+          });
+          return cardView;
+        },
+      });
+      await board.refresh();
       return;
     }
     const [nodes, modules] = await Promise.all([hub.nodes(), hub.target(destination.node).modules()]);
@@ -130,6 +168,7 @@ async function start() {
   }
 }
 retry.onclick = async () => {
+  if (board) { await hub.check(); await board?.refresh(); return; }
   if (view && retry.textContent === "Check connection") {
     await hub.check();
     return;
@@ -142,7 +181,8 @@ retry.onclick = async () => {
 };
 document.addEventListener("visibilitychange", () => {
   if (!document.hidden && !ended) {
-    if (view) void hub.check();
+    if (board) void hub.check().then(() => board?.refresh());
+    else if (view) void hub.check();
     else void start();
   }
 });

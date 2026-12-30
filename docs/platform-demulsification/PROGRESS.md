@@ -270,3 +270,39 @@ Next host implementation: independent board destinations using shared
 workspace layouts and per-card machine assignments. Forwarded apps, remaining
 host services, native ownership, scoped renewal and platform acceptance remain
 open.
+
+## 30 December 2026 — independent board destinations
+
+The built-in host opens saved board descriptors using the shared version 3
+workspace and Kit card-selection rules. Each card retains its assigned
+machine; all inventory and continuity reads bind to that machine's durable
+identity. Unavailable cards keep their slots. Desktop/mobile layout projection
+uses CSS placement without moving iframe elements or writing viewport-derived
+geometry to the workspace.
+
+Boards refresh shared changes periodically, on visibility return and through
+**Refresh board**. Failed reads preserve open documents; confirmed removal or
+deletion disposes the affected cards. Detail navigation retains the overview
+documents. Closing Home has no effect on the board's session.
+
+Verification against the rebuilt isolated daemon:
+
+- `surface-host.test.mjs`, `workspace.test.mjs` and `session.test.mjs`:
+  **31 passed, 0 failed, 0 skipped**.
+- New journeys cover three same-name module installations, an unavailable
+  owner, desktop positions/sizes, 320px mobile order, shared layout changes,
+  detail navigation, closure of Home, hub interruption, peer restart, resumed
+  RPC, replacement peer identity, failed workspace reads, confirmed visibility
+  removal, board deletion and terminal session loss.
+- Frame request counts and draft values prove that layout changes, detail
+  navigation and recoverable interruptions retain the overview documents.
+  Captured reads remain identity-bound; the host sends no workspace mutations.
+- JavaScript syntax, whitespace and Kit packaging checks passed
+  (**249 operations, 122 dashboard paths**, export/dependency and offline-link
+  checks).
+- Formatting and strict workspace Clippy passed. `cargo test --workspace`:
+  **520 passed, 0 failed, 2 ignored** (existing pinned Minisign 2 CLI checks).
+
+Forwarded-app hosting is next. Remaining host services, native connection
+ownership, scoped renewal, packaged-product integration and physical-device
+acceptance are still open. `views.destinations.v1` remains unadvertised.

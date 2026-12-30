@@ -28,6 +28,8 @@ pub(super) async fn entry(State(state): State<Arc<AppState>>, headers: HeaderMap
 pub(super) async fn asset(Path(file): Path<String>) -> Response {
     let source = match file.as_str() {
         "host.js" => include_str!("../../surface-host/host.js"),
+        "board.js" => include_str!("../../surface-host/board.js"),
+        "workspace.js" => include_str!("../../shell-kit/workspace.js"),
         "destinations.js" => include_str!("../../shell-kit/destinations.js"),
         "kit.js" => include_str!("../../shell-kit/kit.js"),
         "surfaces.js" => include_str!("../../shell-kit/surfaces.js"),

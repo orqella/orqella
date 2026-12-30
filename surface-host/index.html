@@ -17,13 +17,22 @@
     aside { padding: 1rem; background: var(--panel, Canvas); overflow-wrap: anywhere; }
     main { flex: 1; min-height: 0; min-width: 0; display: flex; }
     main > iframe { flex: 1; width: 100%; min-width: 0; height: 100%; border: 0; }
+    main.board { display: block; overflow: auto; }
+    .board-grid { display: grid; grid-auto-rows: 90px; gap: 13px; padding: 13px; }
+    .board-grid article { min-width: 0; min-height: 0; display: flex; flex-direction: column; border: 1px solid var(--line, GrayText); border-radius: var(--radius, .5rem); overflow: hidden; background: var(--panel, Canvas); }
+    .board-grid header { padding: .25rem .5rem; }
+    .board-grid h2 { flex: 1; font-size: .9rem; margin: 0; overflow-wrap: anywhere; }
+    .board-grid p { padding: .5rem; margin: 0; overflow-wrap: anywhere; }
+    .card-body, .board-detail > div { flex: 1; min-height: 0; display: flex; }
+    .board iframe { width: 100%; height: 100%; min-width: 0; border: 0; }
+    .board-detail { height: 100%; display: flex; flex-direction: column; }
     dialog { max-width: min(32rem, 92vw); background: var(--panel, Canvas); color: inherit; border: 1px solid var(--line, GrayText); overflow-wrap: anywhere; }
     [hidden] { display: none !important; }
   </style>
   <script type="module" src="/__orqella/view-assets/host.js"></script>
 </head>
 <body>
-  <header><h1>Opening app</h1><a href="/" target="_blank" rel="noopener noreferrer">Home</a></header>
+  <header><h1>Opening app</h1><button id="refreshBoard" hidden>Refresh board</button><a href="/" target="_blank" rel="noopener noreferrer">Home</a></header>
   <aside aria-live="polite"><p id="status">Connecting to your app…</p><button id="retry" hidden>Try again</button> <a href="/__orqella/recovery" target="_blank" rel="noopener noreferrer">Help</a></aside>
   <main aria-label="App"></main>
   <dialog aria-labelledby="destination">
