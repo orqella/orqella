@@ -82,5 +82,7 @@ App configuration revision changes retain the old draft with an explicit reload.
 Build-agent fields and board name/icon drafts survive settings navigation.
 Page-name/task-alias search does not preload results.
 
-Mobile index navigation, smaller app-detail sections and dirty-state handling
-when leaving Settings or changing computers remain open.
+Phone settings now uses a searchable index and full-width pages with a Back
+action; the index participates in browser history.
+Smaller app-detail sections and dirty-state handling when leaving Settings or
+changing computers remain open.

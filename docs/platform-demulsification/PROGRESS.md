@@ -123,3 +123,20 @@ it externally from an opaque sandbox hit Chromium's local-network restriction.
 M1 remains open for mobile index navigation, app detail hierarchy, and dirty-state
 handling across leaving Settings/target changes. These changes retain drafts
 within the current settings visit, not across document reloads.
+
+## 30 December 2026 — phone settings index
+
+Phone entry now opens a searchable settings index instead of a compressed
+sidebar. Choosing a page hides the index; **← Settings** returns to it.
+The index has its own scoped history entry. Browser Back/Forward retains
+drafts, search text and the original theme editor. Direct page bookmarks open
+the requested page. Desktop retains the sidebar.
+
+Full Dashboard suite: **198 passed, 0 failed, 0 skipped**, using the command
+above. Checks include 320/390/700/1280 px pages, 26 px index labels, phone
+history/focus/draft continuity, installation, pairing and permission journeys.
+The first targeted layout run needed its test helper to await the lazy settings
+mount before checking the Back action; the complete run follows that fix.
+
+Smaller app-detail sections and continuity when leaving Settings or changing
+computers remain M1 work. Physical-device acceptance remains open.
