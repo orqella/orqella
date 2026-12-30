@@ -893,11 +893,7 @@ async fn private_command(paths: &Paths, config: &Config, command: PrivateCommand
     Ok(())
 }
 
-#[tokio::main]
-async fn main() -> Result<()> {
-    orqella::tls_provider()
-        .install_default()
-        .expect("install the TLS provider before creating clients");
+fn init_logging() {
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()
@@ -905,9 +901,19 @@ async fn main() -> Result<()> {
         )
         .with_target(false)
         .with_writer(std::io::stderr)
+        // The fallback prints to the same stderr and can panic if the
+        // launcher closed its pipe. Keep normal events and filters intact.
+        .log_internal_errors(false)
         .compact()
         .init();
+}
 
+#[tokio::main]
+async fn main() -> Result<()> {
+    orqella::tls_provider()
+        .install_default()
+        .expect("install the TLS provider before creating clients");
+    init_logging();
     let cli = Cli::parse();
     #[cfg(feature = "private-route")]
     if let Some(Command::Private {
@@ -3352,6 +3358,34 @@ fn check_interactions(path: &Path, manifest: &modules::Manifest, preview: bool) 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn tracing_survives_closed_launcher_pipe() {
+        const CHILD: &str = "ORQELLA_TEST_CLOSED_LOG";
+        if std::env::var_os(CHILD).is_some() {
+            init_logging();
+            assert!(tracing::enabled!(tracing::Level::DEBUG));
+            tracing::debug!("test diagnostic");
+            println!("continued after trace");
+            return;
+        }
+        let (reader, writer) = std::io::pipe().unwrap();
+        drop(reader);
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "tests::tracing_survives_closed_launcher_pipe",
+                "--nocapture",
+            ])
+            .env(CHILD, "1")
+            .env("RUST_LOG", "debug")
+            .stderr(writer)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        assert!(String::from_utf8_lossy(&output.stdout).contains("continued after trace"));
+    }
 
     #[cfg(feature = "private-route")]
     #[test]
