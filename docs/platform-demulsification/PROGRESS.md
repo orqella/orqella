@@ -140,3 +140,26 @@ mount before checking the Back action; the complete run follows that fix.
 
 Smaller app-detail sections and continuity when leaving Settings or changing
 computers remain M1 work. Physical-device acceptance remains open.
+
+## 30 December 2026 — Settings continuity outside Settings
+
+Added stationary Settings and ordinary control-center containers. Home, Build
+and module navigation no longer detach Settings iframe documents or discard
+forms. Hidden host access remains paused. Returning reuses the owning root.
+
+Target changes ask before discarding drafts or closing app-owned settings
+documents. Cancellation preserves the current computer; acceptance opens the
+same settings page on the new computer. Hub/target identity changes and session
+end clear retained Settings content. Browser reload/close requests a leave
+confirmation for drafts or open app settings documents; this remains subject
+to browser support. No draft values are persisted to browser storage.
+
+Verification: syntax/whitespace checks passed. The full suite ran **199 tests,
+198 passed, 1 failed, 0 skipped**. The failing standalone search fixture lacked
+the new `corePage` container; after updating its markup, all **5 search tests
+passed**, including the failing Build-job focus test. The production DOM tests
+all passed, including repeated Home/Build/module trips retaining iframe identity,
+target-change cancellation/acceptance and session-end draft clearing.
+
+Still open for M1: smaller app-detail sections and final acceptance review.
+Independent hosting, session-renewal and physical-device gates remain open.

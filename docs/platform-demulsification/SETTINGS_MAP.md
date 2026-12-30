@@ -84,5 +84,8 @@ Page-name/task-alias search does not preload results.
 
 Phone settings now uses a searchable index and full-width pages with a Back
 action; the index participates in browser history.
-Smaller app-detail sections and dirty-state handling when leaving Settings or
-changing computers remain open.
+Settings has a stationary owning root across Home, Build and module navigation.
+Changing computers asks before discarding drafts or app-owned editors; accepting
+opens the same settings page for the new computer. Session end clears retained
+content. Browser leave guards protect document-local drafts where supported.
+Smaller app-detail sections and final task acceptance remain open.
