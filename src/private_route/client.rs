@@ -5,6 +5,12 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::{RwLock, mpsc, oneshot};
 use tokio_util::compat::FuturesAsyncReadCompatExt;
 
+// A launcher can close its log pipe while a saved connection is idle.
+// Progress output must never unwind the gateway or abort a fresh login.
+fn progress(message: std::fmt::Arguments<'_>) {
+    let _ = writeln!(std::io::stderr().lock(), "{message}");
+}
+
 #[derive(Serialize, Deserialize)]
 struct Profile {
     seed: [u8; 32],
@@ -384,7 +390,9 @@ pub async fn connect(
                     return Ok(());
                 }
                 Err(e) if choice == Choice::Auto && e.is::<selection::Unreachable>() => {
-                    eprintln!("Verified Tailscale node offline. Trying private access.");
+                    progress(format_args!(
+                        "Verified Tailscale node offline. Trying private access."
+                    ));
                 }
                 Err(e) => return Err(e),
             }
@@ -439,7 +447,7 @@ pub async fn connect(
     loop {
         let first = generation.is_none();
         let mut publishing = false;
-        eprintln!("Negotiating private route…");
+        progress(format_args!("Negotiating private route…"));
         let result = tokio::select! {
             biased;
             _=&mut stop=>break,
@@ -455,9 +463,9 @@ pub async fn connect(
                 "Private connection timed out. Publication may have succeeded. Check mailbox, hub and ICE settings before a fresh login."
             ),
             _ if !first => {
-                eprintln!(
+                progress(format_args!(
                     "Private route offline. Retrying connection in {delay}s; requests are discarded."
-                );
+                ));
                 tokio::select! {biased; _=&mut stop=>break,_=tokio::time::sleep(Duration::from_secs(delay))=>{}}
                 delay = (delay * 2).min(120);
                 continue;
@@ -489,16 +497,16 @@ pub async fn connect(
         let (tx, rx) = mpsc::channel(64);
         *dial.0.write().await = Some(tx);
         delay = 2;
-        eprintln!(
+        progress(format_args!(
             "Authenticated via {}. Gateway: {} (Ctrl-C to stop)",
             pc.route().await,
             gateway.base_url
-        );
+        ));
         if first {
             if let Ok(mut bound) = read::<selection::Binding>(&binding_path)
                 && bound.success(&dir, Choice::Private).is_err()
             {
-                eprintln!("Could not save the last working route.");
+                progress(format_args!("Could not save the last working route."));
             }
             let url = format!("{}#orqella_native={code}", gateway.base_url);
             if let Some(output) = url_file {
@@ -517,4 +525,30 @@ pub async fn connect(
     }
     drop(gateway);
     Ok(())
+}
+
+#[cfg(all(test, unix))]
+#[test]
+fn progress_survives_closed_launcher_pipe() {
+    // Exercise real stderr without redirecting the parallel test runner.
+    const CHILD: &str = "ORQELLA_TEST_CLOSED_PROGRESS";
+    if std::env::var_os(CHILD).is_some() {
+        progress(format_args!("Negotiating private route…"));
+        println!("continued after progress");
+        return;
+    }
+    let (reader, writer) = std::io::pipe().unwrap();
+    drop(reader);
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "private_route::client::progress_survives_closed_launcher_pipe",
+            "--nocapture",
+        ])
+        .env(CHILD, "1")
+        .stderr(writer)
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    assert!(String::from_utf8_lossy(&output.stdout).contains("continued after progress"));
 }
