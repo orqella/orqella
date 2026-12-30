@@ -30,6 +30,22 @@ Core owns Desktop and Shell Kit; they are not separate repositories.
 Atlas and other modules remain compatibility participants. Add a branch and
 draft PR if implementation establishes a concrete change in another repository.
 
+## Draft pull requests
+
+All eight PRs target `main` from `platform-demulsification`. Keep these as the
+program's integration/review threads through completion.
+
+| Area | Draft PR |
+| --- | --- |
+| Core, Desktop, Shell Kit | [orqella#12](https://github.com/orqella/orqella/pull/12) |
+| Dashboard | [orqella-shell#2](https://github.com/orqella/orqella-shell/pull/2) |
+| Mobile | [mobile#7](https://github.com/orqella/mobile/pull/7) |
+| Focus | [orqella-focus#1](https://github.com/orqella/orqella-focus/pull/1) |
+| Website / Connect | [orqella.io#5](https://github.com/orqella/orqella.io/pull/5) |
+| Files | [files#1](https://github.com/orqella/files/pull/1) |
+| Terminal | [orqella-terminal#1](https://github.com/orqella/orqella-terminal/pull/1) |
+| Agent Harness | [orqella-agent-harness#1](https://github.com/orqella/orqella-agent-harness/pull/1) |
+
 ## Program checklist
 
 - [x] Preserve the research plan and presentation prototype in version control.
@@ -68,3 +84,15 @@ The original investigation included workspace-only historical reports. The
 versioned plan labels those references and links public source contracts
 directly. Reproduce source/platform findings during M0 rather than treating
 historical prose as current validation.
+
+## Preparation validation
+
+- All new documentation's local links resolve; patch whitespace checks pass.
+- Copied prototype JavaScript passes its syntax check. Its prior browser
+  results remain documented in the prototype README.
+- Dashboard's required baseline checks: syntax passed; 49 tests passed and
+  142 skipped because Playwright is unavailable in the new worktree.
+- Agent Harness's required baseline checks: 140 backend tests and 6 UI common
+  tests passed.
+- Native builds, real-authentication renewal and physical-device acceptance
+  are subsequent program work, not claims of this documentation seed.
