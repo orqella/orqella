@@ -1,0 +1,70 @@
+# Platform demulsification
+
+**Status: prepared; awaiting the owner's implementation `/goal`.**
+
+This is the cross-repository home for Orqella's 1.0 experience program.
+Use `platform-demulsification` in every participating repository throughout
+research, prototyping, development, integration and completion.
+
+- [Complete experience plan](PLAN.md)
+- [Interactive presentation prototype and prior validation](prototype/README.md)
+- [Repository responsibilities](../../PLATFORM_DEMULSIFICATION.md)
+
+## Repository map
+
+All branches start at the fetched `origin/main` on 30 December 2026.
+The worktree column is relative to the local multi-repository workspace.
+
+| Area | Repository | Starting commit | Worktree |
+| --- | --- | --- | --- |
+| Core, Desktop, Shell Kit | [orqella](https://github.com/orqella/orqella/tree/platform-demulsification) | `c8d64c2` | `worktrees/platform-demulsification-core` |
+| Dashboard/control center | [orqella-shell](https://github.com/orqella/orqella-shell/tree/platform-demulsification) | `5894ab8` | `worktrees/platform-demulsification-dashboard` |
+| Android, iOS, native bridge | [mobile](https://github.com/orqella/mobile/tree/platform-demulsification) | `d3ec3a2` | `worktrees/platform-demulsification-mobile` |
+| Independent Surface Host | [orqella-focus](https://github.com/orqella/orqella-focus/tree/platform-demulsification) | `5799b31` | `worktrees/platform-demulsification-focus` |
+| Website, Connect | [orqella.io](https://github.com/orqella/orqella.io/tree/platform-demulsification) | `d3c6ef7` | `worktrees/platform-demulsification-website` |
+| Files state restoration | [files](https://github.com/orqella/files/tree/platform-demulsification) | `faf32fd` | `worktrees/platform-demulsification-files` |
+| Terminal reattachment | [orqella-terminal](https://github.com/orqella/orqella-terminal/tree/platform-demulsification) | `e4975ef` | `worktrees/platform-demulsification-terminal` |
+| Conversation drafts/settings | [orqella-agent-harness](https://github.com/orqella/orqella-agent-harness/tree/platform-demulsification) | `2168a93` | `worktrees/platform-demulsification-agent-harness` |
+
+Core owns Desktop and Shell Kit; they are not separate repositories.
+Atlas and other modules remain compatibility participants. Add a branch and
+draft PR if implementation establishes a concrete change in another repository.
+
+## Program checklist
+
+- [x] Preserve the research plan and presentation prototype in version control.
+- [ ] M0: capture real startup/resume evidence, inventory settings, settle contracts.
+- [ ] M1: sidebar settings, small scoped pages, search and form retention.
+- [ ] M2: unified launch presentation and retained-view lifecycle.
+- [ ] M3: independent browser/desktop app and board views.
+- [ ] M4: independently renewable scoped mobile/PWA access.
+- [ ] M5: restoration, compatibility, platform validation and completion evidence.
+
+The presentation prototype is an initial P0 artifact, not proof of native
+independence or approval of every design decision. Record decisions, experiments,
+exact integration pins and platform results here as the program progresses.
+Check off milestones only against the acceptance journeys in the full plan.
+
+## Integration baseline
+
+Private-connectivity work is pending in separate draft PRs:
+[Core #11](https://github.com/orqella/orqella/pull/11),
+[Dashboard #1](https://github.com/orqella/orqella-shell/pull/1),
+[Mobile #6](https://github.com/orqella/mobile/pull/6),
+[Website #4](https://github.com/orqella/orqella.io/pull/4).
+At M0, check their current state and record how their changes will be integrated.
+These program branches begin from main rather than importing that entire pending
+stack into the initial draft. Preserve its opt-in behavior and platform gates.
+
+## Handoff
+
+The owner has requested branch/PR preparation and will send a later `/goal`
+authorizing the complete program. Start that run here, read the full plan and
+each repository's instructions, then use these worktrees as the integration
+branches. Keep the draft PRs updated with evidence and cross-repository
+dependencies through completion.
+
+The original investigation included workspace-only historical reports. The
+versioned plan labels those references and links public source contracts
+directly. Reproduce source/platform findings during M0 rather than treating
+historical prose as current validation.
