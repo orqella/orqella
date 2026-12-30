@@ -77,6 +77,12 @@ test("draft checkpoints survive renderer loss and uncertain submissions are neve
   assert.equal(await page.evaluate(() => JSON.stringify(history.state).includes("Unsent")), false);
   assert.equal(page.url().includes("Unsent"), false);
   assert.equal((await rows(page)).some(row => row.state.text === "Unsent private draft"), true);
+  for (let attempt = 0; attempt < 3; attempt++) {
+    await reload(page); await ready(page);
+    assert.equal(await frame(page).getByLabel("Draft", { exact: true }).inputValue(), "Unsent private draft");
+    assert.equal(await frame(page).locator("#saved").textContent(), "Check previous submission");
+    assert.equal(submits, 1);
+  }
   assert.deepEqual(errors, []);
 });
 

@@ -8,11 +8,24 @@ const schemaName = value => typeof value === "string" && /^[a-zA-Z0-9_.-]{1,96}$
 export function createRecovery({ hub, destination, notify }) {
   const store = openRecoveryStore();
   const source = uuid(history.state?.orqellaView) ? history.state.orqellaView : null;
+  const candidates = [...new Set([source,
+    ...(Array.isArray(history.state?.orqellaRecoverySources) ? history.state.orqellaRecoverySources : []),
+  ].filter(uuid))];
   const activeMachine = history.state?.orqellaActiveMachine;
   // A reload or duplicated tab forks its writable slots. Only opaque view IDs
   // enter history; draft data, inner paths and submission IDs never do.
   const root = crypto.randomUUID();
-  history.replaceState({ ...history.state, orqellaView: root }, "");
+  history.replaceState({ ...history.state, orqellaView: root, orqellaRecoverySources: candidates }, "");
+  // Keep opaque ancestry until each document has acknowledged its next save.
+  // Repeated reloads must not strand a checkpoint under an older writable root.
+  const sources = store.list().then(rows => {
+    const retained = candidates.filter(id => rows.some(row => row.root === id));
+    if (history.state?.orqellaView === root) {
+      history.replaceState({ ...history.state, orqellaRecoverySources: retained }, "");
+    }
+    return retained;
+  });
+  sources.catch(failure);
   const documents = new Set();
   const lifetime = new AbortController();
   // Keep a live view's checkpoint safe when a browser duplicates its history.
@@ -58,7 +71,7 @@ export function createRecovery({ hub, destination, notify }) {
     const { node } = options;
     let module = options.module;
     const slot = JSON.stringify([machine(node.id), module.id, options.recoverySlot || "page"]);
-    const id = `${root}:${slot}`, priorId = source && `${source}:${slot}`;
+    const id = `${root}:${slot}`;
     const life = new AbortController();
     let frame, port, busy = false, retired = false, paused = false, restored = false, epoch = 0;
     let schema, version, previous, stamp, queue = Promise.resolve();
@@ -126,8 +139,9 @@ export function createRecovery({ hub, destination, notify }) {
         const storageEpoch = await store.epoch(record.owner, record.binding);
         const rows = await store.list();
         if (retired || closed || generation !== epoch) return;
-        previous = rows.find(row => row.id === id && row.destination === identity) ||
-          rows.find(row => row.id === priorId && row.destination === identity);
+        const priorIds = (await sources).map(source => `${source}:${slot}`);
+        if (retired || closed || generation !== epoch) return;
+        previous = [id, ...priorIds].map(id => rows.find(row => row.id === id && row.destination === identity)).find(Boolean);
         if (previous && (previous.owner !== record.owner || previous.binding !== record.binding ||
             previous.schema !== schema || previous.version !== version)) {
           throw new Error("Saved draft identity, installation or schema changed. The saved copy has been retained.");
@@ -202,9 +216,10 @@ export function createRecovery({ hub, destination, notify }) {
       history.replaceState({ ...history.state, orqellaActiveMachine: node }, "");
     },
     async members(moduleId, currentNode, signal, recoverySlot = "page") {
-      if (!source) return [];
+      const roots = await sources;
+      if (!roots.length) return [];
       await principal;
-      const rows = (await store.list()).filter(row => row.root === source && row.owner === owner &&
+      const rows = (await store.list()).filter(row => roots.includes(row.root) && row.owner === owner &&
         row.destination === identity && row.module === moduleId && row.machine !== machine(currentNode) &&
         row.slot === JSON.stringify([row.machine, moduleId, recoverySlot]));
       if (!rows.length) return [];
@@ -242,7 +257,7 @@ export function createRecovery({ hub, destination, notify }) {
     restore(root) {
       if (!uuid(root)) return;
       if (dirty() && !confirm("Reopen this view to recover a saved draft? Current checkpointed drafts will remain saved.")) return;
-      history.replaceState({ ...history.state, orqellaView: root }, "");
+      history.replaceState({ ...history.state, orqellaView: root, orqellaRecoverySources: [] }, "");
       location.reload();
     },
     close() {

@@ -35,6 +35,12 @@ the new optional `recovery_id`; it now validates that field separately.
 First-party checkpoint producers, native connection ownership, scoped durable
 renewal and physical-device acceptance remain open. No milestone is complete.
 
+Follow-up: first-party integration exposed consecutive reloads before the next
+app checkpoint. History now retains opaque checkpoint ancestry until replacement
+is acknowledged, so repeated reloads still locate the prior copy. The recovery
+and instance-tab suites passed **15 tests**, including three consecutive reloads
+of uncertain delivery without an intervening save. Packaging passed again.
+
 ## 30 December 2026 — kickoff and normal boot presentation
 
 Owner decisions D001/D002 are accepted: built-in independent hosting; this
