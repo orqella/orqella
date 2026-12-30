@@ -4191,21 +4191,21 @@ async fn cached_fleet_peers_without_current_identity_are_visible_but_paused() {
 }
 
 #[cfg(target_os = "linux")]
+#[path = "support/https.rs"]
+mod https;
+
+#[cfg(target_os = "linux")]
 #[tokio::test]
 async fn tls_fleet_and_pairing_follow_only_the_verified_node_across_renames() {
     use std::fs;
-    use std::io::{BufRead, BufReader};
     use std::os::unix::fs::PermissionsExt;
-    use std::process::{Child, Command, Stdio};
 
-    struct Fixture(Child, Option<std::ffi::OsString>);
+    struct Fixture(Option<std::ffi::OsString>);
     impl Drop for Fixture {
         fn drop(&mut self) {
-            let _ = self.0.kill();
-            let _ = self.0.wait();
             // All tests substituting the CLI hold TAILSCALE_BIN_LOCK.
             unsafe {
-                match self.1.take() {
+                match self.0.take() {
                     Some(bin) => std::env::set_var("ORQELLA_TAILSCALE_BIN", bin),
                     None => std::env::remove_var("ORQELLA_TAILSCALE_BIN"),
                 }
@@ -4230,33 +4230,15 @@ esac
     )
     .unwrap();
     fs::set_permissions(&binary, fs::Permissions::from_mode(0o700)).unwrap();
-    let mut fixture = Fixture(
-        Command::new("python3")
-            .arg(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/shell-feed.py"))
-            .current_dir(root)
-            .stdout(Stdio::piped())
-            .spawn()
-            .unwrap(),
-        std::env::var_os("ORQELLA_TAILSCALE_BIN"),
-    );
+    let (_server, port, client) = https::start(root, orqella::tls_provider());
+    let url = format!("https://127.0.0.1:{port}");
+    let _fixture = Fixture(std::env::var_os("ORQELLA_TAILSCALE_BIN"));
     unsafe {
         std::env::set_var("ORQELLA_TAILSCALE_BIN", binary);
     }
-    let url = BufReader::new(fixture.0.stdout.take().unwrap())
-        .lines()
-        .next()
-        .unwrap()
-        .unwrap();
-    let port = url::Url::parse(&url).unwrap().port().unwrap();
     // Trust this fixture only in the disposable hub's client.
     let mut state = Arc::try_unwrap(hub.state).ok().unwrap();
-    let cert = reqwest::Certificate::from_pem(&fs::read(root.join("cert.pem")).unwrap()).unwrap();
-    state.client = reqwest::Client::builder()
-        .no_proxy()
-        .redirect(reqwest::redirect::Policy::none())
-        .tls_certs_only([cert])
-        .build()
-        .unwrap();
+    state.client = client;
     state
         .update_config(|config| {
             config.tailnet.auto_serve = false;

@@ -2,44 +2,16 @@
 //! trusted only by this test's client, never by the daemon or host.
 use super::*;
 use std::fs;
-use std::io::{BufRead, BufReader};
-use std::process::{Child, Command, Stdio};
 use store::{Change, Registry};
 
-struct Server(Child);
+#[path = "../../../tests/support/https.rs"]
+mod https;
 
-impl Drop for Server {
-    fn drop(&mut self) {
-        let _ = self.0.kill();
-        let _ = self.0.wait();
-    }
-}
-
-fn start(root: &Path) -> (Server, String, FeedClients) {
-    let mut server = Server(
-        Command::new("python3")
-            .arg(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/shell-feed.py"))
-            .current_dir(root)
-            .stdout(Stdio::piped())
-            .spawn()
-            .unwrap(),
-    );
-    let url = BufReader::new(server.0.stdout.take().unwrap())
-        .lines()
-        .next()
-        .unwrap()
-        .unwrap();
-    let certificate =
-        reqwest::Certificate::from_pem(&fs::read(root.join("cert.pem")).unwrap()).unwrap();
-    let direct = reqwest::Client::builder()
-        .no_proxy()
-        .redirect(reqwest::redirect::Policy::none())
-        .tls_certs_only([certificate])
-        .build()
-        .unwrap();
+fn start(root: &Path) -> (https::Server, String, FeedClients) {
+    let (server, port, direct) = https::start(root, crate::tls_provider());
     (
         server,
-        url,
+        format!("https://127.0.0.1:{port}"),
         FeedClients {
             direct,
             github: reqwest::Client::new(),
