@@ -64,7 +64,7 @@ export class Room {
     const members = [...writers, ...readers];
     check(members.length <= 16 && members.every(validHash) && new Set(members).size === members.length &&
       members.includes(this.self) && writers.includes(identifier(this.owner)), 'membership denied');
-    check(Array.isArray(heads) && heads.length <= 32, 'checkpoint size');
+    check(Array.isArray(heads) && heads.length <= 32 && encode(heads).length <= 9000, 'checkpoint size');
     for (const head of heads) {
       check(Array.isArray(head) && head.length === 4 && validHash(head[0]) && validHash(head[3]), 'head');
       validateTask(head[1], head[2]);

@@ -167,6 +167,8 @@ export function readMirror(node, publicKey) {
       check(data.length === Math.min(capacity, size - i * capacity), 'part length');
       parts.push(data);
     }
-    return Buffer.concat(parts);
+    const blob = Buffer.concat(parts);
+    check(hash(blob) === address, 'mirror digest');
+    return blob;
   };
 }

@@ -5,7 +5,7 @@ import {execFileSync} from 'node:child_process';
 import {mkdtempSync, rmSync} from 'node:fs';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
-import {capacity, encode, hash, Journal, publish, reconcile, register} from './register.mjs';
+import {capacity, encode, hash, identifier, Journal, publish, reconcile, register} from './register.mjs';
 import {Feed, limit, readMirror, seedMirror} from './distribution.mjs';
 import {memory} from './network.mjs';
 import {Room} from './room.mjs';
@@ -73,6 +73,12 @@ test('mirror keys cannot cross copies or select arbitrary sizes', async () => {
   await assert.rejects(read(hash(blob), blob.length + 1), /length/);
   await assert.rejects(read(hash(blob), limit), /limit/);
   await assert.rejects(readMirror(node, pair().publicKey)(hash(blob), blob.length), /missing/);
+  // Even a correctly signed part must reconstruct the requested object.
+  const address = hash(blob);
+  const slot = register(keys.publicKey, ['mirror', address], 1);
+  const other = slot.seal(keys.privateKey, Buffer.from(address, 'hex'), randomBytes(3));
+  const changed = readMirror({get:() => other}, keys.publicKey);
+  await assert.rejects(changed(address, 3), /mirror digest/);
 });
 
 test('signed malformed manifests cannot trigger mirror access or advance a floor', async t => {
@@ -127,6 +133,19 @@ test('causal gaps, crossed task references, invalid snapshots and rotation befor
   assert.throws(() => peer.edit(node, b, next, 'job', null, peer.view('job').parents), /denied/);
   peer.journal.close();
   owner.journal.close();
+});
+
+test('a late join rejects an oversized signed checkpoint without replacing the local view', async t => {
+  const file = directory(t), room = hash(secret()), key = secret();
+  const owner = pair(), reader = pair(), A = owner.publicKey, B = reader.publicKey;
+  const peer = new Room(file('late'), {room, owner:A, self:B}, true);
+  const heads = Array.from({length:24}, (_, i) =>
+    [hash(secret()), `task-${i}`, ['x'.repeat(256), false], identifier(A)]).sort();
+  const roster = [hash(secret()), hash(secret()), [identifier(A)], [identifier(B)], hash(key), heads];
+  const record = peer.membership(2).seal(owner.privateKey, key, encode(roster));
+  await assert.rejects(peer.join({get:() => record}, key, {epoch:2, receipt:hash(record)}), /checkpoint size/);
+  assert.deepEqual(peer.list(), {pending:false, epoch:0, tasks:[]});
+  peer.journal.close();
 });
 
 test('simultaneous edits converge, including a late dependency and a stale local draft', async t => {
