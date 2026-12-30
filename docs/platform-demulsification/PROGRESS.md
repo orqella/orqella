@@ -52,3 +52,53 @@ lifecycle, built-in Surface Host, client connection ownership, durable
 standalone enrollment and physical-device experiments remain implementation
 work. This slice removes the normal chooser flash; it does not establish
 end-to-end native startup continuity or eliminate the subsequent shell's loader.
+
+## 30 December 2026 — settings page ownership and scoped navigation
+
+### Completed in this slice
+
+- Recorded D003: explicitly remembered standalone approval lasts until revoked.
+- Replaced Dashboard's settings tab strip with a sidebar.
+- Split the old General renderer into separately mounted General, Appearance,
+  Computers, Access & devices, Backups, Interface updates and Browse apps pages.
+  About contains running/version diagnostics; Advanced owns logging and activity.
+- Page-specific reads begin on first opening. General no longer loads the
+  catalog, Direct state and interface-update status together.
+- Retain the ordinary page forms through settings navigation and inventory
+  refresh. Page containers remain stationary in the DOM.
+- Settings URLs retain page, hub, selected node and available machine identity.
+  Back/Forward do not reload the document. Wrong-hub and replaced-machine links
+  display an unavailable destination rather than replacement controls.
+- Updated Home's Direct shortcut and activity's update shortcut to open their
+  owning pages.
+
+### Verification
+
+Dashboard syntax checks and `git diff --check` passed. Full Dashboard suite:
+**193 passed, 0 failed, 0 skipped**, including the isolated real-daemon integration.
+
+```sh
+PLAYWRIGHT_MODULE=/home/eolu/Projects/orqella/orqella-shell/node_modules/playwright/index.mjs \
+CHROMIUM_PATH=/usr/bin/chromium \
+ORQELLA_SDK=/home/eolu/Projects/orqella/worktrees/platform-demulsification-core/src/assets/sdk.js \
+ORQELLA_TEST_DAEMON=/tmp/opencode/platform-demulsification-target/debug/orqella \
+node --test tests/*.test.mjs
+```
+
+New checks cover theme-editor identity through refresh/Back/Forward, bookmarked
+reload, unrelated-request deferral, wrong-hub/changed-machine refusal, and nine
+page layouts at 320/390/700/1280 px. Existing pairing, permissions, update-review,
+catalog-source, board-conflict and private-app-history checks also pass.
+
+The intermediate targeted run exposed the Home Direct shortcut still selecting
+General; it now selects Access & devices. Two additional failures were stale
+test selectors during the Interface updates route rename. The complete run
+above follows those fixes.
+
+### Still open
+
+M1 is not complete: app-owned/agent/board editor retention, mobile index
+navigation, settings search and broader dirty-state handling remain.
+Retained ordinary forms are document-local; their unsaved values are not
+written into browser history or persisted across a document reload.
+All native-independent hosting, renewal and physical-device gates remain open.

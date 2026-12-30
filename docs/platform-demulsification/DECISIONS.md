@@ -32,9 +32,21 @@ Existing user content is still user content: preserve boards, app data,
 settings and drafts through deliberate data migration. This decision does not
 authorize silently deleting data or bypassing existing permission checks.
 
+## D003 — remembered standalone approval lasts until revoked
+
+**Accepted by the owner, 30 December 2026.**
+
+An explicitly remembered device/app or device/board approval has no inactivity
+expiry. Live sessions remain short-lived and are revalidated. Ordinary expiry
+and hub restart renew without opening Home, provided the approval, identity,
+reviewed scope and independently usable transport remain valid.
+
+Explicit disconnect, owner revocation and relevant identity/permission changes
+stop renewal or require fresh review. Closing a window is not revocation.
+Application-owned sign-out remains separate from Orqella approval.
+
 ## Decisions still needed
 
-- Remembered standalone-access lifetime and renewal policy (before M4).
 - Which mobile/PWA transport modes receive the independent-launch promise,
   informed by physical-device experiments.
 - Release/distribution actions after implementation and platform acceptance.
