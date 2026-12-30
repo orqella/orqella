@@ -118,6 +118,13 @@ still lists that node too. Restore a working path in both directions
 before starting a fresh login. Never forward the node API, publish
 peer lists, or resend a write whose result is unknown.
 
+Even with several connected peers, a node can choose the same unresponsive
+gateway for a full record after a probe times out. A reply that no holder
+was found can also reflect a timeout farther along the route. Check the
+offer and answer paths separately. A write acknowledgment alone cannot
+confirm that the other endpoint received the new record. Keep a working
+session open while investigating discovery.
+
 After a gateway restart, a private network can show stale connections
 even when the gateway kept its identity. If you operate the whole network,
 pause new logins and let pending negotiations finish or expire. Compare
@@ -488,16 +495,19 @@ orqella private stage-invite https://mail.example /private/owner \
 
 Omit `--https-discovery` for the hub's local Freenet node. Omit **both**
 relay flags to keep the hub's existing ICE policy. In Settings, check the
-mailbox and any relay, then follow the fingerprint steps below. On Android,
-choose **Use an Orqella pair relay**, enter `relay.example:5349` and select the client
-password file separately. A private grant gives full dashboard access
-independently of Tailscale ACLs.
+mailbox and any relay, then follow the fingerprint steps below. In the
+Android or iOS preview, choose **Use an Orqella pair relay**, enter
+`relay.example:5349` and verify the displayed TLS address before selecting
+**Choose client.password**. This requires the relay for this login. The
+relay password and mailbox token are separate; neither is saved with the
+pairing. A private grant gives full dashboard access independently of
+Tailscale ACLs.
 
 `--check` is optional for both `stage-invite` and `invite`. It performs the
 credential-free checks above before staging or beginning enrollment. A
 failed check leaves the setup credential unused. Without `--check`, staging
-contacts only the local daemon. If enrollment has begun, retire the mailbox
-after any failure and check for an abandoned grant.
+contacts only the local daemon. Once enrollment starts, follow the
+[recovery steps](#if-the-first-login-fails) if the dashboard does not open.
 
 1. Operators can [prepare one phone offline](../rendezvous/mailbox/WIRE.md#prepare-one-phone-offline)
    or build the mailbox and place its companion as described below. Use a
@@ -553,10 +563,27 @@ after any failure and check for an abandoned grant.
 The adapter now serves that pair. Retire both copies of `owner` and stop
 forwarding the temporary setup paths. For a restart, use the same directory
 without `--invite`. Never remove the `started` marker to reuse an invitation.
-If anything fails, check `orqella private status`, revoke any abandoned grant,
-stop forwarding the mailbox and run `oq-mailbox retire phone-inbox` on
-its host. Start over with fresh state. Cancelling on the
-phone cannot withdraw an approval that the hub already issued.
+
+### If the first login fails
+
+Approval and login are separate. Cancelling on the phone cannot withdraw
+a grant. Never reuse the QR code, request or approval.
+
+* **Both fingerprints matched and the phone verified the approval:**
+  close the invitation paths. If you chose **Remember on this device**,
+  wait for the connection attempt to finish, unlock the phone and check
+  **Private network → Saved pairing**. Confirm it is the intended hub.
+  If storage is locked or unavailable, check again after unlocking.
+  For a matching saved pairing, keep the active mailbox, supply its
+  current token and any required relay settings, then select **Connect to
+  saved hub**. This starts a fresh login.
+* **Approval was incomplete, either fingerprint differed, or there is no
+  saved pairing:** check `orqella private status` on the hub. Identify and
+  [revoke the abandoned grant](#rotate-credentials-or-respond-to-a-lost-device)
+  if one exists. Stop forwarding the mailbox and run
+  `oq-mailbox retire phone-inbox` on its host. Retire any dedicated relay
+  too. Start with a new invitation and new credentials. This also applies
+  to temporary pairings after the keys are lost.
 
 ## Prepare a lightweight mailbox manually (Linux preview)
 
@@ -596,7 +623,9 @@ its private files intact. Older versions must be stopped manually. See the
 **Lost device or exposed pairing keys:** revoke the grant first. On the hub
 run `orqella private status`, match the device ID and use its current revision
 with `orqella private revoke MACHINE_ID REVISION`. A restart changes revisions.
-Check the inventory again if the revision is stale. Confirm the grant is gone.
+Check the inventory again if the revision is stale. Confirm the device
+is no longer authorized. A revoked entry can remain in the list; check
+its `revoked` flag. Treat `revocation_pending` as incomplete.
 Retire every mailbox and dedicated relay for the device on their respective
 hosts. Rotate any shared external TURN credentials separately. Review the
 device's independent Tailscale access and any signed-in app accounts too.

@@ -182,8 +182,11 @@ They remain on loopback until you explicitly set a listener and certificate.
 Use only one include at a time. Follow the printed commands with your local
 node port and reviewed binaries. Replace `invite.conf` with `active.conf`
 once the phone has received and verified the approval. Switching earlier
-blocks the one-time `receive` request. On failure, check for a partial
-directory, retire initialized services and start fresh. Retire a relay
+blocks the one-time `receive` request. If login fails **after** verified
+approval, first [check for a saved pairing](../../docs/PRIVATE_ROUTES.md#if-the-first-login-fails).
+Keep the active mailbox for a verified saved pairing. For incomplete
+setup or an abandoned grant, check for a partial directory, retire
+initialized services and start fresh. Retire a relay
 with `oq-relay retire phone1/relay` and the mailbox with
 `oq-mailbox retire phone1/mailbox`. Revoke the grant separately on the hub.
 
