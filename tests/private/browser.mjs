@@ -212,7 +212,24 @@ fleet=false
   const mailbox = nginx
     ? await nginxMailbox({ nginx, dir, env, cert, processes, mailboxRequest, t })
     : `https://mail.${zone}`;
+  await page.fill("#origin", "https://old.example");
+  await page.fill("#token", "b".repeat(64));
   await page.fill("#origin", mailbox);
+  assert.equal(await page.inputValue("#token"), "");
+  await page.click("#network summary");
+  await page.check("#relayOnly");
+  await page.fill("#ice", "turns:relay.example:5349?transport=tcp");
+  await page.fill("#turnUser", "old");
+  await page.fill("#turnPassword", "fixture");
+  await page.fill("#turnUser", "client");
+  assert.equal(await page.inputValue("#turnPassword"), "");
+  await page.fill("#turnPassword", "fixture");
+  await page.fill("#ice", "");
+  assert.equal(await page.inputValue("#turnUser"), "");
+  assert.equal(await page.inputValue("#turnPassword"), "");
+  assert(await page.isChecked("#relayOnly"));
+  await page.uncheck("#relayOnly");
+  await page.click("#network summary");
   assert(!await page.isChecked("#remember"));
   await page.check("#remember");
   const login = async (name = "pair") => {
@@ -222,6 +239,8 @@ fleet=false
   await login();
   await page.waitForSelector("#connect:enabled");
   assert.match(await page.innerText("#status"), /offer may have arrived/);
+  assert.match(await page.innerText("#status"), /Pairing saved/);
+  assert(await page.isEnabled("#token"));
   assert.deepEqual(attempts, [1]);
   await page.reload();
   await page.click("#restore");

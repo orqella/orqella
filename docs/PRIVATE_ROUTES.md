@@ -72,7 +72,12 @@ ORQELLA_TEST_DAEMON="$PWD/target/debug/orqella" \
   node --test shell-kit/conformance/check-http.mjs
 ```
 
-The workflow has no signing or deployment step.
+The workflow uses throwaway keys to exercise signature verification and
+the operator packaging rehearsal. It has no production signing credentials
+and cannot deploy. The separate sharing lab exercises signed module mirrors
+and encrypted task lists with disposable identities. Enrolling a device
+does not join a room or trust a module publisher. See `docs/LICENSING.md`
+and `docs/SHARING_LAB.md` in the Core checkout.
 
 Optionally set `OQ_TEST_NGINX` to an absolute path to a trusted nginx
 executable to run the browser test through the sample mailbox proxy.
