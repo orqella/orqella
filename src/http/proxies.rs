@@ -125,6 +125,15 @@ pub(super) async fn remote_proxy(
     let Ok(destination) = state.destination_lease(&peer) else {
         return StatusCode::FORBIDDEN.into_response();
     };
+    let prefix = "proxy".to_string();
+    #[cfg(feature = "private-route")]
+    let prefix = match request.extensions().get::<peer_apps::Checked>() {
+        Some(condition) => match condition.prefix(&state, &peer, &node, &mount) {
+            Some(value) if host_mode => value,
+            _ => return StatusCode::PRECONDITION_FAILED.into_response(),
+        },
+        None => prefix,
+    };
     if request.headers().contains_key(header::UPGRADE) {
         let (mut parts, _body) = request.into_parts();
         let ws: WebSocketUpgrade =
@@ -168,7 +177,7 @@ pub(super) async fn remote_proxy(
             .replacen("http://", "ws://", 1)
             .replacen("https://", "wss://", 1);
         let target = format!(
-            "{}/api/v1/peer/proxy/{}/{}{}",
+            "{}/api/v1/peer/{prefix}/{}/{}{}",
             ws_base.trim_end_matches('/'),
             mount,
             raw_rest.trim_start_matches('/'),
@@ -191,10 +200,26 @@ pub(super) async fn remote_proxy(
         if host_mode {
             proxy::app_socket_headers(&parts.headers, headers);
         }
+        let connector = state.peer_ws_connector();
+        #[cfg(feature = "private-route")]
+        let connector = if prefix != "proxy" {
+            if !launches::same_route(&state, &node, &peer) {
+                return StatusCode::PRECONDITION_FAILED.into_response();
+            }
+            match connector {
+                Some(connector) => Some(connector),
+                None => match crate::update::hub_tls() {
+                    Ok(tls) => Some(tokio_tungstenite::Connector::Rustls(Arc::new(tls))),
+                    Err(_) => return StatusCode::BAD_GATEWAY.into_response(),
+                },
+            }
+        } else {
+            connector
+        };
         return websocket_upgrade(
             (ws, parts.headers),
             upstream,
-            state.peer_ws_connector(),
+            connector,
             None,
             destination,
             None,
@@ -207,7 +232,7 @@ pub(super) async fn remote_proxy(
         .map(|q| format!("?{q}"))
         .unwrap_or_default();
     let target = format!(
-        "{}/api/v1/peer/proxy/{}/{}{}",
+        "{}/api/v1/peer/{prefix}/{}/{}{}",
         peer_url.trim_end_matches('/'),
         mount,
         raw_rest.trim_start_matches('/'),
@@ -237,6 +262,9 @@ pub(super) async fn remote_proxy(
                 | "x-orqella-bootstrap"
                 | "x-orqella-bridge-token"
                 | "x-orqella-peer-token"
+                | "x-orqella-private-target"
+                | "x-orqella-fleet-node"
+                | "x-orqella-fleet-login"
                 | "x-orqella-app-mode"
                 | "x-orqella-app-handoff"
         ) {
@@ -250,11 +278,15 @@ pub(super) async fn remote_proxy(
     if parts.extensions.get::<proxy::AppHandoff>().is_some() {
         builder = builder.header("X-Orqella-App-Handoff", "1");
     }
-    let upstream = match builder
+    let send = builder
         .body(reqwest::Body::wrap_stream(proxy::limited_body(body)))
-        .send()
-        .await
-    {
+        .send();
+    let upstream = match tokio::select! {
+        biased;
+        _ = access_revoked(crate::pairing::current_access()) => return StatusCode::FORBIDDEN.into_response(),
+        _ = access_revoked(destination.clone().map(AccessLease::Peer)) => return StatusCode::FORBIDDEN.into_response(),
+        result = send => result,
+    } {
         Ok(response) => response,
         Err(_) => return (StatusCode::BAD_GATEWAY, "remote proxy failed").into_response(),
     };

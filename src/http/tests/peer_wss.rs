@@ -39,6 +39,9 @@ pub(in crate::http) fn tls(root: &std::path::Path) -> (TlsAcceptor, ClientConfig
     let key = PrivateKeyDer::from_pem_file(root.join("key.pem")).unwrap();
     let mut roots = RootCertStore::empty();
     roots.add(cert.clone()).unwrap();
+    // Match main's explicit provider selection even when WebRTC also
+    // enables ring transitively. The WSS client uses the process default.
+    let _ = crate::tls_provider().install_default();
     let server = ServerConfig::builder()
         .with_no_client_auth()
         .with_single_cert(vec![cert], key)

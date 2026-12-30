@@ -1,0 +1,16 @@
+#!/usr/bin/env bash
+# Local Linux builds only. Does not install, start services or contact Freenet.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+case "${1:-debug}" in
+  debug) mode=debug; flags=() ;;
+  release) mode=release; flags=(--release) ;;
+  *) echo "usage: bash rendezvous/build-local [debug|release]" >&2; exit 2 ;;
+esac
+test -f web/package.json || { echo 'Initialize the pinned web submodule first.' >&2; exit 1; }
+export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$PWD/target}"
+target=$(realpath -m "$CARGO_TARGET_DIR")
+bash rendezvous/build-contract "$target/private-wasm"
+cargo build --manifest-path rendezvous/Cargo.toml --locked "${flags[@]}"
+cargo build --locked --features private-route "${flags[@]}"
+echo "Built $target/$mode/{orqella,orqella-freenet}"

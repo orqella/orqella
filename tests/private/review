@@ -1,0 +1,36 @@
+#!/usr/bin/env bash
+# Offline packaging rehearsal. Only the test signer sees its throwaway key.
+set -euo pipefail
+umask 077
+[[ $# == 2 && $EUID != 0 ]]
+stage=$(realpath -m "$1")
+licenses=$(realpath "$2")
+cd "$(dirname "$0")/../.."
+[[ $stage != "$PWD" && $stage != "$PWD/"* && ! -e $stage && ! -L $stage ]]
+[[ -z $(git status --porcelain --untracked-files=normal) ]]
+[[ $(minisign -v 2>&1) == 'minisign 2.0.1' ]]
+mkdir -m 700 "$stage"
+export CARGO_NET_OFFLINE=true GOPROXY=off LC_ALL=C
+for id in a b; do
+  bash rendezvous/review-source "$stage/src-$id" "$licenses"
+  bash "$stage/src-$id/rebuild-review" "$stage/build-$id" release
+  bash rendezvous/relay/build "$stage/relay-$id"
+done
+python3 tests/private/review.py "$stage" > "$stage/review.json"
+bash tests/private/prepare-phone "$stage/build-a/operator-review" "$stage/relay-a/oq-relay" ${OQ_TEST_NGINX:+"$OQ_TEST_NGINX"}
+keydir=$(mktemp -d)
+trap 'rm -rf -- "$keydir"' EXIT
+signer=$(realpath "$(command -v minisign)")
+sign() { env -i HOME="$keydir" "$signer" "$@"; }
+sign -G -W -s "$keydir/test.key" -p "$stage/test.pub" >/dev/null
+comment="private-review-only:$(git rev-parse HEAD)"
+sign -S -s "$keydir/test.key" -m "$stage/review.json" -x "$stage/review.json.minisig" -t "$comment"
+verify() {
+  sign -VHQ -m "$1" -x "$stage/review.json.minisig" -p "$stage/test.pub"
+}
+actual=$(verify "$stage/review.json")
+[[ $actual == "$comment" ]]
+sed 's/"hold"/"approved"/' "$stage/review.json" > "$keydir/changed"
+if verify "$keydir/changed" >/dev/null 2>&1; then exit 1; fi
+echo 'PASS two independent rebuilds, licensing inventories, disposable signature and changed report refusal'
+echo 'Distribution held. No release key, installation, upload or review approval.'

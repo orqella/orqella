@@ -1,0 +1,91 @@
+#!/usr/bin/env bash
+# Local licensing and offline rebuild review only. No upload or installer.
+set -euo pipefail
+umask 077
+out=$(realpath -m "${1:?supply a new directory outside this checkout}")
+texts=${2:-/usr/share/licenses/spdx}
+texts=$(realpath "$texts")
+cd "$(dirname "$0")/.."
+[[ $out != "$PWD" && $out != "$PWD/"* ]] || exit 1
+paths=(LICENSE rendezvous/{Cargo.toml,Cargo.lock,README.md,build-contract,rebuild-review,src,notices,contract/{Cargo.toml,Cargo.lock,src},mailbox/{Cargo.toml,Cargo.lock,src,WIRE.md,nginx.conf.example,prepare-phone}})
+git diff --quiet HEAD -- "${paths[@]}" || { echo "Commit adapter changes before review" >&2; exit 1; }
+mkdir -- "$out"
+git archive HEAD -- "${paths[@]}" | tar -x -C "$out"
+git rev-parse HEAD > "$out/REVISION"
+mkdir "$out/licenses" "$out/.cargo"
+cp "$texts"/{Apache-2.0,LGPL-3.0-only,GPL-3.0-only}.txt "$out/licenses/"
+mv "$out/rendezvous/rebuild-review" "$out/"
+cd "$out"
+rustc -Vv > TOOLCHAIN
+cargo -V >> TOOLCHAIN
+cargo vendor --locked --offline --versioned-dirs --manifest-path rendezvous/Cargo.toml \
+  --sync rendezvous/contract/Cargo.toml --sync rendezvous/mailbox/Cargo.toml vendor > .cargo/config.toml
+grep -Fxq 'directory = "vendor"' .cargo/config.toml
+python3 - <<'PY'
+import hashlib
+import json
+from pathlib import Path
+import tomllib
+
+root = Path("rendezvous")
+packages = {}
+for project in (root, root / "contract", root / "mailbox"):
+    lock = tomllib.loads((project / "Cargo.lock").read_text())
+    for crate in lock["package"]:
+        if "source" not in crate:
+            continue
+        if crate["source"] != "registry+https://github.com/rust-lang/crates.io-index":
+            raise SystemExit("unexpected dependency source")
+        key = f"{crate['name']}-{crate['version']}"
+        folder = Path("vendor") / key
+        if json.loads((folder / ".cargo-checksum.json").read_text())["package"] != crate["checksum"]:
+            raise SystemExit(f"checksum mismatch: {key}")
+        if key not in packages:
+            meta = tomllib.loads((folder / "Cargo.toml").read_text())["package"]
+            notices = sorted(str(p) for p in folder.rglob("*") if p.is_file() and
+                             p.name.lower().startswith(("license", "licence", "copying", "authors",
+                                                        "copyright", "notice", "patents", "unlicense")))
+            sources = sorted(str(p) for p in folder.rglob("*.rs") if p.is_file() and
+                             b"copyright " in p.read_bytes()[:4096].lower()) if not notices else []
+            packages[key] = {"license": meta.get("license"), "license_file": meta.get("license-file"),
+                             "repository": meta.get("repository"), "copyright_sources": sources,
+                             "checksum": crate["checksum"], "projects": [], "notices": notices}
+        packages[key]["projects"].append(str(project))
+if set(packages) != {p.name for p in Path("vendor").iterdir()}:
+    raise SystemExit("unexpected vendored packages")
+
+# Keep upstream supplements separate from Cargo's checksummed sources.
+notices = root / "notices"
+indexed = set()
+for name, pin in tomllib.loads((notices / "index.toml").read_text()).items():
+    crate = pin["crate"]
+    folder = Path("vendor") / crate
+    if crate not in packages or json.loads((folder / ".cargo_vcs_info.json").read_text())["git"]["sha1"] != pin["revision"]:
+        raise SystemExit(f"recheck upstream notices after dependency change: {crate}")
+    item = packages[crate]
+    base = f"{item['repository']}/blob/{pin['revision']}"
+    if "submodule" in pin:
+        parent = (folder / "aws-lc/LICENSE").read_bytes()
+        if hashlib.sha256(parent).hexdigest() != pin["license_sha256"]:
+            raise SystemExit("recheck AWS-LC license references")
+        base = pin["submodule"].replace("/tree/", "/blob/")
+    for filename, source in pin.get("files", {name: pin}).items():
+        path = notices / f"{filename}.txt"
+        if hashlib.sha256(path.read_bytes()).hexdigest() != source["sha256"]:
+            raise SystemExit(f"unexpected upstream notice bytes: {path}")
+        if "submodule" in pin and f"See {source['path']}.".encode() not in parent:
+            raise SystemExit(f"unrecognized AWS-LC reference: {path}")
+        indexed.add(path)
+        item.setdefault("supplements", []).append({
+            "file": str(path), "sha256": source["sha256"], "crate_revision": pin["revision"],
+            "url": f"{base}/{source['path']}", "reference": source["path"] if "submodule" in pin else None,
+        })
+if indexed != set(notices.glob("*.txt")):
+    raise SystemExit("unindexed upstream notices")
+Path("REVIEW.json").write_text(json.dumps(packages, sort_keys=True, indent=2) + "\n")
+print(f"{len(packages)} locked dependencies. Review declarations and nested licenses manually.")
+for key, item in sorted(packages.items()):
+    if not item["notices"] or not item["license"] or "LGPL" in item["license"] or " AND " in item["license"]:
+        print("Review:", key, item["license"], len(item["notices"]), "candidate notice files")
+PY
+find . -type f ! -path ./SHA256SUMS -print0 | LC_ALL=C sort -z | xargs -0 sha256sum > SHA256SUMS

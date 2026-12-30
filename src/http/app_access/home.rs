@@ -151,6 +151,8 @@ fn owner(state: &AppState, access: &Access, route: &HomeApp, key: &str) -> Optio
     let lease = grant.owner(
         state,
         &Target {
+            #[cfg(feature = "private-route")]
+            checked: None,
             host: route.app_host.clone(),
             mount: route.mount.clone(),
             node: "local".into(),

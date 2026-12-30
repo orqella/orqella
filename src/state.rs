@@ -91,6 +91,10 @@ pub struct AppState {
     pub(crate) app_access: Mutex<crate::http::app_access::Access>,
     ws_tokens: RwLock<HashMap<String, Vec<SocketGrant>>>,
     pub(crate) pairing_lock: Mutex<()>,
+    #[cfg(feature = "private-route")]
+    pub(crate) phone_invitation: tokio::sync::Mutex<Option<crate::private_route::Pending>>,
+    #[cfg(feature = "private-route")]
+    pub(crate) private_listeners: crate::private_route::Listeners,
     /// Validated peer embed declarations from the latest dashboard inventory.
     /// Public module bootstraps never start peer requests.
     pub(crate) peer_frames: RwLock<HashMap<String, PeerFramePolicy>>,
@@ -139,6 +143,10 @@ impl AppState {
     }
 
     pub async fn new(paths: Paths, mut config: Config) -> Result<Arc<Self>> {
+        #[cfg(feature = "private-route")]
+        if rustls::crypto::CryptoProvider::get_default().is_none() {
+            let _ = crate::tls_provider().install_default();
+        }
         tighten_runtime_permissions(&paths);
         let modules = Arc::new(ModuleStore::load(paths.clone()).await?);
         let signing_key = signing::load_or_create_key(&paths)?;
@@ -247,6 +255,10 @@ impl AppState {
             app_access: Mutex::default(),
             ws_tokens: RwLock::new(HashMap::new()),
             pairing_lock: Mutex::new(()),
+            #[cfg(feature = "private-route")]
+            phone_invitation: Default::default(),
+            #[cfg(feature = "private-route")]
+            private_listeners: Default::default(),
             peer_frames: RwLock::new(HashMap::new()),
             audit_lock: Mutex::new(()),
             update_lock: tokio::sync::Mutex::new(()),
@@ -1158,6 +1170,10 @@ impl AppState {
             .get(scope)?
             .iter()
             .find(|grant| {
+                #[cfg(feature = "private-route")]
+                if !crate::private_route::permits(grant.owner.as_ref()) {
+                    return false;
+                }
                 crate::pairing::constant_time_eq(grant.token.as_bytes(), supplied.as_bytes())
                     && grant.owner.as_ref().is_none_or(AccessLease::valid)
                     && delegated(&grant.owner) == page

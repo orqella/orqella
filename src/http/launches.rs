@@ -12,7 +12,7 @@ pub(super) fn checked_path(path: Option<&str>) -> Result<String> {
     Ok(clean)
 }
 
-fn route(state: &AppState, id: &str) -> Result<PeerConfig> {
+pub(super) fn route(state: &AppState, id: &str) -> Result<PeerConfig> {
     util::validate_module_id(id)?;
     let peer = state.resolve_peer(id).context("unknown launch target")?;
     let machine = peer.effective_machine_id();

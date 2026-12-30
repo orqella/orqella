@@ -17,6 +17,12 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
+    /// Manage opt-in Freenet / WebRTC routes.
+    #[cfg(feature = "private-route")]
+    Private {
+        #[command(subcommand)]
+        command: PrivateCommand,
+    },
     /// Start the local daemon.
     Serve {
         #[arg(long)]
@@ -479,16 +485,415 @@ enum UpdateCommand {
     },
 }
 
-#[tokio::main]
-async fn main() -> Result<()> {
-    let mut provider = rustls::crypto::aws_lc_rs::default_provider();
-    provider.kx_groups = vec![rustls::crypto::aws_lc_rs::kx_group::X25519MLKEM768];
-    provider
-        .cipher_suites
-        .retain(|suite| suite.tls13().is_some());
-    provider
-        .install_default()
-        .expect("install the TLS provider before creating clients");
+#[cfg(feature = "private-route")]
+#[derive(clap::Args)]
+struct RelayArgs {
+    /// Require this dedicated turns:HOST:PORT?transport=tcp relay for the private route.
+    #[arg(long, requires = "relay_password_file")]
+    pair_relay: Option<String>,
+    /// Protected hub.password on the hub, or client.password for connect.
+    #[arg(long, requires = "pair_relay")]
+    relay_password_file: Option<PathBuf>,
+}
+
+#[cfg(feature = "private-route")]
+impl RelayArgs {
+    fn load(self) -> Result<Option<orqella::private_route::PairRelay>> {
+        match (self.pair_relay, self.relay_password_file) {
+            (Some(url), Some(file)) => Ok(Some(orqella::private_route::PairRelay::from_file(
+                url, &file,
+            )?)),
+            (None, None) => Ok(None),
+            _ => bail!("provide both --pair-relay and --relay-password-file"),
+        }
+    }
+}
+
+#[cfg(feature = "private-route")]
+#[derive(Subcommand)]
+enum PrivateCommand {
+    /// Check an operator's HTTPS mailbox before providing any credentials.
+    CheckMailbox {
+        origin: String,
+        /// Also check this operator's turns:HOST:PORT?transport=tcp listener without credentials.
+        #[arg(long)]
+        pair_relay: Option<String>,
+        /// Check an invitation listener before starting enrollment.
+        #[arg(long, conflicts_with_all = ["web_origin", "hub"])]
+        invite: bool,
+        /// Check CORS for this exact pairing site on an active mailbox.
+        #[arg(long, conflicts_with = "hub")]
+        web_origin: Option<String>,
+        /// Check only the active hub discovery challenge endpoint.
+        #[arg(long)]
+        hub: bool,
+    },
+    /// Hub: authorize one QR invitation in local Settings for five minutes.
+    StageInvite {
+        origin: String,
+        owner_file: PathBuf,
+        /// First check the invitation listener and optional relay without credentials.
+        #[arg(long)]
+        check: bool,
+        /// Keep using this operator for hub discovery after approval.
+        #[arg(long)]
+        https_discovery: bool,
+        #[command(flatten)]
+        relay: RelayArgs,
+    },
+    /// Hub: show a five-minute phone invitation on a private terminal.
+    Invite {
+        name: String,
+        origin: String,
+        owner_file: PathBuf,
+        /// First check the invitation listener and optional relay without credentials.
+        #[arg(long)]
+        check: bool,
+        /// Keep using this operator for hub discovery after approval.
+        #[arg(long)]
+        https_discovery: bool,
+        #[command(flatten)]
+        relay: RelayArgs,
+    },
+    /// Client: create a ten-minute device request.
+    Request { output: PathBuf },
+    /// Hub: authorize full dashboard access for one verified device.
+    Approve {
+        input: PathBuf,
+        fingerprint: String,
+        name: String,
+        output: PathBuf,
+        /// Use a self-hosted HTTPS mailbox for hub discovery.
+        #[arg(long)]
+        hub_origin: Option<String>,
+        #[command(flatten)]
+        relay: RelayArgs,
+    },
+    /// Client: import a verified approval under a new profile name.
+    Import {
+        name: String,
+        input: PathBuf,
+        fingerprint: String,
+    },
+    /// Verify a Tailscale Serve destination against the paired hub key for Auto.
+    LinkTailnet { name: String, origin: String },
+    /// Client: open the dashboard and keep the local gateway running.
+    Connect {
+        name: String,
+        #[command(flatten)]
+        relay: RelayArgs,
+        /// Use this exact HTTPS mailbox origin for private discovery during this run.
+        #[arg(long, requires = "mailbox_token_file", conflicts_with = "tailscale")]
+        mailbox_origin: Option<String>,
+        /// Private file containing only this pair's mailbox bearer.
+        #[arg(long, requires = "mailbox_origin")]
+        mailbox_token_file: Option<PathBuf>,
+        /// Write the sensitive one-use URL as a private JSON file instead of opening a browser.
+        #[arg(long)]
+        url_file: Option<PathBuf>,
+        /// Prefer the last working route for a verified pair of destinations.
+        #[arg(long, conflicts_with_all = ["url_file","tailscale"])]
+        auto: bool,
+        /// Use only the separately verified Tailscale Serve route.
+        #[arg(long, conflicts_with = "url_file")]
+        tailscale: bool,
+        /// End the local gateway when its supervising Desktop process closes stdin.
+        #[arg(long, hide = true, conflicts_with = "url_file")]
+        supervised: bool,
+    },
+    /// Client: list imported profile names without revealing keys.
+    Profiles,
+    /// List the Desktop picker choices. No credentials or host addresses.
+    Choices,
+    /// Hub: list private devices and current revisions.
+    Status,
+    /// Hub: choose "local" or one exact HTTPS mailbox origin for an active device.
+    Discovery {
+        machine_id: String,
+        revision: uuid::Uuid,
+        destination: String,
+    },
+    /// Hub: require one TLS relay for this device, or restore the hub default.
+    Relay {
+        machine_id: String,
+        revision: uuid::Uuid,
+        /// turns:HOST:PORT?transport=tcp or default
+        destination: String,
+        /// Required for a relay URL. Omit for default.
+        password_file: Option<PathBuf>,
+    },
+    /// Hub: create a new restricted mailbox directory for one active pairing.
+    Mailbox {
+        machine_id: String,
+        revision: uuid::Uuid,
+        directory: PathBuf,
+    },
+    /// Hub: disconnect a device and invalidate its sessions.
+    Revoke {
+        machine_id: String,
+        revision: uuid::Uuid,
+    },
+}
+
+#[cfg(feature = "private-route")]
+async fn private_command(paths: &Paths, config: &Config, command: PrivateCommand) -> Result<()> {
+    use orqella::private_route;
+    use reqwest::Method;
+    use serde_json::json;
+    match command {
+        PrivateCommand::CheckMailbox { .. } => unreachable!("mailbox checks precede hub setup"),
+        PrivateCommand::StageInvite {
+            origin,
+            owner_file,
+            check,
+            https_discovery,
+            relay,
+        } => {
+            let mut setup = private_route::Invitation::setup(&origin, &owner_file)?;
+            setup.https_discovery = https_discovery;
+            setup.pair_relay = relay.load()?;
+            if check {
+                setup.check_listeners().await?;
+            }
+            let result = daemon_json(
+                paths,
+                config,
+                Method::POST,
+                "/api/v1/private/stage",
+                Some(serde_json::to_value(setup)?),
+            )
+            .await?;
+            anyhow::ensure!(result["staged"] == true, "invitation was not staged");
+            println!(
+                "Open this hub with orqella open. Within five minutes, select Settings → General → Private network → Invite a phone and check {origin}."
+            );
+        }
+        PrivateCommand::Invite {
+            name,
+            origin,
+            owner_file,
+            check,
+            https_discovery,
+            relay,
+        } => {
+            let relay = relay.load()?;
+            let mut setup = private_route::Invitation::setup(&origin, &owner_file)?;
+            setup.pair_relay = relay.clone();
+            if check {
+                setup.check_listeners().await?;
+            }
+            let invitation = private_route::Invitation::scan(setup, &name).await?;
+            let request = invitation.confirm(&name).await?;
+            let mut input = json!({"request":request,"name":name,"kind":"mobile"});
+            if let Some(relay) = relay {
+                input["pair_relay"] = json!(relay);
+            }
+            if https_discovery {
+                input["hub_origin"] = origin.into();
+            }
+            let approval = daemon_json(
+                paths,
+                config,
+                Method::POST,
+                "/api/v1/private/approve",
+                Some(input),
+            )
+            .await
+            .context("Check private status and revoke any unexpected grant before restarting.")?;
+            let digest = invitation.publish(approval).await.context(
+                "Delivery uncertain. Revoke the new grant and retire the mailbox before starting over.")?;
+            println!(
+                "Compare this approval fingerprint on the phone before connecting:\n{digest}\nIf the phone did not receive it or the values differ, revoke the grant and retire the mailbox."
+            );
+        }
+        PrivateCommand::Request { output } => println!(
+            "Request fingerprint: {}",
+            private_route::request(paths, &output)?
+        ),
+        PrivateCommand::Approve {
+            input,
+            fingerprint,
+            name,
+            output,
+            hub_origin,
+            relay,
+        } => {
+            if output.try_exists()? {
+                bail!("approval output already exists");
+            }
+            let request = private_route::verify_file(&input, &fingerprint)?;
+            let mut approval = json!({"request":request,"name":name});
+            if let Some(relay) = relay.load()? {
+                approval["pair_relay"] = json!(relay);
+            }
+            if let Some(origin) = hub_origin {
+                approval["hub_origin"] = origin.into();
+            }
+            let reply = daemon_json(
+                paths,
+                config,
+                Method::POST,
+                "/api/v1/private/approve",
+                Some(approval),
+            )
+            .await?;
+            let digest = private_route::save_approval(&output, &reply).context(
+                "Device approved but file not saved. Use private status and revoke before retrying.",
+            )?;
+            println!("Approval fingerprint: {digest}");
+        }
+        PrivateCommand::Import {
+            name,
+            input,
+            fingerprint,
+        } => {
+            private_route::import(paths, &name, &input, &fingerprint)?;
+            println!("Imported {name}. Use orqella private connect {name}");
+        }
+        PrivateCommand::LinkTailnet { name, origin } => {
+            private_route::link_tailnet(paths, &name, &origin).await?;
+            println!(
+                "Verified the same hub on both routes. Use orqella private connect {name} --auto"
+            );
+        }
+        PrivateCommand::Choices => println!(
+            "{}",
+            serde_json::to_string(&private_route::choices(paths)?)?
+        ),
+        PrivateCommand::Connect {
+            name,
+            relay,
+            mailbox_origin,
+            mailbox_token_file,
+            url_file,
+            auto,
+            tailscale,
+            supervised,
+        } => {
+            use private_route::Choice;
+            let choice = if auto {
+                Choice::Auto
+            } else if tailscale {
+                Choice::Tailscale
+            } else {
+                Choice::Private
+            };
+            anyhow::ensure!(
+                !tailscale || relay.pair_relay.is_none(),
+                "a dedicated relay is only for private connections"
+            );
+            let connect = private_route::connect(
+                paths,
+                &name,
+                url_file.as_deref(),
+                open_url,
+                choice,
+                relay
+                    .pair_relay
+                    .as_deref()
+                    .zip(relay.relay_password_file.as_deref()),
+                mailbox_origin.as_deref().zip(mailbox_token_file.as_deref()),
+            );
+            if supervised {
+                let (tx, closed) = tokio::sync::oneshot::channel();
+                std::thread::spawn(move || {
+                    let _ = std::io::Read::read(&mut std::io::stdin(), &mut [0u8]);
+                    let _ = tx.send(());
+                });
+                tokio::select! { biased; _=closed=>{},result=connect=>result? }
+            } else {
+                connect.await?
+            }
+        }
+        PrivateCommand::Profiles => {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&private_route::profiles(paths)?)?
+            );
+        }
+        PrivateCommand::Discovery {
+            machine_id,
+            revision,
+            destination,
+        } => {
+            let reply = daemon_json(paths, config, Method::POST, "/api/v1/private/discovery",
+                Some(json!({"pairing":{"machine_id":machine_id,"revision":revision},"destination":destination}))).await?;
+            anyhow::ensure!(reply["saved"] == true, "discovery setting was not saved");
+            println!(
+                "Saved {destination} for future offers from {machine_id}. Test a new login to verify connectivity."
+            );
+        }
+        PrivateCommand::Relay {
+            machine_id,
+            revision,
+            destination,
+            password_file,
+        } => {
+            let choice = match (destination.as_str(), password_file) {
+                ("default", None) => json!("default"),
+                ("default", Some(_)) => bail!("omit the password file for default"),
+                (_, None) => bail!("provide the protected hub.password file"),
+                (_, Some(file)) => {
+                    json!({"only":private_route::PairRelay::from_file(destination,&file)?})
+                }
+            };
+            let reply=daemon_json(paths,config,Method::POST,"/api/v1/private/relay",
+                Some(json!({"pairing":{"machine_id":machine_id,"revision":revision},"choice":choice}))).await?;
+            anyhow::ensure!(reply["saved"] == true, "relay setting was not saved");
+            println!(
+                "Saved relay settings for future connections from {machine_id}. Existing sessions are unchanged."
+            );
+        }
+        PrivateCommand::Mailbox {
+            machine_id,
+            revision,
+            directory,
+        } => {
+            let keys = daemon_json(
+                paths,
+                config,
+                Method::POST,
+                "/api/v1/private/mailbox-keys",
+                Some(json!({"machine_id": machine_id, "revision": revision})),
+            )
+            .await?;
+            private_route::provision_mailbox(&directory, &machine_id, keys)?;
+            println!(
+                "Created client.pub, hub.pub and token. Deliver the credential privately. No service was started."
+            );
+        }
+        PrivateCommand::Status => {
+            let reply = daemon_json(paths, config, Method::GET, "/api/v1/pairing", None).await?;
+            let devices: Vec<_> = reply["devices"]
+                .as_array()
+                .context("invalid device list")?
+                .iter()
+                .filter(|d| d["transport"] == "webrtc")
+                .collect();
+            println!("{}", serde_json::to_string_pretty(&devices)?);
+        }
+        PrivateCommand::Revoke {
+            machine_id,
+            revision,
+        } => {
+            if !machine_id.starts_with("rtc-") {
+                bail!("expected a private device id");
+            }
+            daemon_json(
+                paths,
+                config,
+                Method::POST,
+                "/api/v1/pairing/revoke",
+                Some(json!({"machine_id":machine_id,"revision":revision})),
+            )
+            .await?;
+            println!("Revoked {machine_id}");
+        }
+    }
+    Ok(())
+}
+
+fn init_logging() {
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()
@@ -496,10 +901,51 @@ async fn main() -> Result<()> {
         )
         .with_target(false)
         .with_writer(std::io::stderr)
+        // The fallback prints to the same stderr and can panic if the
+        // launcher closed its pipe. Keep normal events and filters intact.
+        .log_internal_errors(false)
         .compact()
         .init();
+}
 
+#[tokio::main]
+async fn main() -> Result<()> {
+    orqella::tls_provider()
+        .install_default()
+        .expect("install the TLS provider before creating clients");
+    init_logging();
     let cli = Cli::parse();
+    #[cfg(feature = "private-route")]
+    if let Some(Command::Private {
+        command:
+            PrivateCommand::CheckMailbox {
+                origin,
+                pair_relay,
+                invite,
+                web_origin,
+                hub,
+            },
+    }) = &cli.command
+    {
+        use orqella::private_route::{MailboxCheck, check_listeners};
+        let check = if *invite {
+            MailboxCheck::Invitation
+        } else if *hub {
+            MailboxCheck::Hub
+        } else if let Some(site) = web_origin {
+            MailboxCheck::Browser(site)
+        } else {
+            MailboxCheck::Client
+        };
+        let result = check_listeners(origin, check, pair_relay.as_deref()).await?;
+        if pair_relay.is_some() {
+            println!("Relay TLS verified. TURN authorization and allocation remain unchecked.");
+        }
+        println!(
+            "{result} No credentials sent. Pairing, overlay delivery and ICE remain unchecked."
+        );
+        return Ok(());
+    }
     if let Some(Command::Skill { install, dir }) = &cli.command {
         if *install {
             install_skill(dir.as_deref())?;
@@ -708,6 +1154,8 @@ async fn main() -> Result<()> {
         #[cfg(unix)]
         Command::Hosts { command } => hosts_command(command, &config)?,
         Command::Tailnet { command } => tailnet_command(&paths, &config, command).await?,
+        #[cfg(feature = "private-route")]
+        Command::Private { command } => private_command(&paths, &config, command).await?,
         Command::Pair {
             connect,
             url,
@@ -2421,6 +2869,9 @@ fn backup_create(paths: &Paths, output: Option<PathBuf>, omit_damaged_shells: bo
         eprintln!("partial backup · omitted {release}");
     }
     println!("backup written to {}", written.display());
+    if paths.data_dir.join("private-route").exists() {
+        println!("private     Device approvals, keys and counters stay on this hub.");
+    }
     println!(
         "warning: this archive contains live peer credentials, identity keys, and module data; store it like a password."
     );
@@ -2554,6 +3005,11 @@ async fn restore_reviewed(
         );
     }
 
+    if paths.data_dir.join("private-route").exists() {
+        println!(
+            "private     Currently approved private devices will have access to restored data. Revoke lost devices before restoring."
+        );
+    }
     if !yes && existing_local_state(paths) {
         print!(
             "Restore shell choices and replace the current Orqella config, themes, modules, and module data with this backup? [y/N] "
@@ -2607,6 +3063,13 @@ async fn restore_reviewed(
         println!(
             "pairings    {} revoked or replaced on this hub stayed blocked. Pair again to grant access.",
             report.blocked_pairings
+        );
+    }
+    if report.kept_private != 0 || report.skipped_private != 0 {
+        println!(
+            "private     {} kept; {} skipped. Review private access on this hub.",
+            count_label(report.kept_private, "local approval", "local approvals"),
+            count_label(report.skipped_private, "archive entry", "archive entries")
         );
     }
     if !report.shell_notes.is_empty() {
@@ -2895,6 +3358,78 @@ fn check_interactions(path: &Path, manifest: &modules::Manifest, preview: bool) 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn tracing_survives_closed_launcher_pipe() {
+        const CHILD: &str = "ORQELLA_TEST_CLOSED_LOG";
+        if std::env::var_os(CHILD).is_some() {
+            init_logging();
+            assert!(tracing::enabled!(tracing::Level::DEBUG));
+            tracing::debug!("test diagnostic");
+            println!("continued after trace");
+            return;
+        }
+        let (reader, writer) = std::io::pipe().unwrap();
+        drop(reader);
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "tests::tracing_survives_closed_launcher_pipe",
+                "--nocapture",
+            ])
+            .env(CHILD, "1")
+            .env("RUST_LOG", "debug")
+            .stderr(writer)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        assert!(String::from_utf8_lossy(&output.stdout).contains("continued after trace"));
+    }
+
+    #[cfg(feature = "private-route")]
+    #[test]
+    fn listener_check_needs_no_password_but_invitation_does() {
+        let url = "turns:relay.example:5349?transport=tcp";
+        let probe = [
+            "orqella",
+            "private",
+            "check-mailbox",
+            "https://mail.example",
+            "--invite",
+            "--pair-relay",
+            url,
+        ];
+        let password = ["--relay-password-file", "hub.password"];
+        assert!(Cli::try_parse_from(probe).is_ok());
+        assert!(Cli::try_parse_from(probe.into_iter().chain(password)).is_err());
+        for verb in ["stage-invite", "invite"] {
+            let mut args = vec!["orqella", "private", verb];
+            if verb == "invite" {
+                args.push("Phone");
+            }
+            args.extend(["https://mail.example", "owner", "--check"]);
+            assert!(Cli::try_parse_from(&args).is_ok());
+            args.extend(["--pair-relay", url]);
+            assert!(Cli::try_parse_from(&args).is_err());
+            args.extend(password);
+            assert!(Cli::try_parse_from(&args).is_ok());
+        }
+    }
+
+    #[cfg(feature = "private-route")]
+    #[test]
+    fn private_mailbox_requires_both_flags_and_a_private_route() {
+        let base = ["orqella", "private", "connect", "desk"];
+        let origin = ["--mailbox-origin", "https://mail.example"];
+        let file = ["--mailbox-token-file", "token"];
+        assert!(Cli::try_parse_from(base.into_iter().chain(origin)).is_err());
+        assert!(Cli::try_parse_from(base.into_iter().chain(file)).is_err());
+        let args = base.into_iter().chain(origin).chain(file);
+        assert!(Cli::try_parse_from(args.clone()).is_ok());
+        assert!(Cli::try_parse_from(args.clone().chain(["--auto"])).is_ok());
+        assert!(Cli::try_parse_from(args.chain(["--tailscale"])).is_err());
+    }
 
     #[test]
     fn cli_parses_core_commands_and_defaults() {

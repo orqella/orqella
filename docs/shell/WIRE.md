@@ -102,6 +102,27 @@ URLs and tickets out of diagnostics and module events.
 
 ## HTTP conventions
 
+Private connectivity is optional. Check `private.enrollment` before
+reading or saving network settings and approving a device. Check
+`private.invitation` separately before offering phone enrollment. These
+dashboard operations require a local owner session established through
+`orqella open`. Treat QR images, approvals and TURN credentials as secrets:
+keep them out of storage, diagnostics and module messages. Review the
+staged origin and optional relay before `begin`, use the returned ID for
+`read` and `approve`, and compare the complete fingerprints. Reconcile
+uncertain outcomes in the device list; never replay approval.
+
+Send compact JSON. The request limits are 1,024 bytes for invitation
+actions, 8,192 for manual approval and 65,536 for network settings.
+The normalized settings must also fit in 32,768 bytes. A 422 on a network
+read means the stored settings need repair. A 410 on an invitation means
+there is no current invitation.
+
+The inventory also includes administrator-only staging, key export and
+per-device policy, the cookie-free Serve proof, the private gateway's
+app lookup and authenticated peer routes. These are outside the dashboard
+client. See [Private routes](../PRIVATE_ROUTES.md).
+
 - `openapi.json` is the privileged dashboard surface plus passive session
   status. `operations.json` is an audience inventory, **not** a list of
   things to call. A `+` read in the source registry requires the marker.

@@ -1,0 +1,130 @@
+#!/usr/bin/env bash
+# Run from the generated review directory, never against live services.
+set -euo pipefail
+umask 077
+out=$(realpath -m "${1:?supply a new output directory}")
+mode=${2:-debug}
+case "$mode" in
+  debug) flags=() ;;
+  release) flags=(--release) ;;
+  *) echo "Expected debug or release" >&2; exit 2 ;;
+esac
+[[ $# -le 2 ]]
+cd "$(dirname "$0")"
+[[ $out != "$PWD" && $out != "$PWD/"* ]] || exit 1
+sha256sum --quiet -c SHA256SUMS
+mkdir -- "$out"
+export CARGO_HOME="$out/cargo" CARGO_TARGET_DIR="$out/target" CARGO_NET_OFFLINE=true
+mkdir "$CARGO_HOME" "$out/source"
+cp -R rendezvous "$out/source/"
+bash "$out/source/rendezvous/build-contract" "$CARGO_TARGET_DIR" "$PWD/vendor" "$out/contract.jsonl"
+# Keep local directory names out of native Rust diagnostics too. Set these
+# only after the register build, which has its own protocol-critical flags.
+paths=("--remap-path-prefix=$PWD/vendor=/crates"
+       "--remap-path-prefix=$out/source=/source"
+       "--remap-path-prefix=$CARGO_TARGET_DIR=/target"
+       "--remap-path-prefix=$(rustc --print sysroot)=/toolchain")
+export CARGO_ENCODED_RUSTFLAGS
+CARGO_ENCODED_RUSTFLAGS=$(IFS=$'\x1f'; echo "${paths[*]}")
+cargo build --frozen "${flags[@]}" --manifest-path "$out/source/rendezvous/Cargo.toml" \
+  --message-format=json-render-diagnostics > "$out/helper.jsonl"
+cargo build --frozen "${flags[@]}" --manifest-path "$out/source/rendezvous/mailbox/Cargo.toml" \
+  --message-format=json-render-diagnostics > "$out/mailbox.jsonl"
+
+# Cargo reports build scripts and procedural macros too. Keep those visible;
+# this is evidence of compilation, not proof that any code was linked.
+python3 - "$out" "$mode" <<'PY'
+import json
+from pathlib import Path
+import re
+import sys
+
+out = Path(sys.argv[1])
+mode = sys.argv[2]
+vendor = Path("vendor").resolve()
+packages = json.loads(Path("REVIEW.json").read_text())
+executables = {"helper": "orqella-freenet", "mailbox": "oq-mailbox"}
+for item in packages.values():
+    item["compiled"] = {}
+for name, project in [("contract", "rendezvous/contract"), ("helper", "rendezvous"), ("mailbox", "rendezvous/mailbox")]:
+    local = out / "source" / project / "Cargo.toml"
+    complete = False
+    seen = set()
+    with (out / f"{name}.jsonl").open() as lines:
+        for line in lines:
+            message = json.loads(line)
+            if message["reason"] != "compiler-artifact":
+                continue
+            manifest = Path(message["manifest_path"]).resolve()
+            if manifest == local:
+                if name == "contract":
+                    complete |= "cdylib" in message["target"]["kind"]
+                else:
+                    expected = out / "target" / mode / executables[name]
+                    complete |= message.get("executable") == str(expected)
+                continue
+            key = manifest.parent.name
+            if manifest != vendor / key / "Cargo.toml" or key not in packages or project not in packages[key]["projects"]:
+                raise SystemExit(f"unexpected {name} dependency: {key}")
+            built = packages[key]["compiled"]
+            built[name] = sorted(set(built.get(name, [])) | set(message["target"]["kind"]))
+            seen.add(key)
+    if not complete or not seen:
+        raise SystemExit(f"incomplete {name} artifact report")
+    print(f"{name}: {len(seen)} compiled dependency packages")
+(out / "COMPILED.json").write_text(json.dumps(packages, sort_keys=True, indent=2) + "\n")
+for key, item in packages.items():
+    if not item["notices"]:
+        print(f"{key}: no notice file; compiled for {', '.join(item['compiled']) or 'none of these builds'}")
+
+# Local review material only. Preserve each notice verbatim, even if
+# multiple crates ship the same text. Keep missing files visible.
+stage = out / "operator-review"
+stage.mkdir()
+with (stage / "NOTICE-REVIEW.txt").open("xb") as report:
+    def note(text):
+        report.write((text + "\n").encode())
+    note(f"Local operator review only ({mode}). Redistribution review pending.")
+    note("Includes build dependencies. See COMPILED.json for target kinds and source paths.")
+    note("Review the matching source tree, nested licenses and relinking obligations before distribution.")
+    for key, item in packages.items():
+        if not item["compiled"]:
+            continue
+        note(f"\n=== {key} / {item['license']} / {', '.join(item['compiled'])} ===")
+        supplements = item.get("supplements", [])
+        if not item["notices"]:
+            if not any(s["reference"] is None for s in supplements):
+                note("REVIEW: no packaged notice found. Check the manifest and source headers.")
+            else:
+                note("No packaged notice. Repository license supplied separately below.")
+            for source in item["copyright_sources"]:
+                for line in Path(source).read_bytes()[:4096].splitlines():
+                    if b"copyright " in line.lower():
+                        note(f"{source}: {line.decode()}")
+        references = {}
+        for path in item["notices"]:
+            data = Path(path).read_bytes()
+            note(f"\n--- {path} ---")
+            report.write(data + b"\n")
+            for ref in re.findall(rb"^See (third_party/[\w./-]+/LICENSE)\.$", data, re.M):
+                # A crate and its nested source can repeat the same
+                # notice. Resolve each reference against both locations.
+                references.setdefault((data.rstrip(), ref), []).append(Path(path).parent / ref.decode())
+        supplied = {s["reference"] for s in supplements}
+        for (_, ref), targets in references.items():
+            if ref.decode() not in supplied and not any(target.is_file() for target in targets):
+                note(f"REVIEW: missing referenced file {max(targets, key=lambda p: len(p.parts))}")
+        for supplement in supplements:
+            note(f"\n--- Upstream supplement: {supplement['url']} ---")
+            report.write(Path(supplement["file"]).read_bytes() + b"\n")
+PY
+
+stage="$out/operator-review"
+install -m 700 "$out/target/$mode"/{orqella-freenet,oq-mailbox} "$stage/"
+cp "$out/source/rendezvous/register.wasm" "$out/COMPILED.json" \
+   LICENSE REVISION rendezvous/mailbox/{WIRE.md,nginx.conf.example,prepare-phone} licenses/{Apache-2.0,GPL-3.0-only,LGPL-3.0-only}.txt "$stage/"
+rustc -Vv > "$stage/TOOLCHAIN"
+cargo -V >> "$stage/TOOLCHAIN"
+sha256sum < SHA256SUMS | cut -d' ' -f1 > "$stage/SOURCE-MANIFEST.sha256"
+(cd "$stage" && LC_ALL=C sha256sum -- * > SHA256SUMS)
+echo "Local operator files staged for review. Do not distribute."

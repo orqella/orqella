@@ -16,8 +16,37 @@
 
 ## Default posture
 
+- The optional [single-pair relay](../rendezvous/relay/README.md) is
+  separately authorized and independently retired. Both role passwords
+  are transferable. They give access to opposite-role allocations in the
+  same process. Dashboard authority still requires the per-device proofs.
+  No network service starts automatically. Per-device relay changes require
+  the local administrator and current pairing revision. The hub keeps its
+  password in the protected device record; Settings sees only the address.
+
+- Hub-side HTTPS discovery is opt-in per private device. Only the local
+  administrator chooses the operator. Each poll and publication requires a
+  fresh proof tied to the operator origin, client key, operation and body.
+  The mailbox checks both pinned signing keys and cannot authorize dashboard
+  access. A compromised operator can observe metadata or suppress delivery.
+  Keep the setup, phone and hub interfaces separately scoped. See
+  [the protocol](../rendezvous/mailbox/WIRE.md#optional-https-discovery-for-the-hub).
+
+- In a private-route build, `private stage-invite` sends a setup credential
+  from a protected local file to the administrator-only loopback API.
+  One staging slot expires after five minutes. The dashboard cannot choose
+  the file or destination. Only a local-owner session can show the sensitive
+  QR image; starting replaces the staging ID with a new session-bound ID.
+  Expiry, cancellation or a failed exchange requires a new attempt. Keep the
+  QR and both screens private, compare both full fingerprints and revoke any
+  abandoned grant. Delivery failure after approval does not undo a grant.
+
 - Bind to `127.0.0.1` only.
 - Remote access is expected through the user's Tailscale tailnet or a private network.
+- In a `private-route` build an explicit local administrator approval grants a
+  device full dashboard access independently of the tailnet. Protect the
+  approval file, private device directory and any relay credentials. See
+  [Private routes](PRIVATE_ROUTES.md) for revocation, metadata and limits.
 - Module pages use opaque or dedicated origins, except on the shared-origin
   [public gateway](#tailscale-browser-access). Only use that mode with trusted code.
 

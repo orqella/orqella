@@ -12,6 +12,7 @@ GET /__orqella/open-app.js apps.bookmarkScript public apps js
 POST /__orqella/bootstrap session.bootstrap bootstrap core json
 POST /__orqella/native-session session.native native core json
 POST /__orqella/tailnet-session session.tailnet serve core json
+POST /__orqella/private-binding private.binding serve remote stream
 GET /__orqella/recovery recovery.index public core html
 GET /__orqella/ui/{key} launch.product chooser core html
 GET /__orqella/control.js recovery.control public core js
@@ -131,6 +132,7 @@ GET /api/v1/update/status daemon.status shell administration json
 GET /api/v1/update/peer-status daemon.fleet shell fleet json
 GET /api/v1/proxy/{mount} apps.status shell+ apps json
 POST /api/v1/apps/access apps.access shell apps json
+POST /api/v1/apps/target private.appTarget privateGateway apps json
 POST /api/v1/pages/access pages.access shell modules json
 POST /api/v1/instances instances.resolve shell modules json
 POST /api/v1/instances/access instances.access shell modules json
@@ -157,6 +159,14 @@ POST /api/v1/pairing/connect pairing.connect shell administration json
 POST /api/v1/pairing/revoke pairing.revoke shell administration json
 POST /api/v1/pairing/revoke-all pairing.revokeAll shell administration json
 POST /api/v1/pairing/native/start pairing.native paired administration json
+GET /api/v1/private/network private.network shell administration json
+POST /api/v1/private/network private.saveNetwork shell administration json
+POST /api/v1/private/approve private.approve shell administration json
+POST /api/v1/private/invitation private.invitation shell administration json
+POST /api/v1/private/stage private.stage admin administration json
+POST /api/v1/private/relay private.relay admin administration json
+POST /api/v1/private/discovery private.discovery admin administration json
+POST /api/v1/private/mailbox-keys private.mailboxKeys admin administration json
 GET /api/v1/tailnet tailnet.status shell administration json
 GET /api/v1/tailnet/peers tailnet.peers shell administration json
 GET /api/v1/tailnet/identity tailnet.identity shell administration json
@@ -188,6 +198,9 @@ ANY /n/{node}/p/{mount} remoteApp.redirect app remote stream
 ANY /n/{node}/p/{mount}/ remoteApp.root app remote stream
 ANY /n/{node}/p/{mount}/{*path} remoteApp.path app remote stream
 GET /api/v1/peer/ping peer.ping peer remote json
+GET /api/v1/peer/app-target/{mount} peer.appTarget peer apps json
+ANY /api/v1/peer/checked/{pin}/p/{mount}/ peer.checkedRoot peer apps stream
+ANY /api/v1/peer/checked/{pin}/p/{mount}/{*path} peer.checkedPath peer apps stream
 GET /api/v1/peer/info peer.info peer remote json
 GET /api/v1/peer/launch-target/{node} peer.launchTarget peer remote json
 GET /api/v1/peer/launch-target/{node}/cached peer.cachedLaunchTarget peer remote json

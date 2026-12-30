@@ -1,0 +1,35 @@
+#!/usr/bin/env bash
+# Linux only. No host profile, persistent network, port forwarding or overlay.
+set -euo pipefail
+umask 077
+[[ $EUID != 0 && $(node -v) == v26.13.1 ]]
+here=$(dirname "$(realpath "$0")")
+bin=$(realpath "${1:?Core debug directory}")
+[[ -x $bin/orqella && -x $bin/examples/review_mirror ]]
+extra=()
+case $# in
+  1) mode=offline ;;
+  3)
+    mode=network
+    [[ $(sha256sum < "$2") == '09d0cd66692a5fb5cfcd09938892cc563fb027594bfba570b1538b5a4e365a51  -' ]]
+    [[ $(sha256sum < "$3") == '1a1a1e249fb6c294a9a87019b7c3023eb3de1451e92e761bc85a77e7e579100c  -' ]]
+    extra+=(--ro-bind "$(realpath "$2")" /freenet --ro-bind "$(realpath "$3")" /orqella-freenet)
+    ;;
+  *) exit 2 ;;
+esac
+exec bwrap --unshare-all --uid 0 --gid 0 --cap-add CAP_NET_ADMIN --cap-add CAP_SETPCAP \
+  --die-with-parent --new-session --clearenv --ro-bind /usr /usr --symlink usr/lib /lib \
+  --symlink usr/lib /lib64 --symlink usr/bin /bin --ro-bind /etc/ld.so.cache /etc/ld.so.cache \
+  --dev /dev --proc /proc --tmpfs /tmp --chdir /tmp --setenv HOME /tmp --setenv PATH /usr/bin \
+  --ro-bind "$here" /lab --ro-bind "$(realpath "$(command -v node)")" /usr/bin/node \
+  --ro-bind "$bin/orqella" /core --ro-bind "$bin/examples/review_mirror" /review-mirror \
+  "${extra[@]}" /bin/bash -euc '
+    [[ $(ip -br link | awk "{print \$1}") == lo ]]
+    if [[ $1 == network ]]; then
+      ip link add eth0 type dummy
+      for i in 1 2 3 4; do ip addr add 10.20.0.$i/24 dev eth0; done
+      ip link set eth0 up
+      ip route add default dev eth0
+    fi
+    exec setpriv --bounding-set=-all node /lab/scenario.mjs "$1"
+  ' lab "$mode"

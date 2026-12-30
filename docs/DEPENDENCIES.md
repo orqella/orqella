@@ -16,16 +16,9 @@ cargo fmt --all --check
 cargo clippy --workspace --all-targets -- -D warnings
 ```
 
-`cargo audit` currently has one documented advisory ignore:
-
-- `RUSTSEC-2026-0620` (curve25519-dalek AVX-512 scalar multiplication). The
-  affected backend is only compiled when a build explicitly enables AVX-512;
-  official release builds use the stable baseline. `curve25519-dalek` 5.1.0 is
-  selected where possible, but `ed25519-dalek 2.2` pins 4.1.x, which has no
-  patched 4.x release. Upstream:
-  <https://github.com/dalek-cryptography/curve25519-dalek/issues/934>. Owner:
-  Orqella core maintainers. Remove the ignore when the 4.x consumers can move
-  to 5.1.0 or a patched 4.x.
+There are no advisory ignores. The legacy signature rejection test uses
+`ed25519-dalek` 3 so the Core lockfile can use a single patched
+`curve25519-dalek` version across tests and private connectivity.
 
 Unmaintained-crate warnings are allowed only when the crate is transitive and no
 maintained alternative is available. Each allowed warning must have a comment in

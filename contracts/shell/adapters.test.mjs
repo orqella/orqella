@@ -6,6 +6,7 @@ import { verifyBridge } from "./adapters.mjs";
 test("release gate rejects unofficial hooks and mutable or incomplete adapters", async () => {
   const source = await readFile(new URL("../../client/crates/orqella-desktop-gateway/src/adapter.js", import.meta.url), "utf8");
   verifyBridge(source, "desktop");
+  verifyBridge(source.replace("__PRIVATE_BROWSER__", "yes"), "browser");
   for (const [change, error] of [
     [source + '\nObject.defineProperty(window, "token", {value: 1});', /hidden window property/],
     [source.replace("{ value: adapter }", "{ value: adapter, writable: true }"), /replaceable/],

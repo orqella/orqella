@@ -1,0 +1,82 @@
+#!/usr/bin/env bash
+# Full release check requires both private client checkouts. Public runners
+# explicitly select the subset that uses only Core and Dashboard.
+set -euo pipefail
+if [[ $# == 1 && $1 == --public-only ]]; then
+  public_only=true
+elif [[ $# == 2 && $1 != --public-only ]]; then
+  public_only=false
+  mobile=$(realpath "$1")
+  site=$(realpath "$2")
+else
+  echo "usage: bash tests/private/check <mobile> <website> | --public-only" >&2
+  exit 2
+fi
+cd "$(dirname "$0")/../.."
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT
+pins=tests/private/clients.json
+check_pin() {
+  test "$(git -C "$1" rev-parse HEAD)" = "$2" || { echo "Wrong revision: $1" >&2; exit 1; }
+  git -C "$1" diff --quiet HEAD || { echo "Modified checkout: $1" >&2; exit 1; }
+}
+check_pin web "$(git rev-parse HEAD:web)"
+if ! "$public_only"; then
+  check_pin "$mobile" "$(jq -er .mobile "$pins")"
+  check_pin "$site" "$(jq -er .website "$pins")"
+fi
+test -x "${CHROMIUM_PATH:?set CHROMIUM_PATH}"
+test -f "${PLAYWRIGHT_MODULE:?set PLAYWRIGHT_MODULE}"
+test "$(jq -er .version "$(dirname "$PLAYWRIGHT_MODULE")/package.json")" = "$(jq -er .playwright web/tests/platform.json)"
+export CARGO_TARGET_DIR
+CARGO_TARGET_DIR=$(realpath -m "${CARGO_TARGET_DIR:-target}")
+export CARGO_PROFILE_DEV_DEBUG=0
+bash rendezvous/build-local debug
+cargo build --locked --manifest-path rendezvous/mailbox/Cargo.toml
+for project in rendezvous/contract rendezvous rendezvous/mailbox; do
+  (
+    cd "$project"
+    cargo fmt --all --check
+    cargo clippy --locked --all-targets -- -D warnings
+    cargo test --locked
+  )
+done
+cargo fmt --all --check
+cargo clippy --locked --workspace --all-targets --features private-route -- -D warnings
+cargo test --locked --workspace --features private-route
+(
+  cd rendezvous/relay
+  test -z "$(gofmt -l .)"
+  bash build "$tmp/relay"
+  (cd "$tmp/relay" && sha256sum -c SHA256SUMS)
+  go test -mod=readonly -race -count=1 -timeout=45s ./...
+  go vet -mod=readonly ./...
+  git diff --exit-code HEAD -- go.mod go.sum
+)
+export ORQELLA_TEST_DAEMON="$CARGO_TARGET_DIR/debug/orqella" ORQELLA_SDK="$PWD/src/assets/sdk.js"
+node --test shell-kit/conformance/client.test.mjs
+run_browser_tests() {
+  local root=$1
+  shift
+  (cd "$root" && node --test --test-reporter=tap "$@") | tee "$tmp/results.tap"
+  grep -qx '# skipped 0' "$tmp/results.tap"
+  grep -qx '# todo 0' "$tmp/results.tap"
+  grep -Eq '^# pass [1-9][0-9]*$' "$tmp/results.tap"
+}
+(cd web && run_browser_tests . tests/*.test.mjs)
+if "$public_only"; then
+  echo "Public checks only. Mobile, standalone browser and end-to-end pairing require the full release check."
+  exit 0
+fi
+(
+  cd "$mobile/tsnetbridge"
+  go mod download
+  go test -mod=readonly -race -count=1 ./...
+  go vet -mod=readonly ./...
+  GOOS=js GOARCH=wasm go vet -mod=readonly ./cmd/browser
+  go mod verify
+  bash private-notices native | cmp - ../adapter/PRIVATE-NOTICES.txt
+)
+run_browser_tests "$site" tests/private.test.mjs tests/private-apps.test.mjs
+node tests/private/browser.mjs "$CARGO_TARGET_DIR/debug" "$mobile" "$site"
+git -C "$mobile" diff --exit-code HEAD -- tsnetbridge/go.mod tsnetbridge/go.sum

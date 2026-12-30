@@ -1,0 +1,60 @@
+#!/usr/bin/env bash
+# Offline preparation for one native phone. No service installation or startup.
+set -euo pipefail
+umask 077
+export LC_ALL=C
+fail() { echo "$1" >&2; exit 1; }
+[[ $# -ge 2 ]] || fail 'Usage: bash prepare-phone NAME MAIL_DNS [--https-discovery] [--relay /absolute/path/to/oq-relay]'
+name=$1 host=$2
+shift 2
+hub=0 relay=
+while (($#)); do
+  case "$1" in
+    --https-discovery) [[ $hub == 0 ]] || fail 'Repeated discovery option'; hub=1; shift ;;
+    --relay)
+      [[ $# -ge 2 && -z $relay && $2 == /*/oq-relay && -f $2 && -x $2 && ! -L $2 ]] ||
+        fail 'Supply the absolute path to a reviewed oq-relay executable'
+      relay=$2; shift 2 ;;
+    *) fail 'Unexpected option' ;;
+  esac
+done
+[[ $EUID != 0 && -O . && $(stat -c %a .) == 700 ]] ||
+  fail 'Run as the operator in a private, owned mode-0700 directory'
+[[ $name =~ ^[a-zA-Z0-9][a-zA-Z0-9_-]{0,62}$ ]] || fail 'Use a short local name without paths'
+[[ ${#host} -le 253 && $host == *.* && $host != *. && $host =~ ^[a-z0-9.-]+$ ]] ||
+  fail 'Use a lowercase DNS name without a port or path'
+IFS=. read -ra labels <<< "$host"
+for label in "${labels[@]}"; do
+  [[ $label =~ ^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$ ]] || fail 'Invalid DNS label'
+done
+[[ ! ${host##*.} =~ ^([0-9]+|0x[0-9a-f]*)$ ]] || fail 'Use a DNS name, not an address'
+here=$(dirname "$(realpath "$0")")
+[[ -x $here/oq-mailbox && -x $here/orqella-freenet && -f $here/nginx.conf.example ]] ||
+  fail 'Run the copy in the reviewed operator directory'
+mkdir -- "$name" || fail 'Use a new directory name for each invitation'
+trap 'echo "Incomplete preparation. Do not use or reuse this directory." >&2' ERR
+cd "./$name"
+# Derive both configurations from the same reviewed example. Leave listeners
+# on loopback. The operator must select the external address and certificate.
+for mode in invite active; do
+  awk -v dns="$host" -v hub="$hub" -v mode="$mode" '
+    /# ~\^POST:\/v1\/pair\// { pair++; if (mode != "invite") next; sub(/# ~/, "~") }
+    /# ~\^POST:\/v1\/hub\// { discovery++; if (!hub) next; sub(/# ~/, "~") }
+    { names += gsub(/mail\.example/, dns); client += sub(/\(POST\|OPTIONS\)/, "POST"); print }
+    END { if (names != 2 || client != 1 || pair != 1 || discovery != 1) exit 1 }
+  ' "$here/nginx.conf.example" > "$mode.conf"
+done
+"$here/oq-mailbox" init mailbox
+if [[ -n $relay ]]; then "$relay" init relay; fi
+trap - ERR
+echo "Prepared $name for https://$host:9445. No listeners started."
+echo 'Review invite.conf and active.conf before using a dedicated proxy. Keep the node API private.'
+flags=
+if ((hub)); then flags=" --hub-origin https://$host:9445"; fi
+echo "From $name, start: oq-mailbox 9450 NODE_PORT mailbox --invite$flags"
+echo "Once the phone verifies the approval, switch to active.conf. On restart: oq-mailbox 9450 NODE_PORT mailbox$flags"
+echo 'Hub only: mailbox/owner. After approval, deliver mailbox/token privately to the phone owner for later logins.'
+if [[ -n $relay ]]; then
+  echo 'Relay expires in 24 hours. Hub only: relay/hub.password. Phone only: relay/client.password.'
+fi
+echo 'On failure, revoke any grant on the hub and retire each prepared service before starting over.'

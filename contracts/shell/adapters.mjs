@@ -14,6 +14,7 @@ const mobile = ["appUnavailable", "switchHub", "openConnectionSettings", "discon
   "keepScreenOn", "backgroundKeepAlive", "setKeepScreenOn", "setBackgroundKeepAlive",
   "setPullToRefresh", "download", "openExternal", "dashboardChoice", "pagePreference"];
 const cases = {
+  browser: ["resolveApp", "registerFrame"],
   desktop: ["resolveApp", "registerFrame", "fullscreen", "notify", "settings", "openExternal"],
   shortcut: ["createFocusShortcut", "appLauncher"],
   bookmark: ["setFocusTarget"],
@@ -66,6 +67,7 @@ export async function checkClient(kind, root) {
   const bridge = await source(script);
   if (kind === "desktop") {
     verifyBridge(bridge, kind);
+    verifyBridge(bridge.replace("__PRIVATE_BROWSER__", "yes"), "browser");
     verifyBridge(bridge.replace("__APP_VIEW__", "yes"), kind, true, true, true);
     for (const file of ["control", "open-app", "shortcut", "reconnect"]) {
       const name = `src/assets/${file}.js`;

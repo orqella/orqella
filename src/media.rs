@@ -76,6 +76,10 @@ pub(crate) fn authorize(
         Some(id) => Some(resolve(id)?),
         None => None,
     };
+    #[cfg(feature = "private-route")]
+    if !crate::private_route::permits(pair.as_ref()) {
+        return None;
+    }
     Some((pair, forwarded))
 }
 

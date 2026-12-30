@@ -18,6 +18,12 @@ This client lives in the Orqella repository under `client/`. See
 [`docs/BLOCKERS.md`](docs/BLOCKERS.md) for items that still need external
 signing or hardware.
 
+The optional Linux `private-picker` feature adds a supervised browser
+launcher to bundled settings. It needs an independently built private Core
+client alongside Desktop. See [pairing and Auto](../docs/PRIVATE_ROUTES.md#link-the-same-hub-for-auto-linux-preview)
+and [per-launch mailbox and relay options](../docs/PRIVATE_ROUTES.md#desktop-private-route-options).
+Existing local and Tailscale dashboard windows keep their saved routes.
+
 ## What you need
 
 - An Orqella daemon running locally for the same user (`orqella serve`) **or**

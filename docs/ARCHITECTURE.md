@@ -66,9 +66,11 @@ temporary sign-in view closes. The Rune web client's normal browser redirect
 would only start pairing in JavaScript after the page loads. The proxy returns
 an inert receipt and a host-only HttpOnly app session cookie, also used by
 approved Home Screen icons. Older servers can still set a cookie and redirect
-to `/`. Either response requires clean EOF, then the usual load and hub
-confirmation. Unexpected pairing responses fail without retry. Ordinary app
-navigation is unchanged.
+to `/`. Both exchanges produce a receipt with the same `X-Orqella-Proxy`
+mount marker as ordinary app responses. The private browser checks the
+marker before accepting the cookie. Either response requires clean EOF,
+then the usual load and hub confirmation. Unexpected pairing responses
+fail without retry. Ordinary app navigation is unchanged.
 
 ## Shell bundles
 
@@ -146,6 +148,14 @@ host before any dashboard or module routing. A paired browser reaches the
 reviewed app directly over system Tailscale, including when the mobile
 process has exited. No service or listener is provisioned by this feature.
 See [Home Screen ingress](HOME_APPS.md) for the contract and test plan.
+
+## Optional private browser route
+
+The `private-route` source build supports a separately approved browser
+gateway. A local helper exchanges sealed connection descriptions via Freenet.
+WebRTC carries an authenticated TLS tunnel to the existing router, with no
+new daemon HTTP port. No fleet discovery or ACL grants this access. See
+[Private routes](PRIVATE_ROUTES.md) for setup and protocol boundaries.
 
 ## Tailscale browser gateway
 

@@ -41,6 +41,8 @@ async fn editor_login_needs_a_live_grant_and_the_same_reviewed_sign_in() {
             token.clone(),
             Grant {
                 target: Target {
+                    #[cfg(feature = "private-route")]
+                    checked: None,
                     host: app.host.clone().unwrap(),
                     mount: app.id.clone(),
                     node: "local".into(),
@@ -171,6 +173,8 @@ async fn proof_owner_parent_and_live_replacement() {
     let proof = random();
     let grant = Grant {
         target: Target {
+            #[cfg(feature = "private-route")]
+            checked: None,
             host: app.host.clone().unwrap(),
             mount: app.id.clone(),
             node: "local".into(),

@@ -44,9 +44,12 @@ mod module_pages;
 mod modules;
 mod pairing;
 mod paths;
+#[cfg(feature = "private-route")]
+pub(crate) mod peer_apps;
 mod peer_routes;
 
-use peer_routes::{constant_time_eq, peer_authorized};
+pub(crate) use peer_routes::constant_time_eq;
+use peer_routes::peer_authorized;
 mod proxies;
 mod rpc;
 mod settings;
@@ -140,6 +143,8 @@ pub async fn serve(
         .await
         .with_context(|| format!("could not bind {addr}; is another Orqella already running?"))?;
     let local = listener.local_addr()?;
+    #[cfg(feature = "private-route")]
+    crate::private_route::resume(&state);
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -775,6 +780,57 @@ pub fn router(state: Arc<AppState>) -> Router {
             "/n/{node}/p/{mount}/{*path}",
             any(proxies::remote_proxy_path),
         );
+    #[cfg(feature = "private-route")]
+    {
+        router = router
+            .route(
+                "/api/v1/apps/target",
+                post(peer_apps::resolve).layer(DefaultBodyLimit::max(1024)),
+            )
+            .route("/api/v1/peer/app-target/{mount}", get(peer_apps::describe))
+            .route(
+                "/api/v1/peer/checked/{pin}/p/{mount}/",
+                any(peer_apps::root),
+            )
+            .route(
+                "/api/v1/peer/checked/{pin}/p/{mount}/{*path}",
+                any(peer_apps::path),
+            )
+            .route(
+                "/api/v1/private/relay",
+                post(crate::private_route::set_relay).layer(DefaultBodyLimit::max(1024)),
+            )
+            .route(
+                "/api/v1/private/discovery",
+                post(crate::private_route::set_discovery).layer(DefaultBodyLimit::max(1024)),
+            )
+            .route(
+                "/api/v1/private/stage",
+                post(crate::private_route::stage).layer(DefaultBodyLimit::max(1536)),
+            )
+            .route(
+                "/api/v1/private/invitation",
+                post(crate::private_route::invitation).layer(DefaultBodyLimit::max(1024)),
+            )
+            .route(
+                "/api/v1/private/mailbox-keys",
+                post(crate::private_route::mailbox_keys).layer(DefaultBodyLimit::max(1024)),
+            )
+            .route(
+                "/__orqella/private-binding",
+                post(shell::private_binding).layer(DefaultBodyLimit::max(1024)),
+            )
+            .route(
+                "/api/v1/private/approve",
+                post(crate::private_route::approve).layer(DefaultBodyLimit::max(8192)),
+            )
+            .route(
+                "/api/v1/private/network",
+                get(crate::private_route::network)
+                    .post(crate::private_route::save_network)
+                    .layer(DefaultBodyLimit::max(65536)),
+            );
+    }
     router = mcp::mount(Arc::clone(&state), router);
     router
         .layer(DefaultBodyLimit::max(MAX_REQUEST_BYTES))
@@ -914,7 +970,8 @@ async fn host_and_csrf(
         // independently verified daemon identity before accepting that relay.
         if !origin_allowed_state(&state, origin)
             && !(origin == "null" && module_sandbox_path(path))
-            && !(path.starts_with("/api/v1/peer/proxy/")
+            && !((path.starts_with("/api/v1/peer/proxy/")
+                || path.starts_with("/api/v1/peer/checked/"))
                 && peer_authorized(&state, request.headers()))
         {
             return (StatusCode::FORBIDDEN, "origin is not allowed").into_response();
@@ -936,6 +993,10 @@ async fn host_and_csrf(
         return shell_control::reconnect(challenge);
     }
     let (auth, initiator, mut access) = request_auth(&state, request.headers());
+    #[cfg(feature = "private-route")]
+    if !crate::private_route::permits(access.as_ref()) {
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
     if auth == AuthLevel::None && privileged_api_path(path) {
         return (StatusCode::UNAUTHORIZED, "an Orqella session is required").into_response();
     }
@@ -964,6 +1025,10 @@ async fn host_and_csrf(
     if local_app_path && let Some((mount, node)) = app_route_for_state(&state, request.headers()) {
         match app_access::check(&state, &request, &mount, node.as_deref()) {
             Ok((owner, delivery)) => {
+                #[cfg(feature = "private-route")]
+                if !crate::private_route::permits(Some(&owner)) {
+                    return StatusCode::UNAUTHORIZED.into_response();
+                }
                 access = Some(owner);
                 handoff = delivery;
             }
@@ -1472,7 +1537,10 @@ fn app_route_for_host(headers: &HeaderMap, config: &Config) -> Option<(String, O
 /// Fleet machines use the same `<mount>.<node>.<canonical>` shape as paired
 /// machines, so app surfaces and their origin-specific service workers keep
 /// working without a separate code path.
-fn app_route_for_state(state: &AppState, headers: &HeaderMap) -> Option<(String, Option<String>)> {
+pub(crate) fn app_route_for_state(
+    state: &AppState,
+    headers: &HeaderMap,
+) -> Option<(String, Option<String>)> {
     let config = state.config();
     if let Some(route) = app_route_for_host(headers, &config) {
         return Some(route);
@@ -1771,14 +1839,17 @@ async fn services(State(state): State<Arc<AppState>>) -> Response {
         .proxy
         .iter()
         .map(|mount| {
-            json!({
+            let row = json!({
                 "id": mount.id,
                 "title": if mount.title.is_empty() { &mount.id } else { &mount.title },
                 "base_url": crate::config::redact_url_userinfo(&mount.base_url),
                 "host": mount.host,
                 "websocket": mount.websocket,
                 "kind": "web-service",
-            })
+            });
+            #[cfg(feature = "private-route")]
+            let row = crate::private_route::catalog_row(row, mount);
+            row
         })
         .collect();
     Json(services).into_response()

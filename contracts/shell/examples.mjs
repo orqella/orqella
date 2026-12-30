@@ -7,6 +7,12 @@ const layout = { order: ["studio:sample", "sample"], columns: 2 };
 const launch = { host: "demo.orqella.localhost", mount: "demo", node: "local", handoff: true };
 const review = { node: "studio", review: digest };
 export const examples = {
+  "private.saveNetwork": [{ port: 7509, ice_servers: [], relay_only: false }, { port: 0 }, { port: 7509, owner: "invalid" }],
+  "private.approve": [{ request: { key: "a".repeat(3904), expires: 1900000000 }, fingerprint: digest, name: "Studio", kind: "desktop" },
+    { name: "Studio", fingerprint: digest }, { request: { key: "a".repeat(3904), expires: 1900000000 },
+      name: "Studio", fingerprint: digest, hub_origin: "https://mail.example" }],
+  "private.invitation": [{ action: "review" }, { action: "read" }, { action: "approve", id: revision, fingerprint: digest },
+    { action: "begin", id: revision, origin: "https://mail.example", name: "Phone", owner: "invalid" }],
   "products.publisher": [{ product: "org.example.atlas", repository: "example/atlas", key: digest }, { repository: "example/atlas" }],
   "products.update": [{ revision, apply_manifest: digest }, { revision, apply_manifest: digest, repair_generation: revision }],
   "products.change": [{ revision, change: { action: "rollback", key: digest, generation: revision } },
@@ -110,6 +116,12 @@ const check = { ok: true, available: true, review: digest, current: "1.0.0", lat
 const direct = { installed: true, enabled: true, running: true, serve_configured: true,
   serve_url: "https://studio.example:9443", peers: [], error: null };
 export const responses = {
+  "private.network": [{ port: 7509, urls: [], relay_only: false, helper: true }, { port: 7509 }],
+  "private.saveNetwork": [{ saved: true }, { saved: false }],
+  "private.approve": [{ device: digest, key: "b".repeat(3904), expires: 1900000000,
+    host: "orqella.localhost", port: 9477, secret: Array(32).fill(0) }, { device: digest }],
+  "private.invitation": [{ id: revision, origin: "https://mail.example", expires: 1900000000, https_discovery: true },
+    { fingerprint: "partial" }, { cancelled: false }],
   "dashboards.copy": [{ destination: "studio", preview: true, name: "Work", saved: null, dropped: [],
     review: { destination: "studio", revision: 1, matching: [], omitted: [], cards: ["system"] } }, { preview: true }],
   "themes.preview": [{ id: "blue", css: ":root{}", scheme: "dark" }, { id: "blue" }],

@@ -1,0 +1,149 @@
+name: Private connectivity
+on:
+  pull_request:
+    paths:
+      - ".github/workflows/private.yml"
+      - "tests/private/**"
+      - "examples/review_mirror.rs"
+      - "Cargo.*"
+      - "client/**"
+      - "contracts/shell/**"
+      - "shell-kit/**"
+      - "rendezvous/**"
+      - "src/**"
+      - "web"
+      - "web-client/**"
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: private-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  sharing-protocol:
+    name: Disconnected sharing protocol
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with:
+          node-version: "26.13.1"
+      - run: node --test tests/private/sharing/protocol.test.mjs
+
+  operator-review:
+    name: Rebuild private operator packages and check notices (no distribution)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff
+        with:
+          go-version: "1.27.5"
+          cache: false
+      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec
+        with:
+          toolchain: "1.100.1"
+          components: rust-src
+          targets: wasm32-unknown-unknown
+      - name: Prepare locked inputs and test signer
+        # Override the checkout's rolling stable channel for protocol builds.
+        env:
+          RUSTUP_TOOLCHAIN: "1.100.1"
+        run: |
+          source scripts/ci-minisign.sh
+          for project in rendezvous rendezvous/contract rendezvous/mailbox; do
+            cargo fetch --locked --manifest-path "$project/Cargo.toml"
+          done
+          (cd rendezvous/relay && go mod download && go mod verify)
+          mkdir "$RUNNER_TEMP/spdx"
+          for license in Apache-2.0 GPL-3.0-only LGPL-3.0-only; do
+            curl -fsSL --proto '=https' "https://raw.githubusercontent.com/spdx/license-list-data/v3.25.0/text/$license.txt" \
+              -o "$RUNNER_TEMP/spdx/$license.txt"
+          done
+      - name: Compare isolated builds with disposable keys
+        env:
+          RUSTUP_TOOLCHAIN: "1.100.1"
+        run: |
+          python3 tests/private/test_review.py
+          bash tests/private/review "$RUNNER_TEMP/review" "$RUNNER_TEMP/spdx"
+          cat "$RUNNER_TEMP/review/review.json"
+
+  compatibility:
+    name: Private Core, Dashboard and relay (public Linux checks)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          path: core
+          submodules: recursive
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: "22"
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
+        with:
+          go-version: "1.27.5"
+          cache: false
+      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec
+        with:
+          toolchain: "1.100.1"
+          components: rustfmt, clippy, rust-src
+          targets: wasm32-unknown-unknown
+      - name: Exercise the public repositories without exposing private clients to PR code
+        env:
+          RUSTUP_TOOLCHAIN: "1.100.1"
+        run: |
+          npm install --prefix "$RUNNER_TEMP/private" --ignore-scripts --save-exact playwright@1.64.1
+          "$RUNNER_TEMP/private/node_modules/.bin/playwright" install --with-deps chromium
+          export PLAYWRIGHT_MODULE="$RUNNER_TEMP/private/node_modules/playwright/index.mjs"
+          CHROMIUM_PATH=$(node --input-type=module -e 'console.log((await import(process.env.PLAYWRIGHT_MODULE)).chromium.executablePath())')
+          export CHROMIUM_PATH
+          bash core/tests/private/check --public-only
+          echo 'Release still requires the full pinned Mobile and website check in a trusted environment.' >> "$GITHUB_STEP_SUMMARY"
+      - name: Exercise the private build with disposable update and dashboard signatures
+        working-directory: core
+        env:
+          RUSTUP_TOOLCHAIN: "1.100.1"
+        run: |
+          source scripts/ci-minisign.sh
+          CARGO_PROFILE_DEV_DEBUG=0 cargo test --locked --features private-route --lib minisign2_ -- --ignored | tee "$RUNNER_TEMP/signatures"
+          grep -F 'test result: ok. 2 passed; 0 failed;' "$RUNNER_TEMP/signatures"
+      - name: Verify the private dashboard contract against the feature build
+        working-directory: core
+        run: |
+          python3 -m pip install --target "$RUNNER_TEMP/kit-schema" jsonschema==4.25.1
+          export ORQELLA_TEST_DAEMON="$PWD/target/debug/orqella"
+          PYTHONPATH="$RUNNER_TEMP/kit-schema" node --test shell-kit/conformance/check-http.mjs
+
+  desktop:
+    name: Private Desktop picker (Linux)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    env:
+      CARGO_PROFILE_DEV_DEBUG: "0"
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          submodules: recursive
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec
+        with:
+          toolchain: "1.100.1"
+          components: clippy
+      - name: Check launcher and gateway
+        working-directory: client
+        env:
+          RUSTUP_TOOLCHAIN: "1.100.1"
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libayatana-appindicator3-dev \
+            librsvg2-dev patchelf build-essential file libssl-dev
+          cargo clippy --locked --workspace --all-targets --features private-picker -- -D warnings
+          cargo test --locked --workspace --features private-picker

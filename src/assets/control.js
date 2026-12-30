@@ -296,6 +296,32 @@ async function render(failure, selection) {
   statusLine.tabIndex = -1;
   statusLine.textContent = `Hub: ${registry.hub}${registry.development ? " · Development directory overrides normal launches." : ""}`;
   add(products, "p", "Every dashboard has full access to your session, including machines, files and settings. Module permissions are separate.");
+  // The isolated browser opens a fresh origin for each launch. Offer
+  // only temporary choices here; there is no durable client preference.
+  if (document.body.dataset.chooser === "once") {
+    add(products, "p", "This choice lasts until you close the dashboard. Manage installations and defaults on the hub.");
+    if (registry.history_state === "pending") add(products, "strong", "Signed dashboard history unavailable. Review it on the hub.");
+    for (const item of registry.products) {
+      if (item.revoked || (!registry.overrides && item.key !== registry.default)) continue;
+      const [head] = item.releases;
+      for (const release of item.releases) {
+        const previous = release !== head;
+        if ((previous && release.generation !== item.known_good) || !release.approved || !release.compatible ||
+            !supported(release.product, release.connect_attested)) continue;
+        const section = add(products, "article", "");
+        add(section, "h2", `${release.product.name} ${release.version}`);
+        add(section, "p", `${release.product.id} · ${item.origin.kind === "local" ? "Local · unsigned" : item.origin.repository}`);
+        if (item.key === registry.default && !previous) add(section, "strong", "Hub default ");
+        if (failure?.key === item.key && failure.generation === release.generation) {
+          add(section, "p", "This copy could not be verified. Review it on the hub.");
+          continue;
+        }
+        action(section, previous ? "Open known-good once" : "Use once",
+          () => open(item.key, previous ? release.generation : undefined));
+      }
+    }
+    return;
+  }
   const historyPending = registry.history_state === "pending";
   if (historyPending) {
     const warning = "The previous registry was unreadable. This hub may no longer detect a downgrade or a publisher reusing an earlier version with different files.";

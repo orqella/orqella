@@ -1,0 +1,77 @@
+# Include inside http {} on a dedicated address/port for ONE pair.
+# Loopback only until reviewed. Replace both listens, name, Host, cert,
+# key and the loopback adapter port together. See WIRE.md.
+map "$request_method:$request_uri" $oq_mail_allowed {
+    default 0;
+    ~^(POST|OPTIONS):/v1/(offer|answer)$ 1;
+    # Enable only with --hub-origin:
+    # ~^POST:/v1/hub/(challenge|poll|publish)$ 1;
+    # Enable only during --invite, then remove:
+    # ~^POST:/v1/pair/(begin|request|read|finish|receive)$ 1;
+}
+limit_req_zone $binary_remote_addr zone=oq_mail_rate:1m rate=12r/s;
+limit_conn_zone $binary_remote_addr zone=oq_mail_conn:1m;
+
+server {
+    listen 127.0.0.1:9445 ssl default_server;
+    ssl_protocols TLSv1.3;
+    # Group selection can precede the switch to the named virtual host.
+    ssl_ecdh_curve X25519MLKEM768;
+    ssl_session_tickets off;
+    ssl_session_cache off;
+    ssl_reject_handshake on;
+    access_log off;
+    error_log /dev/null;
+    return 404;
+}
+
+server {
+    listen 127.0.0.1:9445 ssl;
+    server_name mail.example;
+    ssl_certificate /etc/nginx/oq-mail/fullchain.pem;
+    ssl_certificate_key /etc/nginx/oq-mail/key.pem;
+    ssl_protocols TLSv1.3;
+    ssl_ecdh_curve X25519MLKEM768;
+    ssl_session_tickets off;
+    ssl_session_cache off;
+    ssl_early_data off;
+
+    access_log off;
+    error_log /dev/null;
+    client_header_timeout 5s;
+    client_header_buffer_size 2k;
+    large_client_header_buffers 2 4k;
+    client_max_body_size 19725;
+    client_body_buffer_size 24k;
+    client_body_timeout 5s;
+    send_timeout 5s;
+    keepalive_timeout 5s;
+    limit_req zone=oq_mail_rate burst=24 nodelay;
+    limit_req_status 429;
+    limit_conn oq_mail_conn 12;
+    limit_conn_status 429;
+    gzip off;
+    add_header Cache-Control no-store always;
+
+    location / {
+        if ($http_host != mail.example:9445) { return 400; }
+        if ($oq_mail_allowed = 0) { return 404; }
+        if ($http_cookie != "") { return 400; }
+        if ($http_content_encoding != "") { return 415; }
+
+        proxy_pass http://127.0.0.1:9450;
+        proxy_http_version 1.1;
+        proxy_set_header Connection close;
+        proxy_set_header Accept-Encoding "";
+        proxy_hide_header Cache-Control;
+        proxy_connect_timeout 2s;
+        proxy_send_timeout 5s;
+        proxy_read_timeout 20s;
+        proxy_next_upstream off;
+        proxy_redirect off;
+        proxy_intercept_errors off;
+        proxy_cache off;
+        proxy_buffering off;
+        proxy_request_buffering on;
+    }
+}

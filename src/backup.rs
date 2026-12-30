@@ -583,6 +583,8 @@ pub struct RestoreReport {
     pub custom_themes: usize,
     pub shell_notes: Vec<String>,
     pub blocked_pairings: usize,
+    pub kept_private: usize,
+    pub skipped_private: usize,
     pub protected_peer_secret: bool,
 }
 
@@ -853,6 +855,13 @@ pub fn restore_backup_reviewed(
         &mut config,
         destination.as_ref(),
     )?;
+    if pairings.kept_private != 0 {
+        // Reconciliation can stage a new file even for a config-only ZIP.
+        transaction
+            .journal
+            .incoming
+            .insert("paired-devices.json".into());
+    }
     let mut changed = pairings.protected_secret || pairings.removed_routes;
     if let Some(server) = config.get_mut("server").and_then(toml::Value::as_table_mut) {
         changed |= server.remove("web_dir").is_some();
@@ -904,6 +913,8 @@ pub fn restore_backup_reviewed(
     transaction.commit(paths)?;
     Ok(RestoreReport {
         blocked_pairings: pairings.blocked_pairings,
+        kept_private: pairings.kept_private,
+        skipped_private: pairings.skipped_private,
         protected_peer_secret: pairings.protected_secret,
         shell_notes,
         files: summary.files,
@@ -1965,6 +1976,113 @@ command=["demo"]
                 .protected_peer_secret
         );
         assert!(Config::load_or_create(&fresh).unwrap().peer_token() == original);
+    }
+
+    #[test]
+    fn private_approvals_follow_local_keys_across_restore() -> Result<()> {
+        use crate::pairing::PairingStore;
+        let root = tempfile::tempdir()?;
+        let local = paths(root.path());
+        local.ensure()?;
+        let config = b"config_version = 3\nmachine_id = 'original'\n";
+        fs::write(&local.config_file, config)?;
+        let file = local.data_dir.join("paired-devices.json");
+        let private = local.data_dir.join("private-route");
+        fs::create_dir(&private)?;
+        fs::write(private.join("phone.seq"), "47")?;
+        let store = PairingStore::load(file.clone());
+        store.register_peer("lost", "Lost", "mobile", "webrtc", "lost-key", None)?;
+        let empty = create_backup(&local, &root.path().join("config-only.zip"))?;
+        let mut archive = open_archive(&empty)?;
+        assert!(archive.by_name("paired-devices.json").is_err());
+        assert!(archive.by_name("private-route/phone.seq").is_err());
+        store.register_peer("other", "Peer", "hub", "direct", "ordinary", None)?;
+        let mixed = create_backup(&local, &root.path().join("mixed.zip"))?;
+        let mut json = String::new();
+        open_archive(&mixed)?
+            .by_name("paired-devices.json")?
+            .read_to_string(&mut json)?;
+        assert!(json.contains("other") && !json.contains("lost"));
+        // Simulate an older build which exported all device rows.
+        let legacy = create_archive(&root.path().join("legacy.zip"), |zip| {
+            write_bytes(zip, deflated(), "config.toml", config)?;
+            write_bytes(zip, deflated(), "paired-devices.json", &fs::read(&file)?)
+        })?;
+        store.revoke("lost")?;
+        store.register_peer("phone", "Phone", "mobile", "webrtc", "current-key", None)?;
+        drop(store);
+        for source in [&empty, &legacy, &mixed] {
+            let report = restore_backup(&local, source)?;
+            assert_eq!(report.kept_private, 1);
+            assert_eq!(report.skipped_private, usize::from(source == &legacy));
+            let restored = PairingStore::load(file.clone());
+            assert_eq!(restored.list().len(), if source == &empty { 1 } else { 2 });
+            assert!(
+                restored
+                    .list()
+                    .iter()
+                    .any(|d| d.machine_id == "phone" && !d.revoked)
+            );
+            assert_eq!(
+                restored.start_native("ordinary").is_some(),
+                source != &empty
+            );
+            assert!(restored.start_native("current-key").is_none());
+            #[cfg(feature = "private-route")]
+            {
+                assert!(restored.private_lease("current-key").is_some());
+                assert!(restored.private_lease("lost-key").is_none());
+            }
+            assert_eq!(fs::read(private.join("phone.seq"))?, b"47");
+        }
+        let fresh = paths(&root.path().join("fresh"));
+        fresh.ensure()?;
+        let report = restore_backup(&fresh, &legacy)?;
+        assert_eq!((report.kept_private, report.skipped_private), (0, 1));
+        let devices = PairingStore::load(fresh.data_dir.join("paired-devices.json"));
+        assert_eq!(devices.list().len(), 1);
+        assert!(devices.start_native("ordinary").is_some());
+        assert!(!fresh.data_dir.join("private-route").exists());
+        Ok(())
+    }
+
+    #[test]
+    fn conflicting_restores_leave_private_access_intact() -> Result<()> {
+        use crate::pairing::PairingStore;
+        let root = tempfile::tempdir()?;
+        let local = paths(root.path());
+        local.ensure()?;
+        let config = "machine_id = 'original'\n";
+        fs::write(&local.config_file, config)?;
+        let file = local.data_dir.join("paired-devices.json");
+        PairingStore::load(file.clone()).register_peer(
+            "phone",
+            "Phone",
+            "mobile",
+            "webrtc",
+            "current-key",
+            None,
+        )?;
+        let original = fs::read(&file)?;
+        for (id, token, contents) in [
+            ("other", "different", "machine_id = 'different'\n"),
+            ("other", "different", "config_version = 3\n"),
+            ("phone", "different", config),
+            ("other", "current-key", config),
+        ] {
+            let source = tempfile::tempdir()?;
+            let incoming = paths(source.path());
+            incoming.ensure()?;
+            fs::write(&incoming.config_file, contents)?;
+            PairingStore::load(incoming.data_dir.join("paired-devices.json"))
+                .register_peer(id, "Peer", "hub", "direct", token, None)?;
+            let archive = create_backup(&incoming, &source.path().join("other.zip"))?;
+            let err = restore_backup(&local, &archive).unwrap_err();
+            assert!(format!("{err:#}").contains("private"), "{err:#}");
+            assert_eq!(fs::read(&file)?, original);
+            assert_eq!(fs::read_to_string(&local.config_file)?, config);
+        }
+        Ok(())
     }
 
     #[test]

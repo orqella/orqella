@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { existsSync } from "node:fs";
-import { copyFile, mkdtemp, rm } from "node:fs/promises";
+import { copyFile, mkdtemp, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, test } from "node:test";
@@ -28,6 +28,35 @@ async function connected(t, resource) {
   await hub.connect();
   return hub;
 }
+
+test("private routes expose only owner settings to the dashboard client", async t => {
+  const ops = JSON.parse(await readFile(new URL("operations.json", client), "utf8"))
+    .filter(op => op.buildFeature === "private-route");
+  const limits = { "private.appTarget": 1024, "private.binding": 1024, "private.invitation": 1024,
+    "private.stage": 1536, "private.relay": 1024, "private.discovery": 1024,
+    "private.mailboxKeys": 1024, "private.approve": 8192, "private.saveNetwork": 65536 };
+  for (const [id, bytes] of Object.entries(limits)) {
+    assert.equal(ops.find(op => op.id === id)?.maxBufferedRequest, bytes, id);
+  }
+  const requests = [];
+  const hub = await connected(t, (path, init) => {
+    requests.push([path, init.method]);
+    return Response.json({});
+  });
+  const dashboard = ["private.network", "private.saveNetwork", "private.invitation", "private.approve"];
+  assert.equal(ops.length, 13);
+  for (const op of ops) {
+    if (!dashboard.includes(op.id)) {
+      await assert.rejects(call(hub, op.id), { code: "unsupported" });
+      continue;
+    }
+    assert.equal(op.auth, "local-owner-session");
+    assert.equal(op.feature, op.id === "private.invitation" ? "private.invitation" : "private.enrollment");
+    await call(hub, op.id, op.method === "GET" ? {} : { body: {} });
+    assert.deepEqual(requests.at(-1), [op.path, op.method]);
+  }
+  assert.equal(requests.length, dashboard.length);
+});
 
 test("generated dashboard operations bind verbs, targets, scope, content and proofs", async t => {
   const requests = [];

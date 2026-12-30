@@ -77,6 +77,8 @@ impl Default for Generation {
 
 #[derive(Debug, Clone)]
 pub(crate) struct PairLease {
+    #[cfg(feature = "private-route")]
+    pub private_route: bool,
     pub machine_id: String,
     pub principal: [u8; 32],
     pub tailnet_node_id: Option<String>,
@@ -104,6 +106,8 @@ impl PairedDevice {
 
     fn lease(&self) -> PairLease {
         PairLease {
+            #[cfg(feature = "private-route")]
+            private_route: self.transport == "webrtc",
             machine_id: self.machine_id.clone(),
             principal: Sha256::digest(format!("pair-owner-v1\0{}", self.token_hash)).into(),
             tailnet_node_id: (self.transport == "tailnet").then(|| self.tailnet_node_id.clone()),
@@ -587,12 +591,22 @@ impl PairingStore {
     }
 
     pub(crate) fn peer_lease(&self, token: &str) -> Option<PairLease> {
+        self.token_lease(token, false)
+    }
+
+    #[cfg(feature = "private-route")]
+    pub(crate) fn private_lease(&self, token: &str) -> Option<PairLease> {
+        self.token_lease(token, true)
+    }
+
+    fn token_lease(&self, token: &str, private: bool) -> Option<PairLease> {
         let hash = hash_token(token);
         let data = self.data.read().expect("pairing data lock");
         data.devices
             .iter()
             .find(|device| {
                 device.revoked_at.is_none()
+                    && (device.transport == "webrtc") == private
                     && constant_time_eq(device.token_hash.as_bytes(), hash.as_bytes())
             })
             .map(PairedDevice::lease)
@@ -649,6 +663,10 @@ impl PairingStore {
     /// Mint a one-time native-session code for a paired desktop token.
     pub fn start_native(&self, token: &str) -> Option<PairingCode> {
         let lease = self.peer_lease(token)?;
+        Some(self.native_for(lease))
+    }
+
+    pub(crate) fn native_for(&self, lease: PairLease) -> PairingCode {
         let code = random_code();
         let mut native = self.native.write().expect("native pending lock");
         native.retain(|_, entry| entry.expires > Instant::now() && entry.lease.valid());
@@ -659,10 +677,10 @@ impl PairingStore {
                 expires: Instant::now() + NATIVE_CODE_TTL,
             },
         );
-        Some(PairingCode {
+        PairingCode {
             code,
             expires_in_secs: NATIVE_CODE_TTL.as_secs(),
-        })
+        }
     }
 
     pub(crate) fn native_uses_tailnet(&self, code: &str) -> bool {
@@ -674,11 +692,12 @@ impl PairingStore {
     }
 
     pub(crate) fn claim_native(&self, code: &str) -> Option<PairLease> {
-        let pending = self
-            .native
-            .write()
-            .expect("native pending lock")
-            .remove(code.trim())?;
+        let mut native = self.native.write().expect("native pending lock");
+        #[cfg(feature = "private-route")]
+        if !crate::private_route::matches_route(Some(&native.get(code.trim())?.lease)) {
+            return None;
+        }
+        let pending = native.remove(code.trim())?;
         (pending.expires > Instant::now() && pending.lease.valid()).then_some(pending.lease)
     }
 

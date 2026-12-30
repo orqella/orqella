@@ -24,6 +24,9 @@ const limits = {
   "nodes.changes peer.changes": { previewFiles: 250, previewBytesPerSide: 128 * KiB, previewBytes: 512 * KiB },
   "nodes.download downloads.file downloads.bare": { ticketSeconds: 300 },
   "page.ws remotePage.ws": { protocolHeaderBytes: 4096 },
+  "private.saveNetwork": { serializedBytes: 32768 },
+  "private.approve": { requestLifetimeSeconds: 600, nameBytes: 80 },
+  "private.invitation": { nameBytes: 80 },
 };
 const preconditions = {
   "pages.access": "dashboard session revision, serving machine, verified destination and enabled page; one-use code expires after 30 seconds",
@@ -42,6 +45,13 @@ const preconditions = {
   "config.theme themes.generate themes.draft": "theme_revision",
   "dashboards.copy": "source revision, verified destination and current preview for create or replace",
   "pairing.revoke": "machine_id and pairing revision",
+  "private.network private.saveNetwork": "local owner session; never echo ICE credentials",
+  "private.approve": "local owner session and checked request fingerprint; administrator token required for operator overrides",
+  "private.invitation": "local owner session; review staged addresses, use current invitation ID, compare full fingerprints before approval",
+  "private.binding": "cookie-free verified Serve request with fresh challenge for the exact paired hub",
+  "private.relay private.discovery private.mailboxKeys": "active private device and current pairing revision",
+  "private.appTarget": "private gateway session and verified nonlocal application",
+  "peer.checkedRoot peer.checkedPath": "current target digest for the exact application",
   "dashboards.save dashboards.sync": "document revision",
   "dashboards.syncRetry": "original document revision and retry receipt",
   "dashboards.layout": "profile revision",
@@ -60,7 +70,11 @@ export function describeBehavior(operations) {
     const id = op.replacement && op.effect !== "reject" ? op.replacement : op.id;
     op.limits = bounds.get(id) ?? {};
     op.precondition = guards.get(id) ?? null;
-    op.maxBufferedRequest = op.request ? 64 * MiB : null;
+    op.maxBufferedRequest ??= op.request ? 64 * MiB : null;
+    if (op.id.startsWith("private.") || ["peer.appTarget", "peer.checkedRoot", "peer.checkedPath"].includes(op.id)) {
+      op.buildFeature = "private-route";
+      if (op.audience === "shell") op.auth = "local-owner-session";
+    }
     op.idempotency = ["read", "probe", "reject"].includes(op.effect) ? "no-intended-change" :
       op.effect === "stream" ? "new-transfer" : "not-guaranteed";
     if (op.method === "ANY") op.cancellation = "abort-transport-outcome-unknown";

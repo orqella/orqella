@@ -1,0 +1,15 @@
+[package]
+name = "orqella-freenet"
+version = "0.1.0"
+edition = "2024"
+publish = false
+license = "MIT"
+
+[dependencies]
+anyhow = "1"
+freenet-stdlib = { version = "=0.12.4", features = ["net"] }
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "time"] }
+# WebApi::start takes the concrete WebSocket type used by stdlib 0.12.4.
+tokio-tungstenite = "0.27"
+
+[workspace]

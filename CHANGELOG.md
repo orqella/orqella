@@ -3,6 +3,16 @@
 All notable changes to the open-source Orqella core, dashboard, browser client,
 and desktop client are recorded here.
 
+## Unreleased — private access preview
+
+- Opt in to [private access](docs/PRIVATE_ROUTES.md) alongside Tailscale.
+  Review enrollment on the local hub, grant devices independently and
+  revoke them in Settings. The default build keeps its existing transports.
+- Shell Kit 0.1.12 adds optional owner settings and lists the separate
+  operator and transport routes. See the [migration guide](docs/shell/migrations/0.1.11-to-0.1.12.md).
+- Linux Desktop's optional private picker opens a supervised browser
+  session and keeps the current Desktop connection available.
+
 ## 0.29.0 — 2026-12-24
 
 - Dashboard 0.10.2 is included for first launch and recovery. Try System

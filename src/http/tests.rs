@@ -5,6 +5,8 @@ use super::updates::update_target_block;
 use super::*;
 use axum::http::HeaderValue;
 
+#[cfg(all(feature = "private-route", target_os = "linux"))]
+mod checked_apps;
 #[cfg(target_os = "linux")]
 pub(super) mod peer_wss;
 
@@ -26,12 +28,28 @@ fn documented_api_audiences_and_headers_match_the_router_guard() {
         assert_eq!(path.starts_with("/api/v1/peer/"), peer, "{line}");
         assert_eq!(
             privileged_api_path(path),
-            matches!(audience, "shell" | "shell+" | "management" | "admin"),
+            matches!(
+                audience,
+                "shell" | "shell+" | "management" | "admin" | "privateGateway"
+            ),
+            "{line}"
+        );
+        assert_eq!(
+            audience == "privateGateway",
+            method == Method::POST && path == "/api/v1/apps/target",
             "{line}"
         );
         assert_eq!(
             audience == "admin",
-            method == Method::POST && path == "/api/v1/trusted-keys",
+            method == Method::POST
+                && matches!(
+                    path,
+                    "/api/v1/trusted-keys"
+                        | "/api/v1/private/stage"
+                        | "/api/v1/private/mailbox-keys"
+                        | "/api/v1/private/discovery"
+                        | "/api/v1/private/relay"
+                ),
             "{line}"
         );
         let marker = audience.ends_with('+') || (method != Method::GET && !peer);

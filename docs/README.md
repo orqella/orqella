@@ -12,6 +12,7 @@ For everyday use, see the [dashboard guides](https://orqella.io/docs/).
 
 - [Public scope](PUBLIC_SCOPE.md) — what is in this repository and what is not.
 - [Architecture](ARCHITECTURE.md) — daemon boundaries and transports.
+- [Private routes](PRIVATE_ROUTES.md) — opt-in Freenet rendezvous, WebRTC and browser gateway.
 - [Build a dashboard shell](shell/AUTHOR.md) — verify the kit, try a starter and rehearse an upgrade offline.
 - [Dashboard support and results](DASHBOARD_SUPPORT.md) — maintenance policy, tested releases and client limitations.
 - [Shell bundles](SHELL.md) — dashboard shell packaging, versioning, and updates.
@@ -28,6 +29,7 @@ For everyday use, see the [dashboard guides](https://orqella.io/docs/).
 - [Origins without /etc/hosts](ORIGINS_WITHOUT_HOSTS.md) — design note for browser app origins.
 - [Security](SECURITY.md) — threat model and platform guarantees.
 - [Signing](SIGNING.md) — module package signing and publisher trust.
+- [Disconnected sharing lab](SHARING_LAB.md) — signed mirrors and encrypted task rooms.
 - [Release checklist](RELEASE.md) — packaging and smoke tests.
 - [Clean-machine validation](CLEAN_VM_VALIDATION.md) — fresh Linux, macOS, and
   Windows validation guide.

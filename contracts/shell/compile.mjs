@@ -28,11 +28,13 @@ const auth = {
   chooser: "session-for-installed", document: "session", transport: "module-transport",
   socket: "scoped-ws-token", media: "media-capability", resource: "session-for-html",
   peer: "paired-or-fleet", management: "session", mcp: "mcp-token", app: "scoped-app-grant-or-privileged-transport",
+  privateGateway: "private-pairing-session",
 };
 const writes = new Set(["POST", "PUT", "DELETE", "PATCH"]);
 const checks = new Set(["daemon.check", "daemon.checkNode", "shell.check", "shell.checkNode",
   "peer.check", "peer.shellCheck", "nodes.capabilities", "apps.status", "nodes.probe", "nodes.refresh",
-  "shell.fleet", "daemon.fleet", "catalog.list", "nodes.catalog"]);
+  "shell.fleet", "daemon.fleet", "catalog.list", "nodes.catalog",
+  "private.appTarget", "private.binding", "private.mailboxKeys"]);
 for (const line of text.trim().split("\n")) {
   if (!line || line.startsWith("#")) continue;
   const [method, path, id, policy, profile, representation, ...extra] = line.split(/\s+/);
@@ -53,7 +55,8 @@ for (const line of text.trim().split("\n")) {
     ["stream", "ws"].includes(representation) ? "stream" : id === "dashboards.list" ? "seed-if-missing" : "read";
   routes.set(key, { id, method, path, owner: "daemon", audience, auth: auth[audience], headers,
     profile, scope, effect, response: path.startsWith("/__orqella/") && representation === "js" ? "text/javascript" : types[representation],
-    request: !mutate || method === "DELETE" || ["bootstrap", "serve", "entry"].includes(audience) ? null :
+    request: id === "private.binding" ? types.json :
+      !mutate || method === "DELETE" || ["bootstrap", "serve", "entry"].includes(audience) ? null :
       id === "products.package" ? "application/gzip" : id.endsWith(".import") ? "application/zip" : types.json,
     retry: effect === "read" ? "explicit" : "never-automatically",
     cancellation: mutate ? "outcome-unknown-reconcile" : "discard-response",
@@ -67,15 +70,18 @@ const files = ["http.rs", ...(await readdir(join(root, "src/http"))).filter(f =>
 const implemented = new Set();
 for (const file of files) {
   const source = await readFile(join(root, "src", file), "utf8");
-  const calls = source.matchAll(/\.route\(\s*"([^"]+)",\s*((?:\.?(?:get|post|put|delete|patch|any)\([\w:]+\)\s*)+),?\s*\)/g);
+  // Only recognize a literal body limit on the whole method router. Keep
+  // other layers subject to the unrecognized-registration check below.
+  const calls = source.matchAll(/\.route\(\s*"([^"]+)",\s*((?:\.?(?:get|post|put|delete|patch|any)\([\w:]+\)\s*)+)(?:\.layer\(DefaultBodyLimit::max\((\d+)\)\))?,?\s*\)/g);
   let count = 0;
-  for (const [, path, handlers] of calls) {
+  for (const [, path, handlers, bodyLimit] of calls) {
     count++;
     for (const [, verb, handler] of handlers.matchAll(/(\w+)\(([\w:]+)\)/g)) {
       const key = `${verb.toUpperCase()} ${path}`;
       assert.ok(!implemented.has(key) && routes.has(key), `Unclassified or duplicate: ${key}`);
       implemented.add(key);
       routes.get(key).handler = handler;
+      if (bodyLimit && routes.get(key).request) routes.get(key).maxBufferedRequest = Number(bodyLimit);
     }
   }
   assert.equal(count, [...source.matchAll(/\.route\s*\(/g)].length, `${file}: unrecognized registration`);
@@ -237,6 +243,11 @@ for (const operation of dashboard) {
       responses[409] = failure("Conflict; re-read before deciding how to proceed.");
       responses[428] = failure("Required precondition missing.");
     }
+    if (operation.buildFeature === "private-route" && body) {
+      responses[413] = failure("Request exceeds the wire byte limit.");
+    }
+    if (id === "private.network") responses[422] = failure("Stored network settings cannot be loaded.");
+    if (id === "private.invitation") responses[410] = failure("No current invitation; stage a new one.");
   }
   operation.statuses = Object.keys(responses);
   operation.contract = `#/paths/${path.replaceAll("/", "~1")}/${method.toLowerCase()}`;
