@@ -2,7 +2,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from review import digest, inventory
+from review import client_pins, digest, inventory
 
 
 class ReviewTests(unittest.TestCase):
@@ -28,6 +28,14 @@ class ReviewTests(unittest.TestCase):
         self.file.write_bytes(b"changed")
         with self.assertRaises(ValueError):
             inventory(self.root, {"payload"})
+
+    def test_receipt_requires_exact_client_commits(self):
+        valid = '{"mobile":"' + "a" * 40 + '","website":"' + "b" * 40 + '"}'
+        self.assertEqual(client_pins(valid), {"mobile": "a" * 40, "website": "b" * 40})
+        for raw in ["{}", "[]", valid.replace("website", "other"), valid.replace("a" * 40, "main"),
+                    valid.replace("b" * 40, "b" * 39), valid.replace('"' + "b" * 40 + '"', "null")]:
+            with self.assertRaisesRegex(ValueError, "client pins"):
+                client_pins(raw)
 
     def test_extra_file_even_if_listed(self):
         (self.root / "token").write_bytes(b"fixture")

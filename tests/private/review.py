@@ -60,6 +60,14 @@ def command(*args):
     return subprocess.check_output(args, cwd=ROOT, text=True).strip()
 
 
+def client_pins(raw):
+    pins = json.loads(raw)
+    require(isinstance(pins, dict) and set(pins) == {"mobile", "website"} and
+            all(isinstance(ref, str) and re.fullmatch("[0-9a-f]{40}", ref) for ref in pins.values()),
+            "invalid client pins")
+    return pins
+
+
 def check(stage, suffix):
     source = stage / ("src-" + suffix)
     op = stage / ("build-" + suffix) / "operator-review"
@@ -127,7 +135,7 @@ def check(stage, suffix):
     return {
         "scope": "private-linux-review-v1", "distribution": "hold",
         "core": revision, "shell": command("git", "rev-parse", "HEAD:web"),
-        "clients": json.loads((ROOT / "tests/private/clients.json").read_text()),
+        "clients": client_pins(command("git", "show", "HEAD:tests/private/clients.json")),
         "source": source_id, "source_files": len(src), "operator": package_id,
         "relay": relay_id, "register": REGISTER, "locked": len(packages),
         "compiled": targets, "lgpl": sorted(copyleft), "relay_modules": modules,
