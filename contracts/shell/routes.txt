@@ -133,6 +133,10 @@ GET /api/v1/update/status daemon.status shell administration json
 GET /api/v1/update/peer-status daemon.fleet shell fleet json
 GET /api/v1/proxy/{mount} apps.status shell+ apps json
 POST /api/v1/apps/access apps.access shell apps json
+GET /api/v1/apps/destination apps.destination shell apps json
+POST /api/v1/apps/entry apps.entry shell apps json
+POST /api/v1/apps/entry/consume apps.consume shell apps json
+GET /api/v1/peer/apps/{mount}/destination peer.appDestination peer remote json
 POST /api/v1/pages/access pages.access shell modules json
 POST /api/v1/instances instances.resolve shell modules json
 POST /api/v1/instances/access instances.access shell modules json

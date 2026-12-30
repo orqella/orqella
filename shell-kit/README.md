@@ -569,8 +569,8 @@ after a restart. Private drafts include the editor's base document.
 ### Destination entries
 
 `destinations.js` describes version 1 independent-view addresses. The contract
-is available in the kit. The daemon hosts local/verified remote modules and boards, but
-forwarded-app entry and the feature advertisement are not
+is available in the kit. The daemon hosts local/verified remote modules, boards and
+forwarded apps, but the full host-services contract and feature advertisement are not
 complete yet. Call `supportsDestinations(info)` before offering
 links; it requires `views.destinations.v1` in `info.platform.features`.
 

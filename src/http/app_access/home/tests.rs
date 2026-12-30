@@ -96,6 +96,7 @@ async fn independent_app_is_scoped_to_the_native_grant_machine_and_verified_devi
             node: "local".into(),
             host: app.app_host.clone(),
             handoff: false,
+            expected: None,
         }),
     )
     .await;

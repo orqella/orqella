@@ -73,6 +73,40 @@ unbound read or the local machine. An unavailable route is not proof that a
 module was deleted. This expectation only narrows an already-authorized read;
 it does not grant access.
 
+### Independent app destinations
+
+`apps.destinations.v1` adds `GET /api/v1/apps/destination` with required
+`node`, `mount` and `machine` query fields. The authenticated response supplies
+the canonical app payload and `expected: { machine, binding }`. The binding
+identifies the destination's current mount configuration without exporting
+its upstream address. Remote resolution checks live machine identity and
+reads the mount binding from the authenticated peer's
+`GET /api/v1/peer/apps/{mount}/destination`.
+
+Pass `expected` through Kit's `authorizeApp`/`presentApp` to
+`POST /api/v1/apps/access`. Issuance revalidates the exact machine, host and
+mount binding. Bound app cookies carry that expectation on every new proxy
+request, including WebSocket upgrades. The destination compares it against
+the configuration being used before forwarding application headers or data.
+The peer-only `X-Orqella-App-Machine` and `X-Orqella-App-Binding` headers are
+not forwarded to upstream applications.
+
+For private paths or one-use sign-in handoffs, `POST /api/v1/apps/entry`
+accepts `{ node, mount, machine, path?, handoff? }` and returns a 30-second
+single-use code. The in-memory envelope belongs to that dashboard session
+and records the checked binding. The independent entry consumes it through
+`POST /api/v1/apps/entry/consume` with `{ code, node, mount, machine }`.
+Consumption does not grant app access: the subsequent launch still rechecks
+the bound destination. Never retry consumption or a failed handoff
+automatically. A different session cannot consume the envelope.
+
+The built-in host uses an `orqella_launch` fragment for this private code,
+erasing it before session requests. It never puts private paths, handoffs or
+codes in the persistent destination descriptor or browser storage. A plain
+bookmark opens the app root. Closing the launcher after obtaining the link
+does not prevent the new view from consuming it. The existing handoff receipt
+still proves delivery only, not successful third-party sign-in.
+
 ## Client adapter 1
 
 The client installs a frozen `window.OrqellaClient` as a non-writable,

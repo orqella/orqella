@@ -135,8 +135,12 @@ export async function authorizeApp(payload, { hub, info, signal, adapter = disco
     throw new HubError("unsupported", "Update the hub and client to verify application sign-in.");
   }
   const { mount, host, node } = payload;
+  if (payload.expected && !info.platform.features.includes("apps.destinations.v1")) {
+    throw new HubError("unsupported", "Update this hub to verify application destinations.");
+  }
   const grant = await hub.request("/api/v1/apps/access", {
-    method: "POST", body: { host, mount, node, ...(app.handoff && { handoff: true }) }, signal, limit: 4096,
+    method: "POST", body: { host, mount, node, ...(payload.expected && { expected: payload.expected }),
+      ...(app.handoff && { handoff: true }) }, signal, limit: 4096,
   });
   signal.throwIfAborted();
   if (!/^[0-9a-f]{32}$/.test(grant?.code) || root(grant.origin).hostname !== host) invalid();

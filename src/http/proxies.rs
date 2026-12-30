@@ -1,5 +1,16 @@
 use super::*;
 
+fn bind_peer_app(request: &mut Request<Body>) -> Result<(), Box<Response>> {
+    use app_access::destination::{BINDING, BoundApp, MACHINE};
+    if request.headers().contains_key(MACHINE) || request.headers().contains_key(BINDING) {
+        let Some(bound) = BoundApp::take(request.headers_mut()) else {
+            return Err(Box::new(app_access::destination::unverified()));
+        };
+        request.extensions_mut().insert(bound);
+    }
+    Ok(())
+}
+
 pub(super) async fn proxy_status(
     State(state): State<Arc<AppState>>,
     Path(mount): Path<String>,
@@ -35,6 +46,9 @@ pub(super) async fn peer_proxy_root(
         return (StatusCode::UNAUTHORIZED, "invalid peer token").into_response();
     }
     let mut request = request;
+    if let Err(response) = bind_peer_app(&mut request) {
+        return *response;
+    }
     request.headers_mut().remove("x-orqella-peer-token");
     proxy::handle(State(state), Path((mount, String::new())), request).await
 }
@@ -49,6 +63,9 @@ pub(super) async fn peer_proxy_path(
         return (StatusCode::UNAUTHORIZED, "invalid peer token").into_response();
     }
     let mut request = request;
+    if let Err(response) = bind_peer_app(&mut request) {
+        return *response;
+    }
     request.headers_mut().remove("x-orqella-peer-token");
     if request
         .headers_mut()
@@ -183,6 +200,9 @@ pub(super) async fn remote_proxy(
         let headers = upstream.headers_mut();
         headers.insert("X-Orqella-Peer-Token", token);
         headers.insert("X-Orqella-App-Mode", HeaderValue::from_static("1"));
+        if let Some(bound) = parts.extensions.get::<BoundApp>() {
+            bound.headers(headers);
+        }
         if let Some(origin) = parts.headers.get(header::ORIGIN) {
             headers.insert(header::ORIGIN, origin.clone());
         }
@@ -239,6 +259,8 @@ pub(super) async fn remote_proxy(
                 | "x-orqella-peer-token"
                 | "x-orqella-app-mode"
                 | "x-orqella-app-handoff"
+                | "x-orqella-app-machine"
+                | "x-orqella-app-binding"
         ) {
             continue;
         }
@@ -247,6 +269,11 @@ pub(super) async fn remote_proxy(
     builder = builder
         .header("X-Orqella-Peer-Token", &peer.token)
         .header("X-Orqella-App-Mode", "1");
+    if let Some(bound) = parts.extensions.get::<BoundApp>() {
+        let mut headers = HeaderMap::new();
+        bound.headers(&mut headers);
+        builder = builder.headers(headers);
+    }
     if parts.extensions.get::<proxy::AppHandoff>().is_some() {
         builder = builder.header("X-Orqella-App-Handoff", "1");
     }

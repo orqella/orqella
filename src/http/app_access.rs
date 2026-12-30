@@ -7,6 +7,7 @@ use std::collections::HashMap;
 use std::sync::Mutex;
 use std::time::Instant;
 
+pub(super) mod destination;
 pub(super) mod home;
 pub(crate) mod link;
 pub(super) mod pages;
@@ -23,6 +24,7 @@ pub(super) struct Launch {
     node: String,
     #[serde(default)]
     handoff: bool,
+    expected: Option<destination::BoundApp>,
 }
 
 #[derive(PartialEq, Eq)]
@@ -37,6 +39,7 @@ struct Grant {
     // A launch issued before a mount replacement cannot enroll that
     // replacement, even if the alias and machine are unchanged.
     binding: Option<String>,
+    expected: Option<destination::BoundApp>,
     session: String,
     machine: String,
     destination: Option<PairLease>,
@@ -142,6 +145,7 @@ impl Grant {
 
 #[derive(Default)]
 pub(crate) struct Access {
+    entries: HashMap<String, destination::Entry>,
     pub(crate) links: HashMap<String, link::Link>,
     devices: HashMap<String, link::DeviceProof>,
     pages: pages::Pages,
@@ -164,6 +168,7 @@ pub(super) async fn issue(
         mount,
         node,
         handoff,
+        expected,
     } = launch;
     let target = Target { host, mount, node };
     let Some(session) =
@@ -171,6 +176,22 @@ pub(super) async fn issue(
     else {
         return StatusCode::UNAUTHORIZED.into_response();
     };
+    if let Some(expected) = &expected {
+        let resolved = destination::resolve(
+            &state,
+            &destination::QueryDestination {
+                node: target.node.clone(),
+                mount: target.mount.clone(),
+                machine: expected.machine.clone(),
+            },
+        )
+        .await;
+        if !resolved
+            .is_ok_and(|value| value["expected"] == json!(expected) && value["host"] == target.host)
+        {
+            return destination::unverified();
+        }
+    }
     let Some(url) = app_url_for_node(&state, &target.mount, &target.node)
         .and_then(|url| url::Url::parse(&url).ok())
         .filter(|url| {
@@ -220,6 +241,7 @@ pub(super) async fn issue(
             now + TTL,
             Grant {
                 binding,
+                expected,
                 session: session.to_owned(),
                 target,
                 machine,
@@ -308,7 +330,7 @@ pub(super) fn check(
     request: &Request<Body>,
     mount: &str,
     node: Option<&str>,
-) -> Result<(AccessLease, Option<Delivery>), Box<Response>> {
+) -> Result<(AccessLease, Option<Delivery>, Option<destination::BoundApp>), Box<Response>> {
     let headers = request.headers();
     let target = Target {
         host: host_name(headers).ok_or_else(denied)?.to_ascii_lowercase(),
@@ -433,7 +455,11 @@ pub(super) fn check(
                 url,
             })
         });
-        return Ok((owner, delivery));
+        return Ok((
+            owner,
+            delivery,
+            grant.and_then(|grant| grant.expected.clone()),
+        ));
     }
     drop(access);
     // Never redirect a socket, embedded document, mutation, or subresource

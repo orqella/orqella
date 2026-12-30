@@ -494,6 +494,19 @@ pub fn router(state: Arc<AppState>) -> Router {
         )
         .route("/api/v1/proxy/{mount}", get(proxies::proxy_status))
         .route("/api/v1/apps/access", post(app_access::issue))
+        .route(
+            "/api/v1/apps/destination",
+            get(app_access::destination::get),
+        )
+        .route("/api/v1/apps/entry", post(app_access::destination::prepare))
+        .route(
+            "/api/v1/apps/entry/consume",
+            post(app_access::destination::consume),
+        )
+        .route(
+            "/api/v1/peer/apps/{mount}/destination",
+            get(app_access::destination::peer),
+        )
         .route("/api/v1/pages/access", post(app_access::pages::issue))
         .route(
             "/api/v1/instances",
@@ -966,11 +979,13 @@ async fn host_and_csrf(
     let local_app_path =
         path.starts_with("/p/") || (path.starts_with("/n/") && path.split('/').nth(3) == Some("p"));
     let mut handoff = None;
+    let mut app_binding = None;
     if local_app_path && let Some((mount, node)) = app_route_for_state(&state, request.headers()) {
         match app_access::check(&state, &request, &mount, node.as_deref()) {
-            Ok((owner, delivery)) => {
+            Ok((owner, delivery, binding)) => {
                 access = Some(owner);
                 handoff = delivery;
+                app_binding = binding;
             }
             Err(response) => return *response,
         }
@@ -1022,6 +1037,9 @@ async fn host_and_csrf(
     );
     if handoff.is_some() {
         request.extensions_mut().insert(proxy::AppHandoff);
+    }
+    if let Some(binding) = app_binding {
+        request.extensions_mut().insert(binding);
     }
     let mut response = crate::pairing::REQUEST_ACCESS
         .scope(
@@ -1792,6 +1810,8 @@ async fn services(State(state): State<Arc<AppState>>) -> Response {
 async fn list_peers(State(state): State<Arc<AppState>>) -> Response {
     Json(state.machine_views()).into_response()
 }
+
+pub(crate) use app_access::destination::BoundApp;
 
 fn app_url_for_node(state: &AppState, mount: &str, node: &str) -> Option<String> {
     let config = state.config();

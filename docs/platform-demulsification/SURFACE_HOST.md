@@ -2,9 +2,9 @@
 
 ## Implemented slice
 
-Core embeds `surface-host/index.html`, `host.js` and `board.js`. The fixed
+Core embeds `surface-host/index.html`, `host.js`, `board.js` and `app.js`. The fixed
 `/__orqella/view/v1` entry uses the existing session protocol and hosts a
-local/verified remote module or a saved board through Shell Kit. It is
+local/verified remote module, a saved board or a forwarded app through Shell Kit. It is
 independent of the active dashboard, the Home document, Focus installation
 and live dashboard overrides.
 
@@ -59,14 +59,30 @@ The page uses the card's verified owner and normal Kit hosting services.
 Editing the board still lives in Home; draft guards and detail-history
 restoration remain part of the pending host-services work.
 
+## Independent forwarded apps
+
+App descriptors resolve through `apps.destinations.v1`. Entry and launch
+both check the durable machine and mount binding. Every bound proxy request
+checks the same destination configuration before forwarding app cookies or
+request data. A peer restart with unchanged identity/configuration retains
+the app iframe and unsaved work; replacement identity or mount configuration
+leaves the document paused. The host never renews access by replaying a launch,
+handoff or application request.
+
+Module `app.open` prepares a short-lived server-memory envelope and offers
+a real **Open app** link. The destination consumes it independently of the
+launcher. Private path and handoff data stay out of the bookmark. Handoff
+failure requires a fresh launch from the initiating app. Current native app
+presentation still follows the adapter's existing `openApp` behavior; native
+window/connection ownership and browser-owned remote transport remain pending.
+
 ## Remaining before feature discovery
 
 Do **not** advertise `views.destinations.v1` until the complete entry contract
 is implemented and accepted. Current callers must still use feature discovery.
-Direct test entries support local and verified remote modules and boards.
+Direct test entries support local/verified remote modules, boards and forwarded apps.
 
-- Forwarded app hosting with one-time in-memory handoff delivery.
-- Folder picker, app/hook navigation, instance tabs and other host services.
+- Folder picker, checked module/hook navigation, instance tabs and other host services.
 - Native client launch/connection ownership and default Home launcher behavior.
 - Durable scoped approval and renewal under D003.
 - History restoration, renderer-loss checkpoints and close/reload draft guards.

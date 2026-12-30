@@ -2,6 +2,7 @@ import type { Adapter, HubInfo, Session } from "./kit.js";
 export interface App {
   mount: string; node: string; host: string; url: string;
   title?: string; handoff?: string; path?: string; path_template?: string;
+  expected?: { machine: string; binding: string };
 }
 export interface AppOptions { adapter?: Adapter; signal: AbortSignal }
 export function resolveApp(payload: App, options: AppOptions): Promise<Readonly<{

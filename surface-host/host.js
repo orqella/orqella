@@ -1,7 +1,20 @@
 import { createSession, shellReady } from "./kit.js";
-import { readDestination } from "./destinations.js";
+import { readDestination, destinationPath } from "./destinations.js";
 import { mount, createMicrophone, createFullscreen, createDownload, openExternal } from "./surfaces.js";
 import { createBoard } from "./board.js";
+import { createApp } from "./app.js";
+
+// Private, single-use launch envelopes never survive in history or storage.
+function takeAppEntry() {
+  const fragment = new URLSearchParams(location.hash.slice(1));
+  const entry = fragment.get("orqella_launch");
+  if (entry !== null) {
+    fragment.delete("orqella_launch");
+    history.replaceState(null, "", location.pathname + location.search + (fragment.size ? `#${fragment}` : ""));
+  }
+  return entry;
+}
+let appEntry = takeAppEntry();
 
 const main = document.querySelector("main");
 const status = document.querySelector("#status");
@@ -10,7 +23,7 @@ const retry = document.querySelector("#retry");
 const dialog = document.querySelector("dialog");
 const microphone = createMicrophone();
 const fullscreen = createFullscreen();
-let view, board, destination, starting = false, ended = false;
+let view, board, app, destination, starting = false, ended = false, launchExpiry;
 
 function message(text, action = "") {
   notice.hidden = !text;
@@ -19,6 +32,12 @@ function message(text, action = "") {
   retry.hidden = !action;
 }
 function closeView() {
+  app?.dispose();
+  app = undefined;
+  appEntry = undefined;
+  clearTimeout(launchExpiry);
+  document.querySelector("#appLaunch").hidden = true;
+  document.querySelector("#appLaunch").removeAttribute("href");
   board?.dispose();
   board = undefined;
   view?.dispose();
@@ -26,6 +45,38 @@ function closeView() {
   main.replaceChildren();
   microphone.cancelAll();
 }
+
+async function offerApp(payload, { signal }) {
+  const info = await hub.describe();
+  const machine = payload.node === "local" ? info.config.machine_id : payload.node;
+  const descriptor = { version: 1, hub: info.config.machine_id, kind: "app", node: payload.node, machine, mount: payload.mount };
+  const path = destinationPath(descriptor);
+  const prepared = await hub.request("/api/v1/apps/entry", {
+    method: "POST", body: { node: payload.node, machine, mount: payload.mount,
+      path: payload.path_template ?? payload.path ?? "", handoff: payload.handoff || "" }, signal,
+  });
+  if (!/^[a-f0-9]{32}$/.test(prepared.code)) throw new Error("Could not prepare app entry.");
+  const link = document.querySelector("#appLaunch");
+  link.textContent = `Open ${payload.title || payload.mount}`;
+  link.href = `${path}#orqella_launch=${prepared.code}`;
+  link.hidden = false;
+  clearTimeout(launchExpiry);
+  launchExpiry = setTimeout(() => { link.hidden = true; link.removeAttribute("href"); }, 30000);
+  return { ok: true };
+}
+
+window.addEventListener("hashchange", () => {
+  const entry = takeAppEntry();
+  if (entry === null || ended) return;
+  if (!/^[a-f0-9]{32}$/.test(entry)) return;
+  // A fragment-only navigation must not replace an existing unsaved document.
+  const link = document.querySelector("#appLaunch");
+  link.textContent = "Open new app view";
+  link.href = location.pathname + location.search + `#orqella_launch=${entry}`;
+  link.hidden = false;
+  clearTimeout(launchExpiry);
+  launchExpiry = setTimeout(() => { link.hidden = true; link.removeAttribute("href"); }, 30000);
+});
 const hub = createSession({
   transport(path, options) {
     // Bind initial inventory and every permission/continuity refresh to the
@@ -83,7 +134,7 @@ function external({ url }, { signal }, frame = view?.frame) {
 }
 
 async function start() {
-  if (starting || ended || view || board) return;
+  if (starting || ended || view || board || app) return;
   starting = true;
   try {
     // connect consumes one-time bootstrap fragments before parsing bookmarks.
@@ -91,7 +142,7 @@ async function start() {
     destination = readDestination(location.href);
     // Land one surface at a time. Do not advertise views.destinations.v1 until
     // board and forwarded-app entry plus host services are complete.
-    if (!["module", "board"].includes(destination.kind)) {
+    if (!["module", "board", "app"].includes(destination.kind)) {
       message("This destination is not supported by the built-in host yet.");
       return;
     }
@@ -101,6 +152,13 @@ async function start() {
       return;
     }
     if (ended || hub.state.phase !== "authorized") return;
+    if (destination.kind === "app") {
+      const entry = appEntry;
+      appEntry = undefined;
+      app = createApp({ root: main, hub, info, destination, entry, message, ready: shellReady });
+      await app.start();
+      return;
+    }
     if (destination.kind === "board") {
       board = createBoard({
         root: main, hub, id: destination.board, message, ready: shellReady,
@@ -110,6 +168,7 @@ async function start() {
             hub, node, module, surface, path, standalone: true, microphone,
             theme: { ...info.themes.find(theme => theme.id === info.config.theme), stamp: info.theme_stamp },
             handlers: {
+              "app.open": offerApp,
               "external.open": (request, context) => external(request, context, cardView?.frame),
               "shell.fullscreen": fullscreen.request,
               download: createDownload(),
@@ -142,6 +201,7 @@ async function start() {
       hub, module, node, standalone: true, microphone,
       theme: { ...info.themes.find(theme => theme.id === info.config.theme), stamp: info.theme_stamp },
       handlers: {
+        "app.open": offerApp,
         "external.open": external,
         "shell.fullscreen": fullscreen.request,
         download: createDownload(),
@@ -168,6 +228,7 @@ async function start() {
   }
 }
 retry.onclick = async () => {
+  if (app) { await hub.check(); await app?.check(); return; }
   if (board) { await hub.check(); await board?.refresh(); return; }
   if (view && retry.textContent === "Check connection") {
     await hub.check();
@@ -181,7 +242,8 @@ retry.onclick = async () => {
 };
 document.addEventListener("visibilitychange", () => {
   if (!document.hidden && !ended) {
-    if (board) void hub.check().then(() => board?.refresh());
+    if (app) void hub.check().then(() => app?.check());
+    else if (board) void hub.check().then(() => board?.refresh());
     else if (view) void hub.check();
     else void start();
   }

@@ -306,3 +306,52 @@ Verification against the rebuilt isolated daemon:
 Forwarded-app hosting is next. Remaining host services, native connection
 ownership, scoped renewal, packaged-product integration and physical-device
 acceptance are still open. `views.destinations.v1` remains unadvertised.
+
+## 30 December 2026 — independent forwarded-app destinations
+
+The built-in host now resolves local and remote app descriptors through
+`apps.destinations.v1`. Core checks the expected durable machine and the
+destination's configured mount binding, then rechecks that binding when issuing
+app access. Bound HTTP requests and WebSocket upgrades carry the expectation
+to the destination proxy, which checks the actual configuration before
+forwarding application headers or request data.
+
+The host retains its iframe through recoverable peer/hub interruptions. A
+different mount configuration keeps the old work paused; it cannot receive
+background writes made using the previous app grant. Terminal session loss
+disposes the view. Neither access issuance nor application writes are replayed
+on a passive continuity check.
+
+Module `app.open` now offers an independent real link backed by a 30-second,
+single-use, session-owned server-memory envelope. Private paths and handoffs
+are carried by that envelope, not the bookmark. The host erases its private
+fragment before making session requests. Consumption and handoff failures
+require a fresh initiating launch. A launcher may close before the destination
+opens. Fragment-only entry offers a separate view without replacing the
+current document.
+
+The wire guide and packaged request/response/query schemas document all four
+new endpoints and the optional bound-app expectation. Kit packaging passes
+**253 operations, 125 dashboard paths**, dependency/export checks and offline
+links.
+
+Verification:
+
+- `app-host.test.mjs`, `apps.test.mjs` and `surface-host.test.mjs`:
+  **14 passed, 0 failed, 0 skipped** against the rebuilt isolated daemon.
+- The three new app-host journeys additionally passed after the final
+  retained-document interaction adjustment. Paused drafts remain editable
+  while the destination proxy rejects requests to a replacement mount.
+- Coverage includes same-name local/remote mounts, closure of Home and the
+  initiating module, peer restart, hub interruption, retained frame/draft state,
+  no repeated app-access issuance, changed mount rejection, one-time handoff
+  delivery and failed delivery, replay and cross-session envelope rejection,
+  wrong hub/machine/mount/binding, fragment-only navigation and session loss.
+- Strict workspace Clippy, formatting, JavaScript syntax and whitespace
+  checks passed. `cargo test --workspace`: **520 passed, 0 failed, 2 ignored**
+  (existing pinned Minisign 2 CLI checks).
+
+Remaining: folder picker, checked module/hook navigation, instance services,
+draft guards/history, native window/connection ownership, scoped renewal,
+cross-repository integration and physical-device acceptance. The complete
+`views.destinations.v1` feature remains unadvertised.

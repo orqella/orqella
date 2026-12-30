@@ -188,6 +188,13 @@ pub(crate) async fn handle_config(
     rest: String,
     request: Request<Body>,
 ) -> Response {
+    if request
+        .extensions()
+        .get::<crate::http::BoundApp>()
+        .is_some_and(|bound| !bound.matches(&state, &config))
+    {
+        return (StatusCode::CONFLICT, "Application destination changed").into_response();
+    }
     let request_host = request
         .headers()
         .get(header::HOST)
@@ -697,6 +704,8 @@ fn skip_request_header(name: &str) -> bool {
             | "x-orqella-peer-token"
             | "x-orqella-app-mode"
             | "x-orqella-app-handoff"
+            | "x-orqella-app-machine"
+            | "x-orqella-app-binding"
             | "x-orqella-home"
             | "forwarded"
             | "x-forwarded-for"
