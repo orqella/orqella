@@ -52,6 +52,9 @@ jobs:
           components: rust-src
           targets: wasm32-unknown-unknown
       - name: Prepare locked inputs and test signer
+        # Override the checkout's rolling stable channel for protocol builds.
+        env:
+          RUSTUP_TOOLCHAIN: "1.100.1"
         run: |
           source scripts/ci-minisign.sh
           for project in rendezvous rendezvous/contract rendezvous/mailbox; do
@@ -64,6 +67,8 @@ jobs:
               -o "$RUNNER_TEMP/spdx/$license.txt"
           done
       - name: Compare isolated builds with disposable keys
+        env:
+          RUSTUP_TOOLCHAIN: "1.100.1"
         run: |
           python3 tests/private/test_review.py
           bash tests/private/review "$RUNNER_TEMP/review" "$RUNNER_TEMP/spdx"
@@ -92,6 +97,8 @@ jobs:
           components: rustfmt, clippy, rust-src
           targets: wasm32-unknown-unknown
       - name: Exercise the public repositories without exposing private clients to PR code
+        env:
+          RUSTUP_TOOLCHAIN: "1.100.1"
         run: |
           npm install --prefix "$RUNNER_TEMP/private" --ignore-scripts --save-exact playwright@1.64.1
           "$RUNNER_TEMP/private/node_modules/.bin/playwright" install --with-deps chromium
@@ -102,6 +109,8 @@ jobs:
           echo 'Release still requires the full pinned Mobile and website check in a trusted environment.' >> "$GITHUB_STEP_SUMMARY"
       - name: Exercise the private build with disposable update and dashboard signatures
         working-directory: core
+        env:
+          RUSTUP_TOOLCHAIN: "1.100.1"
         run: |
           source scripts/ci-minisign.sh
           CARGO_PROFILE_DEV_DEBUG=0 cargo test --locked --features private-route --lib minisign2_ -- --ignored | tee "$RUNNER_TEMP/signatures"
@@ -130,6 +139,8 @@ jobs:
           components: clippy
       - name: Check launcher and gateway
         working-directory: client
+        env:
+          RUSTUP_TOOLCHAIN: "1.100.1"
         run: |
           sudo apt-get update
           sudo apt-get install -y libwebkit2gtk-4.1-dev libayatana-appindicator3-dev \

@@ -21,10 +21,14 @@ Rust 1.100.1 with `rust-src` and `wasm32-unknown-unknown`, the pinned `web` subm
 Freenet Core 1.0.0 and Chromium. From the Core root:
 
 ```sh
+export RUSTUP_TOOLCHAIN=1.100.1
 bash rendezvous/build-local debug
 target/debug/orqella private --help
 ```
 
+Keep the toolchain override for the checks below. The repository normally
+selects rolling stable. Installing the pinned compiler as the default alone
+does not override that selection. Omitting `rust-src` changes embedded paths.
 The script checks the contract digest, builds `orqella-freenet` and builds
 Core with `--features private-route`. Keep the executables together in a
 trusted directory. The debug build reads assets from the checkout. `release`
