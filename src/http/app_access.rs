@@ -145,6 +145,7 @@ impl Grant {
 
 #[derive(Default)]
 pub(crate) struct Access {
+    pub(in crate::http) module_entries: HashMap<String, surface_host::entries::Entry>,
     entries: HashMap<String, destination::Entry>,
     pub(crate) links: HashMap<String, link::Link>,
     devices: HashMap<String, link::DeviceProof>,

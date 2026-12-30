@@ -72,7 +72,7 @@ pub(super) fn listing(raw: Option<&String>) -> Result<Value> {
 
 pub(super) async fn list_dirs(Query(query): Query<HashMap<String, String>>) -> Response {
     match listing(query.get("path")) {
-        Ok(value) => Json(value).into_response(),
+        Ok(value) => ([(header::CACHE_CONTROL, "no-store")], Json(value)).into_response(),
         Err(error) => (StatusCode::BAD_REQUEST, format!("{error:#}")).into_response(),
     }
 }
@@ -82,6 +82,10 @@ pub(super) async fn node_list_dirs(
     Path(node): Path<String>,
     Query(query): Query<HashMap<String, String>>,
 ) -> Response {
+    let expected = query.get("expected_machine").map(String::as_str);
+    if let Err(response) = module_pages::check_destination(&state, &node, expected).await {
+        return *response;
+    }
     if node == "local" {
         return list_dirs(Query(query)).await;
     }
@@ -92,27 +96,42 @@ pub(super) async fn node_list_dirs(
     let Some(url) = state.peer_url(&peer) else {
         return (StatusCode::BAD_GATEWAY, "peer has no reachable URL").into_response();
     };
+    let Ok(lease) = state.destination_lease(&peer) else {
+        return target_unauthorized();
+    };
     let mut target = format!("{}/api/v1/peer/fs/dirs", url.trim_end_matches('/'));
     if let Some(path) = query.get("path") {
         target.push_str("?path=");
         target.push_str(&urlencode(path));
     }
-    match state
-        .client
-        .get(target)
-        .header("X-Orqella", "1")
-        .header("X-Orqella-Peer-Token", &peer.token)
+    match peers::with_auth(state.client.get(target).header("X-Orqella", "1"), &peer)
         .timeout(std::time::Duration::from_secs(15))
         .send()
         .await
     {
         Ok(response) => {
+            if !module_pages::matches_inventory_machine(&response, expected) {
+                return module_pages::unverified_destination();
+            }
             let status = response.status();
-            let text = response.text().await.unwrap_or_default();
-            let value: Value =
-                serde_json::from_str(&text).unwrap_or_else(|_| json!({ "error": text }));
+            let Ok(bytes) = peers::read_reply(response, peers::JSON_LIMIT).await else {
+                return StatusCode::BAD_GATEWAY.into_response();
+            };
+            if lease.is_some_and(|lease| !lease.valid())
+                || (expected.is_some() && !launches::same_route(&state, &node, &peer))
+            {
+                return module_pages::unverified_destination();
+            }
+            let value = match serde_json::from_slice::<Value>(&bytes) {
+                Ok(value) => value,
+                Err(_) if !status.is_success() => {
+                    json!({ "error": "Could not list directories on the selected computer." })
+                }
+                Err(_) => return StatusCode::BAD_GATEWAY.into_response(),
+            };
             (
                 StatusCode::from_u16(status.as_u16()).unwrap_or(StatusCode::BAD_GATEWAY),
+                [(header::CACHE_CONTROL, "no-store")],
                 Json(value),
             )
                 .into_response()
@@ -133,7 +152,14 @@ pub(super) async fn peer_list_dirs(
     if !peer_authorized(&state, &headers) {
         return (StatusCode::UNAUTHORIZED, "invalid peer token").into_response();
     }
-    list_dirs(Query(query)).await
+    (
+        [(
+            module_pages::MACHINE_ID_HEADER,
+            state.config().machine_id.clone(),
+        )],
+        list_dirs(Query(query)).await,
+    )
+        .into_response()
 }
 
 fn urlencode(value: &str) -> String {

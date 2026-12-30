@@ -1,0 +1,153 @@
+//! Private module paths travel in single-use, session-owned memory envelopes.
+//! The envelope is navigation data, never a module access grant.
+use super::*;
+use std::time::Instant;
+
+const TTL: Duration = Duration::from_secs(30);
+
+pub(in crate::http) struct Entry {
+    until: Instant,
+    session: String,
+    target: Target,
+    instance: Value,
+    path: String,
+}
+
+#[derive(Deserialize, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(in crate::http) struct Target {
+    node: String,
+    machine: String,
+    module: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(in crate::http) struct Prepare {
+    target: Target,
+    path: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(in crate::http) struct Consume {
+    target: Target,
+    code: String,
+}
+
+async fn instance(state: &Arc<AppState>, target: &Target) -> Option<Value> {
+    if util::validate_module_id(&target.module).is_err() {
+        return None;
+    }
+    let response = module_pages::node_modules(
+        State(state.clone()),
+        Path(target.node.clone()),
+        Query(module_pages::InventoryQuery {
+            expected_machine: Some(target.machine.clone()),
+        }),
+    )
+    .await;
+    if response.status() != StatusCode::OK {
+        return None;
+    }
+    let bytes = axum::body::to_bytes(response.into_body(), peers::JSON_LIMIT)
+        .await
+        .ok()?;
+    let rows: Vec<Value> = serde_json::from_slice(&bytes).ok()?;
+    let row = rows.iter().find(|row| {
+        row["id"] == target.module
+            && row["enabled"] == true
+            && row["has_page"] == true
+            && (target.node == "local" || row["node_scope"] != "hub")
+    })?;
+    uuid::Uuid::parse_str(row["instance_id"].as_str()?).ok()?;
+    row["permission_revision"].as_str()?;
+    // Reopening after installation/code/grant changes requires a fresh launch.
+    Some(json!({
+        "instance": row["instance_id"], "resume": row["resume_id"],
+        "version": row["version"], "permissions": row["permission_revision"],
+    }))
+}
+
+pub(in crate::http) async fn prepare(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(input): Json<Prepare>,
+) -> Response {
+    let Some(session) =
+        cookie_value(&headers, "orqella_session").filter(|s| state.session_valid(s))
+    else {
+        return StatusCode::UNAUTHORIZED.into_response();
+    };
+    if !input.path.starts_with('/')
+        || input.path.len() > 8192
+        || launches::checked_path(Some(&input.path)).is_err()
+    {
+        return StatusCode::BAD_REQUEST.into_response();
+    }
+    let Some(instance) = instance(&state, &input.target).await else {
+        return module_pages::unverified_destination();
+    };
+    let mut access = state.app_access.lock().expect("app grants");
+    access
+        .module_entries
+        .retain(|_, entry| entry.until > Instant::now() && state.session_valid(&entry.session));
+    if !state.session_valid(session) {
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
+    if access.module_entries.len() >= 1024 {
+        return StatusCode::TOO_MANY_REQUESTS.into_response();
+    }
+    let code = uuid::Uuid::new_v4().simple().to_string();
+    access.module_entries.insert(
+        code.clone(),
+        Entry {
+            until: Instant::now() + TTL,
+            session: session.into(),
+            target: input.target,
+            instance,
+            path: input.path,
+        },
+    );
+    (
+        [(header::CACHE_CONTROL, "no-store")],
+        Json(json!({ "code": code, "expires_in_secs": TTL.as_secs() })),
+    )
+        .into_response()
+}
+
+pub(in crate::http) async fn consume(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(input): Json<Consume>,
+) -> Response {
+    let Some(session) =
+        cookie_value(&headers, "orqella_session").filter(|s| state.session_valid(s))
+    else {
+        return StatusCode::UNAUTHORIZED.into_response();
+    };
+    let entry = {
+        let mut access = state.app_access.lock().expect("app grants");
+        let Some(entry) = access.module_entries.get(&input.code) else {
+            return module_pages::unverified_destination();
+        };
+        if entry.session != session {
+            return StatusCode::FORBIDDEN.into_response();
+        }
+        access.module_entries.remove(&input.code).expect("entry")
+    };
+    if entry.until <= Instant::now() || entry.target != input.target {
+        return module_pages::unverified_destination();
+    }
+    if instance(&state, &entry.target).await.as_ref() != Some(&entry.instance) {
+        return module_pages::unverified_destination();
+    }
+    if !state.session_valid(session) {
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
+    (
+        [(header::CACHE_CONTROL, "no-store")],
+        Json(json!({ "path": entry.path, "binding": entry.instance })),
+    )
+        .into_response()
+}

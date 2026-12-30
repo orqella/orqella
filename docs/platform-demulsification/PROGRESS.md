@@ -355,3 +355,53 @@ Remaining: folder picker, checked module/hook navigation, instance services,
 draft guards/history, native window/connection ownership, scoped renewal,
 cross-repository integration and physical-device acceptance. The complete
 `views.destinations.v1` feature remains unadvertised.
+
+## 30 December 2026 — folder picker and checked module/hook navigation
+
+The built-in Surface Host now provides the trusted folder picker to module
+pages, board cards and detail pages. It shows the target machine, supports
+explicit paths and subfolder/parent navigation, and returns only the chosen
+canonical path. All reads and final selection carry an expected durable
+machine identity. Remote reads verify the live route, the actual response's
+machine header and the live destination lease; no local fallback is used.
+The caller's grant is rechecked during the interaction. Cancellation and
+caller/session retirement discard pending selection; failed reads require an
+explicit retry and cannot return the previously displayed folder.
+
+Page `module.open`, checked `modules.open` and module hook viewers now offer
+independent links, preserving the caller's document. Peer-relative links use
+the existing Kit target resolver before preparing the destination.
+`modules.entries.v1` adds short-lived, single-use, session-owned module launch
+envelopes, with live machine and installation checks at preparation and
+consumption. The returned binding is compared against fresh inventory before
+mounting, including on a later retry. Private paths stay in memory and out of
+bookmarks/storage; the launch fragment is erased before session requests.
+A failed launch never silently falls back to the module root. Hook app viewers
+use bound app envelopes; external viewers use the existing external-link UI.
+
+Contract packaging now covers **255 operations and 127 dashboard paths**.
+The bound-app response has its own schema name so it no longer shadows the
+existing hook app-launch schema.
+
+Verification:
+
+- `host-services.test.mjs`, `app-host.test.mjs`, `surface-host.test.mjs` and
+  `apps.test.mjs`: **18 passed, 0 failed, 0 skipped**, using isolated real
+  daemons and Chromium.
+- The four host-services journeys passed again after the final retry handling:
+  an inventory outage after consuming a launch preserves its private path and
+  installation binding, and retry does not consume the envelope again.
+- Folder coverage includes local/remote selection, peer-relative `local`,
+  narrow layout, interrupted reads, explicit cancellation, caller/session loss,
+  board-card use and permission withdrawal with retained draft content.
+- Navigation coverage includes three machines with different route aliases,
+  same-name modules, self/page links, module hooks, closure of Home and the
+  initiating document, peer restart with retained destination drafts,
+  cross-session/replay rejection, changed instance and changed identity.
+- Strict workspace Clippy, formatting, JavaScript syntax and whitespace checks
+  passed. Workspace Rust tests: **520 passed, 0 failed, 2 ignored** (the
+  existing pinned Minisign 2 CLI checks).
+
+Remaining: instance services, draft guards/history, native window/connection
+ownership, durable scoped renewal, cross-repository integration and physical
+device acceptance. No milestone or PWA-independence gate is marked complete.

@@ -498,6 +498,14 @@ pub fn router(state: Arc<AppState>) -> Router {
             "/api/v1/apps/destination",
             get(app_access::destination::get),
         )
+        .route(
+            "/api/v1/views/module/entry",
+            post(surface_host::entries::prepare),
+        )
+        .route(
+            "/api/v1/views/module/entry/consume",
+            post(surface_host::entries::consume),
+        )
         .route("/api/v1/apps/entry", post(app_access::destination::prepare))
         .route(
             "/api/v1/apps/entry/consume",

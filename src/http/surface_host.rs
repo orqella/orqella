@@ -1,6 +1,7 @@
 //! Built-in work-view entry. Static presentation carries no authority; the
 //! session and module endpoints still verify every read and operation.
 use super::*;
+pub(super) mod entries;
 
 pub(super) async fn entry(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
     if !state.config().server.dashboard {
@@ -30,6 +31,7 @@ pub(super) async fn asset(Path(file): Path<String>) -> Response {
         "host.js" => include_str!("../../surface-host/host.js"),
         "board.js" => include_str!("../../surface-host/board.js"),
         "app.js" => include_str!("../../surface-host/app.js"),
+        "services.js" => include_str!("../../surface-host/services.js"),
         "apps.js" => include_str!("../../shell-kit/apps.js"),
         "workspace.js" => include_str!("../../shell-kit/workspace.js"),
         "destinations.js" => include_str!("../../shell-kit/destinations.js"),

@@ -452,7 +452,7 @@ pub(super) struct InventoryQuery {
 
 // A bookmark supplies an expectation, never authority. Resolve through the
 // authenticated live route; cached names and health cannot satisfy it.
-async fn check_destination(
+pub(super) async fn check_destination(
     state: &AppState,
     node: &str,
     expected: Option<&str>,
@@ -481,7 +481,10 @@ async fn check_destination(
     }
 }
 
-fn matches_inventory_machine(response: &reqwest::Response, expected: Option<&str>) -> bool {
+pub(super) fn matches_inventory_machine(
+    response: &reqwest::Response,
+    expected: Option<&str>,
+) -> bool {
     expected.is_none_or(|expected| {
         response
             .headers()
@@ -491,7 +494,7 @@ fn matches_inventory_machine(response: &reqwest::Response, expected: Option<&str
     })
 }
 
-fn unverified_destination() -> Response {
+pub(super) fn unverified_destination() -> Response {
     api_error(
         StatusCode::CONFLICT,
         "destination_unverified",

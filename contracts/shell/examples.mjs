@@ -9,6 +9,8 @@ const appDestination = { host: launch.host, mount: "demo", node: "local", title:
   url: "http://demo.orqella.localhost:9477/", expected: { machine: "desk", binding: digest } };
 const review = { node: "studio", review: digest };
 export const examples = {
+  "views.moduleEntry": [{ target: { node: "local", machine: "desk", module: "sample" }, path: "/" }, { path: "/" }],
+  "views.moduleConsume": [{ target: { node: "local", machine: "desk", module: "sample" }, code: "synthetic" }, { code: "synthetic" }],
   "products.publisher": [{ product: "org.example.atlas", repository: "example/atlas", key: digest }, { repository: "example/atlas" }],
   "products.update": [{ revision, apply_manifest: digest }, { revision, apply_manifest: digest, repair_generation: revision }],
   "products.change": [{ revision, change: { action: "rollback", key: digest, generation: revision } },
@@ -114,6 +116,8 @@ const check = { ok: true, available: true, review: digest, current: "1.0.0", lat
 const direct = { installed: true, enabled: true, running: true, serve_configured: true,
   serve_url: "https://studio.example:9443", peers: [], error: null };
 export const responses = {
+  "views.moduleEntry": [{ code: "synthetic", expires_in_secs: 30 }, { code: "synthetic" }],
+  "views.moduleConsume": [{ path: "/?session=example", binding: { instance: revision, resume: null, version: "1.0.0", permissions: digest } }, { path: "/" }],
   "apps.destination": [appDestination, { ...appDestination, expected: {} }],
   "apps.entry": [{ code: "synthetic", expires_in_secs: 30 }, { code: "synthetic" }],
   "apps.consume": [{ ...appDestination, path: "/work", handoff: "/login" }, { ...appDestination, expected: null }],

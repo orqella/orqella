@@ -2,7 +2,8 @@
 
 ## Implemented slice
 
-Core embeds `surface-host/index.html`, `host.js`, `board.js` and `app.js`. The fixed
+Core embeds `surface-host/index.html`, `host.js`, `board.js`, `app.js` and
+`services.js`. The fixed
 `/__orqella/view/v1` entry uses the existing session protocol and hosts a
 local/verified remote module, a saved board or a forwarded app through Shell Kit. It is
 independent of the active dashboard, the Home document, Focus installation
@@ -76,13 +77,41 @@ failure requires a fresh launch from the initiating app. Current native app
 presentation still follows the adapter's existing `openApp` behavior; native
 window/connection ownership and browser-owned remote transport remain pending.
 
+## Folder selection and checked navigation
+
+Module pages, board cards and board detail pages share a trusted folder picker.
+It labels the target computer, lists directories only, permits an explicit path,
+and returns only the selected canonical path (or cancellation). A peer's
+`local` means that peer, never the hub. Every listing and final selection uses
+`expected_machine`, with live route verification and the peer response's own
+machine identity. The caller's `fs.pick` grant is checked before reads and again
+before delivery. A failed read disables selection and allows an explicit retry.
+Caller cancellation, permission withdrawal and terminal session loss dismiss
+the picker and discard pending results.
+
+Page `module.open`, `modules.open` and module conversation viewers offer a real
+independent-window link. The caller's document and draft remain intact.
+Peer-relative navigation uses Kit's checked target translation; the host does
+not translate display names or substitute a local module. Board overviews keep
+their existing in-board detail action, while navigation from a detail page
+opens independently.
+
+`modules.entries.v1` carries private module paths in 30-second, session-owned,
+single-use daemon-memory envelopes. Preparation and consumption both verify the
+machine and enabled page installation; a changed instance, code or permission
+revision requires a fresh launch. The host removes `orqella_module_launch`
+before any session request and never includes the private path in its bookmark
+or browser storage. Closing the source after obtaining its link is supported.
+A failed or consumed launch never silently opens the module root.
+Hook app viewers use the existing bound-app entry and handoff flow.
+
 ## Remaining before feature discovery
 
 Do **not** advertise `views.destinations.v1` until the complete entry contract
 is implemented and accepted. Current callers must still use feature discovery.
 Direct test entries support local/verified remote modules, boards and forwarded apps.
 
-- Folder picker, checked module/hook navigation, instance tabs and other host services.
+- Instance tabs and remaining host services.
 - Native client launch/connection ownership and default Home launcher behavior.
 - Durable scoped approval and renewal under D003.
 - History restoration, renderer-loss checkpoints and close/reload draft guards.

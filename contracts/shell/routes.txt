@@ -136,6 +136,8 @@ POST /api/v1/apps/access apps.access shell apps json
 GET /api/v1/apps/destination apps.destination shell apps json
 POST /api/v1/apps/entry apps.entry shell apps json
 POST /api/v1/apps/entry/consume apps.consume shell apps json
+POST /api/v1/views/module/entry views.moduleEntry shell modules json
+POST /api/v1/views/module/entry/consume views.moduleConsume shell modules json
 GET /api/v1/peer/apps/{mount}/destination peer.appDestination peer remote json
 POST /api/v1/pages/access pages.access shell modules json
 POST /api/v1/instances instances.resolve shell modules json

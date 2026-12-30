@@ -73,6 +73,41 @@ unbound read or the local machine. An unavailable route is not proof that a
 module was deleted. This expectation only narrows an already-authorized read;
 it does not grant access.
 
+### Identity-bound folder selection
+
+With `fs.dirs.identity`, the trusted host adds `expected_machine=<durable-id>`
+to `GET /api/v1/nodes/{node}/fs/dirs?path=...`. The hub verifies the live
+destination before reading and checks the actual peer response's
+`X-Orqella-Machine`, unchanged route and live lease before returning it.
+The peer read retains the required `X-Orqella: 1` marker and authenticated
+transport. Successful listings use `Cache-Control: no-store`.
+This is a privileged shell read, not a module filesystem API. The host must
+check the caller's `fs.pick` grant and return only a path explicitly chosen by
+the user. Do not substitute a local picker after remote failure.
+
+### Private module launch entries
+
+`modules.entries.v1` adds `POST /api/v1/views/module/entry` with
+`{ target: { node, machine, module }, path }`. A successful response is
+`{ code, expires_in_secs: 30 }`. Both the target machine and enabled page
+installation are checked. The envelope is bound to its originating session
+and the current instance, version and permission revision. It is stored only
+in daemon memory.
+
+The destination sends `{ target: { node, machine, module }, code }` to
+`POST /api/v1/views/module/entry/consume`, receiving `{ path, binding }`, where
+`binding` contains `instance`, nullable `resume`, `version` and `permissions`
+(the permission revision). Compare these fields against the fresh inventory
+before mounting; a later retry must keep that same expectation. Consumption
+is single-use and rechecks the current target and installation. Another session
+cannot consume it. These responses are `no-store`. An expired, changed or
+failed launch requires a fresh initiating action, never automatic consumption
+retry or fallback to the module root. Module authorization still applies.
+
+The built-in host uses an `orqella_module_launch` fragment, removes it before
+session requests, and keeps the returned private path in memory only. Plain
+bookmarks open the module root. The source may close after obtaining the link.
+
 ### Independent app destinations
 
 `apps.destinations.v1` adds `GET /api/v1/apps/destination` with required

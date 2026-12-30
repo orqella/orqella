@@ -217,7 +217,7 @@ export const schemas = {
     row({ external: ok, url: webUrl }),
   ] },
   AppLaunch: input(access, { handoff: bool, expected: input({ machine: moduleId, binding: digest }) }),
-  AppDestination: row({ ...access, url: id, title: string, expected: input({ machine: moduleId, binding: digest }) },
+  BoundAppDestination: row({ ...access, url: id, title: string, expected: input({ machine: moduleId, binding: digest }) },
     { path: string, handoff: string }),
   AppAccess: row({ code: id, origin: id, expires_in_secs: integer(1), handoff_id: nullable(id) }),
   Wake: row({ ok, node: id, online: bool, name: string, sent: count, tcp_targets: count, tcp_connected: count }),
@@ -341,10 +341,17 @@ bind("nodes.workshopInfo", row({ protocol: literal(1), clear_finished: bool, age
 bind("nodes.workshop", union(started, cleared), ref("Workshop"), "build.workshop");
 bind("apps.status", row({ ok: bool, id, title: string, url: string, latency_ms: count }));
 bind("apps.access", ref("AppAccess"), ref("AppLaunch"), "apps.access");
-bind("apps.destination", ref("AppDestination"), null, "apps.destinations.v1");
+bind("apps.destination", ref("BoundAppDestination"), null, "apps.destinations.v1");
 bind("apps.entry", row({ code: id, expires_in_secs: integer(1) }),
   input({ node: moduleId, mount: moduleId, machine: moduleId }, { path: string, handoff: string }), "apps.destinations.v1");
-bind("apps.consume", ref("AppDestination"), input({ code: id, node: moduleId, mount: moduleId, machine: moduleId }), "apps.destinations.v1");
+bind("apps.consume", ref("BoundAppDestination"), input({ code: id, node: moduleId, mount: moduleId, machine: moduleId }), "apps.destinations.v1");
+const moduleEntryTarget = input({ node: moduleId, machine: moduleId, module: moduleId });
+bind("views.moduleEntry", row({ code: id, expires_in_secs: integer(1) }),
+  input({ target: moduleEntryTarget, path: appPath }), "modules.entries.v1");
+bind("views.moduleConsume", row({ path: appPath, binding: row({
+  instance: uuid, resume: nullable(digest), version: id, permissions: id,
+}) }),
+  input({ target: moduleEntryTarget, code: id }), "modules.entries.v1");
 const preview = { origin: { ...id, pattern: "^http://[a-f0-9]{48}\\.pages\\.orqella\\.invalid$" },
   code: { ...id, pattern: "^[a-f0-9]{32}$" } };
 bind("pages.access", row({ title: string, ...preview }), input({ machine: id, node: moduleId, module: moduleId }), "modules.home");
@@ -400,7 +407,7 @@ export const query = {
   "nodes.modules": input({}, { expected_machine: moduleId }),
   "nodes.moduleAccess": input({ after: uuid }, { expected_machine: moduleId }),
   "directories.list": input({}, { path: string }),
-  "nodes.directories": input({}, { path: string }),
+  "nodes.directories": input({}, { path: string, expected_machine: moduleId }),
   "pairing.revokeAll": input({}, { rotate: choice("true", "false") }),
   "tailnet.identity": input({}, { ip: id }),
 };

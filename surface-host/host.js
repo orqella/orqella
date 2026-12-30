@@ -3,18 +3,21 @@ import { readDestination, destinationPath } from "./destinations.js";
 import { mount, createMicrophone, createFullscreen, createDownload, openExternal } from "./surfaces.js";
 import { createBoard } from "./board.js";
 import { createApp } from "./app.js";
+import { createServices } from "./services.js";
 
 // Private, single-use launch envelopes never survive in history or storage.
-function takeAppEntry() {
+function takeEntry(key) {
   const fragment = new URLSearchParams(location.hash.slice(1));
-  const entry = fragment.get("orqella_launch");
+  const entry = fragment.get(key);
   if (entry !== null) {
-    fragment.delete("orqella_launch");
+    fragment.delete(key);
     history.replaceState(null, "", location.pathname + location.search + (fragment.size ? `#${fragment}` : ""));
   }
   return entry;
 }
-let appEntry = takeAppEntry();
+let appEntry = takeEntry("orqella_launch");
+let moduleEntry = takeEntry("orqella_module_launch");
+let modulePath = "/", moduleBinding, moduleLaunchFailed = false;
 
 const main = document.querySelector("main");
 const status = document.querySelector("#status");
@@ -23,7 +26,7 @@ const retry = document.querySelector("#retry");
 const dialog = document.querySelector("dialog");
 const microphone = createMicrophone();
 const fullscreen = createFullscreen();
-let view, board, app, destination, starting = false, ended = false, launchExpiry;
+let view, board, app, services, destination, starting = false, ended = false, launchExpiry, retireOffer;
 
 function message(text, action = "") {
   notice.hidden = !text;
@@ -35,6 +38,10 @@ function closeView() {
   app?.dispose();
   app = undefined;
   appEntry = undefined;
+  moduleEntry = undefined;
+  modulePath = "/";
+  moduleBinding = undefined;
+  retireOffer?.();
   clearTimeout(launchExpiry);
   document.querySelector("#appLaunch").hidden = true;
   document.querySelector("#appLaunch").removeAttribute("href");
@@ -44,6 +51,21 @@ function closeView() {
   view = undefined;
   main.replaceChildren();
   microphone.cancelAll();
+}
+
+function offer(title, url, signal) {
+  signal?.throwIfAborted();
+  retireOffer?.();
+  const link = document.querySelector("#appLaunch");
+  link.textContent = title; link.href = url; link.hidden = false;
+  const clear = () => {
+    clearTimeout(launchExpiry);
+    signal?.removeEventListener("abort", clear);
+    link.hidden = true; link.removeAttribute("href");
+  };
+  retireOffer = clear;
+  signal?.addEventListener("abort", clear, { once: true });
+  launchExpiry = setTimeout(clear, 30000);
 }
 
 async function offerApp(payload, { signal }) {
@@ -56,26 +78,19 @@ async function offerApp(payload, { signal }) {
       path: payload.path_template ?? payload.path ?? "", handoff: payload.handoff || "" }, signal,
   });
   if (!/^[a-f0-9]{32}$/.test(prepared.code)) throw new Error("Could not prepare app entry.");
-  const link = document.querySelector("#appLaunch");
-  link.textContent = `Open ${payload.title || payload.mount}`;
-  link.href = `${path}#orqella_launch=${prepared.code}`;
-  link.hidden = false;
-  clearTimeout(launchExpiry);
-  launchExpiry = setTimeout(() => { link.hidden = true; link.removeAttribute("href"); }, 30000);
+  offer(`Open ${payload.title || payload.mount}`, `${path}#orqella_launch=${prepared.code}`, signal);
   return { ok: true };
 }
 
 window.addEventListener("hashchange", () => {
-  const entry = takeAppEntry();
+  const appCode = takeEntry("orqella_launch");
+  const moduleCode = takeEntry("orqella_module_launch");
+  const entry = appCode ?? moduleCode;
   if (entry === null || ended) return;
   if (!/^[a-f0-9]{32}$/.test(entry)) return;
   // A fragment-only navigation must not replace an existing unsaved document.
-  const link = document.querySelector("#appLaunch");
-  link.textContent = "Open new app view";
-  link.href = location.pathname + location.search + `#orqella_launch=${entry}`;
-  link.hidden = false;
-  clearTimeout(launchExpiry);
-  launchExpiry = setTimeout(() => { link.hidden = true; link.removeAttribute("href"); }, 30000);
+  offer("Open new app view", location.pathname + location.search +
+    `#${appCode !== null ? "orqella_launch" : "orqella_module_launch"}=${entry}`);
 });
 const hub = createSession({
   transport(path, options) {
@@ -113,7 +128,7 @@ const hub = createSession({
 });
 
 function external({ url }, { signal }, frame = view?.frame) {
-  if (dialog.open) throw new Error("Dismiss the previous link first.");
+  if (document.querySelector("dialog[open]")) throw new Error("Dismiss the previous link first.");
   return openExternal(url, {
     signal, frame, adapter: hub.adapter,
     offer(prompt) {
@@ -134,7 +149,7 @@ function external({ url }, { signal }, frame = view?.frame) {
 }
 
 async function start() {
-  if (starting || ended || view || board || app) return;
+  if (starting || ended || view || board || app || moduleLaunchFailed) return;
   starting = true;
   try {
     // connect consumes one-time bootstrap fragments before parsing bookmarks.
@@ -152,6 +167,7 @@ async function start() {
       return;
     }
     if (ended || hub.state.phase !== "authorized") return;
+    services = createServices({ hub, destination, offer, offerApp, external });
     if (destination.kind === "app") {
       const entry = appEntry;
       appEntry = undefined;
@@ -168,12 +184,14 @@ async function start() {
             hub, node, module, surface, path, standalone: true, microphone,
             theme: { ...info.themes.find(theme => theme.id === info.config.theme), stamp: info.theme_stamp },
             handlers: {
+              ...services,
               "app.open": offerApp,
               "external.open": (request, context) => external(request, context, cardView?.frame),
               "shell.fullscreen": fullscreen.request,
               download: createDownload(),
-              "module.open"({ path }) {
+              "module.open"({ path }, context) {
                 if (!module.has_page) throw new Error("This card has no page.");
+                if (surface === "page") return services["module.open"]({ path }, context);
                 setTimeout(() => { if (cardView?.frame.isConnected) open(path); }, 0);
                 return { ok: true };
               },
@@ -186,11 +204,35 @@ async function start() {
       await board.refresh();
       return;
     }
+    if (moduleEntry !== null && moduleEntry !== undefined) {
+      const code = moduleEntry;
+      moduleEntry = undefined;
+      try {
+        const entry = await hub.request("/api/v1/views/module/entry/consume", {
+          method: "POST", body: { code, target: {
+            node: destination.node, machine: destination.machine, module: destination.module,
+          } },
+        });
+        modulePath = entry.path;
+        moduleBinding = entry.binding;
+      } catch {
+        moduleLaunchFailed = true;
+        message("This launch expired or its destination changed. Get a fresh link from the initiating app.");
+        return;
+      }
+    }
     const [nodes, modules] = await Promise.all([hub.nodes(), hub.target(destination.node).modules()]);
     if (ended || hub.state.phase !== "authorized") return;
     const node = nodes.find(node => node.id === destination.node && !node.access_denied);
     const module = modules.find(module => module.id === destination.module && module.enabled && module.has_page &&
       (destination.node === "local" || module.node_scope !== "hub"));
+    if (moduleBinding && (!module || module.instance_id !== moduleBinding.instance ||
+        module.version !== moduleBinding.version || module.permission_revision !== moduleBinding.permissions ||
+        (module.resume_id ?? null) !== moduleBinding.resume)) {
+      moduleLaunchFailed = true;
+      message("This launch destination changed. Get a fresh link from the initiating app.");
+      return;
+    }
     if (!node || !module) {
       message("This app is unavailable on this computer. Check its installation and access.", "Try again");
       return;
@@ -198,18 +240,14 @@ async function start() {
     document.title = `${module.name} · Orqella`;
     document.querySelector("h1").textContent = `${module.name} · ${node.name}`;
     view = mount(main, {
-      hub, module, node, standalone: true, microphone,
+      hub, module, node, path: modulePath, standalone: true, microphone,
       theme: { ...info.themes.find(theme => theme.id === info.config.theme), stamp: info.theme_stamp },
       handlers: {
+        ...services,
         "app.open": offerApp,
         "external.open": external,
         "shell.fullscreen": fullscreen.request,
         download: createDownload(),
-        "module.open"({ path }) {
-          const current = view;
-          setTimeout(() => { if (view === current) current?.navigate(path); }, 0);
-          return { ok: true };
-        },
       },
       onEvent({ type }) {
         if (["ready", "resumed"].includes(type)) { message(""); shellReady(); }
@@ -237,7 +275,7 @@ retry.onclick = async () => {
   if (!view || confirm("Reopen the app? Copy any unsaved work first.")) {
     // A fresh document is required after terminal authorization loss.
     if (ended || hub.state.phase === "locked") location.reload();
-    else { closeView(); void start(); }
+    else { if (view) closeView(); void start(); }
   }
 };
 document.addEventListener("visibilitychange", () => {
