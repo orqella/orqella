@@ -232,3 +232,41 @@ See [Surface Host](SURFACE_HOST.md) for the remaining implementation. The
 `views.destinations.v1` feature is deliberately not advertised yet. Remote,
 board and forwarded-app entry, remaining host services, native launch ownership,
 scoped standalone renewal and physical-device acceptance remain open.
+
+## 30 December 2026 — verified remote-module entry
+
+The built-in host now accepts remote module destinations. Initial inventory
+and every subsequent access/continuity read carry `expected_machine` from the
+bookmark. Core checks the configured destination against live authenticated
+machine identity and the `X-Orqella-Machine` on the actual peer response.
+It rechecks the route before returning data. Missing or different identity
+returns `destination_unverified`, never an unbound inventory or local fallback.
+
+The identity-bound read contract is exposed through
+`targets.inventory.identity` and `modules.inventory.identity`, with query
+schemas in the packaged HTTP contract and documentation in the wire guide.
+The complete `views.destinations.v1` feature remains unadvertised.
+
+Isolated browser journeys now cover two same-name peers, a local namesake,
+closure of Home, peer stop/restart, retained iframe and draft state, resumed
+RPC, initial bookmark mismatch and a changed live machine identity at the
+original address. An unchanged peer resumes; replacement identity leaves
+existing work paused.
+
+Verification:
+
+- Formatting, strict workspace Clippy, JavaScript syntax and whitespace checks
+  passed. The Rust workspace passed **520 tests, 0 failed, 2 ignored** (existing
+  pinned Minisign 2 CLI checks).
+- With the rebuilt isolated daemon, `surface-host.test.mjs`,
+  `session.test.mjs` and `roundtrip.test.mjs` reported **21 passed, 0 failed,
+  4 skipped**. All four local/remote Surface Host journeys passed. The four
+  packaged-product round trips require `ORQELLA_OFFICIAL_PACKAGE`, which was
+  absent; this run does not establish that integration gate.
+- Kit packaging passed route/query-schema generation (**249 operations,
+  122 dashboard paths**), runtime export/dependency checks and offline links.
+
+Next host implementation: independent board destinations using shared
+workspace layouts and per-card machine assignments. Forwarded apps, remaining
+host services, native ownership, scoped renewal and platform acceptance remain
+open.

@@ -390,7 +390,8 @@ bind("keys.list", array(row({ public_key: id, label: string })));
 bind("audit.list", row({ enabled: bool, events: array(record, { maxItems: 200 }) }));
 
 export const query = {
-  "nodes.moduleAccess": input({ after: uuid }),
+  "nodes.modules": input({}, { expected_machine: moduleId }),
+  "nodes.moduleAccess": input({ after: uuid }, { expected_machine: moduleId }),
   "directories.list": input({}, { path: string }),
   "nodes.directories": input({}, { path: string }),
   "pairing.revokeAll": input({}, { rotate: choice("true", "false") }),

@@ -48,7 +48,10 @@ impl Member {
             let response = module_pages::node_access(
                 State(state.clone()),
                 Path(self.node.clone()),
-                axum::extract::Query(module_pages::AccessQuery { after }),
+                axum::extract::Query(module_pages::AccessQuery {
+                    after,
+                    expected_machine: None,
+                }),
             )
             .await;
             if !response.status().is_success() {

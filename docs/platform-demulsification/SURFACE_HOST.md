@@ -4,7 +4,7 @@
 
 Core embeds `surface-host/index.html` and `surface-host/host.js`. The fixed
 `/__orqella/view/v1` entry uses the existing session protocol and hosts one
-local module through Shell Kit. It is independent of the active dashboard,
+local or verified remote module through Shell Kit. It is independent of the active dashboard,
 the Home document, Focus installation and live dashboard overrides.
 
 `shell-kit/destinations.js` owns versioned descriptors and bookmark paths for
@@ -17,6 +17,13 @@ the actual hub identity and only then reads module inventory. A mismatched
 bookmark never falls back to the local installation. Signed-out entry presents
 sign-in guidance without reading privileged inventory. Server-side module and
 RPC checks remain authoritative.
+
+Remote inventory and every access-watch refresh carry the bookmark's expected
+machine identity. The hub verifies the authenticated live route and the machine
+identity attached to the peer's actual response. A peer restart with the same
+machine, installation, code and grants resumes the existing document; a changed
+identity leaves it paused. Same-name machines are never substituted, and no
+Wake or mutation is issued to establish identity.
 
 Opening Home from the host uses a separate browsing context. Closing Home does
 not close this document or its Kit session. Recoverable connection loss uses
@@ -32,9 +39,8 @@ no-referrer policy. Static assets contain no session data.
 
 Do **not** advertise `views.destinations.v1` until the complete entry contract
 is implemented and accepted. Current callers must still use feature discovery.
-Direct test entries presently support local modules only.
+Direct test entries support local and verified remote modules.
 
-- Verified remote entries and identity continuity after route replacement.
 - Independent board hosting with existing per-card targets and layouts.
 - Forwarded app hosting with one-time in-memory handoff delivery.
 - Folder picker, app/hook navigation, instance tabs and other host services.

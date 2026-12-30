@@ -54,6 +54,25 @@ code and grant checks. On loss of a peer pause that peer alone; confirmed
 removal or denial closes its content. A replaced installation requires a
 reviewed reopen. See [continuity and grant binding](../SHELL.md).
 
+### Identity-bound module inventory
+
+With `targets.inventory.identity`, a host can add `expected_machine=<durable-id>`
+to `GET /api/v1/nodes/{node}/modules` and
+`GET /api/v1/nodes/{node}/module-access?after=<revision>`. Bind both initial
+inventory and every later access/continuity refresh. The hub validates its
+local identity or resolves the remote machine through the authenticated live
+route, compares the expected ID and rechecks the route before returning data.
+Names and cached health are not identity evidence.
+
+Peers advertising `modules.inventory.identity` label inventory and access
+revision responses with `X-Orqella-Machine`. The hub requires that header to
+match the expectation on the response being consumed, as well as the live
+identity lookup. Missing or mismatched evidence returns
+`409 destination_unverified`; the host stays paused and never falls back to an
+unbound read or the local machine. An unavailable route is not proof that a
+module was deleted. This expectation only narrows an already-authorized read;
+it does not grant access.
+
 ## Client adapter 1
 
 The client installs a frozen `window.OrqellaClient` as a non-writable,

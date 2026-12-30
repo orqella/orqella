@@ -144,7 +144,12 @@ impl Page {
 }
 
 async fn inventory(state: Arc<AppState>, node: &str) -> Option<Vec<Value>> {
-    let response = module_pages::node_modules(State(state), Path(node.to_owned())).await;
+    let response = module_pages::node_modules(
+        State(state),
+        Path(node.to_owned()),
+        Query(module_pages::InventoryQuery::default()),
+    )
+    .await;
     if response.status() != StatusCode::OK {
         return None;
     }

@@ -1,5 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
+import { readFile, writeFile } from "node:fs/promises";
+import { join } from "node:path";
 import { machine } from "./fleet.mjs";
 import { destinationPath } from "../destinations.js";
 
@@ -82,4 +84,86 @@ test("built-in entries stop before module reads when sign-in or hub identity is 
   await page.goto(hub.origin + destinationPath({ version: 1, hub: local.hub, kind: "board", board: "default" }));
   await page.locator("#status", { hasText: "not supported" }).waitFor();
   assert.equal((await fetch(hub.origin + "/__orqella/view-assets/unknown.js")).status, 404);
+});
+
+test("remote entry pins the exact machine and retains its document across peer restart", { timeout: 45000 }, async t => {
+  const { chromium } = await import(process.env.PLAYWRIGHT_MODULE || "playwright");
+  const peer = await machine(t, { machineId: "studio", version: "2.0.0" });
+  const namesake = await machine(t, { machineId: "other", version: "3.0.0" });
+  const hub = await machine(t, {
+    machineId: local.hub, routes: [peer.routeAs("studio-route"), namesake.routeAs("other-route")],
+  });
+  const browser = await chromium.launch({ executablePath: process.env.CHROMIUM_PATH });
+  t.after(() => browser.close());
+  const context = await browser.newContext();
+  const home = await context.newPage();
+  await home.goto(hub.origin);
+  const page = await context.newPage();
+  page.setDefaultTimeout(12000);
+  const requests = [], errors = [];
+  page.on("request", request => requests.push(new URL(request.url())));
+  page.on("pageerror", error => errors.push(error.message));
+  await hub.unlock(page, destinationPath({ ...local, node: "studio", machine: "studio" }));
+  const frame = page.frameLocator("main > iframe");
+  await frame.locator("p", { hasText: "local:page:sample:2.0.0" }).waitFor();
+  await page.waitForFunction(() => document.querySelector("aside").hidden);
+  assert.equal(await frame.locator("body").evaluate(() => window.orqella.context.module.remote_node), "studio");
+  await frame.locator("body").evaluate(body => {
+    const input = document.createElement("textarea");
+    input.id = "draft";
+    input.value = "Remote work";
+    body.append(input);
+  });
+  const documents = () => requests.filter(url => url.pathname === "/n/studio/m/sample/").length;
+  const opened = documents();
+  assert.ok(opened > 0);
+  await home.close();
+  await peer.stop();
+  await page.locator("#status", { hasText: "Your app is paused" }).waitFor();
+  assert.equal(await frame.locator("#draft").inputValue(), "Remote work");
+  await peer.restart();
+  await page.waitForFunction(() => document.querySelector("aside").hidden);
+  assert.equal(await frame.locator("#draft").inputValue(), "Remote work");
+  assert.equal(documents(), opened, "peer restart revalidates the existing document");
+  assert.equal(await frame.locator("body").evaluate(async () =>
+    (await window.orqella.call("module.info")).version), "2.0.0", "RPC resumes on the same target");
+  assert.equal(requests.some(url => url.pathname === "/m/sample/" || url.pathname.startsWith("/n/other/m/")), false);
+  const checked = requests.filter(url => ["/api/v1/nodes/studio/modules", "/api/v1/nodes/studio/module-access"].includes(url.pathname));
+  assert.ok(checked.some(url => url.pathname.endsWith("/module-access")));
+  assert.ok(checked.every(url => url.searchParams.get("expected_machine") === "studio"));
+
+  // Change only the synthetic fixture's machine identity at the same address.
+  // A retained view must stay paused rather than adopting that replacement.
+  await peer.stop();
+  const config = join(peer.home, "config/config.toml");
+  const original = await readFile(config, "utf8");
+  await writeFile(config, original.replace('machine_id = "studio"', 'machine_id = "replacement"'));
+  const unverified = page.waitForResponse(response =>
+    ["/api/v1/nodes/studio/modules", "/api/v1/nodes/studio/module-access"].includes(new URL(response.url()).pathname) &&
+    response.status() === 409);
+  await peer.restart();
+  await unverified;
+  await page.locator("#status", { hasText: "Your app is paused" }).waitFor();
+  assert.equal(await frame.locator("#draft").inputValue(), "Remote work");
+  assert.equal(documents(), opened);
+  assert.deepEqual(errors, []);
+});
+
+test("remote entry refuses a mismatched bookmark or live peer identity without local fallback", { timeout: 30000 }, async t => {
+  const { chromium } = await import(process.env.PLAYWRIGHT_MODULE || "playwright");
+  const peer = await machine(t, { machineId: "replacement", version: "2.0.0" });
+  const hub = await machine(t, { machineId: local.hub, routes: [peer.routeAs("saved-route", "studio")] });
+  const browser = await chromium.launch({ executablePath: process.env.CHROMIUM_PATH });
+  t.after(() => browser.close());
+  const page = await browser.newPage();
+  page.setDefaultTimeout(7000);
+  const requests = [];
+  page.on("request", request => requests.push(new URL(request.url()).pathname));
+  await hub.unlock(page, destinationPath({ ...local, node: "studio", machine: "studio" }));
+  await page.locator("#status", { hasText: "Cannot verify the bookmarked computer" }).waitFor();
+  await page.goto(hub.origin + destinationPath({ ...local, node: "studio", machine: "another-machine" }));
+  await page.locator("#status", { hasText: "Cannot verify the bookmarked computer" }).waitFor();
+  assert.equal(await page.locator("main > iframe").count(), 0);
+  assert.equal(requests.some(path => path.startsWith("/m/") || /^\/n\/[^/]+\/m\//.test(path)), false);
+  assert.equal((await fetch(hub.origin + "/api/v1/nodes/studio/modules?expected_machine=studio")).status, 401);
 });

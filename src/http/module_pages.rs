@@ -50,6 +50,7 @@ fn remote_sdk_precedes_peer_script_even_on_headless_fragments() {
     }
 }
 const MAX_MODULE_ASSET_BYTES: u64 = 16 * 1024 * 1024;
+pub(super) const MACHINE_ID_HEADER: &str = "x-orqella-machine";
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum ModuleSurface {
@@ -441,6 +442,61 @@ fn project_peer_inventory(state: &AppState, node: &str, modules: &mut [Value]) {
 #[derive(Deserialize)]
 pub(super) struct AccessQuery {
     pub(super) after: uuid::Uuid,
+    pub(super) expected_machine: Option<String>,
+}
+
+#[derive(Default, Deserialize)]
+pub(super) struct InventoryQuery {
+    pub(super) expected_machine: Option<String>,
+}
+
+// A bookmark supplies an expectation, never authority. Resolve through the
+// authenticated live route; cached names and health cannot satisfy it.
+async fn check_destination(
+    state: &AppState,
+    node: &str,
+    expected: Option<&str>,
+) -> Result<(), Box<Response>> {
+    let Some(expected) = expected else {
+        return Ok(());
+    };
+    let invalid = || Box::new(unverified_destination());
+    if expected == "local" || util::validate_module_id(expected).is_err() {
+        return Err(invalid());
+    }
+    if node == "local" {
+        return (state.config().machine_id == expected)
+            .then_some(())
+            .ok_or_else(invalid);
+    }
+    if !state
+        .resolve_peer(node)
+        .is_some_and(|peer| peer.effective_machine_id() == expected)
+    {
+        return Err(invalid());
+    }
+    match launches::verified_machine(state, node).await {
+        Ok(machine) if machine == expected => Ok(()),
+        _ => Err(invalid()),
+    }
+}
+
+fn matches_inventory_machine(response: &reqwest::Response, expected: Option<&str>) -> bool {
+    expected.is_none_or(|expected| {
+        response
+            .headers()
+            .get(MACHINE_ID_HEADER)
+            .and_then(|value| value.to_str().ok())
+            == Some(expected)
+    })
+}
+
+fn unverified_destination() -> Response {
+    api_error(
+        StatusCode::CONFLICT,
+        "destination_unverified",
+        "Cannot verify the bookmarked computer. Check its identity and connection.",
+    )
 }
 
 fn revision_response(revision: uuid::Uuid) -> Response {
@@ -467,7 +523,12 @@ pub(super) async fn peer_access(
     if !peer_authorized(&state, &headers) {
         return (StatusCode::UNAUTHORIZED, "invalid peer token").into_response();
     }
-    local_access(&state, query).await
+    let machine = state.config().machine_id.clone();
+    (
+        [(MACHINE_ID_HEADER, machine)],
+        local_access(&state, query).await,
+    )
+        .into_response()
 }
 
 pub(super) async fn node_access(
@@ -476,11 +537,20 @@ pub(super) async fn node_access(
     Query(query): Query<AccessQuery>,
 ) -> Response {
     if node == "local" {
+        if let Err(response) =
+            check_destination(&state, &node, query.expected_machine.as_deref()).await
+        {
+            return *response;
+        }
         return local_access(&state, query).await;
     }
     let Some(peer) = state.resolve_peer(&node) else {
         return StatusCode::NOT_FOUND.into_response();
     };
+    if let Err(response) = check_destination(&state, &node, query.expected_machine.as_deref()).await
+    {
+        return *response;
+    }
     let Some(url) = state.peer_url(&peer) else {
         return StatusCode::BAD_GATEWAY.into_response();
     };
@@ -499,6 +569,9 @@ pub(super) async fn node_access(
     if response.status() != StatusCode::OK {
         return StatusCode::BAD_GATEWAY.into_response();
     }
+    if !matches_inventory_machine(&response, query.expected_machine.as_deref()) {
+        return unverified_destination();
+    }
     let mut bytes = Vec::new();
     loop {
         match response.chunk().await {
@@ -511,6 +584,9 @@ pub(super) async fn node_access(
     struct Revision {
         revision: uuid::Uuid,
     }
+    if query.expected_machine.is_some() && !launches::same_route(&state, &node, &peer) {
+        return target_unauthorized();
+    }
     match serde_json::from_slice::<Revision>(&bytes) {
         Ok(value) => revision_response(value.revision),
         Err(_) => StatusCode::BAD_GATEWAY.into_response(),
@@ -520,14 +596,24 @@ pub(super) async fn node_access(
 pub(super) async fn node_modules(
     State(state): State<Arc<AppState>>,
     Path(node): Path<String>,
+    Query(query): Query<InventoryQuery>,
 ) -> Response {
     if node == "local" {
+        if let Err(response) =
+            check_destination(&state, &node, query.expected_machine.as_deref()).await
+        {
+            return *response;
+        }
         return modules::list_modules(State(state)).await;
     }
     let peer = match peer_by_id(&state, &node) {
         Ok(peer) => peer,
         Err(error) => return (StatusCode::NOT_FOUND, error.to_string()).into_response(),
     };
+    if let Err(response) = check_destination(&state, &node, query.expected_machine.as_deref()).await
+    {
+        return *response;
+    }
     let Some(url) = state.peer_url(&peer) else {
         return (StatusCode::BAD_GATEWAY, "peer has no reachable URL").into_response();
     };
@@ -562,6 +648,9 @@ pub(super) async fn node_modules(
                 "Could not load peer modules.",
             );
         }
+    }
+    if !matches_inventory_machine(&response, query.expected_machine.as_deref()) {
+        return unverified_destination();
     }
     let Some(mut modules) = peers::read_reply(response, peers::JSON_LIMIT)
         .await

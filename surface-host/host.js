@@ -1,5 +1,5 @@
 import { createSession, shellReady } from "./kit.js";
-import { readDestination, matchesDestination } from "./destinations.js";
+import { readDestination } from "./destinations.js";
 import { mount, createMicrophone, createFullscreen, createDownload, openExternal } from "./surfaces.js";
 
 const main = document.querySelector("main");
@@ -9,7 +9,7 @@ const retry = document.querySelector("#retry");
 const dialog = document.querySelector("dialog");
 const microphone = createMicrophone();
 const fullscreen = createFullscreen();
-let view, starting = false, ended = false;
+let view, destination, starting = false, ended = false;
 
 function message(text, action = "") {
   notice.hidden = !text;
@@ -23,17 +23,32 @@ function closeView() {
   main.replaceChildren();
   microphone.cancelAll();
 }
-const hub = createSession({ onState({ phase, code }) {
-  if (phase === "reconnecting") message("Connection interrupted. Your app is paused.", "Check connection");
-  if (["locked", "incompatible"].includes(phase)) {
-    closeView();
-    document.title = "App unavailable · Orqella";
-    document.querySelector("h1").textContent = "App unavailable";
-    message(code === "dashboard_disabled" ? "App hosting is disabled on this hub."
-      : phase === "incompatible" ? "This client needs an update before opening the app."
-      : "Sign in to this hub to open the app. On this computer, use Orqella’s local sign-in.", "Try again");
-  }
-} });
+const hub = createSession({
+  transport(path, options) {
+    // Bind initial inventory and every permission/continuity refresh to the
+    // same bookmark identity. A reconnect never adopts a replacement machine.
+    if (destination?.kind === "module") {
+      const root = `/api/v1/nodes/${encodeURIComponent(destination.node)}`;
+      const url = new URL(path, location.origin);
+      if ([`${root}/modules`, `${root}/module-access`].includes(url.pathname)) {
+        url.searchParams.set("expected_machine", destination.machine);
+        path = url.pathname + url.search;
+      }
+    }
+    return fetch(path, options);
+  },
+  onState({ phase, code }) {
+    if (phase === "reconnecting") message("Connection interrupted. Your app is paused.", "Check connection");
+    if (["locked", "incompatible"].includes(phase)) {
+      closeView();
+      document.title = "App unavailable · Orqella";
+      document.querySelector("h1").textContent = "App unavailable";
+      message(code === "dashboard_disabled" ? "App hosting is disabled on this hub."
+        : phase === "incompatible" ? "This client needs an update before opening the app."
+        : "Sign in to this hub to open the app. On this computer, use Orqella’s local sign-in.", "Try again");
+    }
+  },
+});
 
 function external({ url }, { signal }) {
   if (dialog.open) throw new Error("Dismiss the previous link first.");
@@ -62,24 +77,23 @@ async function start() {
   try {
     // connect consumes one-time bootstrap fragments before parsing bookmarks.
     if ((await hub.connect()).phase !== "authorized" || ended) return;
-    const destination = readDestination(location.href);
+    destination = readDestination(location.href);
     // Land one surface at a time. Do not advertise views.destinations.v1 until
-    // remote, board and forwarded-app entry plus host services are complete.
-    if (destination.kind !== "module" || destination.node !== "local") {
+    // board and forwarded-app entry plus host services are complete.
+    if (destination.kind !== "module") {
       message("This destination is not supported by the built-in host yet.");
       return;
     }
     const info = await hub.describe();
-    if (!matchesDestination(destination, {
-      hub: info.config.machine_id, node: "local", machine: info.config.machine_id,
-    })) {
+    if (destination.hub !== info.config.machine_id) {
       message("This bookmark belongs to a different hub. Open it on the original computer.");
       return;
     }
-    const [nodes, modules] = await Promise.all([hub.nodes(), hub.target("local").modules()]);
+    const [nodes, modules] = await Promise.all([hub.nodes(), hub.target(destination.node).modules()]);
     if (ended || hub.state.phase !== "authorized") return;
-    const node = nodes.find(node => node.id === "local");
-    const module = modules.find(module => module.id === destination.module && module.enabled && module.has_page);
+    const node = nodes.find(node => node.id === destination.node && !node.access_denied);
+    const module = modules.find(module => module.id === destination.module && module.enabled && module.has_page &&
+      (destination.node === "local" || module.node_scope !== "hub"));
     if (!node || !module) {
       message("This app is unavailable on this computer. Check its installation and access.", "Try again");
       return;
@@ -107,8 +121,10 @@ async function start() {
         if (["closed", "unavailable"].includes(type)) message("This app is no longer available. Check its installation and access.", "Reopen app");
       },
     });
-  } catch {
-    if (!ended && hub.state.phase === "authorized") message("Could not open this destination. Check the bookmark and connection.", "Try again");
+  } catch (error) {
+    if (!ended && hub.state.phase === "authorized") message(error.code === "destination_unverified"
+      ? "Cannot verify the bookmarked computer. Check its identity and connection."
+      : "Could not open this destination. Check the bookmark and connection.", "Try again");
   } finally {
     starting = false;
   }

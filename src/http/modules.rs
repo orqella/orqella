@@ -659,9 +659,10 @@ pub(super) async fn module_inventory(
     // Read before taking the snapshot: a concurrent commit can cause one
     // redundant refresh, but never a missed change during the Git probes.
     let access_revision = *store.watch_access().borrow();
-    let machine =
-        matches!(audience, InventoryAudience::Peer).then(|| state.config().machine_id.clone());
-    let Ok(views) = tokio::task::spawn_blocking(move || store.inventory(machine.as_deref())).await
+    let machine = state.config().machine_id.clone();
+    let peer_machine = matches!(audience, InventoryAudience::Peer).then(|| machine.clone());
+    let Ok(views) =
+        tokio::task::spawn_blocking(move || store.inventory(peer_machine.as_deref())).await
     else {
         return (
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -683,7 +684,7 @@ pub(super) async fn module_inventory(
             module,
         })
         .collect::<Vec<_>>();
-    Json(modules).into_response()
+    ([(module_pages::MACHINE_ID_HEADER, machine)], Json(modules)).into_response()
 }
 
 pub(super) async fn module_detail(
