@@ -291,6 +291,67 @@
     return window.orqella.call("external.open", { url });
   };
 
+  let viewStatePort;
+  async function viewState({ schema, version = 1, restore }) {
+    if (context?.view_state !== 1) throw new Error("This host does not support draft recovery.");
+    if (viewStatePort || typeof schema !== "string" || !/^[a-zA-Z0-9_.-]{1,96}$/.test(schema) ||
+        !Number.isSafeInteger(version) || version < 1 || typeof restore !== "function") {
+      throw new Error("Invalid or duplicate view-state registration.");
+    }
+    const { port1, port2 } = new MessageChannel();
+    viewStatePort = port1;
+    let sequence = 0, ended = false, ready = false;
+    const requests = new Map();
+    function request(type, state, dirty) {
+      if (ended || !ready) return Promise.reject(new Error("Draft recovery is not ready."));
+      if (requests.size) return Promise.reject(new Error("A checkpoint is already being saved."));
+      const id = ++sequence;
+      return new Promise((resolve, reject) => {
+        const timer = setTimeout(() => { requests.delete(id); reject(new Error("Draft save was not confirmed.")); }, 15000);
+        requests.set(id, { resolve, reject, timer });
+        try { port1.postMessage({ type, id, ...(type === "save" && { state, dirty }) }); }
+        catch (error) { clearTimeout(timer); requests.delete(id); reject(error); }
+      });
+    }
+    return new Promise((resolve, reject) => {
+      const timer = setTimeout(() => stop("Draft recovery did not connect."), 15000);
+      function stop(error) {
+        ended = true; clearTimeout(timer); port1.close();
+        for (const item of requests.values()) { clearTimeout(item.timer); item.reject(new Error(error)); }
+        requests.clear(); reject(new Error(error));
+      }
+      port1.onmessage = async ({ data }) => {
+        if (ended || !data) return;
+        if (data.type === "error" || data.type === "revoked") return stop(data.error || "Draft access was withdrawn.");
+        if (data.type === "restore" && !ready) {
+          clearTimeout(timer);
+          try {
+            const ok = await restore(data.state, { dirty: data.dirty });
+            if (ended) return;
+            if (ok !== true) throw new Error("The app did not accept its saved state.");
+            ready = true;
+            port1.postMessage({ type: "restored", ok: true });
+            resolve(Object.freeze({
+              save: (state, { dirty = true } = {}) => request("save", state, dirty),
+              discard: () => request("discard"),
+              maxBytes: data.maxBytes,
+            }));
+          } catch (error) {
+            port1.postMessage({ type: "restored", ok: false });
+            stop(error.message || "Could not restore draft.");
+          }
+          return;
+        }
+        const pending = requests.get(data.id);
+        if (!pending) return;
+        clearTimeout(pending.timer); requests.delete(data.id);
+        if (data.ok === true) pending.resolve();
+        else pending.reject(new Error(data.error || "Could not save draft."));
+      };
+      parent.postMessage({ type: "orqella:view-state", nonce: frameNonce, schema, version }, context.origin, [port2]);
+    });
+  }
+
   window.orqella = {
     get context() { return context; },
     call(method, params) {
@@ -314,6 +375,7 @@
     },
     openExternal,
     loadFrame,
+    viewState,
     hooks: {
       list() { return window.orqella.call("hooks.list", {}); },
       run(name, params) { return window.orqella.call("hooks.run", { name, params: params || {} }); },

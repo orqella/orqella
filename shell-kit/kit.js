@@ -435,6 +435,7 @@ export function createSession({ host = globalThis, adapter = discoverAdapter(hos
   let rechecking;
   let retry;
   let revision;
+  let suspended = false;
   let generation = 0;
   let checkedNavigation;
   let verifiedWake;
@@ -460,7 +461,7 @@ export function createSession({ host = globalThis, adapter = discoverAdapter(hos
       }
       if (phase === "reconnecting" && revision) {
         for (const watch of watches.values()) watch.pause();
-        retry = setTimeout(check, 3000);
+        if (!suspended) retry = setTimeout(check, 3000);
       } else if (phase === "authorized" && previous === "reconnecting") {
         for (const watch of watches.values()) watch.resume();
       } else if (phase !== "authorized") {
@@ -531,6 +532,7 @@ export function createSession({ host = globalThis, adapter = discoverAdapter(hos
     return checking;
   }
   function authorize(session) {
+    if (suspended) return state;
     const next = session.session_revision;
     if (revision && next !== revision) return transition("locked", "session_changed");
     revision = typeof next === "string" && /^[0-9a-f]{64}$/.test(next) ? next : undefined;
@@ -585,6 +587,7 @@ export function createSession({ host = globalThis, adapter = discoverAdapter(hos
     }
   }
   function check() {
+    if (suspended) return Promise.resolve(state);
     if (starting) return starting;
     if (["closed", "incompatible"].includes(state.phase)) return Promise.resolve(state);
     rechecking ??= verify().finally(() => { rechecking = undefined; });
@@ -944,6 +947,12 @@ export function createSession({ host = globalThis, adapter = discoverAdapter(hos
   }
   return Object.freeze({
     adapter, get state() { return state; }, connect, check, describe, availability, request, stream, flushLayout, target,
+    suspend() {
+      if (state.phase !== "authorized" && state.phase !== "reconnecting") return state;
+      suspended = true;
+      return transition("reconnecting", "suspended");
+    },
+    resume() { suspended = false; return check(); },
     subscribe(listener) {
       if (state.phase !== "closed") listeners.add(listener);
       return () => listeners.delete(listener);

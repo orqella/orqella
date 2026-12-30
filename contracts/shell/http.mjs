@@ -128,7 +128,7 @@ export const schemas = {
     memory_used: count, memory_total: count, processes: count }),
   Directories: row({ path: string, parent: nullable(string), home: string, entries: array(row({ name: string, path: string })) }),
   Module: row({ ...moduleFields, ...installed }, {
-    ...manifestFields, ...revisions, permission_revision: id, access_revision: uuid, resume_id: digest, remote_node: id,
+    ...manifestFields, ...revisions, permission_revision: id, access_revision: uuid, resume_id: digest, recovery_id: digest, remote_node: id,
     ws_token: nullable(string), browser_origin_id: id, sidecar, source: string, installed_at: instant,
     backend_sandbox_effective: bool, git_signer: nullable(string), instance_signer: id, config_changes: configChanges,
     permission_changes: row({ added: strings, removed: strings, backend_policy_changed: bool }),
@@ -346,6 +346,10 @@ bind("apps.entry", row({ code: id, expires_in_secs: integer(1) }),
   input({ node: moduleId, mount: moduleId, machine: moduleId }, { path: string, handoff: string }), "apps.destinations.v1");
 bind("apps.consume", ref("BoundAppDestination"), input({ code: id, node: moduleId, mount: moduleId, machine: moduleId }), "apps.destinations.v1");
 const moduleEntryTarget = input({ node: moduleId, machine: moduleId, module: moduleId });
+bind("views.recoveryStatus", row({ owner: digest }), null, "modules.recovery.v1");
+bind("views.signOut", row({ ok: literal(true) }), input({}), "modules.recovery.v1");
+bind("views.moduleRecovery", row({ owner: digest, binding: digest }),
+  input({ target: moduleEntryTarget, expected: input({ instance: uuid, grants: map(uuid) }) }), "modules.recovery.v1");
 bind("views.moduleEntry", row({ code: id, expires_in_secs: integer(1) }),
   input({ target: moduleEntryTarget, path: appPath }, {
     expected: input({ instance: uuid, grants: map(uuid) }),

@@ -1,5 +1,40 @@
 # Implementation evidence
 
+## 30 December 2026 — Surface Host draft/history recovery
+
+- Recorded D005 and implemented the optional SDK `viewState` contract.
+- Device-local transactional checkpoints bind the principal, hub, exact
+  machine, installation and durable permission-review epoch.
+- Reload and saved-draft recovery fork independent writable slots. Web Locks
+  protect live duplicate views; atomic purge epochs prevent suspended writers
+  from republishing cleared checkpoints.
+- Storage/schema/restore failures preserve the previous checkpoint. Capacity
+  limits are visible, with no unsaved-draft eviction.
+- Explicit sign-out clears local recovery before ending the session; observed
+  module withdrawal clears affected copies. Ordinary interruption permits
+  checkpointing the existing document.
+- Board detail Back/Forward preserves mounted documents. History-cache returns
+  suspend then verify Kit access. Saved machine panes restore module-owned
+  tab collections without sending a `new` gesture.
+
+Verification: **522 Rust tests passed**, two existing Minisign-CLI tests ignored;
+strict Clippy and formatting passed. The combined host/session/SDK run passed
+**54 tests**; after adding purge epochs, board slot isolation and three recovery
+journeys, the affected recovery/tab/board suites passed **21 tests**. Packaging
+checked **258 operations / 130 dashboard paths** and offline documentation links.
+
+Real Chromium checks include a forced renderer crash, no uncertain-submission
+replay, duplicate views, remote restart/machine replacement, offline edits,
+sign-out, permission withdrawal, schema/restore rejection, oversize and
+concurrent-capacity failures, and a stale writer missing the purge broadcast.
+History-cache events are simulated; physical WebView suspension remains open.
+
+The first full Rust run caught a peer-inventory equality assertion that omitted
+the new optional `recovery_id`; it now validates that field separately.
+
+First-party checkpoint producers, native connection ownership, scoped durable
+renewal and physical-device acceptance remain open. No milestone is complete.
+
 ## 30 December 2026 — kickoff and normal boot presentation
 
 Owner decisions D001/D002 are accepted: built-in independent hosting; this

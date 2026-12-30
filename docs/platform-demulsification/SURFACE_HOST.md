@@ -145,10 +145,62 @@ continuity returns. A changed installation is never adopted by an old document.
 Closing a board detail or losing the host session retires all its ports and
 pending choosers. Independent windows own independent tab collections.
 
-Tab IDs, titles and drafts are memory-only. A bookmark continues to identify the
-original module destination, not the currently selected private tab. Restoring
-the full tab collection after renderer loss is part of the remaining
-draft/history work.
+Tab presentation stays memory-only unless the module opts into the view-state
+contract below. A bookmark identifies the original module destination, not the
+currently selected private tab. Checkpoint-capable modules can restore their
+tab collection and selected tab without a new-tab gesture.
+
+## Draft and history recovery
+
+D005 enables automatic device-local checkpoints for supporting module pages.
+The SDK's `viewState` registration negotiates schema/version and restoration
+outcome over a frame-bound private port. Only module-provided JSON is captured;
+the host never inspects arbitrary iframe form contents.
+
+IndexedDB holds up to 128 checkpoints / 8 MiB per host origin, with at most
+256 KiB of module data per checkpoint. There is no age-based eviction. A
+capacity failure keeps the existing checkpoint and current document, displays
+the error and leaves the dirty-view guard active. A failed restoration never
+consumes its source. Successful replacement is transactional. Web Locks protect
+a live source view when a browser duplicates its history; without that API,
+both copies are retained. Each newly created host document forks its writable
+view ID, so separate windows never share a writable draft slot.
+Atomic owner/binding epochs also reject stale writes after clearing, including
+frozen windows that missed the cross-window notification. Board detail groups
+use independent slots even when two groups include the same remote module.
+
+`POST /api/v1/views/module/recovery` checks the current session, exact machine,
+installation and grants before returning comparison identities. Contents never
+reach this endpoint. A separate persisted recovery epoch survives ordinary
+daemon restart but changes on permission review. Its installation binding also
+covers the code/installation continuity identity. Restoring a backup or
+reinstalling cannot adopt the old checkpoint. Owner identities are scoped to
+the authenticated principal and hub, not the cookie or display name.
+
+Only opaque view IDs and public card/machine selection enter browser history.
+On reload, supporting pages restore automatically after validation. After a
+destroyed window, **Saved drafts** lists matching owner/destination records for
+explicit recovery. Saved machine panes revalidate individually and restore
+module-owned state without `new`, submission or handoff replay.
+
+Board detail documents remain mounted across Back/Forward and trips back to the
+board. Hidden details dismiss the instance chooser. Browser history-cache
+`pagehide.persisted` suspends Kit I/O; `pageshow.persisted` revalidates session and
+installation continuity before resuming the same documents.
+
+**Clear saved drafts** removes the owner's device-local records and retires
+checkpoint ports across open windows. **Sign out** clears them before ending
+the current session. Observed module withdrawal/permission review clears
+affected records; ordinary expiry conceals live content but preserves
+checkpoints for revalidation. A closed/offline browser cannot observe a remote
+revocation until reconnecting: old identity/binding mismatches never release
+state. Full native withdrawal notifications remain part of scoped-renewal
+integration.
+
+The conformance modules exercise drafts, uncertain submissions and complete
+per-machine tab state. First-party Build, Agent Harness, Files and Terminal
+checkpoint producers still need their app-specific implementation/acceptance;
+arbitrary forwarded applications remain responsible for their own state.
 
 ## Remaining before feature discovery
 
@@ -159,7 +211,7 @@ Direct test entries support local/verified remote modules, boards and forwarded 
 - Remaining host lifecycle services.
 - Native client launch/connection ownership and default Home launcher behavior.
 - Durable scoped approval and renewal under D003.
-- History restoration, renderer-loss checkpoints and close/reload draft guards.
+- First-party checkpoint producers and native renderer-loss restoration.
 - D004 browser-owned transport investigation and physical-device acceptance.
 
 This is working incremental implementation, not completion of M2–M4 or a PWA

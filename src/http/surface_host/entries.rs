@@ -43,7 +43,79 @@ pub(in crate::http) struct Consume {
     code: String,
 }
 
-async fn instance(state: &Arc<AppState>, target: &Target) -> Option<Value> {
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(in crate::http) struct Recovery {
+    target: Target,
+    expected: Expected,
+}
+
+// Comparison identities, never authority. Draft contents never reach the daemon.
+pub(in crate::http) async fn recovery(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(input): Json<Recovery>,
+) -> Response {
+    use sha2::{Digest, Sha256};
+    let Some(session) = cookie_value(&headers, "orqella_session") else {
+        return StatusCode::UNAUTHORIZED.into_response();
+    };
+    let Some(lease) = state.session_grant(session) else {
+        return StatusCode::UNAUTHORIZED.into_response();
+    };
+    let Some(owner) = recovery_owner(&state, &headers) else {
+        return StatusCode::UNAUTHORIZED.into_response();
+    };
+    let Some(current) = instance(&state, &input.target).await else {
+        return module_pages::unverified_destination();
+    };
+    if current["instance"] != json!(input.expected.instance)
+        || current["grants"] != json!(input.expected.grants)
+    {
+        return module_pages::unverified_destination();
+    }
+    let recovery = if input.target.node == "local" {
+        let Some(module) = state.modules.get(&input.target.module) else {
+            return module_pages::unverified_destination();
+        };
+        let machine = input.target.machine.clone();
+        tokio::task::spawn_blocking(move || module.recovery_id(&machine))
+            .await
+            .ok()
+            .flatten()
+    } else {
+        inventory_row(&state, &input.target)
+            .await
+            .and_then(|row| row["recovery_id"].as_str().map(str::to_owned))
+    };
+    let Some(recovery) = recovery else {
+        return module_pages::unverified_destination();
+    };
+    if instance(&state, &input.target).await.as_ref() != Some(&current) {
+        return module_pages::unverified_destination();
+    }
+    if !lease.valid() {
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
+    let binding = hex::encode(Sha256::digest(
+        json!([
+            "orqella.view-recovery.installation.v1",
+            owner,
+            input.target.machine,
+            input.target.module,
+            recovery
+        ])
+        .to_string()
+        .as_bytes(),
+    ));
+    (
+        [(header::CACHE_CONTROL, "no-store")],
+        Json(json!({ "owner": owner, "binding": binding })),
+    )
+        .into_response()
+}
+
+async fn inventory_row(state: &Arc<AppState>, target: &Target) -> Option<Value> {
     if util::validate_module_id(&target.module).is_err() {
         return None;
     }
@@ -70,6 +142,11 @@ async fn instance(state: &Arc<AppState>, target: &Target) -> Option<Value> {
     })?;
     uuid::Uuid::parse_str(row["instance_id"].as_str()?).ok()?;
     row["permission_revision"].as_str()?;
+    Some(row.clone())
+}
+
+async fn instance(state: &Arc<AppState>, target: &Target) -> Option<Value> {
+    let row = inventory_row(state, target).await?;
     // Reopening after installation/code/grant changes requires a fresh launch.
     Some(json!({
         "instance": row["instance_id"], "resume": row["resume_id"],

@@ -343,6 +343,7 @@ fn peer_inventory(bytes: &[u8]) -> Option<Vec<Value>> {
                     | "grant_ids"
                     | "instance_id"
                     | "resume_id"
+                    | "recovery_id"
                     | "permission_revision"
                     | "permission_changes"
                     | "config_schema"

@@ -1,15 +1,17 @@
-import { mount, createInstanceHost, matchesInstance, sameModuleDocument } from "./surfaces.js";
+import { createInstanceHost, matchesInstance, sameModuleDocument } from "./surfaces.js";
+import { mountRecoverable } from "./recovery.js";
 
 // The presentation port carries local tab IDs/titles and UI gestures only.
 // Each machine keeps its own document, RPC channel, grants and sockets.
 export function mountTabbed(container, options) {
   if ((options.surface || "page") !== "page" || options.module.instances?.navigation !== 1) {
-    return mount(container, options);
+    return mountRecoverable(container, options);
   }
   const { hub } = options;
   const life = new AbortController();
   const panes = new Map();
-  let active, pending, disposed = false, order = [];
+  let active, pending, disposed = false, presented = true, order = [];
+  let selectedByUser = false;
   function element(tag, text) {
     const el = document.createElement(tag);
     if (text) el.textContent = text;
@@ -52,7 +54,9 @@ export function mountTabbed(container, options) {
   function select(pane, id) {
     if (disposed || !pane.view.frame.isConnected || !pane.tabs.some(tab => tab.id === id)) return;
     pending?.control.abort();
+    selectedByUser = true;
     active = pane;
+    options.recovery?.select(pane.node.id);
     for (const other of panes.values()) other.view.frame.hidden = other !== pane;
     if (usable(pane)) pane.selected = id;
     report(pane.terminal ? "This installation changed. Copy your retained work before reopening."
@@ -125,7 +129,7 @@ export function mountTabbed(container, options) {
         return;
       }
       if (!pane.ready) return;
-      if (data.type === "choose" && pane === active) { void newTab(); return; }
+      if (data.type === "choose" && pane === active && presented) { void newTab(); return; }
       if (data.type !== "tabs" || !Array.isArray(data.tabs) || data.tabs.length > 64) return;
       const ids = new Set();
       for (const tab of data.tabs) {
@@ -137,6 +141,11 @@ export function mountTabbed(container, options) {
       pane.selected = ids.has(data.selected) ? data.selected : null;
       order = order.filter(item => item.pane !== pane || ids.has(item.id));
       for (const id of ids) if (!order.some(item => item.pane === pane && item.id === id)) order.push({ pane, id });
+      if (!selectedByUser && pane.tabs.length && options.recovery?.activeMachine === pane.node.id) {
+        active = pane;
+        for (const other of panes.values()) other.view.frame.hidden = other !== pane;
+        options.onEvent?.({ type: "ready", node: pane.node });
+      }
       // An empty or unavailable remote pane never reveals a local prompt.
       render();
     };
@@ -161,14 +170,14 @@ export function mountTabbed(container, options) {
     for (const [name, handler] of Object.entries(handlers)) {
       if (typeof handler !== "function") continue;
       handlers[name] = (payload, context) => {
-        if (pane !== active && !(name === "instances" && payload.op === "query")) {
+        if ((!presented || pane !== active) && !(name === "instances" && payload.op === "query")) {
           throw new Error("Select this machine's tab first.");
         }
         return handler(payload, context);
       };
     }
     try {
-      pane.view = mount(container, {
+      pane.view = mountRecoverable(container, {
         ...options, node, module, handlers, instanceTabs: true,
         ...(secondary && { path: "/?__orqella_pane=1" }),
         onEvent: value => event(pane, value),
@@ -216,7 +225,7 @@ export function mountTabbed(container, options) {
     });
   }
   async function newTab() {
-    if (pending || !usable(active)) return;
+    if (!presented || pending || !usable(active)) return;
     const operation = pending = { from: active, control: new AbortController() };
     const signal = AbortSignal.any([life.signal, operation.control.signal, AbortSignal.timeout(45000)]);
     render();
@@ -266,7 +275,9 @@ export function mountTabbed(container, options) {
       }
       if (!send(destination, "new")) throw new Error("Could not create tab.");
       operation.committed = true;
+      selectedByUser = true;
       active = destination;
+      options.recovery?.select(destination.node.id);
       for (const pane of panes.values()) pane.view.frame.hidden = pane !== active;
       report();
       options.onEvent?.({ type: "ready", node: destination.node });
@@ -286,8 +297,13 @@ export function mountTabbed(container, options) {
   container.classList.add("instance-host");
   const primary = add(options.node, options.module);
   primary.view.frame.before(bar);
+  if (options.recovery) void options.recovery.members(options.module.id, options.node.id, life.signal, options.recoverySlot).then(members => {
+    if (disposed) return;
+    for (const member of members) if (!panes.has(member.node.id)) add(member.node, member.module, true);
+  }).catch(() => { if (!disposed) report("Some saved machines could not be restored. Their checkpoints are retained."); });
   return Object.freeze({
     get frame() { return active?.view.frame || primary.view.frame; },
+    present(value) { presented = value; if (!value) pending?.control.abort(); },
     navigate(path) { primary.view.navigate(path); },
     update(changes) { primary.view.update(changes); },
     dispose() {

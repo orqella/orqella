@@ -63,6 +63,19 @@ remain required before claiming support. Independently reachable routes and
 native shortcuts continue through implementation while browser-owned transport
 is investigated.
 
+## D005 — automatic device-local draft recovery
+
+**Accepted by the owner, 30 December 2026.**
+
+Automatically checkpoint module-provided unsent state on the current device.
+Do not sync drafts or replay submissions. Restore only after validating the
+original principal, hub, target machine, installation and access.
+
+Preserve checkpoints across crashes and ordinary expiry. Explicit discard,
+sign-out and revocation clear affected checkpoints. Never silently evict unsaved
+drafts: storage limits or unavailable storage must be visible, with the current
+document retained. Duplicate views own independent writable slots.
+
 ## Decisions still needed
 
 - Final supported mobile/PWA transport matrix, informed by physical-device

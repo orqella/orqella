@@ -11,6 +11,8 @@ const review = { node: "studio", review: digest };
 export const examples = {
   "views.moduleEntry": [{ target: { node: "local", machine: "desk", module: "sample" }, path: "/" }, { path: "/" }],
   "views.moduleConsume": [{ target: { node: "local", machine: "desk", module: "sample" }, code: "synthetic" }, { code: "synthetic" }],
+  "views.moduleRecovery": [{ target: { node: "local", machine: "desk", module: "sample" }, expected: { instance: revision, grants: {} } }, { target: { node: "local" } }],
+  "views.signOut": [{}, { unexpected: true }],
   "products.publisher": [{ product: "org.example.atlas", repository: "example/atlas", key: digest }, { repository: "example/atlas" }],
   "products.update": [{ revision, apply_manifest: digest }, { revision, apply_manifest: digest, repair_generation: revision }],
   "products.change": [{ revision, change: { action: "rollback", key: digest, generation: revision } },
@@ -118,6 +120,9 @@ const direct = { installed: true, enabled: true, running: true, serve_configured
 export const responses = {
   "views.moduleEntry": [{ code: "synthetic", expires_in_secs: 30 }, { code: "synthetic" }],
   "views.moduleConsume": [{ path: "/?session=example", binding: { instance: revision, resume: null, version: "1.0.0", permissions: digest, grants: {} } }, { path: "/" }],
+  "views.moduleRecovery": [{ owner: digest, binding: digest }, { owner: "invalid" }],
+  "views.recoveryStatus": [{ owner: digest }, { owner: "invalid" }],
+  "views.signOut": [{ ok: true }, { ok: false }],
   "apps.destination": [appDestination, { ...appDestination, expected: {} }],
   "apps.entry": [{ code: "synthetic", expires_in_secs: 30 }, { code: "synthetic" }],
   "apps.consume": [{ ...appDestination, path: "/work", handoff: "/login" }, { ...appDestination, expected: null }],

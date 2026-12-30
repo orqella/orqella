@@ -400,6 +400,49 @@ close ordering. Do not report open before upstream acceptance. `error`
 may precede close. Close is terminal. Retire the binding on navigation or
 disconnection; never reopen a socket or replay a request automatically.
 
+## Device-local module recovery
+
+`modules.recovery.v1` exposes:
+
+- `GET /api/v1/views/recovery` → `{ owner }`, an opaque comparison identity for
+  the verified principal on this hub.
+- `POST /api/v1/views/module/recovery` with
+  `{ target: { node, machine, module }, expected: { instance, grants } }` →
+  `{ owner, binding }`. Both values are 64-character lowercase hex comparison
+  identities, never credentials. Fresh inventory, actual peer identity and the
+  exact installation/grants must match. No draft contents are accepted.
+- `POST /api/v1/views/session/end` with `{}` → `{ ok: true }`, ending the
+  current cookie session. Clear the owner's local checkpoints before explicit
+  sign-out; ordinary expiry must not discard them.
+
+Peer inventory's optional `recovery_id` binds code/installation continuity to
+a persisted permission-review epoch. It survives process restart, unlike live
+instance/grant IDs and permission-review tokens. Reinstallation, backup restore
+and permission review do not inherit the old recovery identity.
+
+Hosts advertise `context.view_state = 1` only when they implement the
+`orqella:view-state` window handshake: frame nonce, schema name, positive schema
+version and a transferred MessagePort. Check the sending window, origin and
+current nonce before accepting it. The separate port carries:
+
+| Direction | Message |
+| --- | --- |
+| Host → module | `{type:"restore", state:null\|JSON, dirty:boolean, maxBytes:number}` |
+| Module → host | `{type:"restored", ok:boolean}` |
+| Module → host | `{type:"save", id:integer, state:JSON, dirty:boolean}` |
+| Module → host | `{type:"discard", id:integer}` |
+| Host → module | `{id:integer, ok:true}` or `{id:integer, error:string}` |
+| Host → module | `{type:"error", error:string}` or `{type:"revoked"}` |
+
+Do not accept saves before a successful restoration outcome. Bound storage and
+pending writes, report failures and retain the previous saved copy. Revalidate
+identity/access before releasing stored contents. A paused, previously verified
+document may checkpoint locally, but cannot gain authority or replay RPCs.
+
+Kit `suspend()` pauses existing documents and privileged I/O without scheduling
+reconnect work; `resume()` checks the original session before resuming. Use this
+pair for history-cache suspension, not `close()` followed by implicit remount.
+
 ## First-party module integration inventory
 
 Module IDs are not capabilities. These examples explain which parts a host

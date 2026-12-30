@@ -38,6 +38,7 @@ function place(cards, layout, width, compact) {
 
 export function createBoard({ root, hub, id, mountCard, message, ready }) {
   const cards = new Map();
+  const details = new Map();
   const grid = document.createElement("section");
   grid.className = "board-grid";
   grid.setAttribute("aria-label", "Board cards");
@@ -48,16 +49,35 @@ export function createBoard({ root, hub, id, mountCard, message, ready }) {
   root.append(grid);
   refreshButton.hidden = false;
 
-  function closeDetail() {
-    detail?.view?.dispose();
-    detail?.element.remove();
+  function closeDetail(remember = false) {
+    if (detail) {
+      detail.element.hidden = true;
+      detail.view?.present?.(false);
+    }
     detail = undefined;
     grid.hidden = false;
+    if (remember) history.pushState({ ...history.state, orqellaDetail: null }, "");
   }
-  function openDetail(card, path = "/") {
+  function removeDetail(key) {
+    const cached = details.get(key);
+    if (detail === cached) closeDetail();
+    cached?.view?.dispose(); cached?.element.remove(); details.delete(key);
+  }
+  function openDetail(card, path = "/", remember = true) {
     if (!card.module?.has_page) throw new Error("This card has no page.");
-    if (detail?.key === card.key) { detail.view.navigate(path); return; }
+    const cached = details.get(card.key);
+    if (cached && path !== "/" && cached.path !== path) {
+      if (!confirm("Open a different app page? Copy any unsaved work first.")) return;
+      removeDetail(card.key);
+    }
     closeDetail();
+    if (remember) history.pushState({ ...history.state, orqellaDetail: card.key }, "");
+    if (details.has(card.key)) {
+      detail = details.get(card.key);
+      detail.element.hidden = false; detail.view?.present?.(true);
+      grid.hidden = true;
+      return;
+    }
     const element = document.createElement("section");
     element.className = "board-detail";
     const back = document.createElement("button");
@@ -68,10 +88,12 @@ export function createBoard({ root, hub, id, mountCard, message, ready }) {
     element.append(back, status, body);
     root.append(element);
     grid.hidden = true;
-    detail = { key: card.key, element };
-    back.onclick = () => { closeDetail(); cards.get(card.key)?.open.focus(); };
+    detail = { key: card.key, element, path };
+    details.set(card.key, detail);
+    back.onclick = () => { closeDetail(true); cards.get(card.key)?.open.focus(); };
     detail.view = mountCard(body, {
       node: card.node, module: card.module, surface: "page", path,
+      recoverySlot: `detail:${card.key}`,
       open: next => openDetail(card, next),
       event: type => showStatus(status, type),
     });
@@ -112,6 +134,7 @@ export function createBoard({ root, hub, id, mountCard, message, ready }) {
     const board = workspace.dashboards.find(board => board.id === id);
     if (!board) {
       closeDetail();
+      for (const key of details.keys()) removeDetail(key);
       for (const card of cards.values()) card.view?.dispose();
       cards.clear();
       grid.replaceChildren();
@@ -151,7 +174,7 @@ export function createBoard({ root, hub, id, mountCard, message, ready }) {
     const keys = new Set(next.map(card => card.key));
     for (const [key, card] of cards) {
       if (keys.has(key)) continue;
-      if (detail?.key === key) closeDetail();
+      removeDetail(key);
       card.view?.dispose();
       card.element.remove();
       cards.delete(key);
@@ -206,6 +229,10 @@ export function createBoard({ root, hub, id, mountCard, message, ready }) {
     document.querySelector("h1").textContent = board.name;
     message(next.length ? "" : "This board has no cards. Add cards in Home’s board settings.");
     layout();
+    if (!detail && typeof history.state?.orqellaDetail === "string") {
+      const card = cards.get(history.state.orqellaDetail);
+      if (card?.module?.has_page) openDetail(card, "/", false);
+    }
     ready();
   }
   function refresh() {
@@ -222,15 +249,23 @@ export function createBoard({ root, hub, id, mountCard, message, ready }) {
   }
   refreshButton.onclick = refresh;
   window.addEventListener("resize", layout);
+  const historyChanged = () => {
+    const card = cards.get(history.state?.orqellaDetail);
+    if (card?.module?.has_page) openDetail(card, "/", false);
+    else closeDetail();
+  };
+  window.addEventListener("popstate", historyChanged);
   return {
     refresh,
     dispose() {
       disposed = true;
       clearTimeout(timer);
       window.removeEventListener("resize", layout);
+      window.removeEventListener("popstate", historyChanged);
       refreshButton.hidden = true;
       refreshButton.onclick = null;
       closeDetail();
+      for (const key of details.keys()) removeDetail(key);
       for (const card of cards.values()) card.view?.dispose();
       cards.clear();
       grid.remove();

@@ -96,7 +96,7 @@ test("instance tabs isolate same-named machines and local tab IDs while retainin
   assert.deepEqual(errors, []);
 });
 
-test("board detail tabs stay private to the detail and cancel a selection when its caller closes", { timeout: 60000 }, async t => {
+test("board detail tabs stay private and cancel a selection when returning to the board", { timeout: 60000 }, async t => {
   const peer = await machine(t, { machineId: "studio", instances: "tabs" });
   const hub = await machine(t, { machineId: "desk", instances: "tabs", routes: [peer.routeAs("route-alias")] });
   const { page, context, errors } = await setup(t, hub);
@@ -121,15 +121,18 @@ test("board detail tabs stay private to the detail and cancel a selection when i
   await tab(page, "studio", 2).waitFor();
   assert.equal(await independent.getByRole("tab").count(), 1);
   assert.equal(await pane(independent, "studio").getByLabel("Draft 1", { exact: true }).inputValue(), "Independent draft");
-  // Unmount while the chooser is open through the board's own lifecycle.
+  // Leave the detail while the chooser is open through the board's lifecycle.
   await page.getByRole("button", { name: "New tab", exact: true }).click();
   await page.getByRole("dialog", { name: "New tab on machine" }).waitFor();
   await page.getByRole("button", { name: "Back to board" }).evaluate(button => button.click());
-  await page.locator(".board-detail").waitFor({ state: "detached" });
+  await page.locator(".board-detail").waitFor({ state: "hidden" });
   assert.equal(await page.locator("dialog[open]").count(), 0);
-  assert.equal(await page.locator(".instance-bar").count(), 0);
+  assert.equal(await page.locator(".instance-bar").isVisible(), false);
   assert.equal(await overview.locator("#draft").inputValue(), "Overview draft");
   assert.equal(await pane(independent, "studio").getByLabel("Draft 1", { exact: true }).inputValue(), "Independent draft");
+  await page.goBack();
+  await tab(page, "studio", 2).waitFor();
+  assert.equal(await remote.getByLabel("Draft 1", { exact: true }).inputValue(), "Detail draft");
   assert.deepEqual(errors, []);
 });
 
@@ -179,5 +182,36 @@ test("instance tab chooser rejects changed identity and keeps existing remote wo
   assert.equal(await dialog.getByRole("button").filter({ hasText: "· studio" }).count(), 0);
   await dialog.getByRole("button", { name: "Cancel" }).click();
   assert.equal(await page.getByRole("tab").count(), 2);
+  assert.deepEqual(errors, []);
+});
+
+test("renderer reload restores each machine's tab collection without issuing new gestures", { timeout: 60000 }, async t => {
+  const peer = await machine(t, { machineId: "studio", instances: "tabs" });
+  const hub = await machine(t, { machineId: "desk", instances: "tabs", routes: [peer.routeAs("route-alias")] });
+  const { page, errors } = await setup(t, hub);
+  await page.goto(hub.origin + destinationPath(descriptor));
+  await tab(page, "local").waitFor();
+  await pane(page, "local").getByLabel("Draft 1", { exact: true }).fill("Local checkpoint");
+  await pane(page, "local").locator("body").evaluate(() => window.saveTabs());
+  await create(page, "studio");
+  await tab(page, "studio").waitFor();
+  await pane(page, "studio").getByLabel("Draft 1", { exact: true }).fill("Remote checkpoint");
+  await pane(page, "studio").locator("body").evaluate(() => window.saveTabs());
+  await create(page, "studio");
+  await tab(page, "studio", 2).waitFor();
+  await pane(page, "studio").getByLabel("Draft 2", { exact: true }).fill("Second remote checkpoint");
+  await pane(page, "studio").locator("body").evaluate(() => window.saveTabs());
+  page.once("dialog", dialog => dialog.accept());
+  await page.reload();
+  await tab(page, "local").waitFor();
+  await tab(page, "studio", 2).waitFor();
+  assert.equal(await pane(page, "local").getByLabel("Draft 1", { exact: true }).inputValue(), "Local checkpoint");
+  assert.equal(await pane(page, "studio").getByLabel("Draft 1", { exact: true }).inputValue(), "Remote checkpoint");
+  assert.equal(await pane(page, "studio").getByLabel("Draft 2", { exact: true }).inputValue(), "Second remote checkpoint");
+  assert.equal(await page.locator('main > iframe[src*="/n/studio/"]').isVisible(), true);
+  for (const node of ["local", "studio"]) {
+    assert.equal(await pane(page, node).locator("body").evaluate(() =>
+      window.tabCommands.some(command => command.type === "new")), false);
+  }
   assert.deepEqual(errors, []);
 });

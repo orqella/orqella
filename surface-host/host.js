@@ -5,6 +5,7 @@ import { createBoard } from "./board.js";
 import { createApp } from "./app.js";
 import { createServices } from "./services.js";
 import { mountTabbed } from "./instance-tabs.js";
+import { createRecovery } from "./recovery.js";
 
 // Private, single-use launch envelopes never survive in history or storage.
 function takeEntry(key) {
@@ -27,7 +28,7 @@ const retry = document.querySelector("#retry");
 const dialog = document.querySelector("dialog");
 const microphone = createMicrophone();
 const fullscreen = createFullscreen();
-let view, board, app, services, destination, starting = false, ended = false, launchExpiry, retireOffer;
+let view, board, app, services, recovery, destination, starting = false, ended = false, launchExpiry, retireOffer;
 
 function message(text, action = "") {
   notice.hidden = !text;
@@ -50,6 +51,8 @@ function closeView() {
   board = undefined;
   view?.dispose();
   view = undefined;
+  recovery?.close();
+  recovery = undefined;
   main.replaceChildren();
   microphone.cancelAll();
 }
@@ -163,6 +166,14 @@ async function start() {
     }
     if (ended || hub.state.phase !== "authorized") return;
     services = createServices({ hub, destination, offer, offerApp, external });
+    if (destination.kind !== "app") {
+      recovery ||= createRecovery({ hub, destination, notify(text) {
+        const status = document.querySelector("#draftStatus");
+        status.textContent = text; status.hidden = !text;
+      } });
+      document.querySelector("#savedDrafts").hidden = false;
+      document.querySelector("#signOut").hidden = false;
+    }
     if (destination.kind === "app") {
       const entry = appEntry;
       appEntry = undefined;
@@ -173,10 +184,10 @@ async function start() {
     if (destination.kind === "board") {
       board = createBoard({
         root: main, hub, id: destination.board, message, ready: shellReady,
-        mountCard(container, { node, module, surface, path, open, event }) {
+        mountCard(container, { node, module, surface, path, open, event, recoverySlot }) {
           let cardView;
           cardView = mountTabbed(container, {
-            hub, node, module, surface, path, standalone: true, microphone,
+            hub, node, module, surface, path, standalone: true, microphone, recovery, recoverySlot,
             theme: { ...info.themes.find(theme => theme.id === info.config.theme), stamp: info.theme_stamp },
             handlers: {
               ...services,
@@ -238,7 +249,7 @@ async function start() {
     document.title = `${module.name} · Orqella`;
     document.querySelector("h1").textContent = `${module.name} · ${node.name}`;
     view = mountTabbed(main, {
-      hub, module, node, path: modulePath, standalone: true, microphone,
+      hub, module, node, path: modulePath, standalone: true, microphone, recovery,
       theme: { ...info.themes.find(theme => theme.id === info.config.theme), stamp: info.theme_stamp },
       handlers: {
         ...services,
@@ -287,13 +298,50 @@ document.addEventListener("visibilitychange", () => {
     else void start();
   }
 });
-window.addEventListener("pagehide", () => {
+document.querySelector("#savedDrafts").onclick = async () => {
+  if (!recovery || document.querySelector("dialog[open]")) return;
+  const panel = document.createElement("dialog");
+  panel.setAttribute("aria-label", "Saved drafts");
+  const heading = document.createElement("h2"); heading.textContent = "Saved drafts on this device";
+  panel.append(heading);
+  function button(text, action) {
+    const button = document.createElement("button"); button.textContent = text;
+    button.onclick = action; panel.append(button);
+  }
+  try {
+    const rows = await recovery.saved();
+    if (!rows.length) { const text = document.createElement("p"); text.textContent = "No other recoverable views for this destination."; panel.append(text); }
+    for (const row of rows) button(`${row.module} · ${row.machine} · ${new Date(row.updated).toLocaleString()}`, () => recovery?.restore(row.root));
+    button("Clear saved drafts", async () => {
+      if (!confirm("Clear this owner's saved drafts on this device? Open documents will remain visible, but recovery will stop until reopened.")) return;
+      try { await recovery?.discardAll(); panel.close(); panel.remove(); }
+      catch (error) { heading.textContent = error.message; }
+    });
+  } catch (error) { heading.textContent = error.message; }
+  button("Close", () => { panel.close(); panel.remove(); });
+  panel.oncancel = () => panel.remove();
+  document.body.append(panel); panel.showModal();
+};
+document.querySelector("#signOut").onclick = async () => {
+  if (!recovery || !confirm("Sign out and clear this owner's saved drafts on this device?")) return;
+  try {
+    await recovery.discardAll();
+    await hub.request("/api/v1/views/session/end", { method: "POST", body: {} });
+    ended = true; closeView(); hub.close();
+    message("Signed out. Open Home to sign in again.");
+  } catch {
+    message("Sign-out could not be confirmed. Saved drafts already cleared will not be restored.");
+  }
+};
+window.addEventListener("pagehide", event => {
+  if (event.persisted) { hub.suspend(); return; }
   ended = true;
   closeView();
   fullscreen.dispose();
   hub.close();
 });
 window.addEventListener("pageshow", event => {
-  if (event.persisted) message("This app view was closed. Reopen it to reconnect.", "Reopen app");
+  if (event.persisted && !ended) void hub.resume();
+  else if (event.persisted) message("This app view was closed. Reopen it to reconnect.", "Reopen app");
 });
 void start();

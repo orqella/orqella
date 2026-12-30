@@ -506,6 +506,12 @@ pub fn router(state: Arc<AppState>) -> Router {
             "/api/v1/views/module/entry/consume",
             post(surface_host::entries::consume),
         )
+        .route(
+            "/api/v1/views/module/recovery",
+            post(surface_host::entries::recovery),
+        )
+        .route("/api/v1/views/recovery", get(surface_host::recovery_status))
+        .route("/api/v1/views/session/end", post(surface_host::sign_out))
         .route("/api/v1/apps/entry", post(app_access::destination::prepare))
         .route(
             "/api/v1/apps/entry/consume",

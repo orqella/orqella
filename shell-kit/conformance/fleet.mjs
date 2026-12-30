@@ -286,6 +286,48 @@ window.orqella.ready(async context => {
     pick.onclick = () => window.orqella.call("instances.pick");
     document.body.append(pick);
   }
+  ${instances === "recovery" ? `
+  if (context.surface !== "page" || context.view_state !== 1) return;
+  const input = document.createElement("textarea");
+  input.id = "draft"; input.setAttribute("aria-label", "Draft"); input.disabled = true;
+  const status = document.createElement("p"); status.id = "saved";
+  const submit = document.createElement("button"); submit.textContent = "Submit"; submit.disabled = true;
+  document.body.append(input, submit, status);
+  let uncertain = false;
+  try {
+    const recovery = await window.orqella.viewState({
+      schema: "fixture.draft", version: 1,
+      restore(state) {
+        if (state && (typeof state.text !== "string" || typeof state.uncertain !== "boolean")) return false;
+        input.value = state?.text || ""; uncertain = state?.uncertain || false;
+        status.textContent = uncertain ? "Check previous submission" : "Ready";
+        return true;
+      },
+    });
+    let running = false, pending = false;
+    window.saveDraft = async () => {
+      status.textContent = "Saving";
+      pending = true;
+      if (running) return;
+      running = true;
+      try {
+        while (pending) {
+          pending = false;
+          await recovery.save({ text: input.value, uncertain }, { dirty: !!input.value || uncertain });
+        }
+        status.textContent = uncertain ? "Check previous submission" : "Saved";
+      } catch (error) { status.textContent = error.message; }
+      finally { running = false; }
+    };
+    window.discardDraft = () => recovery.discard();
+    input.oninput = window.saveDraft;
+    submit.onclick = async () => {
+      uncertain = true; await window.saveDraft();
+      await window.orqella.call("storage.set", { key: "submitted", value: input.value }).catch(() => {});
+    };
+    input.disabled = submit.disabled = false;
+  } catch (error) { status.textContent = error.message; }
+  ` : ""}
   ${instances === "tabs" ? `
   if (context.instances?.tabs !== 1) return;
   const secondary = new URLSearchParams(location.search).get("__orqella_pane") === "1";
@@ -294,22 +336,40 @@ window.orqella.ready(async context => {
   window.tabCommands = [];
   window.fixtureTabs = [];
   const drafts = new Map();
-  let selected, serial = 0;
+  let selected, serial = 0, recovery, saving, pending = false;
+  window.saveTabs = () => {
+    if (!recovery) return Promise.resolve();
+    pending = true;
+    saving ??= (async () => {
+      while (pending) {
+        pending = false;
+        const tabs = window.fixtureTabs.map(tab => ({ ...tab, text: drafts.get(tab.id).value }));
+        await recovery.save({ tabs, selected: selected || null, serial }, { dirty: tabs.some(tab => tab.text) });
+      }
+    })().finally(() => { saving = undefined; });
+    return saving;
+  };
   function report() {
     port.postMessage({ type: "tabs", tabs: window.fixtureTabs, selected });
+    window.saveTabs().catch(error => { window.recoveryError = error.message; });
   }
   function choose(id) {
     selected = id;
     for (const [key, field] of drafts) field.hidden = key !== id;
     report();
   }
-  function addTab() {
-    const id = String(++serial);
+  function field(id, text = "") {
     const field = document.createElement("textarea");
     field.dataset.tab = id;
     field.setAttribute("aria-label", "Draft " + id);
     document.body.append(field);
     drafts.set(id, field);
+    field.value = text;
+    field.oninput = () => window.saveTabs().catch(error => { window.recoveryError = error.message; });
+  }
+  function addTab() {
+    const id = String(++serial);
+    field(id);
     window.fixtureTabs.push({ id, title: "Task " + id });
     choose(id);
   }
@@ -317,7 +377,7 @@ window.orqella.ready(async context => {
     if (data.type === "join") {
       if (data.secondary !== secondary) return;
       port.postMessage({ type: "joined" });
-      if (!secondary) addTab(); else report();
+      if (!secondary && !window.fixtureTabs.length) addTab(); else report();
       return;
     }
     window.tabCommands.push(data);
@@ -330,6 +390,20 @@ window.orqella.ready(async context => {
     }
   };
   window.askMachine = () => port.postMessage({ type: "choose" });
+  if (context.view_state === 1) recovery = await window.orqella.viewState({
+    schema: "fixture.tabs", version: 1,
+    restore(state) {
+      if (!state) return true;
+      if (!Array.isArray(state.tabs) || !Number.isSafeInteger(state.serial)) return false;
+      serial = state.serial; selected = state.selected;
+      for (const tab of state.tabs) {
+        if (typeof tab.id !== "string" || typeof tab.title !== "string" || typeof tab.text !== "string") return false;
+        field(tab.id, tab.text); drafts.get(tab.id).hidden = tab.id !== selected;
+        window.fixtureTabs.push({ id: tab.id, title: tab.title });
+      }
+      return true;
+    },
+  });
   parent.postMessage({ type: "orqella:instance-tabs", nonce }, context.origin, [port2]);
   ` : ""}
 });

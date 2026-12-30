@@ -99,6 +99,7 @@ export interface Module {
   permission_revision?: string;
   instance_id?: string | null;
   resume_id?: string;
+  recovery_id?: string;
   access_revision?: string;
   grant_ids?: Readonly<Record<string, string>>;
   config_schema?: { fields: ConfigField[] };
@@ -214,6 +215,8 @@ export interface Session {
   readonly state: SessionState;
   connect(): Promise<SessionState>;
   check(): Promise<SessionState>;
+  suspend(): SessionState;
+  resume(): Promise<SessionState>;
   subscribe(listener: (state: SessionState) => void): () => void;
   describe(): Promise<HubInfo>;
   availability(requirements?: Requirements, signal?: AbortSignal): Promise<Availability>;

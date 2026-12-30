@@ -311,7 +311,7 @@ export function moduleFrameUrl(policy, module, surface, path, nonce, adapter = d
   return adapter.documentUrl?.(href) ?? href;
 }
 
-export function moduleContext({ module, node, surface, theme, client, isolated = false, instances = false, instanceTabs = false, standalone = false }) {
+export function moduleContext({ module, node, surface, theme, client, isolated = false, instances = false, instanceTabs = false, standalone = false, viewState = false }) {
   const { id, name, version, api_version, description, node_scope } = module;
   const remote = node.id !== "local";
   const current = { id: "local", name: node.name, online: node.online, ...(remote && { remote: true }) };
@@ -327,6 +327,7 @@ export function moduleContext({ module, node, surface, theme, client, isolated =
     ...(instances && surface === "page" && module.instances?.navigation === 1 &&
       { instances: { navigation: 1, ...(instanceTabs && { tabs: 1 }) } }),
     ...(standalone && { standalone: true }),
+    ...(viewState && { view_state: 1 }),
     client: ["ios", "android"].includes(client) ? "mobile" : client === "desktop" ? "desktop" : "browser",
     theme: theme?.color_scheme === "light" ? "light" : "dark", theme_id: theme?.id || "nocturne",
     ...(/^[0-9a-f]{64}$/.test(theme?.stamp) && { theme_stamp: theme.stamp }),
@@ -1082,7 +1083,7 @@ export function surfaceStartup(notify, timeout = 15000) {
 
 /** One handle per document container, including duplicate cards on different targets. */
 export function mount(container, { hub, module, node, surface = "page", theme, path = "/", standalone = false,
-  instanceTabs = false, handlers = {}, microphone, onEvent: listener = () => {}, timeout = 15000 }) {
+  instanceTabs = false, viewState = false, handlers = {}, microphone, onEvent: listener = () => {}, timeout = 15000 }) {
   const failed = () => console.error("Module surface listener failed");
   function onEvent(event) {
     try { Promise.resolve(listener(event)).catch(failed); } catch { failed(); }
@@ -1116,7 +1117,7 @@ export function mount(container, { hub, module, node, surface = "page", theme, p
   }
   function sendContext() {
     channel?.update(moduleContext({ module, node, surface, theme, client: hub.adapter.client, isolated: !!origin,
-      instances: !!handlers.instances, instanceTabs, standalone }), module.grant_ids);
+      instances: !!handlers.instances, instanceTabs, standalone, viewState }), module.grant_ids);
   }
   function receive(event) {
     if (disposed || disconnected || paused || !frame.isConnected || event.source !== frame.contentWindow || event.origin !== messageOrigin ||
@@ -1189,6 +1190,7 @@ export function mount(container, { hub, module, node, surface = "page", theme, p
         return;
       }
       module = next;
+      onEvent({ type: "access", module });
       scoped = { ...next, remote_node: scoped.remote_node };
       if (!paused) broker?.updateSocketToken(module.ws_token);
     }

@@ -24,6 +24,7 @@ define("window", "sdk", "host", {
   "orqella:frame-ready": { ...nonce, documentId: "uuid?" },
   "orqella:scroll": { ...nonce, atTop: "boolean" },
   "orqella:frame-height": { nonce: "string?", height: "finite-number" },
+  "orqella:view-state": { ...nonce, schema: "string[1..96]", version: "positive-integer", "$transfer": "MessagePort" },
 });
 define("context-port", "sdk", "host", {
   "orqella:context-ready": nonce,
@@ -100,6 +101,8 @@ const sequences = {
   socket: ["ws.open", "open or error", "ordered messages", "close"],
   app: ["resolveApp", "apps.access", "optional handoff load + apps.handoff delivered", "destination", "close"],
   lifecycle: ["preview", "review", "confirm same plan", "verify committed result or reconcile"],
+  viewState: ["view-state+port", "verified identity and installation", "restore", "restored outcome",
+    "save/discard with sequence ID", "storage acknowledgment or visible error", "retire on withdrawal"],
   updates: ["check target", "review signed release", "apply same target and review", "reconcile or reconnect"],
 };
 const context = {
@@ -110,7 +113,7 @@ const context = {
   nodes: "[node]", surface: "page|overview|settings", config: "ConfigValues",
   client: "browser|desktop|mobile", theme: "light|dark", theme_id: "string", theme_stamp: "sha256?",
   origin: "hub-origin", ws_token: "string", paused: "boolean?",
-  standalone: "boolean?", instances: "{navigation:1}?",
+  standalone: "boolean?", instances: "{navigation:1}?", view_state: "1?",
 };
 const transitions = {
   session: {

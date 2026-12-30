@@ -520,6 +520,48 @@ detail pages. Each machine keeps its own document and local tab IDs. Switching
 tabs or recovering a connection does not recreate the document or repeat `new`.
 The tab collection is private to that host window and is not saved in bookmarks.
 
+## View-state recovery
+
+`context.view_state === 1` advertises automatic **device-local** checkpoint
+storage. Register once per page, after receiving context:
+
+```js
+const recovery = await orqella.viewState({
+  schema: "my-app.composer",
+  version: 1,
+  async restore(state, { dirty }) {
+    // Validate the complete state before changing the UI.
+    // null means there is no checkpoint for this document.
+    // Restore fields/navigation only: never submit, run, launch or replay.
+    return true; // Return false or throw to retain an incompatible checkpoint.
+  },
+});
+await recovery.save({ text: "Unsent draft" }, { dirty: true });
+await recovery.discard(); // Explicitly discard this view's recovery copy.
+```
+
+The module owns the schema and serialization. Capture meaningful edits,
+attachment changes and pending/uncertain submission state; serialize saves and
+coalesce newer edits while a save is pending. A successful save acknowledges a
+local storage transaction. Do not rely solely on unload/background events.
+`recovery.maxBytes` is currently 262144; check size before capturing large
+attachments. Never include credentials, one-use handoffs, PTY input streams or
+commands to replay. Keep an uncertain submission visibly uncertain after
+restoration and reconcile using reads.
+
+The host binds restoration to the verified principal, hub, machine, installation,
+permission approval and independent view. Checkpoint storage is separate from
+`storage.set` and is not sent to the daemon or synced. Saving can continue while
+the existing document is temporarily disconnected. Explicit withdrawal retires
+the checkpoint port; changed identity or code never receives old state.
+
+Schema mismatch or restore failure retains the saved copy and displays a
+recovery error. Storage capacity/errors preserve the previous checkpoint and
+current document; show failures rather than claiming work was saved. The host
+guards dirty views against close/reload where the browser supports it.
+Unsupported hosts omit `view_state`; keep the app usable and do not claim
+renderer-loss recovery there.
+
 ## `modules.open`
 
 No permission. Asks the shell to open any installed module page on a machine:

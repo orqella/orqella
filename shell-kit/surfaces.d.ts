@@ -45,9 +45,10 @@ export interface View {
   theme?: Theme;
 }
 export function moduleContext(view: View & {
-  surface: Surface; client: Adapter["client"]; isolated?: boolean; instances?: boolean; instanceTabs?: boolean; standalone?: boolean;
+  surface: Surface; client: Adapter["client"]; isolated?: boolean; instances?: boolean; instanceTabs?: boolean; standalone?: boolean; viewState?: boolean;
 }): ModuleContext;
 export interface ModuleContext {
+  view_state?: 1;
   instances?: { navigation: 1; tabs?: 1 };
   standalone?: true;
   node: Machine & { id: "local"; remote?: true };
@@ -151,12 +152,13 @@ export function surfaceStartup(notify: (event: StartupEvent) => void, timeout?: 
   start(): void; progress(stage: StartupStage): void; ready(): void; failed(): void; stop(): void;
 };
 export type SurfaceEvent = StartupEvent | { type: "closed" | "paused" | "resumed" } |
+  { type: "access"; module: Module } |
   { type: "unavailable"; withdrawal?: import("./kit.js").TargetWithdrawal } |
   { type: "focus"; focused: boolean } | { type: "shortcut"; action: "recovery" } |
   ({ type: "replaced" } & Replacement) |
   { type: "scroll"; atTop: boolean } | { type: "height"; height: number };
 export function mount(container: Element, options: View & {
-  hub: Session; surface?: Surface; path?: string; timeout?: number; standalone?: boolean; instanceTabs?: boolean;
+  hub: Session; surface?: Surface; path?: string; timeout?: number; standalone?: boolean; instanceTabs?: boolean; viewState?: boolean;
   microphone?: Microphone;
   handlers?: HostHandlers; onEvent?: (event: SurfaceEvent) => void;
 }): Handle;
