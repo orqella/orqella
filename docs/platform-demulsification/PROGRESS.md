@@ -183,3 +183,52 @@ history, search, lazy pages, ordinary and app-owned editor continuity, explicit
 target-change draft handling and progressive app detail disclosure. Final
 task-based acceptance remains open; this does not complete M0–M5 or substitute
 for independent-host, renewal, packaged-client or physical-device evidence.
+
+## 30 December 2026 — destination contract and first built-in host slice
+
+D004 records the owner's target of full PWA independence, with reasonable
+evidence-based deferral if browser-owned transport grows disproportionately.
+
+Added Kit's version 1 module/board/app destination descriptors, strict bookmark
+encoding/decoding and identity comparison. Descriptors exclude private inner
+paths, handoffs, credentials and drafts. The Kit archive includes runtime and
+type declarations, checked by the existing dependency/export inventory.
+
+Core now embeds a first local-module Surface Host at `/__orqella/view/v1`.
+It checks the actual hub identity before reading modules, uses its own Kit
+session and module document, and opens without a dashboard selection or Focus.
+Closing Home and a recoverable transport interruption leave its document and
+draft intact. Terminal session loss clears the hosted content.
+
+Verification:
+
+- `cargo fmt --all --check`: passed.
+- `CARGO_TARGET_DIR=/tmp/opencode/platform-demulsification-target cargo clippy
+  --workspace --all-targets -- -D warnings`: passed.
+- Same target directory, `cargo test --workspace`: **520 passed, 0 failed,
+  2 ignored** (the existing pinned Minisign 2 CLI tests).
+- `node --check surface-host/host.js` and `git diff --check`: passed.
+- Kit destination/boundary/session tests plus real-daemon opening and Surface
+  Host checks: **26 passed, 0 failed, 0 skipped**. The two Surface Host tests
+  passed again after adding terminal-session-loss coverage.
+- Kit archive generation passed with **249 classified operations, 122 dashboard
+  paths**, runtime/declaration export parity and offline documentation links.
+  Its first run exposed the missing new static-route classifications; adding
+  them resolved the failure.
+- The extracted archive passed its boundary check and all **4 destination
+  tests**. A TypeScript compiler check could not run: `tsc` is not installed.
+
+Browser command (with the test binary above, local Playwright and Chromium):
+
+```sh
+node --test shell-kit/conformance/surface-host.test.mjs \
+  shell-kit/conformance/opening.test.mjs \
+  shell-kit/conformance/destinations.test.mjs \
+  shell-kit/conformance/boundaries.test.mjs \
+  shell-kit/conformance/session.test.mjs
+```
+
+See [Surface Host](SURFACE_HOST.md) for the remaining implementation. The
+`views.destinations.v1` feature is deliberately not advertised yet. Remote,
+board and forwarded-app entry, remaining host services, native launch ownership,
+scoped standalone renewal and physical-device acceptance remain open.

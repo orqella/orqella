@@ -72,6 +72,14 @@ navigation is unchanged.
 
 ## Shell bundles
 
+The platform-demulsification branch also embeds an initial local-module
+[Surface Host](platform-demulsification/SURFACE_HOST.md) at
+`/__orqella/view/v1`. It opens independently of the selected dashboard or Focus.
+The versioned destination descriptor includes the expected hub identity;
+authorization still uses the existing session and module checks. The complete
+destination feature is not advertised while remote/board/app hosting and
+standalone renewal remain under development.
+
 Dashboard shells are privileged static applications. The daemon embeds the
 official [`orqella-shell`](https://github.com/orqella/orqella-shell) from the
 `web/` submodule for recovery. Independently released products coexist:

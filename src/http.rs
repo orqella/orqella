@@ -53,6 +53,7 @@ mod settings;
 mod setup;
 mod shell;
 mod shell_control;
+mod surface_host;
 mod tailnet;
 mod updates;
 
@@ -221,6 +222,8 @@ pub fn router(state: Arc<AppState>) -> Router {
         .merge(dashboards::product_routes())
         .merge(history::routes())
         .route("/", get(shell::shell))
+        .route("/__orqella/view/v1", get(surface_host::entry))
+        .route("/__orqella/view-assets/{file}", get(surface_host::asset))
         .route(
             "/__orqella/local",
             get(browser_entry::landing).post(browser_entry::redeem),
@@ -928,8 +931,10 @@ async fn host_and_csrf(
         return app_access::pages::serve(state, request, next).await;
     }
     if method == Method::GET
-        && (matches!(path, "/" | "/__orqella/recovery" | "/__orqella/open-app")
-            || path.starts_with("/__orqella/ui/"))
+        && (matches!(
+            path,
+            "/" | "/__orqella/recovery" | "/__orqella/open-app" | "/__orqella/view/v1"
+        ) || path.starts_with("/__orqella/ui/"))
         && state.config().server.dashboard
         && let Some(challenge) = shell::reconnect_challenge(&state, request.headers())
     {

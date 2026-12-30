@@ -14,6 +14,8 @@ POST /__orqella/native-session session.native native core json
 POST /__orqella/tailnet-session session.tailnet serve core json
 GET /__orqella/recovery recovery.index public core html
 GET /__orqella/ui/{key} launch.product chooser core html
+GET /__orqella/view/v1 views.entry public modules html
+GET /__orqella/view-assets/{file} views.asset public modules js
 GET /__orqella/control.js recovery.control public core js
 GET /__orqella/reconnect.js recovery.reconnect public core js
 GET /__orqella/shortcut.js recovery.shortcut public core js

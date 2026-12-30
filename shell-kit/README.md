@@ -112,7 +112,9 @@ Use browser ES modules with `fetch`, streaming response bodies, `URL`,
 No build step or package registry is required. `kit.js` alone covers session,
 selection and preferences. Add `surfaces.js` with `origins.js`, `broker.js`
 and `recording.js` for module views. `apps.js`, `workspace.js` and `admin.js`
-are optional; copy their relative imports too. Distribute the matching `.d.ts`
+are optional; copy their relative imports too. `destinations.js` is the
+dependency-free entry-address contract for the built-in Surface Host under
+development; see [destination entries](#destination-entries). Distribute the matching `.d.ts`
 files alongside the JavaScript for typed consumers. A missing optional
 browser or adapter capability is an unavailable action, not permission to
 weaken isolation. See the broker section for worker fallback.
@@ -563,6 +565,35 @@ a stale acknowledgement cannot clear a newer token. Keep each writer on its
 own key. Offer `downloadDraft(record)` and retry with `record.data` if a
 conflict copy exceeds 50 dashboards. Use `shelf.list()` to offer recovery
 after a restart. Private drafts include the editor's base document.
+
+### Destination entries
+
+`destinations.js` describes version 1 independent-view addresses. The contract
+is available in the kit. The daemon has an initial local-module host, but
+remote, board and forwarded-app entry and the feature advertisement are not
+complete yet. Call `supportsDestinations(info)` before offering
+links; it requires `views.destinations.v1` in `info.platform.features`.
+
+- Module: `{version: 1, hub, kind: "module", node, machine, module}`.
+- Board: `{version: 1, hub, kind: "board", board}`.
+- Forwarded app: `{version: 1, hub, kind: "app", node, machine, mount}`.
+
+`hub` and `machine` are durable machine IDs. `node` is the route on that hub;
+`local` requires `machine === hub`. Boards belong to the serving hub and keep
+their own per-card targets. Labels are resolved from live inventory.
+
+`destination(value)` returns a validated frozen copy. `destinationPath(value)`
+encodes a same-hub `/__orqella/view/v1?...` path. `readDestination(pathOrURL)`
+decodes it; extra fields, duplicate query keys, URL credentials and fragments
+are rejected. Consume bootstrap fragments through the session layer before
+parsing an entry. Private paths, handoffs, credentials, drafts and instance
+state are deliberately not part of bookmark addresses.
+
+`matchesDestination(value, {hub, node, machine})` compares independently verified
+identity. It does not verify a remote host, grant access or check the selected
+module/board/mount. Hosts must separately validate live identity, availability,
+installation and permissions before loading a view. Never retarget a stale
+bookmark to `local` or to a similarly named computer.
 
 ### Pins, recent destinations and changes
 

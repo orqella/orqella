@@ -1,6 +1,6 @@
 # Platform demulsification
 
-**Status: active — M0 research and M1 settings restructuring.**
+**Status: active — settings acceptance and initial built-in Surface Host implementation.**
 
 This is the cross-repository home for Orqella's 1.0 experience program.
 Use `platform-demulsification` in every participating repository throughout
@@ -12,6 +12,7 @@ research, prototyping, development, integration and completion.
 - [Product decisions](DECISIONS.md)
 - [Settings migration inventory](SETTINGS_MAP.md)
 - [Implementation progress and verification](PROGRESS.md)
+- [Built-in Surface Host implementation and remaining work](SURFACE_HOST.md)
 
 ## Repository map
 
@@ -20,10 +21,10 @@ The worktree column is relative to the local multi-repository workspace.
 
 | Area | Repository | Starting commit | Worktree |
 | --- | --- | --- | --- |
-| Core, Desktop, Shell Kit | [orqella](https://github.com/orqella/orqella/tree/platform-demulsification) | `c8d64c2` | `worktrees/platform-demulsification-core` |
+| Core, Desktop, Shell Kit, built-in Surface Host | [orqella](https://github.com/orqella/orqella/tree/platform-demulsification) | `c8d64c2` | `worktrees/platform-demulsification-core` |
 | Dashboard/control center | [orqella-shell](https://github.com/orqella/orqella-shell/tree/platform-demulsification) | `5894ab8` | `worktrees/platform-demulsification-dashboard` |
 | Android, iOS, native bridge | [mobile](https://github.com/orqella/mobile/tree/platform-demulsification) | `d3ec3a2` | `worktrees/platform-demulsification-mobile` |
-| Independent Surface Host | [orqella-focus](https://github.com/orqella/orqella-focus/tree/platform-demulsification) | `5799b31` | `worktrees/platform-demulsification-focus` |
+| Optional Focus interface | [orqella-focus](https://github.com/orqella/orqella-focus/tree/platform-demulsification) | `5799b31` | `worktrees/platform-demulsification-focus` |
 | Website, Connect | [orqella.io](https://github.com/orqella/orqella.io/tree/platform-demulsification) | `d3c6ef7` | `worktrees/platform-demulsification-website` |
 | Files state restoration | [files](https://github.com/orqella/files/tree/platform-demulsification) | `faf32fd` | `worktrees/platform-demulsification-files` |
 | Terminal reattachment | [orqella-terminal](https://github.com/orqella/orqella-terminal/tree/platform-demulsification) | `e4975ef` | `worktrees/platform-demulsification-terminal` |
