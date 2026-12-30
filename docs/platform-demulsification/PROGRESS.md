@@ -41,6 +41,27 @@ is acknowledged, so repeated reloads still locate the prior copy. The recovery
 and instance-tab suites passed **15 tests**, including three consecutive reloads
 of uncertain delivery without an intervening save. Packaging passed again.
 
+## First-party recovery adoption
+
+- Agent Harness `db7f570`: selected conversation, unsent text/attachments and
+  uncertain outbox; missing conversations retain selectable copies. Its real
+  daemon/Chromium journey passed, including external conversation deletion.
+- Terminal `23f2196`: surviving session attachment/selection and paste-sheet
+  drafts; no automatic replacement PTY or input replay. 20 backend tests,
+  5 browser continuity tests and a real-daemon attachment journey passed.
+- Files: exact location, hidden preference, explicit preview resumption and
+  uncertain download state. 13 backend tests, 13 unit tests, 3 browser UI
+  journeys and one real-daemon journey passed. Selection/scroll remain open.
+
+Files integration exposed a context mismatch: full-session Surface Host views
+were marked as restricted standalone icons, hiding downloads despite their
+authorized host service. The marker is now reserved for actual scoped hosts.
+Host-services and instance-tab integration passed **9 tests**; Files' real-host
+journey confirms downloads are exposed and never replayed after recovery.
+
+Build checkpoint production, native connection ownership, durable renewal and
+platform acceptance remain incomplete. No milestone is marked complete.
+
 ## 30 December 2026 — kickoff and normal boot presentation
 
 Owner decisions D001/D002 are accepted: built-in independent hosting; this

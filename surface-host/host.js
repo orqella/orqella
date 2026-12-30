@@ -187,7 +187,7 @@ async function start() {
         mountCard(container, { node, module, surface, path, open, event, recoverySlot }) {
           let cardView;
           cardView = mountTabbed(container, {
-            hub, node, module, surface, path, standalone: true, microphone, recovery, recoverySlot,
+            hub, node, module, surface, path, microphone, recovery, recoverySlot,
             theme: { ...info.themes.find(theme => theme.id === info.config.theme), stamp: info.theme_stamp },
             handlers: {
               ...services,
@@ -249,7 +249,7 @@ async function start() {
     document.title = `${module.name} · Orqella`;
     document.querySelector("h1").textContent = `${module.name} · ${node.name}`;
     view = mountTabbed(main, {
-      hub, module, node, path: modulePath, standalone: true, microphone, recovery,
+      hub, module, node, path: modulePath, microphone, recovery,
       theme: { ...info.themes.find(theme => theme.id === info.config.theme), stamp: info.theme_stamp },
       handlers: {
         ...services,
