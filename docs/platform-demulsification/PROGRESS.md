@@ -163,3 +163,23 @@ target-change cancellation/acceptance and session-end draft clearing.
 
 Still open for M1: smaller app-detail sections and final acceptance review.
 Independent hosting, session-renewal and physical-device gates remain open.
+
+## 30 December 2026 — app detail hierarchy and complete regression run
+
+App details now keep access metadata, source/developer tools, troubleshooting
+and data recovery in named expandable sections. Preferences remain visible.
+Activity navigation expands Troubleshooting before focusing Show log; neither
+opening the section nor following activity reads the log automatically.
+Expanded sections and preference drafts survive trips through Home.
+
+Verification: syntax checks and whitespace checks passed. The complete
+Dashboard suite passed **200 tests, 0 failed, 0 skipped**, including the real
+daemon integration and the corrected standalone search fixture from the prior
+slice. New coverage checks lazy log reads, detail visibility and retained
+preferences at 320 px.
+
+The settings implementation now covers the sidebar/phone index, scoped
+history, search, lazy pages, ordinary and app-owned editor continuity, explicit
+target-change draft handling and progressive app detail disclosure. Final
+task-based acceptance remains open; this does not complete M0–M5 or substitute
+for independent-host, renewal, packaged-client or physical-device evidence.

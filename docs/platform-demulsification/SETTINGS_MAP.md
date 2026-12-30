@@ -88,4 +88,7 @@ Settings has a stationary owning root across Home, Build and module navigation.
 Changing computers asks before discarding drafts or app-owned editors; accepting
 opens the same settings page for the new computer. Session end clears retained
 content. Browser leave guards protect document-local drafts where supported.
-Smaller app-detail sections and final task acceptance remain open.
+App details now keep raw access metadata, source/developer tools, troubleshooting
+and data recovery in named expandable sections. Activity links expand the owning
+section before focusing its control, without fetching logs automatically.
+Final task acceptance and platform testing remain open.
