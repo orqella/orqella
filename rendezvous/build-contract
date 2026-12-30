@@ -6,6 +6,12 @@ root=$(realpath "$(dirname "$0")")
 target=$(realpath -m "${1:?supply a target directory}")
 crates=$(realpath -m "${2:-${CARGO_HOME:-$HOME/.cargo}/registry/src/index.crates.io-1949cf8c6b5b557f}")
 sysroot=$(rustc --print sysroot)
+# Source availability changes the embedded standard-library locations,
+# even with identical compiler versions and remapped paths.
+[[ -f "$sysroot/lib/rustlib/src/rust/library/core/src/lib.rs" ]] || {
+  echo "The pinned contract requires the rust-src component for Rust 1.100.1." >&2
+  exit 1
+}
 flags=("--remap-path-prefix=$crates=/crates" "--remap-path-prefix=$sysroot=/toolchain")
 export CARGO_ENCODED_RUSTFLAGS
 CARGO_ENCODED_RUSTFLAGS=$(IFS=$'\x1f'; echo "${flags[*]}")

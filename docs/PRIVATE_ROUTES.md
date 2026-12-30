@@ -17,7 +17,7 @@ mailbox for signaling. They need their own builds and explicit enrollment.
 ## Build and prepare both machines
 
 Use an isolated test installation. The tested combination is Linux x86-64,
-Rust 1.100.1 with `wasm32-unknown-unknown`, the pinned `web` submodule,
+Rust 1.100.1 with `rust-src` and `wasm32-unknown-unknown`, the pinned `web` submodule,
 Freenet Core 1.0.0 and Chromium. From the Core root:
 
 ```sh
@@ -52,7 +52,13 @@ CHROMIUM_PATH=/absolute/path/to/chromium \
   bash tests/private/check /path/to/mobile /path/to/orqella.io
 ```
 
-The check builds and tests the helper, contract, mailbox, relay, daemon and browser
+Mobile and the website are private repositories. The public pull request
+workflow runs `bash tests/private/check --public-only` with Core and its
+pinned Dashboard. Never give a public PR access to private checkouts.
+Before release, run the full command above in a trusted environment with
+reviewed code and record all four revisions with the result.
+
+The full check builds and tests the helper, contract, mailbox, relay, daemon and browser
 client. It verifies the contract digest and native notices. A disposable
 owner approves the browser through Settings. The test checks failed
 publication, a failed answer poll without retry, explicit login after reload, direct WebRTC authentication,

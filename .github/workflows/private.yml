@@ -49,6 +49,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec
         with:
           toolchain: "1.100.1"
+          components: rust-src
           targets: wasm32-unknown-unknown
       - name: Prepare locked inputs and test signer
         run: |
@@ -69,7 +70,7 @@ jobs:
           cat "$RUNNER_TEMP/review/review.json"
 
   compatibility:
-    name: Core, Shell, Mobile bridge and standalone browser (Linux)
+    name: Private Core, Dashboard and relay (public Linux checks)
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     steps:
@@ -77,25 +78,6 @@ jobs:
         with:
           path: core
           submodules: recursive
-          persist-credentials: false
-      - id: pins
-        run: |
-          for client in mobile website; do
-            ref=$(jq -er --arg client "$client" '.[$client]' core/tests/private/clients.json)
-            [[ $ref =~ ^[0-9a-f]{40}$ ]]
-            echo "$client=$ref" >> "$GITHUB_OUTPUT"
-          done
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-        with:
-          repository: orqella/mobile
-          ref: ${{ steps.pins.outputs.mobile }}
-          path: mobile
-          persist-credentials: false
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-        with:
-          repository: orqella/orqella.io
-          ref: ${{ steps.pins.outputs.website }}
-          path: website
           persist-credentials: false
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
@@ -107,16 +89,17 @@ jobs:
       - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec
         with:
           toolchain: "1.100.1"
-          components: rustfmt, clippy
+          components: rustfmt, clippy, rust-src
           targets: wasm32-unknown-unknown
-      - name: Exercise the pinned private clients against this Core
+      - name: Exercise the public repositories without exposing private clients to PR code
         run: |
           npm install --prefix "$RUNNER_TEMP/private" --ignore-scripts --save-exact playwright@1.64.1
           "$RUNNER_TEMP/private/node_modules/.bin/playwright" install --with-deps chromium
           export PLAYWRIGHT_MODULE="$RUNNER_TEMP/private/node_modules/playwright/index.mjs"
           CHROMIUM_PATH=$(node --input-type=module -e 'console.log((await import(process.env.PLAYWRIGHT_MODULE)).chromium.executablePath())')
           export CHROMIUM_PATH
-          bash core/tests/private/check mobile website
+          bash core/tests/private/check --public-only
+          echo 'Release still requires the full pinned Mobile and website check in a trusted environment.' >> "$GITHUB_STEP_SUMMARY"
       - name: Exercise the private build with disposable update and dashboard signatures
         working-directory: core
         run: |
