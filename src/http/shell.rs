@@ -152,60 +152,6 @@ pub(super) fn document(
     response
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn shell_csp_allows_mobile_app_origins_on_the_tunnel_port() {
-        let csp = shell_csp(19477);
-        assert!(csp.contains("http://127.0.0.2:19477"));
-        assert!(csp.contains("http://127.0.0.127:19477"));
-        assert!(!csp.contains("http://127.0.0.128:19477"));
-        assert!(csp.contains("http://127.0.0.1:*"));
-        assert!(csp.contains("http://localhost:*"));
-        assert!(csp.contains("http://*.modules.orqella.localhost:*"));
-        assert!(csp.len() < 8 * 1024, "CSP is too large: {}", csp.len());
-    }
-
-    #[test]
-    fn module_origin_csp_adds_declared_frame_origins() {
-        let csp = module_origin_csp(" https://www.youtube-nocookie.com https://player.twitch.tv");
-        assert!(csp.contains(
-            "frame-src 'self' https://www.youtube-nocookie.com https://player.twitch.tv;"
-        ));
-        assert_eq!(module_origin_csp(""), MODULE_ORIGIN_CSP);
-    }
-
-    #[test]
-    fn request_port_handles_ipv4_and_ipv6_hosts() {
-        let mut headers = HeaderMap::new();
-        headers.insert(header::HOST, HeaderValue::from_static("127.0.0.1:19477"));
-        assert_eq!(request_port(&headers, 9477), 19477);
-        headers.insert(header::HOST, HeaderValue::from_static("[::1]:19478"));
-        assert_eq!(request_port(&headers, 9477), 19478);
-        headers.insert(header::HOST, HeaderValue::from_static("orqella.localhost"));
-        assert_eq!(request_port(&headers, 9477), 9477);
-    }
-
-    #[tokio::test]
-    async fn selected_theme_is_served_without_a_session() {
-        let home = tempfile::tempdir().unwrap();
-        let paths = crate::config::Paths::from_root(home.path()).unwrap();
-        let config = crate::config::Config {
-            theme: "foundry".into(),
-            ..Default::default()
-        };
-        let state = crate::state::AppState::new(paths, config).await.unwrap();
-        let css = theme_css_for(&state, false);
-        assert!(
-            css.contains("Foundry"),
-            "expected the selected theme, got {}",
-            &css[..css.len().min(80)]
-        );
-    }
-}
-
 /// Exchange the URL fragment from `orqella open`. A plain document navigation
 /// only delivers the static shell and never grants access.
 pub(super) async fn bootstrap(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
@@ -937,4 +883,58 @@ pub(super) async fn system(State(state): State<Arc<AppState>>) -> Response {
 
 pub(super) async fn config_view(State(state): State<Arc<AppState>>) -> Response {
     Json(state.config().config_summary()).into_response()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn shell_csp_allows_mobile_app_origins_on_the_tunnel_port() {
+        let csp = shell_csp(19477);
+        assert!(csp.contains("http://127.0.0.2:19477"));
+        assert!(csp.contains("http://127.0.0.127:19477"));
+        assert!(!csp.contains("http://127.0.0.128:19477"));
+        assert!(csp.contains("http://127.0.0.1:*"));
+        assert!(csp.contains("http://localhost:*"));
+        assert!(csp.contains("http://*.modules.orqella.localhost:*"));
+        assert!(csp.len() < 8 * 1024, "CSP is too large: {}", csp.len());
+    }
+
+    #[test]
+    fn module_origin_csp_adds_declared_frame_origins() {
+        let csp = module_origin_csp(" https://www.youtube-nocookie.com https://player.twitch.tv");
+        assert!(csp.contains(
+            "frame-src 'self' https://www.youtube-nocookie.com https://player.twitch.tv;"
+        ));
+        assert_eq!(module_origin_csp(""), MODULE_ORIGIN_CSP);
+    }
+
+    #[test]
+    fn request_port_handles_ipv4_and_ipv6_hosts() {
+        let mut headers = HeaderMap::new();
+        headers.insert(header::HOST, HeaderValue::from_static("127.0.0.1:19477"));
+        assert_eq!(request_port(&headers, 9477), 19477);
+        headers.insert(header::HOST, HeaderValue::from_static("[::1]:19478"));
+        assert_eq!(request_port(&headers, 9477), 19478);
+        headers.insert(header::HOST, HeaderValue::from_static("orqella.localhost"));
+        assert_eq!(request_port(&headers, 9477), 9477);
+    }
+
+    #[tokio::test]
+    async fn selected_theme_is_served_without_a_session() {
+        let home = tempfile::tempdir().unwrap();
+        let paths = crate::config::Paths::from_root(home.path()).unwrap();
+        let config = crate::config::Config {
+            theme: "foundry".into(),
+            ..Default::default()
+        };
+        let state = crate::state::AppState::new(paths, config).await.unwrap();
+        let css = theme_css_for(&state, false);
+        assert!(
+            css.contains("Foundry"),
+            "expected the selected theme, got {}",
+            &css[..css.len().min(80)]
+        );
+    }
 }

@@ -11,25 +11,6 @@ pub(crate) use restore::{Omission, reconcile_restore};
 pub const EMBEDDED: &str = "embedded";
 pub(crate) const MAX_REGISTRY_BYTES: usize = 16 * 1024 * 1024;
 
-#[cfg(test)]
-pub(super) mod faults {
-    use std::cell::Cell;
-    use std::io::{Error, ErrorKind, Result};
-
-    thread_local! {
-        pub static INTERRUPT: Cell<&'static str> = const { Cell::new("") };
-    }
-
-    pub fn at(step: &str) -> Result<()> {
-        match INTERRUPT.get() {
-            "full" if step == "asset" => Err(Error::from(ErrorKind::StorageFull)),
-            "denied" if step == "before-registry" => Err(Error::from(ErrorKind::PermissionDenied)),
-            value if value == step => std::process::exit(79),
-            _ => Ok(()),
-        }
-    }
-}
-
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Origin {
@@ -980,4 +961,23 @@ pub(super) fn verify_proof(root: &Path, origin: &Origin, release: &Release) -> R
         proof.verify(origin, &release.manifest)?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+pub(super) mod faults {
+    use std::cell::Cell;
+    use std::io::{Error, ErrorKind, Result};
+
+    thread_local! {
+        pub static INTERRUPT: Cell<&'static str> = const { Cell::new("") };
+    }
+
+    pub fn at(step: &str) -> Result<()> {
+        match INTERRUPT.get() {
+            "full" if step == "asset" => Err(Error::from(ErrorKind::StorageFull)),
+            "denied" if step == "before-registry" => Err(Error::from(ErrorKind::PermissionDenied)),
+            value if value == step => std::process::exit(79),
+            _ => Ok(()),
+        }
+    }
 }
