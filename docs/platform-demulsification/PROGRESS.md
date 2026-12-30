@@ -102,3 +102,24 @@ navigation, settings search and broader dirty-state handling remain.
 Retained ordinary forms are document-local; their unsaved values are not
 written into browser history or persisted across a document reload.
 All native-independent hosting, renewal and physical-device gates remain open.
+
+## 30 December 2026 — retained settings editors and search
+
+- Keep app-owned iframe documents and generic app forms stationary through
+  settings-page and app selection. Hidden editors pause host access and resume
+  on return without replaying submissions.
+- Preserve Build-agent and board name/icon drafts through settings navigation.
+- Agents now links to the single Agent Harness editor in Apps.
+- Changed saved app configuration retains the local draft, blocks stale saves
+  and offers an explicit, confirmed reload.
+- Search page names and task aliases without starting result-page reads.
+
+Verification: syntax/whitespace checks passed; the full Dashboard command above
+passed **196 tests, 0 failed, 0 skipped**. A subsequently added regression for
+external app-configuration changes passed separately. The retained-frame check
+uses Core's SDK inline in the test document, as production injects it; loading
+it externally from an opaque sandbox hit Chromium's local-network restriction.
+
+M1 remains open for mobile index navigation, app detail hierarchy, and dirty-state
+handling across leaving Settings/target changes. These changes retain drafts
+within the current settings visit, not across document reloads.

@@ -35,7 +35,7 @@ not a claim that the pages have already shipped.
 | Export / uninstall / retained-data/code restore | Apps → Data & recovery | Preserve code/data distinction, consequences and recovery points |
 | Board create/rename/copy/sync/icon/delete (`renderSettingsDashboards`) | Boards | Shared hub definitions; per-card machine identity and conflict handling |
 | Build agent/preset/args/env/timeout/viewer (`buildSettings`) | Agents → Build | Serving hub; preserve explicit revision-checked Save |
-| Harness registry, conversation default, workspace settings | Agents → Conversations | Module-owned editor; avoid duplicate editors with competing drafts |
+| Harness registry, conversation default, workspace settings | Agents → Conversation settings → Apps / Agent Harness | Link to one module-owned editor; avoid duplicate editors with competing drafts |
 | Fleet module matrix/filter/updates (`js/fleet.js`) | Updates → Apps across computers | Per-node results, checked releases and in-progress operation identity |
 | Pending private RC enrollment settings | Access & devices | Feature-owned integration after the separate RC is reconciled |
 
@@ -72,3 +72,15 @@ not a claim that the pages have already shipped.
 
 No legacy URL or client compatibility layer is required under D002. Existing
 saved content and in-progress forms still require intentional preservation.
+
+## Implementation update
+
+The baseline constraints above describe the starting point. Settings now has
+lazy, stationary page mounts and scoped URLs. App-owned settings documents stay
+mounted across settings-page/app selection, with host access paused while hidden.
+App configuration revision changes retain the old draft with an explicit reload.
+Build-agent fields and board name/icon drafts survive settings navigation.
+Page-name/task-alias search does not preload results.
+
+Mobile index navigation, smaller app-detail sections and dirty-state handling
+when leaving Settings or changing computers remain open.
