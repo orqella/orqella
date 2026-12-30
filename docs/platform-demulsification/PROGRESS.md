@@ -446,3 +446,46 @@ Verification against isolated real daemons:
 Remaining: host-managed instance tabs, draft/history handling, native connection
 ownership, durable scoped renewal, cross-repository integration and physical
 device acceptance. No milestone is marked complete.
+
+## 30 December 2026 — Surface Host instance tab presentation
+
+The built-in host now implements the existing instance-tab presentation
+contract for opted-in module pages and board detail pages. Overviews keep their
+existing card behavior. Each machine owns a separate mounted document, Kit
+instance reference map and presentation port; local tab IDs can overlap without
+crossing documents. Machine names and durable route IDs appear in the tab strip.
+
+New-tab selection uses Kit's reviewed instance/grant result, fresh identity-bound
+inventory and the secondary-pane join handshake. It sends one explicit `new`
+gesture after the selected pane is ready. Failed or cancelled selection never
+creates a local fallback; switching or reconnecting never repeats the gesture.
+The current machine's existing document is reused, including after its last
+tab closes. Tab titles, IDs and draft contents remain in memory.
+
+Recoverable interruption retains drafts in each document. Paused and replaced
+documents remain selectable for copying work while commands stay stopped.
+Machine replacement is rejected on initial reads and ongoing access watches.
+Closing the detail or losing the host session retires its ports and chooser.
+Separate windows retain independent tab collections.
+
+Verification:
+
+- `instance-tabs-host.test.mjs`, `instance-host.test.mjs`,
+  `host-services.test.mjs` and `surface-host.test.mjs`: **17 passed, 0 failed,
+  0 skipped**, against isolated real daemons and Chromium.
+- Four tab journeys cover same-named machines, overlapping local tab IDs,
+  same-machine reuse, tab close/menu actions, last-remote-tab behavior,
+  narrow layout, retained drafts through restart, changed identity/selection,
+  separate-window isolation, board detail disposal and session-loss cleanup.
+- All four tab journeys passed again after the final pre-gesture source and
+  destination checks, uncommitted-pane cleanup and compact close controls.
+- Formatting, strict workspace Clippy and `cargo test --workspace` passed:
+  **520 Rust tests passed, 0 failed, 2 ignored** (existing Minisign CLI checks).
+- Kit packaging passed **255 operations, 127 dashboard paths**, export and
+  dependency checks and offline links. JavaScript syntax and whitespace
+  checks passed.
+
+Remaining: draft/history handling and renderer-loss recovery, native connection
+ownership, durable scoped renewal, cross-repository integration and physical
+device acceptance. No milestone is marked complete; `views.destinations.v1`
+remains unadvertised.

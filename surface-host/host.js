@@ -1,9 +1,10 @@
 import { createSession, shellReady } from "./kit.js";
 import { readDestination, destinationPath } from "./destinations.js";
-import { mount, createMicrophone, createFullscreen, createDownload, createInstanceHost, openExternal } from "./surfaces.js";
+import { createMicrophone, createFullscreen, createDownload, createInstanceHost, openExternal } from "./surfaces.js";
 import { createBoard } from "./board.js";
 import { createApp } from "./app.js";
 import { createServices } from "./services.js";
+import { mountTabbed } from "./instance-tabs.js";
 
 // Private, single-use launch envelopes never survive in history or storage.
 function takeEntry(key) {
@@ -96,19 +97,13 @@ const hub = createSession({
   transport(path, options) {
     // Bind initial inventory and every permission/continuity refresh to the
     // same bookmark identity. A reconnect never adopts a replacement machine.
-    if (destination?.kind === "board") {
+    if (["board", "module"].includes(destination?.kind)) {
       const url = new URL(path, location.origin);
       const match = url.pathname.match(/^\/api\/v1\/nodes\/([^/]+)\/(?:modules|module-access)$/);
       if (match) {
         const node = decodeURIComponent(match[1]);
-        url.searchParams.set("expected_machine", node === "local" ? destination.hub : node);
-        path = url.pathname + url.search;
-      }
-    } else if (destination?.kind === "module") {
-      const root = `/api/v1/nodes/${encodeURIComponent(destination.node)}`;
-      const url = new URL(path, location.origin);
-      if ([`${root}/modules`, `${root}/module-access`].includes(url.pathname)) {
-        url.searchParams.set("expected_machine", destination.machine);
+        url.searchParams.set("expected_machine", node === "local" ? destination.hub
+          : node === destination.node ? destination.machine : node);
         path = url.pathname + url.search;
       }
     }
@@ -180,7 +175,7 @@ async function start() {
         root: main, hub, id: destination.board, message, ready: shellReady,
         mountCard(container, { node, module, surface, path, open, event }) {
           let cardView;
-          cardView = mount(container, {
+          cardView = mountTabbed(container, {
             hub, node, module, surface, path, standalone: true, microphone,
             theme: { ...info.themes.find(theme => theme.id === info.config.theme), stamp: info.theme_stamp },
             handlers: {
@@ -242,7 +237,7 @@ async function start() {
     }
     document.title = `${module.name} · Orqella`;
     document.querySelector("h1").textContent = `${module.name} · ${node.name}`;
-    view = mount(main, {
+    view = mountTabbed(main, {
       hub, module, node, path: modulePath, standalone: true, microphone,
       theme: { ...info.themes.find(theme => theme.id === info.config.theme), stamp: info.theme_stamp },
       handlers: {
@@ -253,7 +248,9 @@ async function start() {
         "shell.fullscreen": fullscreen.request,
         download: createDownload(),
       },
-      onEvent({ type }) {
+      onEvent({ type, node: activeNode }) {
+        if (activeNode) document.querySelector("h1").textContent =
+          `${module.name} · ${activeNode.name} · ${activeNode.id}`;
         if (["ready", "resumed"].includes(type)) { message(""); shellReady(); }
         if (type === "paused") message("Connection interrupted. Your app is paused.", "Check connection");
         if (type === "replaced") message("The app was updated. Copy any unsaved work before reopening.", "Reopen app");

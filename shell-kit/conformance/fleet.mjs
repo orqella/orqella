@@ -286,6 +286,52 @@ window.orqella.ready(async context => {
     pick.onclick = () => window.orqella.call("instances.pick");
     document.body.append(pick);
   }
+  ${instances === "tabs" ? `
+  if (context.instances?.tabs !== 1) return;
+  const secondary = new URLSearchParams(location.search).get("__orqella_pane") === "1";
+  const nonce = new URLSearchParams(location.hash.slice(1)).get("__orqella_frame");
+  const { port1: port, port2 } = new MessageChannel();
+  window.tabCommands = [];
+  window.fixtureTabs = [];
+  const drafts = new Map();
+  let selected, serial = 0;
+  function report() {
+    port.postMessage({ type: "tabs", tabs: window.fixtureTabs, selected });
+  }
+  function choose(id) {
+    selected = id;
+    for (const [key, field] of drafts) field.hidden = key !== id;
+    report();
+  }
+  function addTab() {
+    const id = String(++serial);
+    const field = document.createElement("textarea");
+    field.dataset.tab = id;
+    field.setAttribute("aria-label", "Draft " + id);
+    document.body.append(field);
+    drafts.set(id, field);
+    window.fixtureTabs.push({ id, title: "Task " + id });
+    choose(id);
+  }
+  port.onmessage = ({ data }) => {
+    if (data.type === "join") {
+      if (data.secondary !== secondary) return;
+      port.postMessage({ type: "joined" });
+      if (!secondary) addTab(); else report();
+      return;
+    }
+    window.tabCommands.push(data);
+    if (data.type === "new") addTab();
+    if (data.type === "select" && drafts.has(data.id)) choose(data.id);
+    if (data.type === "close" && drafts.has(data.id)) {
+      drafts.get(data.id).remove(); drafts.delete(data.id);
+      window.fixtureTabs = window.fixtureTabs.filter(tab => tab.id !== data.id);
+      choose(window.fixtureTabs.at(-1)?.id);
+    }
+  };
+  window.askMachine = () => port.postMessage({ type: "choose" });
+  parent.postMessage({ type: "orqella:instance-tabs", nonce }, context.origin, [port2]);
+  ` : ""}
 });
 </script></body>`);
   if (!fresh) {

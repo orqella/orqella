@@ -123,8 +123,32 @@ Queries and confirmed actions use the existing Kit/daemon protocol; a lost
 reply is never retried. Paired instance inventory and access watches bind
 the actual peer response to the expected durable identity.
 
-The optional host-managed tab presentation channel remains separate work.
-`context.instances.tabs` is not advertised by this host yet.
+### Host-managed tabs
+
+Opted-in module pages and board detail pages now advertise
+`context.instances.tabs = 1`. The existing presentation port reports local
+tab IDs, titles and selection; it carries only `select`, `close`, `new` and
+`menu` gestures back to the owning document. Source window, origin and frame
+nonce bind the port. Overviews do not advertise this channel.
+
+The tab strip labels each tab with its machine and keeps a separate mounted
+document, reference map and channel for each machine. New tab selection uses
+Kit's reviewed instance chooser, checks the returned installation/grants and
+fresh machine-bound inventory, then starts a secondary pane empty. Only after
+that pane joins does the host send a single explicit `new` gesture. Cancellation
+or failure does not create a local fallback tab. Reusing a machine keeps its
+existing document; closing its last tab does not reveal another machine.
+
+Temporary interruption retains each document and draft. Disconnected documents
+remain selectable for copying work; presentation commands pause until verified
+continuity returns. A changed installation is never adopted by an old document.
+Closing a board detail or losing the host session retires all its ports and
+pending choosers. Independent windows own independent tab collections.
+
+Tab IDs, titles and drafts are memory-only. A bookmark continues to identify the
+original module destination, not the currently selected private tab. Restoring
+the full tab collection after renderer loss is part of the remaining
+draft/history work.
 
 ## Remaining before feature discovery
 
@@ -132,7 +156,7 @@ Do **not** advertise `views.destinations.v1` until the complete entry contract
 is implemented and accepted. Current callers must still use feature discovery.
 Direct test entries support local/verified remote modules, boards and forwarded apps.
 
-- Host-managed instance tabs and remaining host services.
+- Remaining host lifecycle services.
 - Native client launch/connection ownership and default Home launcher behavior.
 - Durable scoped approval and renewal under D003.
 - History restoration, renderer-loss checkpoints and close/reload draft guards.

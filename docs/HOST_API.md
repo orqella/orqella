@@ -515,6 +515,11 @@ are local UI actions. A secondary pane (`?__orqella_pane=1`) must not start
 work until `new`. Never forward credentials, shell input or output over
 the presentation channel.
 
+The built-in Surface Host supports this channel on module pages and board
+detail pages. Each machine keeps its own document and local tab IDs. Switching
+tabs or recovering a connection does not recreate the document or repeat `new`.
+The tab collection is private to that host window and is not saved in bookmarks.
+
 ## `modules.open`
 
 No permission. Asks the shell to open any installed module page on a machine:
