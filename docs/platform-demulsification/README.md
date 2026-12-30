@@ -1,6 +1,6 @@
 # Platform demulsification
 
-**Status: prepared; awaiting the owner's implementation `/goal`.**
+**Status: active — M0 research and M1 settings restructuring.**
 
 This is the cross-repository home for Orqella's 1.0 experience program.
 Use `platform-demulsification` in every participating repository throughout
@@ -9,6 +9,9 @@ research, prototyping, development, integration and completion.
 - [Complete experience plan](PLAN.md)
 - [Interactive presentation prototype and prior validation](prototype/README.md)
 - [Repository responsibilities](../../PLATFORM_DEMULSIFICATION.md)
+- [Product decisions](DECISIONS.md)
+- [Settings migration inventory](SETTINGS_MAP.md)
+- [Implementation progress and verification](PROGRESS.md)
 
 ## Repository map
 
@@ -72,13 +75,15 @@ At M0, check their current state and record how their changes will be integrated
 These program branches begin from main rather than importing that entire pending
 stack into the initial draft. Preserve its opt-in behavior and platform gates.
 
+M0 check on 30 December: all four remain open drafts. Current heads are Core
+`8394e2c`, Dashboard `7e4e129`, Mobile `7df9f26`, Website `b4ffa6e`.
+
 ## Handoff
 
-The owner has requested branch/PR preparation and will send a later `/goal`
-authorizing the complete program. Start that run here, read the full plan and
-each repository's instructions, then use these worktrees as the integration
-branches. Keep the draft PRs updated with evidence and cross-repository
-dependencies through completion.
+The owner has activated the complete-program `/goal`. Use these worktrees as
+the integration branches and stop for major product decisions. Keep the draft
+PRs updated with evidence and cross-repository dependencies through completion.
+The decisions log supersedes the original plan where requirements have changed.
 
 The original investigation included workspace-only historical reports. The
 versioned plan labels those references and links public source contracts

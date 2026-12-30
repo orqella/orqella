@@ -94,6 +94,11 @@ preference or the hub default. Launch checks the registry revision, approval
 and verified snapshot. A CLI install is visible without restarting the daemon;
 an already open document retains its own content-addressed assets.
 
+Normal launch initially presents one opening canvas, with optional help, rather
+than the recovery controls. Sign-in requirements and launch failures reveal
+their actionable state in that same document. Explicit recovery still opens
+the chooser directly. Presentation does not skip session or generation checks.
+
 The daemon serves every product on the same listener and controls sessions,
 grants, routing, verified files, platform assets and durable data. A dashboard
 is privileged code. It owns presentation and uses the [public wire contract](shell/WIRE.md)

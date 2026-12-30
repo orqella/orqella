@@ -15,14 +15,22 @@ let preference;
 let displayedPreference;
 let adapter;
 
+function present(presentation, title) {
+  document.body.dataset.presentation = presentation;
+  document.querySelector("h1").textContent = title;
+  document.title = `${title} · Orqella`;
+}
+
 function report(error) {
   if (lifetime.signal.aborted) return;
+  if (document.body.dataset.presentation === "opening") present("recovery", "Shells and recovery");
   errorLine.textContent = error.message || "Could not reach this hub.";
   errorLine.focus();
 }
 
 function lock(message = "Recovery locked. Your sign-in changed or expired. Reopen recovery and review any installation again.") {
   if (lifetime.signal.aborted) return;
+  present("recovery", "Shells and recovery");
   lifetime.abort();
   session.close();
   registry = displayedPreference = preference = undefined;
@@ -597,10 +605,10 @@ async function boot() {
     link.href = adapter.documentUrl?.(path) ?? path;
   }
   if (!await unlock()) {
+    present("signin", "Sign in to Orqella");
     const local = ["orqella.localhost", "localhost", "127.0.0.1", "[::1]"].includes(location.hostname);
     if (adapter.client === "browser" && local) {
-      document.title = "Sign in on this computer · Orqella";
-      document.querySelector("h1").textContent = "Sign in on this computer";
+      present("signin", "Sign in on this computer");
       statusLine.textContent = "Locked. Run orqella open on this computer to sign in.";
       document.querySelector("#localSignIn").hidden = false;
       const copy = document.querySelector("#copyCommand");

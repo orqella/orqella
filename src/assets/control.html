@@ -3,7 +3,7 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width,initial-scale=1">
-  <title>Shells and recovery · Orqella</title>
+  <title>{{title}} · Orqella</title>
   <link rel="modulepreload" href="/__orqella/session.js">
   <style>
     :root { color-scheme:light dark; font: 100%/1.5 system-ui,sans-serif }
@@ -19,13 +19,24 @@
     :focus-visible { outline:3px solid Highlight; outline-offset:2px }
     code { white-space:pre-wrap }
     [role=alert]:not(:empty) { padding:.75rem; border-inline-start:.25rem solid Highlight }
+    [hidden] { display:none !important }
+    body[data-presentation=opening] main { max-width:32rem; margin:18vh auto }
+    body[data-presentation=opening] .recovery-content,
+    body:not([data-presentation=opening]) #openingHelp { display:none }
+    #openingHelp { border:0; padding:0; font-size:.9rem }
   </style>
   <script type="module" src="/__orqella/control.js"></script>
 </head>
-<body data-mode="{{mode}}">
+<body data-mode="{{mode}}" data-presentation="{{presentation}}">
   <main>
-    <h1>Shells and recovery</h1>
-    <p id="status" role="status">Checking access…</p>
+    <h1>{{title}}</h1>
+    <p id="status" role="status">{{status}}</p>
+    <details id="openingHelp">
+      <summary>Taking longer than expected?</summary>
+      <p>Check that your hub is running and reachable. You can open recovery if you need to choose or repair an interface.</p>
+      <a href="/__orqella/recovery">Open recovery</a>
+    </details>
+    <noscript><p>Enable JavaScript to open Orqella, then reload this page.</p></noscript>
     <section id="localSignIn" hidden>
       <p>Run this command in a terminal on this computer:</p>
       <p><code>orqella open</code> <button type="button" id="copyCommand">Copy command</button></p>
@@ -34,11 +45,13 @@
       <hr>
       <h2>Other ways to open Orqella</h2>
     </section>
-    <a href="/__orqella/ui/embedded">Open official UI once</a>
-    <a id="recovery" href="/__orqella/recovery">Recovery</a>
-    <a href="/">Return to dashboard</a>
+    <nav class="recovery-content" aria-label="Recovery">
+      <a href="/__orqella/ui/embedded">Open official UI once</a>
+      <a id="recovery" href="/__orqella/recovery">Recovery</a>
+      <a href="/">Return to dashboard</a>
+    </nav>
     <p id="paused" role="status" hidden>Recovery paused. Checking your connection to the hub…</p>
-    <div id="controls">
+    <div id="controls" class="recovery-content">
       <p role="alert" tabindex="-1"></p>
       <section id="products" aria-label="Dashboard choices"></section>
       <details id="install" hidden>

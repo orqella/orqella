@@ -6,6 +6,11 @@ Versioned program copy. See the [branch/PR tracker](README.md) for execution
 status and repository ownership. `worktrees/...` references in the historical
 source inventory name investigation checkouts, not paths inside this repository.
 
+**Approved changes to this proposal:** [D001–D002](DECISIONS.md) establish
+built-in independent hosting and a major-release redesign without backward
+compatibility requirements. Those decisions supersede legacy-client/API/URL
+compatibility recommendations below. Preserve user data with explicit migration.
+
 ## Recommendation
 
 Make Orqella’s main window a **control center**: Home, search, app discovery, Build, settings and computer selection. Open **apps and boards as independent destinations**, with their own lifetime, address and restoration state.

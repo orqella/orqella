@@ -1,0 +1,74 @@
+# Settings migration inventory
+
+M0 source inventory, 30 December 2026. Dashboard baseline `5894ab8`;
+entry points are in `js/settings.js` unless noted. This is a migration map,
+not a claim that the pages have already shipped.
+
+## Navigation and control ownership
+
+| Current controls / entry | New destination | Owner / behavior to retain |
+| --- | --- | --- |
+| Mobile keep-screen-on, background connection (`mobileSettings`) | General | Device; native event feedback and actual platform availability |
+| Native switch hub / connection settings / disconnect | Computers / current connection | Device connection; disconnect is not logout or revocation |
+| Theme select, preview, apply, reset, reload (`themeSettings`) | Appearance | Hub selection; device-only preview; revision-checked explicit Apply |
+| Theme prompt / running job | Appearance → Create theme | Hub job; preserve prompt and job identity on page changes |
+| Theme override path | Appearance → Details | Hub; diagnostics are secondary |
+| Running components, origin, API/build/commit (`generalSettings`) | About → Technical information | Distinguish viewing client from serving hub |
+| Log Events toggle (`auditToggle`) | Advanced | Hub; independent from About |
+| Change history (`changeHistory`, `developerHistory`) | Advanced → Activity | Hub; fetch only when opened |
+| Machine status / route labels (`machineList`) | Computers | Machine inventory; preserve stable IDs, denial and offline states |
+| Per-machine daemon check/apply/restart / result receipts | Updates → Computers | Exact reviewed machine/release; uncertain writes are not replayed |
+| Manual pairing creation and URL/code entry (`pairingPanel`) | Computers → Add computer | Serving hub and explicit target; preserve pending input and claim scope |
+| Paired-device review and revocation (`pairedDevices`) | Access & devices | Hub; independent network access can remain |
+| Direct enable/disable/repair, Serve status/address (`directSettings`) | Access & devices → Network access | Hub; actual ACL/policy audience and unfinished cleanup remain visible |
+| Tailscale setup link and peer discovery | Computers / network details | Hub network state; no implicit access grants |
+| Full backup guidance/status (`backupSettings`) | Backups | Named computer; no invented archive creation UI |
+| Shell status/check/apply, fleet results/retry (`shellSettings`) | Updates → Interfaces | Per-machine outcomes; separate pending update and active document |
+| Shell chooser/repair link | Advanced → Interface recovery | Core-owned recovery remains independently reachable |
+| Catalog, sources, filter, install review (`moduleIndexSettings`) | Browse apps (control-center destination) | Selected target; freeze catalog/source/release during review |
+| Git URL/path install, branch, signed ZIP import | Browse apps → Other sources | Target; ZIP local-hub restriction and explicit review |
+| Build button (`newModule`) | Build | Core destination; preserve existing Build drafts/job ownership |
+| Installed module picker / generic and custom settings | Apps → App detail | Selected installation; retain edited form and mounted module document |
+| App enable/disable, page visibility, Open, card placement | Apps → App detail | Separate shared installation state from device presentation |
+| App access, pending changes, helper policy/restart/log | Apps → Access / Troubleshooting | Exact installation/permission revision; module-owned settings stay separate |
+| Source/Git status, developer update/checkpoint, dependencies | Apps → Details | Technical details on demand |
+| Export / uninstall / retained-data/code restore | Apps → Data & recovery | Preserve code/data distinction, consequences and recovery points |
+| Board create/rename/copy/sync/icon/delete (`renderSettingsDashboards`) | Boards | Shared hub definitions; per-card machine identity and conflict handling |
+| Build agent/preset/args/env/timeout/viewer (`buildSettings`) | Agents → Build | Serving hub; preserve explicit revision-checked Save |
+| Harness registry, conversation default, workspace settings | Agents → Conversations | Module-owned editor; avoid duplicate editors with competing drafts |
+| Fleet module matrix/filter/updates (`js/fleet.js`) | Updates → Apps across computers | Per-node results, checked releases and in-progress operation identity |
+| Pending private RC enrollment settings | Access & devices | Feature-owned integration after the separate RC is reconciled |
+
+## Structural constraints discovered
+
+1. `renderSettings()` replaces the root and releases settings frames.
+   `showSettingsTab()` also releases frames before each navigation. Hiding a
+   tab is therefore not sufficient for editor continuity.
+2. General currently mounts theme, catalog, machines, Direct, shell updates,
+   backups and history together. Initial entry triggers catalog, Direct,
+   shell-status and update-receipt work even if the user only wants a theme.
+3. General's DOM is retained across tab changes within one visit, but a root
+   refresh loses it. Module/agent editors have different lifetimes.
+4. Multiple handlers look up controls by global ID after awaiting a request.
+   Extracting pages requires owning-page references/cancellation, not just
+   moving markup or allowing multiple duplicate-ID panels.
+5. App detail and Agents can both host Agent Harness settings. A shared editor
+   instance or an explicit leave/restore contract is required.
+6. `app.js` removes the `?settings=` task after boot. Stable settings URLs need
+   an actual router, not another task-to-scroll shortcut.
+7. Fleet results and module changes are asynchronous and scoped to explicit
+   targets. Navigation must not make their completions apply to a new target.
+
+## Implementation sequence
+
+1. Extract Appearance as a page with an owning mount and lazy initial work;
+   use it to establish route, Back, focus, dirty state and scope.
+2. Extract About and Advanced separately; remove diagnostics from General.
+3. Split network/pairing, updates and catalog into their owning destinations.
+4. Move agent/app editors onto the same retained-view contract; apply
+   inventory changes without remounting unaffected editors.
+5. Complete mobile index navigation, search, cross-page actions and all task
+   acceptance journeys. Remove the old monolithic General renderer.
+
+No legacy URL or client compatibility layer is required under D002. Existing
+saved content and in-progress forms still require intentional preservation.
