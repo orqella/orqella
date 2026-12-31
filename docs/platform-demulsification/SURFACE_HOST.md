@@ -198,9 +198,12 @@ state. Full native withdrawal notifications remain part of scoped-renewal
 integration.
 
 The conformance modules exercise drafts, uncertain submissions and complete
-per-machine tab state. First-party Build, Agent Harness, Files and Terminal
-checkpoint producers still need their app-specific implementation/acceptance;
-arbitrary forwarded applications remain responsible for their own state.
+per-machine tab state. Agent Harness, Files and Terminal now produce checkpoints
+and have real-daemon acceptance journeys. Build consumes the trusted-host
+checkpoint manager in Shell Kit. Its new/edit drafts and uncertain submissions
+remain device-local. First-party follow-up (including Files selection/scroll,
+Build recovery after a fully closed window, and native renderer loss) remains
+open; arbitrary forwarded applications own their own state.
 
 ## Remaining before feature discovery
 
@@ -211,8 +214,9 @@ Direct test entries support local/verified remote modules, boards and forwarded 
 - Remaining host lifecycle services.
 - Native client launch/connection ownership and default Home launcher behavior.
 - Durable scoped approval and renewal under D003.
-- First-party checkpoint producers and native renderer-loss restoration.
-- D004 browser-owned transport investigation and physical-device acceptance.
+- Remaining first-party restoration and native renderer-loss acceptance.
+- [D004 browser-owned transport product choice](PWA_TRANSPORT_FINDINGS.md) and
+  physical-device acceptance.
 
 This is working incremental implementation, not completion of M2–M4 or a PWA
 independence claim.

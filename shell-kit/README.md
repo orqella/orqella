@@ -25,6 +25,35 @@ The exact filename in the signed line binds the version; the hash covers
 the runtime, declarations, contracts, examples and conformance runner.
 Locally built, unpublished archives have a checksum only until signed.
 
+## Device-local trusted-host checkpoints
+
+`checkpoints.js` and `recovery-store.js` provide optional storage for a trusted
+host's own work, such as Build drafts. Module documents use `orqella.viewState`
+instead. The store is shared with Surface Host: 256 KiB per snapshot, 128
+records and 8 MiB overall, with no silent eviction.
+
+Create one `createCheckpoints({ namespace, verify, notify })` manager per
+document. Its `verify(key)` callback must revalidate the authenticated owner,
+exact target machine and applicable access; return `{ owner, binding, machine }`.
+Use the owner from `GET /api/v1/views/recovery`, never browser-supplied identity.
+Bindings compare identity; they are not credentials. `open(key, { schema,
+version, restore })` calls verification before and after reading saved state.
+The application must validate every field and resource identity in `restore`,
+returning false if it cannot accept the snapshot. A rejected copy stays saved.
+
+The returned `save(state, { dirty })` serializes and coalesces writes. Await it
+before a submission when recording uncertain delivery, and keep failures
+visible. No submission is replayed by the manager. Duplicated documents fork
+writable slots; consecutive reloads preserve ancestry until replacement is
+acknowledged. Purge epochs reject late writes from suspended documents.
+
+`clearOwner()` invalidates all drafts for the verified owner and broadcasts
+the purge before explicit sign-out/disconnect. `close()` only releases the
+manager; ordinary session expiry and document closure preserve saved work.
+`clearCheckpoints(owner)` performs the same purge without opening a document
+slot, using the current or last-verified owner solely for local deletion.
+The caller owns unload warnings, copy/discard UI, and any restoration chooser.
+
 ## First dashboard
 
 For a static ES module build, run `node conformance/boundaries.mjs product

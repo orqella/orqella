@@ -10,7 +10,8 @@ archive="orqella-shell-kit-$version.tar.gz"
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 cp -R kit.js kit.d.ts surfaces.js surfaces.d.ts broker.js broker.d.ts origins.js origins.d.ts recording.js recording.d.ts \
-  apps.js apps.d.ts workspace.js workspace.d.ts admin.js admin.d.ts destinations.js destinations.d.ts package.json README.md starter conformance \
+  apps.js apps.d.ts workspace.js workspace.d.ts admin.js admin.d.ts destinations.js destinations.d.ts \
+  recovery-store.js recovery-store.d.ts checkpoints.js checkpoints.d.ts package.json README.md starter conformance \
    ../docs/MODULE_SPEC.md ../docs/HOST_API.md ../docs/MODULE_REPOS.md ../docs/HOME_APPS.md \
   ../docs/THEME.md ../docs/SIGNING.md ../docs/RECOVERY.md ../docs/WINDOWS_SIGNING.md ../LICENSE ../NOTICE PROVENANCE.md "$tmp/"
 cp kit.js "$tmp/starter/"

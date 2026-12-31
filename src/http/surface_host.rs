@@ -88,7 +88,7 @@ pub(super) async fn asset(Path(file): Path<String>) -> Response {
         "services.js" => include_str!("../../surface-host/services.js"),
         "instance-tabs.js" => include_str!("../../surface-host/instance-tabs.js"),
         "recovery.js" => include_str!("../../surface-host/recovery.js"),
-        "recovery-store.js" => include_str!("../../surface-host/recovery-store.js"),
+        "recovery-store.js" => include_str!("../../shell-kit/recovery-store.js"),
         "apps.js" => include_str!("../../shell-kit/apps.js"),
         "workspace.js" => include_str!("../../shell-kit/workspace.js"),
         "destinations.js" => include_str!("../../shell-kit/destinations.js"),

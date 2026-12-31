@@ -78,6 +78,10 @@ document retained. Duplicate views own independent writable slots.
 
 ## Decisions still needed
 
+- D004 implementation commitment: dedicated trusted browser connection origin
+  with remembered device state, or a scoped milestone deferral. See
+  [PWA transport findings](PWA_TRANSPORT_FINDINGS.md). Awaiting owner input;
+  the full-independence target remains in effect.
 - Final supported mobile/PWA transport matrix, informed by physical-device
   experiments and D004's scope/complexity review.
 - Release/distribution actions after implementation and platform acceptance.

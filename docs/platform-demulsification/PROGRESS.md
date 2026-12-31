@@ -62,6 +62,43 @@ journey confirms downloads are exposed and never replayed after recovery.
 Build checkpoint production, native connection ownership, durable renewal and
 platform acceptance remain incomplete. No milestone is marked complete.
 
+## Build checkpoints and browser-owned transport findings
+
+Kit now packages `checkpoints.js` and the shared `recovery-store.js` for trusted
+hosts' own private work. The Surface Host uses the same store implementation.
+The manager verifies identity before and after reads, forks duplicate writable
+slots, preserves repeated-reload ancestry, and rejects late writes after a purge.
+It never evicts unsaved state or replays a submission.
+
+Dashboard Build adopts this for separate new/edit drafts, review/layout choices,
+selected job and unconfirmed starts. Changed-installation and repair drafts stay
+selectable rather than becoming requests against a replacement resource.
+Explicit native disconnect purges owner checkpoints; ordinary session expiry
+only retires the live manager.
+
+Verification:
+
+- Core formatting and strict workspace Clippy passed.
+- Rust workspace: **522 passed, 0 failed, 2 ignored** (existing Minisign CLI
+  requirements).
+- Trusted-host checkpoint and Surface Host recovery suites: **12 passed**.
+- Kit packaging: **258 operations, 130 dashboard paths**, export/declaration
+  checks, dependency boundaries and offline links passed.
+- Dashboard syntax checks and full suite: **201 passed, 0 failed, 0 skipped**.
+- Additional real-daemon Build journey passed across hub restart and fresh local
+  proof; exactly one interrupted submission and no actual agent execution.
+
+Files selection/scroll, Build recovery selection after fully closing its window,
+native connection ownership, durable scoped renewal and physical-device gates
+remain open.
+
+D004 research reached a product boundary. Public Connect keeps node state in
+memory because modules/apps share its origin; its 120-second worker handover
+does not establish durable browser-owned transport. The existing Connect login
+journey passed in Chromium with a deterministic login fixture. See
+[PWA findings and the pending owner choice](PWA_TRANSPORT_FINDINGS.md).
+No release promise has been reduced and no physical-device support is claimed.
+
 ## 30 December 2026 — kickoff and normal boot presentation
 
 Owner decisions D001/D002 are accepted: built-in independent hosting; this
