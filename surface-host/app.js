@@ -1,6 +1,6 @@
 import { presentApp } from "./apps.js";
 
-export function createApp({ root, hub, info, destination, entry, message, ready }) {
+export function createApp({ root, hub, info, destination, entry, message, ready, duplicate = false }) {
   const controller = new AbortController();
   const { signal } = controller;
   let expected, frame, timer, checking, opened = false, failed = false;
@@ -52,7 +52,10 @@ export function createApp({ root, hub, info, destination, entry, message, ready 
       expected = payload.expected;
       document.title = `${payload.title} · Orqella`;
       document.querySelector("h1").textContent = `${payload.title} · ${destination.node === "local" ? "This computer" : destination.machine}`;
-      await presentApp(payload, {
+      const presentation = { ...payload };
+      if (duplicate === true) presentation.duplicate = true;
+      else delete presentation.duplicate;
+      await presentApp(presentation, {
         hub, info, adapter: hub.adapter, signal,
         show() {
           frame = document.createElement("iframe");

@@ -19,48 +19,43 @@ if (sample.id !== "sample" || !(await fetch(modules + "/sample/permissions/revie
 let plainVisits = 0;
 let savedVisits = 0;
 let signIns = 0;
-const server = createServer((req, res) => {
-  if (req.url === "/must-not-open") void writeFile("unexpected", "");
-  if (req.url === "/plain") {
-    if (req.headers.cookie) {
-      res.writeHead(403).end("Unexpected cookie");
-      return;
+const counts = {
+  plain: 0, plainRejected: 0, pair: 0, panel: 0, panelDenied: 0,
+  rootPanel: 0, upgrades: 0, refused: 0, mustNotOpen: 0,
+};
+
+function plainPage(revisit) {
+  return `<!doctype html><h1>Checking plain app</h1><script>
+    if (!window.OrqellaClient && !document.cookie &&
+        localStorage.getItem("owner") === ${revisit ? '"fresh"' : "null"}) {
+      localStorage.setItem("owner", "fresh");
+      document.querySelector("h1").textContent = "Isolated plain app";
     }
-    const revisit = plainVisits++ > 0;
-    void writeFile("plain-visits", String(plainVisits));
-    res.writeHead(200, { "Content-Type": "text/html" }).end(`<!doctype html><h1>Checking plain app</h1><script>
-      if (!window.OrqellaClient && !document.cookie &&
-          localStorage.getItem("owner") === ${revisit ? '"fresh"' : "null"}) {
-        localStorage.setItem("owner", "fresh");
-        document.querySelector("h1").textContent = "Isolated plain app";
-      }
-    </script>`);
-    return;
-  }
-  if (req.url === "/pair") {
-    if (++signIns > 5) void writeFile("unexpected", "");
-    console.log("App received handoff");
-    res.writeHead(200, {
-      "Content-Type": "text/html",
-      "Set-Cookie": "login=desktop; Path=/; Secure; HttpOnly; SameSite=None; Partitioned",
-    }).end(`<!doctype html><h1>Signing in</h1><script>
-      history.pushState(null, "", "#verifying");
-      history.pushState(null, "", "#done");
-    </script>`);
-    return;
-  }
-  if (req.url === "/saved.txt" && req.headers.cookie === "login=desktop") {
-    res.writeHead(200, { "Content-Type": "text/plain", "Content-Disposition": "attachment" }).end("app window download");
-    return;
-  }
-  if (req.url !== "/panel" || req.headers.cookie !== "login=desktop") {
-    res.writeHead(403).end("Login missing");
-    return;
-  }
-  res.writeHead(200, { "Content-Type": "text/html" }).end(`<!doctype html><h1>Waiting for socket</h1>
-    <a download href="/saved.txt">Save file</a><p></p><script>
+  </script>`;
+}
+
+function panelPage(revisit) {
+  return `<!doctype html>
+    <style>body{font:26px sans-serif;background:white;color:black}input{font:inherit;width:90%}</style>
+    <h1>Waiting for socket</h1>
+    <input id="draft" aria-label="Draft" autofocus><p id="draftview"></p>
+    <a download href="/saved.txt">Save file</a><p id="sizeline"></p><script>
+    const draft = document.querySelector("#draft");
+    const draftView = document.querySelector("#draftview");
+    draft.addEventListener("input", () => { draftView.textContent = "Draft " + draft.value; });
+    draft.focus();
+    setTimeout(() => draft.focus(), 50);
+    addEventListener("focus", () => draft.focus());
+    addEventListener("keydown", event => {
+      if (document.activeElement === draft || event.ctrlKey || event.metaKey || event.altKey ||
+          event.key.length !== 1) return;
+      event.preventDefault();
+      draft.focus();
+      draft.value += event.key;
+      draft.dispatchEvent(new Event("input"));
+    });
     const width = innerWidth;
-    onresize = () => { document.querySelector("p").textContent = innerWidth < width ? "App enlarged" : "App normal"; };
+    onresize = () => { document.querySelector("#sizeline").textContent = innerWidth < width ? "App enlarged" : "App normal"; };
     const status = document.querySelector("h1");
     const refused = new WebSocket("ws://" + location.host + "/refused");
     let opened = false;
@@ -68,7 +63,8 @@ const server = createServer((req, res) => {
     refused.onclose = () => {
       if (opened || document.cookie || window.OrqellaClient || window.__TAURI_INTERNALS__ ||
           window.webkit?.messageHandlers?.notify ||
-          localStorage.getItem("owner") !== ${savedVisits++ ? '"saved"' : "null"}) return;
+          localStorage.getItem("login-stamp") !== "remembered" ||
+          localStorage.getItem("owner") !== ${revisit ? '"saved"' : "null"}) return;
       localStorage.setItem("owner", "saved");
       const reload = performance.getEntriesByType("navigation")[0]?.type === "reload";
       const ws = new WebSocket("ws://" + location.host + (reload ? "/finish" : "/events"), ["first", "second"]);
@@ -96,7 +92,73 @@ const server = createServer((req, res) => {
         } else status.textContent = "Socket ended " + event.code + (greeted ? " after greeting" : " before greeting");
       };
     };
-  </script>`);
+  </script>`;
+}
+
+function servePanel(req, res, root = false) {
+  if (req.headers.cookie !== "login=desktop") {
+    counts.panelDenied++;
+    res.writeHead(403).end("Login missing");
+    return;
+  }
+  counts.panel++;
+  if (root) counts.rootPanel++;
+  const revisit = savedVisits++ > 0;
+  res.writeHead(200, { "Content-Type": "text/html" }).end(panelPage(revisit));
+}
+
+const server = createServer((req, res) => {
+  const path = req.url.split("?")[0];
+  if (path === "/__counts") {
+    res.writeHead(200, { "Content-Type": "application/json", "Cache-Control": "no-store" })
+      .end(JSON.stringify({ ...counts, plainVisits, savedVisits, signIns }));
+    return;
+  }
+  if (path === "/must-not-open") {
+    counts.mustNotOpen++;
+    void writeFile("unexpected", "");
+    res.writeHead(403).end("Login missing");
+    return;
+  }
+  if (path === "/") {
+    if (req.headers.cookie === "login=desktop") {
+      servePanel(req, res, true);
+      return;
+    }
+    if (req.headers.cookie) {
+      counts.plainRejected++;
+      res.writeHead(403).end("Unexpected cookie");
+      return;
+    }
+    counts.plain++;
+    const revisit = plainVisits++ > 0;
+    void writeFile("plain-visits", String(plainVisits));
+    res.writeHead(200, { "Content-Type": "text/html" }).end(plainPage(revisit));
+    return;
+  }
+  if (path === "/pair") {
+    counts.pair++;
+    if (++signIns > 5) void writeFile("unexpected", "");
+    console.log("App received handoff");
+    res.writeHead(200, {
+      "Content-Type": "text/html",
+      "Set-Cookie": "login=desktop; Path=/; Secure; HttpOnly; SameSite=None; Partitioned",
+    }).end(`<!doctype html><h1>Signing in</h1><script>
+      localStorage.setItem("login-stamp", "remembered");
+      history.pushState(null, "", "#verifying");
+      history.pushState(null, "", "#done");
+    </script>`);
+    return;
+  }
+  if (path === "/saved.txt" && req.headers.cookie === "login=desktop") {
+    res.writeHead(200, { "Content-Type": "text/plain", "Content-Disposition": "attachment" }).end("app window download");
+    return;
+  }
+  if (path === "/panel") {
+    servePanel(req, res);
+    return;
+  }
+  res.writeHead(403).end("Login missing");
 });
 server.on("upgrade", (req, socket) => {
   socket.on("error", () => {});
@@ -105,9 +167,11 @@ server.on("upgrade", (req, socket) => {
   console.log("App upgrade", { login, origin, refused: req.url === "/refused" });
   if (!login || !origin || !["/events", "/finish"].includes(req.url) ||
       req.headers["sec-websocket-protocol"] !== "first, second") {
+    counts.refused++;
     socket.end("HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n");
     return;
   }
+  counts.upgrades++;
   const key = createHash("sha1").update(req.headers["sec-websocket-key"] +
     "258EAFA5-E914-47DA-95CA-C5AB0DC85B11").digest("base64");
   socket.write("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n" +

@@ -3,8 +3,10 @@
   "use strict";
   if (window !== window.top || window.OrqellaClient) return;
   const nativeToken = "__NATIVE_TOKEN__";
-  const leases = new Set();
+  const leases = new Map();
   const frames = new Map();
+  let retired = false;
+  let generation = 0;
   const post = (path, body, signal) => fetch(path, {
     method: "POST", redirect: "error", cache: "no-store", signal,
     headers: { "Content-Type": "application/json", "X-Orqella-Native": nativeToken },
@@ -17,9 +19,46 @@
     for (const entry of windows.values()) entry.cancel();
   }
   function leaveLauncher() {
+    retired = true;
+    generation++;
     for (const entry of windows.values()) {
       if (!entry.accepted) entry.cancel();
     }
+  }
+  const identifier = v => typeof v === "string" && /^[A-Za-z0-9][A-Za-z0-9_.-]{0,95}$/.test(v);
+  const digest = v => typeof v === "string" && /^[a-f0-9]{64}$/.test(v);
+  async function destinationKey(destination, signal) {
+    const started = generation;
+    const { hub, node, machine, mount, host, binding } = destination || {};
+    if (![hub, node, machine].every(identifier) || hub === "local" || machine === "local" ||
+        typeof mount !== "string" || !/^[A-Za-z0-9_-]{1,96}$/.test(mount) || !digest(binding) ||
+        typeof host !== "string" || host.length > 253 ||
+        !/^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+$/.test(host) ||
+        (node === "local" ? machine !== hub : machine !== node)) throw new Error("Invalid app destination");
+    const active = AbortSignal.any([signal, AbortSignal.timeout(3000)].filter(Boolean));
+    function current() {
+      active.throwIfAborted();
+      if (retired || started !== generation) throw new Error("Dashboard disconnected");
+    }
+    async function read(path, headers) {
+      current();
+      const response = await fetch(path, { signal: active, headers, redirect: "error", cache: "no-store" });
+      if (!response.ok) throw new Error("App destination unavailable");
+      const result = await response.json();
+      current();
+      return result;
+    }
+    const session = await read("/__orqella/session", { "X-Orqella": "1" });
+    if (session.privileged !== true || session.dashboard === false || session.reconnect_required ||
+        !digest(session.session_revision)) throw new Error("Dashboard locked");
+    const info = await read("/api/v1/info", {
+      "X-Orqella": "1", "X-Orqella-Session-Revision": session.session_revision,
+    });
+    if (info.config?.machine_id !== hub) throw new Error("App computer changed");
+    // This key contains comparisons only, never a URL, cookie or grant.
+    const key = JSON.stringify(["app-v1", hub, node, mount, machine, binding, host, session.session_revision]);
+    if (key.length > 1024) throw new Error("Invalid app destination");
+    return key;
   }
   async function watchWindows() {
     const document = crypto.randomUUID();
@@ -46,50 +85,34 @@
       watching = undefined;
       for (const [id, entry] of windows) {
         // Losing observation is not evidence that an accepted app closed.
-        // A later launch reacquires its live window through a fresh watcher.
+        // A later root activation can focus it through the native owner.
         if (entry.accepted) windows.delete(id);
         else entry.cancel();
       }
     });
     return document;
   }
-  async function openApp({ url, handoff }, signal, onClose, confirmHandoff) {
+  async function openApp({ url, handoff, destination }, signal, onClose, confirmHandoff) {
+    const started = generation;
     signal.throwIfAborted();
+    if (retired) throw new Error("Dashboard disconnected");
     const origin = new URL(url).origin;
-    if (!leases.has(origin) || (handoff && new URL(handoff).origin !== origin)) return false;
+    const lease = leases.get(origin);
+    if (!lease || (handoff && new URL(handoff).origin !== origin)) return false;
+    let key = null;
+    if (destination !== undefined) {
+      if (destination?.node !== lease.node || destination?.mount !== lease.mount ||
+          destination?.host !== lease.host) return false;
+      key = await destinationKey(destination, signal);
+      signal.throwIfAborted();
+      if (retired || started !== generation) throw new Error("Dashboard disconnected");
+    }
     const document = await (watching ??= watchWindows().catch(error => {
       watching = undefined;
       throw error;
     }));
     signal.throwIfAborted();
-    // Plain relaunches raise the live window without discarding its work.
-    // New deep links and sign-ins still need their own verified launch.
-    const target = new URL(url);
-    target.searchParams.delete("__orqella_access");
-    if (!handoff) {
-      for (const entry of windows.values()) {
-        if (entry.target !== target.href) continue;
-        if (!(await windowCommand({ action: "focus", id: entry.id }, signal)).ok ||
-            !windows.has(entry.id)) return false;
-        entry.closed = () => { if (!signal.aborted) onClose(); };
-        return true;
-      }
-      const reused = await windowCommand({ action: "reuse", document, url: target.href }, signal);
-      if (reused.ok) {
-        const { id } = await reused.json();
-        signal.throwIfAborted();
-        const entry = { id, target: target.href, accepted: true,
-          closed: () => { if (!signal.aborted) onClose(); },
-          cancel() {
-            if (windows.delete(id)) windowCommand({ action: "close", id }).catch(() => {});
-          },
-          finish() { if (windows.delete(id)) entry.closed(); },
-        };
-        windows.set(id, entry);
-        return true;
-      }
-      if (reused.status !== 404) return false;
-    }
+    if (retired || started !== generation) throw new Error("Dashboard disconnected");
     const id = crypto.randomUUID();
     const cancel = () => {
       signal.removeEventListener("abort", cancel);
@@ -103,7 +126,7 @@
     windows.set(id, entry);
     signal.addEventListener("abort", cancel, { once: true });
     try {
-      const response = await windowCommand({ action: "open", document, id, url, handoff: handoff || null }, signal);
+      const response = await windowCommand({ action: "open", document, id, url, handoff: handoff || null, destination: key }, signal);
       if (!response.ok) return false;
       if (!windows.has(id)) return false;
       if (handoff && (!await confirmHandoff() ||
@@ -118,14 +141,28 @@
       // The native session owns an accepted window, independently of Home.
       signal.removeEventListener("abort", cancel);
       entry.accepted = true;
-      entry.target = target.href;
       entry.closed = () => { if (!signal.aborted) onClose(); };
       return true;
     } finally {
       if (!entry.closed) cancel();
     }
   }
+  async function focusApp(destination, signal) {
+    const started = generation;
+    const key = await destinationKey(destination, signal);
+    signal?.throwIfAborted();
+    if (retired || started !== generation) throw new Error("Dashboard disconnected");
+    const response = await windowCommand({ action: "focusdestination", destination: key }, signal);
+    signal?.throwIfAborted();
+    if (retired || started !== generation) throw new Error("Dashboard disconnected");
+    if (response.status === 204) return true;
+    if (response.status === 404) return false;
+    throw new Error("App focus was not confirmed");
+  }
   window.addEventListener("pagehide", leaveLauncher);
+  window.addEventListener("pageshow", event => {
+    if (event.persisted) retired = false;
+  });
   const adapter = Object.freeze({
     version: 1, client: "desktop",
     ...("__SHORTCUT__" ? {
@@ -140,13 +177,16 @@
         return true;
       },
     } : {}),
-    ...("__APP_VIEW__" === "yes" ? { openApp, verifiedHandoff: true, appWindows: true } : {}),
+    ...("__APP_VIEW__" === "yes" ? { focusApp, openApp, verifiedHandoff: true, appWindows: true } : {}),
     async resolveApp({ node, mount, host }, signal) {
+      const started = generation;
+      if (retired) throw new Error("Dashboard disconnected");
       const response = await post("/__orqella/native/app-origin", { node, mount, canonical_host: host }, signal);
       if (!response.ok) throw new Error("Could not allocate application origin.");
       const { origin } = await response.json();
       signal?.throwIfAborted();
-      leases.add(new URL(origin).origin);
+      if (retired || started !== generation) throw new Error("Dashboard disconnected");
+      leases.set(new URL(origin).origin, { node, mount, host });
       return origin;
     },
     registerFrame({ frame, kind, origin }) {

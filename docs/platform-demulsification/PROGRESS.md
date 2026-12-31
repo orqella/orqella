@@ -1,5 +1,79 @@
 # Implementation evidence
 
+## D010 startup and small settings pages
+
+Dashboard `72fba6c` implements **Resume last workspace** by default and
+**Always open Home** in General. Explicit shortcuts override ordinary startup;
+refresh preserves the current view. Remembered settings are reopened through
+fresh hub/target/app checks. Changing the preference preserves drafts and reports
+persistent-write failure. Apps now has local name/ID filtering that retains the
+selected editor, and the specified settings aliases and heading hierarchy work.
+
+Parent verification: **214 Dashboard tests passed**, zero skips/todos, plus
+JavaScript syntax and whitespace checks. Grouped navigation, Updates and Browse
+apps separation are recorded in the next section; full accessibility and
+physical-device acceptance remain in progress.
+
+## 31 December 2026 — grouped settings and independent Browse apps
+
+Reviewed implementation batch in the Dashboard worktree (parent review and
+independent acceptance completed 31 December 2026):
+
+- Settings navigation now has grouped **Your experience**, **Workspace**,
+  **System** and footer **About** sections. Empty group labels hide during
+  search; `modules`/`dashboards`/`daemon` aliases stay exact, and `fleet` or
+  `interface updates` locate Updates.
+- **Updates** is a lazy landing page with per-action scope and concise
+  restart/reload consequences plus explicit buttons to Computers, interfaces and
+  fleet. Opening the landing performs no update/fleet/status reads; interface
+  and fleet pages remain deep-linkable drilldowns with **Back to Updates**,
+  active Updates navigation and phone Back through Updates to the index.
+- **Browse apps** is an independent retained control-center view
+  (`state.view = "catalog"`) with a stationary `#catalogView` sibling, not a
+  Settings tab. Canonical URL is
+  `?browse=apps&browseHub=<id>&browseNode=<node>&browseMachine=<id>`; legacy
+  `?settings=catalog` redirects there. Fresh hub/target validation uses the
+  verified node identity fallback (`machine_id || id`), refuses removed or
+  replaced targets with **Browse apps unavailable**, and persists only a checked
+  catalogue descriptor in Store. In-app route activation requires fresh node
+  inventory: a failed read shows **Try again** guidance rather than falling back
+  to cached identity, keeps retained draft DOM mounted without purging it, and
+  retry recovers the route and draft. Input, search and selected-source drafts
+  stay local-only in the retained DOM, never in URLs/history/storage.
+  Source-machine switches guard drafts; accepted target changes, hub changes and
+  session end purge affected UI. Existing app-authored settings iframes remain
+  stationary and pause/resume host access while hidden. Install reviews stay
+  view/target frozen; successful installs select the installed app in Settings
+  Apps for permission review and Back returns to retained Browse apps.
+- General carries the D010 startup preference (default **Resume last
+  workspace**, optional **Always open Home**) scoped per client/hub/installation;
+  explicit shortcuts override startup, reload retains current view, and failed
+  or invalid writes revert without an apparent save.
+- Correctness review fixes: overlapping async route restores now use a route
+  generation guard so an aborted earlier restore cannot replace a later route or
+  let a stale rejected inventory read write an unavailable state over a newer
+  route; in-app route restores refresh node identity validation before mounting
+  controls and fail closed with **Try again** guidance when fresh inventory fails
+  (retained drafts remain mounted and recover on retry); a new route cancels
+  older target switches and generation-fences stale switch completions while a
+  legitimate cross-node restore still completes; target-switch guards include
+  catalog source selection. DOM regression tests cover overlapping restores,
+  fresh-inventory failure/retry with retained Settings and Browse drafts, stale
+  rejected refreshes and actual cross-node restore/switch cancellation.
+- **Parent verification:** parent independently inspected the route fixes and
+  ran the final full Dashboard suite: **236 passed, 0 failed, 0 skipped**
+  (`/tmp/opencode/platform-demulsification-integration/browse-dashboard-parent-final.log`,
+  exit 0). JavaScript syntax and `git diff --check` passed. Coverage includes
+  grouped nav/search, Updates laziness/drilldown/history, independent Browse
+  apps routes/drafts/lazy reads/Back-Forward/legacy redirect/remote-id fallback/
+  target-hub-session purges/source retention/review cancellation, overlapping
+  route restores and stale rejected inventory reads, fresh-inventory
+  failure/retry with retained drafts, cross-node route restore and superseded
+  switch cancellation, in-app fresh identity checks, app-iframe target guards,
+  all-page 320px/200% visible-element overflow checks, keyboard navigation and
+  the settings deep-link/reload matrix. This is not full M1 physical/
+  accessibility acceptance or epic completion.
+
 ## D009 pre-grant app focus
 
 Ordinary root launches can now ask the native owner to focus a freshly verified
@@ -16,7 +90,9 @@ revision. Only accepted retained views qualify. Mobile uses the existing
 Verification so far: **18 Kit cases**, **36 Mobile adapter cases** and both
 real-daemon Atlas journeys pass. The latter assert that focusing issues no
 additional grant and retains Home. Android builds with **53 JVM cases** passing.
-Fresh exact cross-client pins and iOS native execution remain integration gates.
+The owner-approved iOS rerun on Mobile `52ad81c` built the native bridge/app and
+passed **49 tests with zero failures**, including the live WebKit focus case:
+<https://github.com/orqella/mobile/actions/runs/52904412684>.
 
 The integrated Core `79b1425` / Dashboard `ff95c32` gate now passes **38 Mobile**
 and **125 Website** checks, with zero skips/todos. Core's **551 Rust tests** pass
@@ -26,10 +102,18 @@ input/candidate checks using its pinned verifier. Mobile implementation is pushe
 in `e9457c8`; iOS validation and subsequent evidence are tracked in Mobile's
 `NATIVE_WORK_VIEWS.md`.
 
-Desktop D009 completion remains open: its existing adapter reuses after grant
-issuance, and its GTK host replaces the same app window for a new handoff.
-Separate native window/document ownership must be integrated with its stable
-app storage and exact destination binding before claiming D009 for Desktop.
+Desktop D009 evidence is complete for forwarded apps. The adapter verifies the
+exact destination before grant issuance; GTK launches own separate windows with
+a shared context for the same persistent app directory. Parent independently
+reran the focused Desktop gateway tests (**13 passed, 0 failed**) and the final
+isolated native Linux Desktop/Sway journey passed
+(`/tmp/opencode/platform-demulsification-integration/desktop-d009-wayland-final.log`);
+details and limitations are in [`DESKTOP_D009.md`](DESKTOP_D009.md).
+
+The Surface Host's explicit **Open another view** action passes **9 real-daemon
+browser journeys**, including independent checkpoint roots, source retention,
+one-time-link non-replay, native focus bypass and active-machine tab targeting.
+It does not advertise the unfinished independent destination platform feature.
 
 Website `35b2daf` preserves document slots and app login through interrupted
 renewal. Its exact Core `0eed5fc` gate passed **125 cases**, zero skips/todos,

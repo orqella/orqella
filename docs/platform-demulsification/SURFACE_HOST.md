@@ -79,6 +79,21 @@ and Home closure; its native connection owns their lifetime. Native hosting of
 module/board destinations, the other desktop platforms and browser-owned remote
 transport remain pending.
 
+### Open another view
+
+After a verified surface is ready, the trusted header offers **Open another
+view**. This opens the canonical destination in a separate context with no
+opener. It never copies an inner path, sign-in envelope or recovery history.
+Module and board views get independent writable checkpoint roots; the source
+document stays mounted. A module's selected machine tab determines the new
+destination, using its verified machine ID.
+
+Forwarded-app links add the non-secret, single-use presentation marker
+`#orqella_duplicate=1`. The host consumes it before connecting and asks Kit for
+a separate launch instead of focusing a retained native window. It does not
+change authorization or replay a login. Ordinary entries retain exact-destination
+focus behavior. Terminal session loss removes the action with the hosted view.
+
 ## Folder selection and checked navigation
 
 Module pages, board cards and board detail pages share a trusted folder picker.

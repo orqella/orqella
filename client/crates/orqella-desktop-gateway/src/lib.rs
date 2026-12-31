@@ -1712,7 +1712,7 @@ async fn proxy_http(state: Arc<ProxyState>, request: Request) -> Response {
     clean_response_headers(&mut headers);
     if !state.shell {
         if let Some(view) = view {
-            state.manager.views.rewrite(view, &mut headers);
+            state.manager.views.rewrite(&view, &mut headers);
         }
         rewrite_app_response_headers(
             &mut headers,

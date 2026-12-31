@@ -3,7 +3,11 @@
 use super::*;
 use orqella_desktop_gateway::{AppView, AppViewOpener, NotificationRequest, NotificationSender};
 use sha2::{Digest, Sha256};
-use std::{cell::Cell, rc::Rc};
+use std::{
+    cell::{Cell, RefCell},
+    collections::HashMap,
+    rc::{Rc, Weak},
+};
 use tokio::sync::oneshot;
 use webkit2gtk::{BackForwardListExt, LoadEvent, UserContentManagerExt, WebViewExt};
 use wry::{WebViewBuilderExtUnix, WebViewExtUnix};
@@ -69,6 +73,27 @@ pub(super) fn opener(
     })
 }
 
+thread_local! {
+    // One WebKit context per persistent app directory, shared by every live
+    // view of that app. Each live view holds a strong reference until its
+    // webview drops, so the data manager and cookie storage stay stable.
+    static CONTEXTS: RefCell<HashMap<PathBuf, Weak<RefCell<wry::WebContext>>>> =
+        RefCell::new(HashMap::new());
+}
+
+fn shared_context(directory: PathBuf) -> Rc<RefCell<wry::WebContext>> {
+    CONTEXTS.with(|contexts| {
+        let mut contexts = contexts.borrow_mut();
+        contexts.retain(|_, context| context.strong_count() > 0);
+        if let Some(context) = contexts.get(&directory).and_then(Weak::upgrade) {
+            return context;
+        }
+        let context = Rc::new(RefCell::new(wry::WebContext::new(Some(directory.clone()))));
+        contexts.insert(directory, Rc::downgrade(&context));
+        context
+    })
+}
+
 struct Launch {
     title: String,
     raise: tokio::sync::mpsc::Receiver<()>,
@@ -95,10 +120,7 @@ impl Launch {
             .and_then(|w| w.downcast::<gtk::Window>().ok())
             .context("missing dashboard window")?;
         let application = main.application().context("missing GTK application")?;
-        let name = format!(
-            "orqella-app-{}",
-            self.directory.file_name().unwrap().to_string_lossy()
-        );
+        let name = format!("orqella-app-{}", uuid::Uuid::new_v4().simple());
         let panel = gtk::Box::new(gtk::Orientation::Vertical, 0);
         let bar = gtk::Box::new(gtk::Orientation::Horizontal, 6);
         let back = gtk::Button::with_label("Back");
@@ -115,47 +137,57 @@ impl Launch {
         let navigation = app.clone();
         let downloads = app.clone();
         let completed = app.clone();
-        let mut context = wry::WebContext::new(Some(self.directory));
+        let context = shared_context(self.directory.clone());
         let target = Rc::new(gtk::glib::WeakRef::<webkit2gtk::WebView>::new());
         let link_target = target.clone();
-        let web = wry::WebViewBuilder::new_with_web_context(&mut context)
-            .with_initialization_script_for_main_only(
-                shell_marker_script(std::env::var_os("WEBKIT_DMABUF_RENDERER_FORCE_SHM").is_some()),
-                false,
-            )
-            .with_navigation_handler(move |value| {
-                url::Url::parse(&value).is_ok_and(|url| {
-                    url.origin() == allowed && url.username().is_empty() && url.password().is_none()
+        let web = {
+            let mut context = context.borrow_mut();
+            wry::WebViewBuilder::new_with_web_context(&mut context)
+                .with_initialization_script_for_main_only(
+                    shell_marker_script(
+                        std::env::var_os("WEBKIT_DMABUF_RENDERER_FORCE_SHM").is_some(),
+                    ),
+                    false,
+                )
+                .with_navigation_handler(move |value| {
+                    url::Url::parse(&value).is_ok_and(|url| {
+                        url.origin() == allowed
+                            && url.username().is_empty()
+                            && url.password().is_none()
+                    })
                 })
-            })
-            .with_new_window_req_handler(move |value, _| {
-                if let Ok(url) = url::Url::parse(&value) {
-                    if url.origin() == links {
-                        if let Some(view) = link_target.upgrade() {
-                            view.load_uri(url.as_str());
+                .with_new_window_req_handler(move |value, _| {
+                    if let Ok(url) = url::Url::parse(&value) {
+                        if url.origin() == links {
+                            if let Some(view) = link_target.upgrade() {
+                                view.load_uri(url.as_str());
+                            }
+                        } else if new_window_action(&navigation.state::<Arc<AppState>>(), &url)
+                            == NewWindowAction::External
+                        {
+                            open_external(url.as_str());
                         }
-                    } else if new_window_action(&navigation.state::<Arc<AppState>>(), &url)
-                        == NewWindowAction::External
-                    {
-                        open_external(url.as_str());
                     }
-                }
-                wry::NewWindowResponse::Deny
-            })
-            .with_download_started_handler(move |value, destination| {
-                url::Url::parse(&value).is_ok_and(|url| {
-                    handle_download_event(&downloads, DownloadEvent::Requested { url, destination })
+                    wry::NewWindowResponse::Deny
                 })
-            })
-            .with_download_completed_handler(move |value, path, success| {
-                if let Ok(url) = url::Url::parse(&value) {
-                    handle_download_event(
-                        &completed,
-                        DownloadEvent::Finished { url, path, success },
-                    );
-                }
-            })
-            .build_gtk(&panel)?;
+                .with_download_started_handler(move |value, destination| {
+                    url::Url::parse(&value).is_ok_and(|url| {
+                        handle_download_event(
+                            &downloads,
+                            DownloadEvent::Requested { url, destination },
+                        )
+                    })
+                })
+                .with_download_completed_handler(move |value, path, success| {
+                    if let Ok(url) = url::Url::parse(&value) {
+                        handle_download_event(
+                            &completed,
+                            DownloadEvent::Finished { url, path, success },
+                        );
+                    }
+                })
+                .build_gtk(&panel)?
+        };
         let view = web.webview();
         target.set(Some(&view));
         notifications(&view, &origin, self.notify)?;
@@ -215,20 +247,11 @@ impl Launch {
         view.connect_web_process_terminated(move |_, _| leave());
         // Do not make these transient or modal: tiling compositors should
         // manage the dashboard and each app as independent top-levels.
-        let window = application
-            .windows()
-            .into_iter()
-            .find(|w| w.widget_name() == name)
-            .unwrap_or_else(|| {
-                let window = gtk::Window::new(gtk::WindowType::Toplevel);
-                window.set_widget_name(&name);
-                window.set_application(Some(&application));
-                window.set_default_size(1120, 760);
-                window
-            });
-        if let Some(old) = window.child() {
-            window.remove(&old);
-        }
+        // Every launch gets its own window; never replace or reuse a sibling.
+        let window = gtk::Window::new(gtk::WindowType::Toplevel);
+        window.set_widget_name(&name);
+        window.set_application(Some(&application));
+        window.set_default_size(1120, 760);
         window.set_title(&self.title);
         window.add(&panel);
         let destroyed = window.connect_destroy(move |_| finish());
@@ -264,12 +287,12 @@ impl Launch {
                 }
             }
             window.disconnect(destroyed);
-            // A new handoff may already own this window.
             if panel.parent().is_some() {
                 window.remove(&panel);
                 window.close();
             }
             drop(web);
+            drop(view);
             drop(context);
             app.state::<Arc<AppState>>()
                 .app_windows

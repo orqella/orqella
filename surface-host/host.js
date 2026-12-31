@@ -19,12 +19,14 @@ function takeEntry(key) {
 }
 let appEntry = takeEntry("orqella_launch");
 let moduleEntry = takeEntry("orqella_module_launch");
+let duplicateLaunch = takeEntry("orqella_duplicate") === "1";
 let modulePath = "/", moduleBinding, moduleLaunchFailed = false;
 
 const main = document.querySelector("main");
 const status = document.querySelector("#status");
 const notice = document.querySelector("aside");
 const retry = document.querySelector("#retry");
+const openAnother = document.querySelector("#openAnotherView");
 const dialog = document.querySelector("dialog");
 const microphone = createMicrophone();
 const fullscreen = createFullscreen();
@@ -36,7 +38,22 @@ function message(text, action = "") {
   retry.textContent = action;
   retry.hidden = !action;
 }
+function hideOpenAnother() {
+  openAnother.hidden = true;
+  openAnother.removeAttribute("href");
+}
+function showOpenAnother(descriptor) {
+  try {
+    const path = destinationPath(descriptor);
+    openAnother.href = path + (descriptor.kind === "app" ? "#orqella_duplicate=1" : "");
+    openAnother.hidden = false;
+  } catch {
+    hideOpenAnother();
+  }
+}
 function closeView() {
+  hideOpenAnother();
+  duplicateLaunch = false;
   app?.dispose();
   app = undefined;
   appEntry = undefined;
@@ -177,13 +194,17 @@ async function start() {
     if (destination.kind === "app") {
       const entry = appEntry;
       appEntry = undefined;
-      app = createApp({ root: main, hub, info, destination, entry, message, ready: shellReady });
+      const duplicate = duplicateLaunch;
+      duplicateLaunch = false;
+      app = createApp({ root: main, hub, info, destination, entry, duplicate, message,
+        ready() { shellReady(); showOpenAnother(destination); } });
       await app.start();
       return;
     }
     if (destination.kind === "board") {
       board = createBoard({
-        root: main, hub, id: destination.board, message, ready: shellReady,
+        root: main, hub, id: destination.board, message,
+        ready() { shellReady(); showOpenAnother(destination); },
         mountCard(container, { node, module, surface, path, open, event, recoverySlot }) {
           let cardView;
           cardView = mountTabbed(container, {
@@ -248,6 +269,7 @@ async function start() {
     }
     document.title = `${module.name} · Orqella`;
     document.querySelector("h1").textContent = `${module.name} · ${node.name}`;
+    let moduleDestination = destination;
     view = mountTabbed(main, {
       hub, module, node, path: modulePath, microphone, recovery,
       theme: { ...info.themes.find(theme => theme.id === info.config.theme), stamp: info.theme_stamp },
@@ -260,9 +282,22 @@ async function start() {
         download: createDownload(),
       },
       onEvent({ type, node: activeNode }) {
-        if (activeNode) document.querySelector("h1").textContent =
-          `${module.name} · ${activeNode.name} · ${activeNode.id}`;
-        if (["ready", "resumed"].includes(type)) { message(""); shellReady(); }
+        if (activeNode) {
+          document.querySelector("h1").textContent =
+            `${module.name} · ${activeNode.name} · ${activeNode.id}`;
+          try {
+            const machine = activeNode.id === "local" ? destination.hub : activeNode.id;
+            const descriptor = { version: 1, hub: destination.hub, kind: "module",
+              node: activeNode.id, machine, module: destination.module };
+            destinationPath(descriptor);
+            moduleDestination = descriptor;
+          } catch { moduleDestination = null; }
+        }
+        if (["ready", "resumed"].includes(type)) {
+          message(""); shellReady();
+          if (moduleDestination) showOpenAnother(moduleDestination); else hideOpenAnother();
+        }
+        if (["paused", "replaced", "error", "timeout", "closed", "unavailable"].includes(type)) hideOpenAnother();
         if (type === "paused") message("Connection interrupted. Your app is paused.", "Check connection");
         if (type === "replaced") message("The app was updated. Copy any unsaved work before reopening.", "Reopen app");
         if (["error", "timeout"].includes(type)) message("The app could not finish opening.", "Reopen app");

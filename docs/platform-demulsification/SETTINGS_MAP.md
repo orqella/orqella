@@ -91,4 +91,50 @@ content. Browser leave guards protect document-local drafts where supported.
 App details now keep raw access metadata, source/developer tools, troubleshooting
 and data recovery in named expandable sections. Activity links expand the owning
 section before focusing its control, without fetching logs automatically.
-Final task acceptance and platform testing remain open.
+
+Reviewed M1 batch (31 December 2026 implementation; parent acceptance completed):
+
+- Settings navigation is grouped as **Your experience** (General, Appearance),
+  **Workspace** (Apps, Boards, Agents), **System** (Computers, Access & devices,
+  Updates, Backups, Advanced), and footer **About Orqella**. Empty groups are
+  hidden while searching. `modules`, `dashboards` and `daemon` remain exact
+  search aliases; `fleet` and `interface updates` locate Updates.
+- **Updates** is a lazy landing page with per-action scope and restart/reload
+  consequences and explicit drilldown buttons to Computers, interfaces and
+  fleet. It performs no update/fleet/status reads until a drilldown opens.
+  Interfaces and fleet remain checked deep-linkable pages with an accessible
+  **Back to Updates** control; Updates nav is current while either is selected,
+  and phone Back returns drilldown → Updates → settings index.
+- **Browse apps** is an independent retained control-center view
+  (`state.view = "catalog"`), not a Settings tab. `#catalogView` is stationary
+  alongside `#settingsView` and `#corePage`. Its canonical checked route is
+  `?browse=apps&browseHub=<hub>&browseNode=<node>&browseMachine=<machine>`;
+  legacy `?settings=catalog` redirects to it. Restore validates fresh hub/target
+  identity using `node.machine_id || node.id` and shows **Browse apps
+  unavailable** on mismatch or removal. Fresh node-inventory reads are required
+  for in-app route activation; a failed read shows an actionable **Try again**
+  state instead of trusting cached identity, leaves retained draft DOM intact,
+  and recovers the route on retry. Overlapping async restores and target
+  switches are generation-fenced so stale completions cannot replace a newer
+  route or mutate its machine. Store persists only the checked catalogue
+  descriptor. Inputs, search and selected source remain local-only DOM drafts
+  across Home/Settings/Build and are never stored in URLs, history or browser
+  storage. Target changes ask before discarding Settings/Browse drafts or
+  closing app-owned editors; accepted target changes, hub changes and session
+  end purge affected content. App-authored settings iframes stay mounted and
+  paused while hidden. Install review remains view/target-frozen; successful
+  installs open the selected installation in Apps for permission review and
+  Back returns to retained Browse apps.
+- **General** carries the D010 startup preference (`Resume last workspace`
+  default, or `Always open Home`), scoped to this client/hub/installation.
+  Explicit app/page/settings shortcuts override startup; reload retains the
+  current view; invalid or failed persistent writes return false and revert the
+  control without appearing saved.
+- Parent verification for this batch: JavaScript syntax and whitespace checks
+  passed; the final full Dashboard suite passed **236 tests, 0 failed,
+  0 skipped** (including isolated real-daemon integration and the route-restore,
+  fresh-inventory failure/retry, stale-rejection and cross-node switch
+  regressions), independently rerun by the parent with log
+  `/tmp/opencode/platform-demulsification-integration/browse-dashboard-parent-final.log`.
+  This does not establish platform/physical-device or assistive-technology
+  acceptance. Final task acceptance and platform testing remain open.

@@ -17,7 +17,7 @@ const cases = {
   desktop: ["resolveApp", "registerFrame", "fullscreen", "notify", "settings", "openExternal"],
   shortcut: ["createFocusShortcut", "appLauncher"],
   bookmark: ["setFocusTarget"],
-  windowed: ["openApp", "verifiedHandoff", "appWindows"],
+  windowed: ["focusApp", "openApp", "verifiedHandoff", "appWindows"],
   connect: ["sharedOrigin", "transportId", "basePath", "resolveApp", "documentUrl"],
   mobile: [...mobile, "resolveApp", "focusApp", "openApp", "verifiedHandoff", "appWindows"],
   simulated: ["requireIsolation", "moduleOriginSuffix"],
