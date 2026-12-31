@@ -1,7 +1,38 @@
 # Remembered scoped approval — implementation contract
 
-Design for D003/D006. This document does not establish implemented renewal or
-physical-device support.
+Implementation contract for D003/D006. Resource continuity and durable storage
+are implemented; HTTP enrollment/renewal and physical-device support remain open.
+
+## Implemented durable store
+
+`ApprovalStore` owns private `scoped-approvals-v1.json` and a lifetime exclusive
+file lock under the hub data directory. The file records an independent hub
+installation, absolute machine identity, typed principal/device/transport and
+destination bindings, credential hashes, action receipts and revocations.
+It is excluded from backup and Sync targets. Content restore leaves the
+destination's approvals and denials alone; a fresh hub gets no imported authority.
+
+Remembering is explicit and action-scoped. Reconciliation returns the original
+receipt only for the same scope and credential; a revoked action cannot create
+new access, and a new approval cannot reuse an old credential. The trusted owner
+keeps the plaintext credential; list responses and diagnostics omit its hash.
+Board membership compares as a set rather than depending on visual card order.
+
+Successful store renewal reconstructs a five-minute approval lease from the
+current process, after an exact comparison against freshly supplied verified
+identity and scope. It is **not** a dashboard session or a routable page grant.
+HTTP handlers must still perform fresh verification and reconstruct the scoped
+resource grants before exposing renewal.
+
+Revocation drops live generation senders before writing. A failed write reports
+incomplete revocation and pauses renewal; explicitly retrying the revocation
+persists the denial without reviving old leases. Malformed, unknown-version,
+linked, oversized or different-machine stores cannot become empty approval sets.
+Failure to load pauses remembered access without preventing ordinary Home use.
+
+Limits are 256 active approvals, 4,096 total action/revocation records, 128 cards
+per board approval and 8 MiB of storage. Quota refusal leaves prior approvals
+untouched; no record is silently evicted to make room.
 
 ## Implemented resource continuity
 
@@ -115,7 +146,8 @@ before restoring or displaying private checkpoints after reconnect.
 
 ## Integration order and acceptance
 
-1. Durable hub store, bounded records, atomic commits and revocation generations.
+1. **Implemented:** durable hub store, bounded records, atomic commits and
+   revocation generations.
 2. Reviewed enrollment and scoped renewal endpoints with explicit identity input
    from verified server-side transport context.
 3. `Page`, app and board routing through renewable scoped leases.

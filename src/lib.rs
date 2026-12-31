@@ -1,6 +1,7 @@
 //! Orqella daemon and dashboard library surface.
 
 pub mod agent;
+pub mod approvals;
 pub mod backup;
 pub mod config;
 pub mod downloads;

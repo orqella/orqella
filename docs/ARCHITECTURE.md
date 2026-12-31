@@ -85,6 +85,12 @@ identity for remembered scoped access. Unlike document/draft continuity, it can
 survive a managed same-publisher signed update with unchanged reviewed authority.
 It conveys no access itself; see the [renewal contract](platform-demulsification/RENEWAL.md).
 
+The local `ApprovalStore` persists scoped device/destination approvals separately
+from sessions and content backups. Reconstructed approval leases expire after
+five minutes and end on revocation. Enrollment/renewal HTTP handlers and scoped
+resource reconstruction are still under development; the store alone does not
+authorize a route.
+
 Dashboard shells are privileged static applications. The daemon embeds the
 official [`orqella-shell`](https://github.com/orqella/orqella-shell) from the
 `web/` submodule for recovery. Independently released products coexist:

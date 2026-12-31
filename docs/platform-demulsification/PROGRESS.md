@@ -1,5 +1,31 @@
 # Implementation evidence
 
+## Durable scoped approval storage
+
+Core now owns a private, versioned, exclusively locked approval store outside
+content backup/Sync. It records the original principal/device/transport and
+typed module/app/board bindings, with separate hub installation, action and
+generation identities. Only renewal credential hashes are persisted.
+
+Action reconciliation cannot duplicate or widen an approval; revoked actions
+and credentials cannot be reused. Fresh scope comparisons reconstruct
+five-minute approval leases after restart. Revocation ends live generations
+before persistence; failed writes pause renewal and retain an explicit retry.
+Quota refusal preserves prior records. Unknown/corrupt/foreign stores remain
+intact and pause only remembered access.
+
+Verification: the full Rust workspace passed **537 tests**, with two existing
+Minisign-CLI ignores; strict Clippy passed. After two additional targeted cases,
+all **13 approval-store tests** passed, with formatting and whitespace checks.
+These cover restart and expiry, changed identities/resources, exact board sets,
+concurrent action reconciliation, quota, write failures, private files, and actual
+content backup/restore preserving destination revocation without importing
+authority. Normal Home still starts with a damaged approval store.
+
+The store is not yet exposed through HTTP enrollment/renewal, and its approval
+leases do not themselves authorize resource routing. Those integrations and
+native/browser trusted-owner credential storage remain next.
+
 ## Cross-repository integration and Mobile launcher ownership
 
 Core's embedded Dashboard now follows the epic branch and its fresh packaged
@@ -17,9 +43,13 @@ Native endpoint replacement, recovery/lock ownership and physical-device
 acceptance remain open.
 
 The client runner now checks every vendored Kit runtime listed by the pinned
-lock, including destination and recovery helpers. Website and Mobile fixture
-pins must follow this Core integration commit; durable scoped renewal is still
-pending.
+lock, including destination and recovery helpers. Website `8e7b677` and Mobile
+`ea9ac82` pin Core `95bcfa1` with embedded Dashboard `2be22b1`. The exact pinned
+runner passed **80 Website tests** and **30 Mobile tests**, both with zero
+skips/todos and unchanged binary/package hashes. Website's runner rebuilt and
+checked the actual patched WASM; its Python suite passed **60 tests**.
+The iOS package gate checks the complete Kit lock as well; simulator/physical
+execution remains pending. Durable scoped renewal is still pending.
 
 ## Remembered approval continuity — D007
 

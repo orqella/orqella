@@ -23,6 +23,13 @@
 
 ## Browser protections
 
+- Remembered scoped approvals under development use a private, exclusively owned
+  local store, separate from content backup/restore. Only renewal credential
+  hashes are stored there. Renewed approval leases are short-lived and require
+  exact freshly verified identity/resource bindings; they are not full-dashboard
+  sessions. Revocation ends live leases before persistence, and a write failure
+  pauses renewal and reports incomplete revocation. HTTP enrollment/renewal is
+  not enabled yet. See the [implementation contract](platform-demulsification/RENEWAL.md).
 - Opening `/` returns the shell or entry page without granting access or setting a cookie.
   A browser has either full shell access or none. Run `orqella open` on the
   hub to exchange the local bootstrap capability, use a native client with

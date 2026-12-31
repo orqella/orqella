@@ -72,6 +72,7 @@ pub struct AppState {
     pub downloads: DownloadStore,
     pub builder: Arc<BuildManager>,
     pub pairing: Arc<PairingStore>,
+    pub approvals: Option<crate::approvals::ApprovalStore>,
     pub fleet_auth: FleetAuth,
     pub fleet_cache: RwLock<Vec<FleetPeer>>,
     pub(crate) fleet_verified: std::sync::atomic::AtomicBool,
@@ -170,6 +171,16 @@ impl AppState {
         if config_changed {
             config.save(&paths)?;
         }
+        let approvals = match crate::approvals::ApprovalStore::open(
+            &paths.data_dir,
+            &config.machine_id,
+        ) {
+            Ok(store) => Some(store),
+            Err(error) => {
+                tracing::warn!(%error, "cannot load scoped approvals; remembered access paused");
+                None
+            }
+        };
         modules.set_trusted_keys(config.trusted_module_keys.clone());
         let sidecars = Arc::new(SidecarManager::new(
             config.sidecar.clone(),
@@ -230,6 +241,7 @@ impl AppState {
             downloads: DownloadStore::new(),
             builder,
             pairing,
+            approvals,
             fleet_auth: FleetAuth::new(),
             fleet_verified: std::sync::atomic::AtomicBool::new(remembered.is_ok()),
             fleet_cache: RwLock::new(remembered.unwrap_or_default()),
