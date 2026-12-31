@@ -292,6 +292,12 @@ async function run() {
       const support = await (await page.request.get(`${hub.origin}/api/v1/nodes/${target}/capabilities`,
         { headers: { "X-Orqella": "1" } })).json();
       assert.ok(support.node === target && support.state === "known" && support.support.features.includes("modules.rpc"));
+      // Each documented surface sequence starts at Home. A candidate may
+      // resume its last workspace by default, so clear saved view state while
+      // retaining the authenticated session cookie.
+      if (new URL(page.url()).origin === hub.origin) {
+        await page.evaluate(() => { try { localStorage.clear(); } catch {} });
+      }
       await page.goto(hub.origin + (name === "modules" && !driver.modules ? "/?module=sample" : "/"));
       await ready();
       await navigate(page, driver[name]);
