@@ -161,6 +161,63 @@ Three trusted-host checkpoint browser tests and Kit packaging passed. Dashboard
 syntax checks and all **201 tests** passed. Native connection ownership,
 scoped renewal and platform acceptance remain open.
 
+## Embedded TUI renderer recovery
+
+Agent Harness now checkpoints exact embedded-session identity and pending starts.
+Recovery reattaches a verified surviving PTY without replaying input or creation;
+ended sessions and unavailable storage require an explicit action. Independent
+harness windows no longer terminate one another's PTYs. Changed command/folder
+requests refuse to replace a running session implicitly.
+
+Verification: **141 backend tests**, **10 UI unit tests**, module validation and
+**6 browser journeys** passed, including a real-daemon forced renderer crash,
+ended-session refusal and a lost start reply. Native WebView recovery, native
+connection ownership and physical-device acceptance remain open.
+
+## Linux native app ownership
+
+Desktop's gateway now transfers an app window from its launching document to
+the native connection session only after load and handoff confirmation. Fresh
+launcher streams coexist; accepted windows survive stream loss. A new launcher
+can raise the exact accepted destination without another app load or handoff.
+Pending launches still cancel when their document disappears.
+
+Linux window code removes the dashboard-navigation close hook and keeps the
+connection owner alive while app windows remain after Home closes. The native
+Wayland journey passed reload/recovery, Home closure, single-instance relaunch
+and final connection cleanup. Closing the last app while Desktop settings is
+open keeps settings usable; closing that final panel releases the gateway.
+A fresh launcher raises the existing app without another app-document request.
+
+Full client workspace: **94 tests passed**, four existing environment-dependent
+checks ignored; formatting, strict Clippy and Desktop compilation passed.
+The **6 adapter lifecycle tests** include lost-observation recovery: a broken
+status stream detaches an accepted window without falsely reporting Close, and
+the next launch reacquires it without replay.
+
+The test used a release daemon, packaged Atlas and Dashboard, an isolated
+headless compositor and a read-only dependency overlay extracted from the
+signature-verified cached WebKitGTK package. No system installation was needed.
+Earlier debug-daemon attempts could not access their checkout-backed fallback
+assets inside the sandbox. The runner now checks for embedded fallback assets
+before starting the Desktop journey and retains failure diagnostics.
+
+Kit packaging passed its **258-operation / 130-dashboard-path** contract checks
+and offline links. This is Linux app-window acceptance; Windows/macOS native
+hosting, module/board native views, durable renewal and physical-phone gates
+remain open.
+
+The [renewal implementation contract](RENEWAL.md) records the durable approval,
+transport identity and short-lived lease boundaries for the next integration.
+
+## Packaged Connect acceptance follow-up
+
+Dashboard `c2821a5` updates the official navigation driver for Settings → Advanced.
+All **201 Dashboard tests** passed. With both Dashboard and Atlas packages,
+Website's full suite passed **77 tests with zero skips**, including real WASM
+SharedWorker initialization and the packaged multi-dashboard journey. Website
+`7310ada` records that evidence. Release pins and D006 scoped routing remain open.
+
 ## 30 December 2026 — kickoff and normal boot presentation
 
 Owner decisions D001/D002 are accepted: built-in independent hosting; this

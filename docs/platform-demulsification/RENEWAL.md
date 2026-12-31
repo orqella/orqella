@@ -1,0 +1,106 @@
+# Remembered scoped approval — implementation contract
+
+Design for D003/D006. This document does not establish implemented renewal or
+physical-device support.
+
+## Separate owners
+
+1. **Connection enrollment** belongs to a native connection owner or the isolated
+   browser connection origin. It supplies a verified transport/device identity.
+2. **Remembered approval** belongs to the hub. It authorizes one reviewed
+   device/destination binding until revoked, with no inactivity expiry.
+3. **Live view lease** is short-lived, bound to that approval's generation,
+   and rechecked before routing HTTP, WebSocket or host operations.
+4. **Application login** belongs to the application. Renewing Orqella authority
+   must not replay its login handoff, submit a form or recreate a process.
+
+Neither a bookmark nor a saved view checkpoint is an authorization credential.
+Full Home access is not required to renew an already approved scope.
+
+## Durable record
+
+Use a versioned, private, atomic hub store. Each approval records:
+
+- random approval ID and generation;
+- original principal, hub installation and enrolled device identity;
+- transport class and verified endpoint identity;
+- structured destination and exact target-machine identity;
+- reviewed resource binding: durable module installation/permission epochs, app mount binding,
+  or board membership plus the reviewed bindings of its cards;
+- hash of a random renewal credential, creation time and display-only labels.
+
+Keep the credential only in the trusted connection owner's storage. Modules,
+forwarded apps, work-origin service workers, URLs and history never receive it.
+Use established randomness, hashing and comparison helpers; introduce no new
+cryptographic construction. Renewal also requires freshly verified transport
+identity, not credential possession alone.
+
+Store and quota errors refuse new remembered approvals without removing old
+ones. Malformed or unsupported storage must fail closed rather than appearing
+to be an empty approval set. Restore/backup cannot revive a locally revoked
+generation or silently adopt a different hub installation.
+
+## Review and renewal
+
+Initial approval is an explicit trusted-host action. Review the destination,
+device, machine and authority before remembering it. Bind the commit to a
+fresh review receipt; reread the actual resource bindings at commit time.
+An interrupted response is reconciled by the action ID, never by silently
+repeating the approval write.
+
+Renewal checks the stored generation, credential, original principal/device,
+current transport policy and all reviewed resource bindings. Successful renewal
+issues only a fresh, short-lived scoped lease. It cannot mint full-dashboard
+access or extend a different target's authority.
+
+Reconstruct leases from durable records after daemon restart; never persist
+process-local `Instant`, watch receivers or live session IDs as durable authority.
+Existing `Page`/app routing must consume the reconstructed scoped lease and keep
+its per-request checks. Merely extending a current dashboard lease is inadequate.
+
+Module `instance_id` and `grant_ids` change on restart. Use the existing
+`recovery_id` (installation, code, permission-review epoch and policy) for the
+durable comparison, then obtain fresh instance/grant IDs for the live page.
+For remote modules, also retain the verified machine and transport node identity.
+A bare module ID, display name or `resume_id` without the permission epoch cannot
+stand in for that review. Boards additionally bind their durable definition
+epoch and the reviewed per-card set; new cards never acquire authority merely
+because they became visible.
+
+All requests on an old lease stop when its generation is revoked. New leases
+must not resurrect old sockets; reconnect clients only after validating the
+fresh lease, and never resend application messages automatically.
+
+## User-visible outcomes
+
+| Event | Required behavior |
+| --- | --- |
+| Close Home or an independent window | Keep approval; retain other views and their connection owner. |
+| Ordinary expiry, same-identity restart | Renew silently; preserve mounted views/drafts where possible. |
+| Offline route | Keep drafts and approval; show reconnecting; do not replay writes. |
+| Missing/replaced app, machine or installation | Stop renewal; explain the changed destination. |
+| Changed relevant permissions or board scope | Require fresh review; do not silently widen authority. |
+| Application sign-out | Respect the application's login state; keep Orqella approval separate. |
+| Orqella Disconnect/Forget | End the affected connection/leases, erase its local renewal credentials and checkpoints. |
+| Owner revocation | Persist revocation, retire live leases, and clear affected checkpoints when clients observe it. |
+| Revocation write failure | Report incomplete revocation; never report a durable success. |
+
+An offline device cannot be forced to erase bytes immediately. It must revalidate
+before restoring or displaying private checkpoints after reconnect.
+
+## Integration order and acceptance
+
+1. Durable hub store, bounded records, atomic commits and revocation generations.
+2. Reviewed enrollment and scoped renewal endpoints with explicit identity input
+   from verified server-side transport context.
+3. `Page`, app and board routing through renewable scoped leases.
+4. Native and isolated-browser connection-owner storage, single-flight renewal,
+   lifecycle events and explicit Disconnect/Forget.
+5. Trusted standalone host startup and restoration, including offline host assets.
+6. Migration that keeps user content and application-owned storage, with explicit
+   review for new authority and no credential copying into work origins.
+
+Required journeys include expiry without Home, real hub restart, closed Home,
+browser-process loss, competing renewals, changed destination/permissions,
+revocation during a live socket, unavailable storage, and uncertain submissions.
+Actual Android/iPhone cold launch and suspension/termination remain release gates.

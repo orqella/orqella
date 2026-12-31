@@ -47,6 +47,13 @@ store. Keep the dashboard mounted and never move apps onto the shell origin.
 
 ## Implementation notes
 
+- **Native connection ownership (2026-12-30).** Accepted app windows belong
+  to the gateway session. The launch stream owns only pending launches.
+  Acknowledged acceptance follows loading and any handoff confirmation.
+  Multiple launcher streams coexist; replacing or losing one does not retire
+  accepted windows. Fresh launchers can raise an exact accepted destination.
+  Home closure hides its document until remaining native windows close;
+  Disconnect, Quit and target changes still retire the gateway and its apps.
 - **Linux app windows (2026-12-17).** Supersede the same-window choice
   of December 16. Users need the dashboard and different apps side by side.
   Keep a non-modal GTK top-level per leased app, with native Back and Close

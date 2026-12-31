@@ -73,9 +73,11 @@ handoff or application request.
 Module `app.open` prepares a short-lived server-memory envelope and offers
 a real **Open app** link. The destination consumes it independently of the
 launcher. Private path and handoff data stay out of the bookmark. Handoff
-failure requires a fresh launch from the initiating app. Current native app
-presentation still follows the adapter's existing `openApp` behavior; native
-window/connection ownership and browser-owned remote transport remain pending.
+failure requires a fresh launch from the initiating app. Linux Desktop now
+keeps accepted forwarded-app windows alive across launcher reload, recovery
+and Home closure; its native connection owns their lifetime. Native hosting of
+module/board destinations, the other desktop platforms and browser-owned remote
+transport remain pending.
 
 ## Folder selection and checked navigation
 

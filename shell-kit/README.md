@@ -750,7 +750,8 @@ allow the app to outlive the module that launched it. A native `openApp`
 owns the launch instead of calling `show`. Never try both on failure.
 When `adapter.appWindows` and `adapter.openApp` are both present, keep the
 launcher mounted and omit `onNative` and `onReturn`. An accepted app lives
-in its own window until closed or the dashboard document or session ends.
+in its own window until closed or its native connection session ends.
+Launcher navigation, reload or closure does not own accepted windows.
 Aborting after acceptance detaches callbacks without closing that window.
 For a native app that takes over the dashboard, pass
 `onNative({title, origin})` to release the launcher after native

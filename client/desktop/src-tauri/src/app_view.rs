@@ -213,12 +213,6 @@ impl Launch {
         view.connect_close(move |_| leave());
         let leave = finish.clone();
         view.connect_web_process_terminated(move |_, _| leave());
-        let leave = finish.clone();
-        let changed = dashboard.connect_load_changed(move |_, event| {
-            if event == LoadEvent::Started {
-                leave();
-            }
-        });
         // Do not make these transient or modal: tiling compositors should
         // manage the dashboard and each app as independent top-levels.
         let window = application
@@ -238,6 +232,9 @@ impl Launch {
         window.set_title(&self.title);
         window.add(&panel);
         let destroyed = window.connect_destroy(move |_| finish());
+        app.state::<Arc<AppState>>()
+            .app_windows
+            .fetch_add(1, Ordering::SeqCst);
         window.show_all();
         window.present();
         view.grab_focus();
@@ -266,7 +263,6 @@ impl Launch {
                     }
                 }
             }
-            dashboard.disconnect(changed);
             window.disconnect(destroyed);
             // A new handoff may already own this window.
             if panel.parent().is_some() {
@@ -275,6 +271,10 @@ impl Launch {
             }
             drop(web);
             drop(context);
+            app.state::<Arc<AppState>>()
+                .app_windows
+                .fetch_sub(1, Ordering::SeqCst);
+            retire_hidden_launcher(&app);
         });
         Ok(())
     }

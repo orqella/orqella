@@ -10,14 +10,23 @@ official=()
 if [[ $# == 4 ]]; then
   official=(--ro-bind "$(realpath "$4")" /official.tar.gz)
 fi
+# Optional verified, unpacked native dependencies. Overlay read-only inside
+# the disposable namespace instead of installing packages on the host.
+system=(--ro-bind /usr /usr)
+if [[ -n ${ORQELLA_TEST_SYSROOT:-} ]]; then
+  root=$(realpath "$ORQELLA_TEST_SYSROOT")
+  test -d "$root/usr"
+  system=(--overlay-src "$root/usr" --overlay-src /usr --ro-overlay /usr)
+fi
 tmp=$(mktemp -d)
-trap 'rm -rf "$tmp"' EXIT
-if ! timeout 120 bwrap --die-with-parent --unshare-all --clearenv \
-  --ro-bind /usr /usr --symlink usr/lib /lib --symlink usr/lib64 /lib64 --symlink usr/bin /bin \
+trap 'if [[ $? == 0 ]]; then rm -rf "$tmp"; else echo "Native test artifacts: $tmp" >&2; fi' EXIT
+if ! timeout 150 bwrap --die-with-parent --unshare-all --clearenv \
+  "${system[@]}" --symlink usr/lib /lib --symlink usr/lib64 /lib64 --symlink usr/bin /bin \
   --ro-bind /etc/hosts /etc/hosts --ro-bind /etc/passwd /etc/passwd --ro-bind /etc/group /etc/group \
   --ro-bind /etc/fonts /etc/fonts --ro-bind /etc/machine-id /etc/machine-id --ro-bind /etc/nsswitch.conf /etc/nsswitch.conf \
   --ro-bind /etc/dbus-1 /etc/dbus-1 --ro-bind /var/cache/fontconfig /var/cache/fontconfig \
   --tmpfs /tmp --dir /tmp/user --tmpfs /run --dev /dev --proc /proc \
+  --bind "$tmp" /test-artifacts \
   --ro-bind "$(realpath "$1")" /orqella --ro-bind "$(realpath "$2")" /orqella-desktop \
   --ro-bind "$(realpath "$3")" /atlas.tar.gz \
   "${official[@]}" \
@@ -118,6 +127,11 @@ for _ in {1..100}; do
   sleep .1
 done
 [[ -S "$XDG_RUNTIME_DIR/$WAYLAND_DISPLAY" ]]
+curl -fsS http://127.0.0.1:9477/__orqella/ui/embedded > embedded.html
+if ! grep -q "data-installation='official'" embedded.html; then
+  echo "Use a release daemon with embedded fallback assets." >&2
+  exit 1
+fi
 SWAYSOCK=$(echo "$XDG_RUNTIME_DIR"/sway-ipc*.sock)
 export SWAYSOCK
 dbus-update-activation-environment WAYLAND_DISPLAY XDG_RUNTIME_DIR GDK_BACKEND
@@ -198,9 +212,13 @@ expect() {
   done
   [[ ${4:-} == quiet ]] && return 1
   echo "Missing: $1" >&2
+  cp screen.png /test-artifacts/screen.png
+  tail -80 client.log > /test-artifacts/client.log
   swaymsg -t get_tree | jq -c '[.. | objects | select(.app_id != null) | {id,focused,name}]' >&2
   if [[ "$1" == "Socket login verified" ]]; then
     grep -Eio 'Opening app|Open this application|unlocked Orqella|Waiting for socket|Socket ended [0-9]+ (after|before) greeting|Checking child messages|Signing in|Launch failed [a-z_]+|Application open|Application closed|Login missing|Reloaded app' <<<"$text" >&2 || true
+  else
+    echo "Fixture screen: $text" >&2
   fi
   return 1
 }
@@ -502,6 +520,18 @@ plain_app() {
   windows fresh
   plain_id=$(app_id fresh)
   swaymsg -q "[con_id=$main_id] focus"
+  if [[ ${1:-} == wm ]]; then
+    local visits
+    visits=$(cat plain-visits)
+    keys -k F5
+    expect "Verified peer order two one"
+    expect "Isolated plain app" 15 fresh
+    windows fresh
+    test "$(app_id fresh)" = "$plain_id"
+    test "$(cat plain-visits)" = "$visits"
+    swaymsg -q "[con_id=$main_id] focus"
+    echo "A fresh launcher reused the existing app across dashboard reload"
+  fi
   keys -k n
   expect "Socket login verified"
   windows fresh saved
@@ -532,7 +562,7 @@ click_toolbar Back
 expect "Previous page"
 keys -M alt -k Left -m alt
 expect "Application closed"
-expect "Verified peer order one two"
+expect "Verified peer order two one"
 windows
 jq -e '.peer_app_origins.local | .["one|demo|demo.one.orqella.localhost"].ip == 2 and
   .["two|demo|demo.two.orqella.localhost"].ip == 3' "$profile" >/dev/null
@@ -583,15 +613,43 @@ jq -e '.mode == "local" and .auto_connect' "$profile" >/dev/null
 echo "Desktop waited for deliberate selection after sign-out"
 expect "Socket login verified"
 windows saved
+live_id=$(app_id saved)
 shortcut
 expect "Hub: desktop-test"
 test ! -e unexpected
-windows
+windows saved
+test "$(app_id saved)" = "$live_id"
+swaymsg -q "[con_id=$main_id] focus"
+keys -k F5
+expect "Hub: desktop-test"
+windows saved
+test "$(app_id saved)" = "$live_id"
+swaymsg -q "[con_id=$main_id] kill"
+expect "Socket login verified" 15 saved
+test "$(app_id saved)" = "$live_id"
+swaymsg -t get_tree | jq -e '[.. | objects | select(.app_id != null)] | length == 1' >/dev/null
+curl -fsS http://127.0.0.1:19479/healthz | jq -e .ok >/dev/null
+timeout 10 /orqella-desktop >activation.log 2>&1
+expect "Hub: desktop-test"
+main_id=$(desktop_id)
+windows saved
+test "$(app_id saved)" = "$live_id"
+keys -M ctrl -k comma -m ctrl
+expect "machine selector" 15 settings
+panel_id=$(settings_id)
+swaymsg -q "[con_id=$main_id] kill"
+swaymsg -q "[con_id=$live_id] kill"
+expect "machine selector" 15 settings
+curl -fsS http://127.0.0.1:19479/healthz | jq -e .ok >/dev/null
+swaymsg -q "[con_id=$panel_id] kill"
+wait "$client"
+if curl -fsS http://127.0.0.1:19479/healthz >/dev/null 2>&1; then exit 1; fi
 count=$(grep -c 'Orqella native notice' notices.log || true)
 echo "App-owner notifications: $count"
 test "$count" = 6
 if grep -q 'Forbidden notice' notices.log; then exit 1; fi
-echo "Native recovery retired the app view; only app-owner notifications reached D-Bus"
+echo "Native recovery, reload and Home closure preserved the app; last-window closure released the gateway"
+echo "Only app-owner notifications reached D-Bus"
 CHECK
 then
   tail -12 "$tmp/session.log" >&2

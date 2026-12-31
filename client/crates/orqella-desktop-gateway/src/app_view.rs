@@ -1,5 +1,5 @@
-//! One live HTTP response owns all windows of a dashboard document. Holding
-//! one connection per window would exhaust WebKit's per-host connection pool.
+//! A document stream owns pending launches; accepted windows belong to the
+//! native gateway session and survive launcher loss or replacement.
 //! The private listener never returns launch URLs, codes or app cookies.
 use super::*;
 use std::sync::Mutex;
@@ -21,17 +21,21 @@ pub struct AppView {
 pub(super) struct Views {
     opener: RwLock<Option<AppViewOpener>>,
     current: Mutex<HashMap<Uuid, Active>>,
-    document: Mutex<Option<(Uuid, mpsc::Sender<String>)>>,
+    documents: Mutex<HashMap<Uuid, mpsc::Sender<String>>>,
 }
 
 struct Active {
     origin: String,
+    target: Url,
+    accepted: bool,
+    events: mpsc::Sender<String>,
     code: String,
     cookie: Option<String>,
     // Dropping the sender cancels even a launch still waiting for WebKit.
     _cancel: oneshot::Sender<()>,
     focus: Option<mpsc::Sender<()>>,
     confirm: Option<oneshot::Sender<oneshot::Sender<bool>>>,
+    accept: Option<oneshot::Sender<oneshot::Sender<bool>>>,
 }
 
 #[derive(Deserialize)]
@@ -49,11 +53,18 @@ pub(super) enum Command {
     Confirm {
         id: Uuid,
     },
+    Accept {
+        id: Uuid,
+    },
     Close {
         id: Uuid,
     },
     Focus {
         id: Uuid,
+    },
+    Reuse {
+        document: Uuid,
+        url: Url,
     },
 }
 
@@ -96,7 +107,9 @@ impl Views {
     }
 
     fn close(&self, id: Uuid) {
-        self.current.lock().expect("app view").remove(&id);
+        if let Some(active) = self.current.lock().expect("app view").remove(&id) {
+            let _ = active.events.try_send(format!("{id}\n"));
+        }
     }
 
     // Only the document redeeming this specific launch can establish which
@@ -201,9 +214,15 @@ pub(super) async fn native_app_view(
         Command::Watch { document } => {
             let (tx, rx) = mpsc::channel(32);
             tx.try_send("ready\n".to_owned()).expect("new stream");
-            let mut owner = views.document.lock().expect("app document");
-            views.current.lock().expect("app view").clear();
-            *owner = Some((document, tx));
+            let mut documents = views.documents.lock().expect("app documents");
+            documents.retain(|_, tx| !tx.is_closed());
+            if documents.contains_key(&document) {
+                return StatusCode::CONFLICT.into_response();
+            }
+            if documents.len() >= 128 {
+                return StatusCode::TOO_MANY_REQUESTS.into_response();
+            }
+            documents.insert(document, tx);
             let mut live = state.manager.live.clone();
             let stream = futures_util::stream::unfold(rx, |mut rx| async move {
                 rx.recv()
@@ -233,6 +252,28 @@ pub(super) async fn native_app_view(
             }
             return StatusCode::CONFLICT.into_response();
         }
+        Command::Reuse { document, url } => {
+            let documents = views.documents.lock().expect("app documents");
+            let Some(events) = documents.get(&document).filter(|tx| !tx.is_closed()) else {
+                return StatusCode::GONE.into_response();
+            };
+            let mut current = views.current.lock().expect("app view");
+            let Some((id, active)) = current
+                .iter_mut()
+                .find(|(_, a)| a.accepted && a.target == url)
+            else {
+                return StatusCode::NOT_FOUND.into_response();
+            };
+            if !active
+                .focus
+                .as_ref()
+                .is_some_and(|tx| tx.try_send(()).is_ok())
+            {
+                return StatusCode::CONFLICT.into_response();
+            }
+            active.events = events.clone();
+            return axum::Json(serde_json::json!({ "id": id })).into_response();
+        }
         Command::Close { id } => {
             views.close(id);
             return StatusCode::NO_CONTENT.into_response();
@@ -244,6 +285,19 @@ pub(super) async fn native_app_view(
                 .expect("app view")
                 .get_mut(&id)
                 .and_then(|w| w.confirm.take());
+            let (tx, rx) = oneshot::channel();
+            if next.is_some_and(|ack| ack.send(tx).is_ok()) && rx.await == Ok(true) {
+                return StatusCode::NO_CONTENT.into_response();
+            }
+            return StatusCode::CONFLICT.into_response();
+        }
+        Command::Accept { id } => {
+            let next = views
+                .current
+                .lock()
+                .expect("app view")
+                .get_mut(&id)
+                .and_then(|w| w.accept.take());
             let (tx, rx) = oneshot::channel();
             if next.is_some_and(|ack| ack.send(tx).is_ok()) && rx.await == Ok(true) {
                 return StatusCode::NO_CONTENT.into_response();
@@ -274,12 +328,20 @@ pub(super) async fn native_app_view(
     }
     let (cancel, mut cancelled) = oneshot::channel();
     let (confirm, confirmed) = oneshot::channel();
+    let (accept, accepted) = oneshot::channel();
+    let mut target = url.clone();
+    let query: Vec<_> = target
+        .query_pairs()
+        .filter(|(key, _)| key != "__orqella_access")
+        .map(|(key, value)| (key.into_owned(), value.into_owned()))
+        .collect();
+    target.set_query(None);
+    if !query.is_empty() {
+        target.query_pairs_mut().extend_pairs(query);
+    }
     let (events, previous) = {
-        let documents = views.document.lock().expect("app document");
-        let Some((_, events)) = documents
-            .as_ref()
-            .filter(|(d, tx)| *d == document && !tx.is_closed())
-        else {
+        let documents = views.documents.lock().expect("app documents");
+        let Some(events) = documents.get(&document).filter(|tx| !tx.is_closed()) else {
             return StatusCode::GONE.into_response();
         };
         let mut current = views.current.lock().expect("app view");
@@ -290,16 +352,20 @@ pub(super) async fn native_app_view(
             .iter()
             .find(|(_, a)| a.origin == origin)
             .map(|(&id, _)| id)
-            .and_then(|id| current.remove(&id));
+            .and_then(|id| current.remove(&id).map(|active| (id, active)));
         current.insert(
             id,
             Active {
                 origin,
+                target,
+                accepted: false,
+                events: events.clone(),
                 code,
                 cookie: None,
                 _cancel: cancel,
                 focus: None,
                 confirm: None,
+                accept: None,
             },
         );
         (events.clone(), previous)
@@ -328,39 +394,64 @@ pub(super) async fn native_app_view(
         notify,
     ) else {
         views.close(id);
+        if let Some((id, active)) = previous {
+            views.current.lock().expect("app view").insert(id, active);
+        }
         return StatusCode::SERVICE_UNAVAILABLE.into_response();
     };
     // Schedule the new view before retiring the old one so GTK can reuse
     // the same top-level window for a new destination or fresh handoff.
-    drop(previous);
+    if let Some((id, active)) = previous {
+        let _ = active.events.try_send(format!("{id}\n"));
+        drop(active);
+    }
     let (tx, rx) = oneshot::channel();
-    // Disconnect, replacement and loss of the owning HTTP reader all retire
-    // the WebView, including while the initial navigation is in progress.
+    // Until acceptance the originating reader owns the launch. Afterwards,
+    // only explicit close, replacement or native disconnect retires it.
     tokio::spawn(async move {
         let views = &state.manager.views;
-        let run = async {
+        let prepare = async {
             if view.loaded.await.is_err() {
-                return;
+                return false;
             }
             {
                 let mut current = views.current.lock().expect("app view");
                 let Some(active) = current.get_mut(&id).filter(|w| w.cookie.is_some()) else {
-                    return;
+                    return false;
                 };
                 if handoff.is_some() {
                     active.confirm = Some(confirm);
                 }
                 active.focus = Some(view.focus);
+                active.accept = Some(accept);
             }
             if tx.send(()).is_err() {
-                return;
+                return false;
             }
             if handoff.is_some() {
-                let Ok(reply) = confirmed.await else { return };
+                let Ok(reply) = confirmed.await else {
+                    return false;
+                };
                 let ok = (view.navigate)(url).is_ok();
                 if reply.send(ok).is_err() || !ok {
-                    return;
+                    return false;
                 }
+            }
+            let Ok(reply) = accepted.await else {
+                return false;
+            };
+            let mut current = views.current.lock().expect("app view");
+            let Some(active) = current.get_mut(&id) else {
+                return false;
+            };
+            active.accepted = true;
+            reply.send(true).is_ok()
+        };
+        let run = async {
+            tokio::select! {
+                biased;
+                ok = prepare => { if !ok { return; } },
+                _ = events.closed() => return,
             }
             std::future::pending::<()>().await;
         };
@@ -368,13 +459,14 @@ pub(super) async fn native_app_view(
             biased;
             _ = live.changed() => {},
             _ = &mut cancelled => {},
-            _ = events.closed() => {},
             _ = &mut view.closed => {},
             _ = run => {},
         }
-        views.close(id);
+        let last = views.current.lock().expect("app view").remove(&id);
         (view.destroy)();
-        let _ = events.send(format!("{id}\n")).await;
+        if let Some(active) = last {
+            let _ = active.events.try_send(format!("{id}\n"));
+        }
     });
     if rx.await.is_ok() {
         StatusCode::NO_CONTENT.into_response()
@@ -387,6 +479,150 @@ pub(super) async fn native_app_view(
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[tokio::test]
+    async fn accepted_window_survives_launcher_loss_but_pending_launch_does_not() {
+        let gateway = Gateway::start(GatewayConfig::local(0)).await.unwrap();
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let endpoint = format!("{}__orqella/native/app-view", gateway.base_url);
+        let request = |body| {
+            client
+                .post(&endpoint)
+                .header("X-Orqella-Native", gateway.manager.native_token.as_str())
+                .json(&body)
+        };
+        let (events, mut received) = mpsc::unbounded_channel();
+        gateway.set_app_view_opener(Arc::new(move |_, _, handoff, _| {
+            assert!(!handoff);
+            let (ready, loaded) = oneshot::channel();
+            let (keep, closed) = oneshot::channel();
+            let (stop, stopped) = oneshot::channel();
+            let (focus, raised) = mpsc::channel(1);
+            events.send((ready, stopped, raised)).unwrap();
+            Ok(AppView {
+                loaded,
+                closed,
+                focus,
+                navigate: Box::new(|_| panic!("plain launch must not replay navigation")),
+                destroy: Box::new(move || {
+                    drop(keep);
+                    let _ = stop.send(());
+                }),
+            })
+        }));
+        let mut accepted = None;
+        for (mount, accept) in [("ready", true), ("pending", false)] {
+            let origin = gateway
+                .lease_app_origin("local", mount, &format!("{mount}.orqella.localhost"))
+                .await
+                .unwrap();
+            let document = Uuid::new_v4();
+            let id = Uuid::new_v4();
+            let mut stream = request(json!({"action":"watch","document":document}))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(stream.chunk().await.unwrap().unwrap(), "ready\n");
+            let opening = tokio::spawn(
+                request(json!({"action":"open","document":document,"id":id,
+                "url":format!("{origin}?__orqella_access={}", Uuid::new_v4().simple())}))
+                .send(),
+            );
+            let (ready, mut stopped, mut raised) = received.recv().await.unwrap();
+            if accept {
+                gateway
+                    .manager
+                    .views
+                    .current
+                    .lock()
+                    .unwrap()
+                    .get_mut(&id)
+                    .unwrap()
+                    .cookie = Some("orqella_app_access=fixture".into());
+                ready.send(()).unwrap();
+                assert_eq!(opening.await.unwrap().unwrap().status(), 204);
+                assert_eq!(
+                    request(json!({"action":"accept","id":id}))
+                        .send()
+                        .await
+                        .unwrap()
+                        .status(),
+                    204
+                );
+                drop(stream);
+                assert_eq!(
+                    request(json!({"action":"focus","id":id}))
+                        .send()
+                        .await
+                        .unwrap()
+                        .status(),
+                    204
+                );
+                assert!(matches!(
+                    stopped.try_recv(),
+                    Err(oneshot::error::TryRecvError::Empty)
+                ));
+                raised.recv().await.unwrap();
+                let document = Uuid::new_v4();
+                let mut stream = request(json!({"action":"watch","document":document}))
+                    .send()
+                    .await
+                    .unwrap();
+                assert_eq!(stream.chunk().await.unwrap().unwrap(), "ready\n");
+                assert_eq!(
+                    request(json!({"action":"reuse","document":document,
+                    "url":format!("{origin}different")}))
+                    .send()
+                    .await
+                    .unwrap()
+                    .status(),
+                    404
+                );
+                let reused = request(json!({"action":"reuse","document":document,"url":origin}))
+                    .send()
+                    .await
+                    .unwrap();
+                assert_eq!(reused.status(), 200);
+                assert_eq!(
+                    reused.json::<serde_json::Value>().await.unwrap()["id"],
+                    id.to_string()
+                );
+                assert!(
+                    received.try_recv().is_err(),
+                    "reusing must not create another native window"
+                );
+                drop(stream);
+                accepted = Some((id, stopped, raised));
+            } else {
+                // A launch which has not loaded or been accepted must be cancelled.
+                drop(stream);
+                tokio::time::timeout(std::time::Duration::from_secs(5), &mut stopped)
+                    .await
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(opening.await.unwrap().unwrap().status(), 409);
+            }
+        }
+        let (id, mut stopped, mut raised) = accepted.unwrap();
+        raised.recv().await.unwrap();
+        assert!(matches!(
+            stopped.try_recv(),
+            Err(oneshot::error::TryRecvError::Empty)
+        ));
+        assert_eq!(
+            request(json!({"action":"focus","id":id}))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            204
+        );
+        gateway.stop().await;
+        tokio::time::timeout(std::time::Duration::from_secs(5), stopped)
+            .await
+            .unwrap()
+            .unwrap();
+    }
 
     #[tokio::test]
     async fn native_view_owns_only_its_redeemed_grant_and_stops_with_gateway() {
@@ -526,6 +762,42 @@ mod tests {
         assert_eq!(opening.await.unwrap().unwrap().status(), 204);
         assert_eq!(request(confirm.clone()).send().await.unwrap().status(), 204);
         assert_eq!(navigated.await.unwrap().path(), "/panel");
+        assert_eq!(
+            request(json!({"action":"accept","id":id}))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            204
+        );
+        assert_eq!(
+            request(json!({"action":"accept","id":id}))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            409
+        );
+        // A new launcher neither replaces nor owns this accepted app.
+        let next_document = Uuid::new_v4();
+        let mut next_stream = request(json!({"action":"watch","document":next_document}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(next_stream.chunk().await.unwrap().unwrap(), "ready\n");
+        drop(stream);
+        let document = next_document;
+        assert_eq!(
+            request(json!({"action":"reuse","document":document,"url":format!("{origin}panel")}))
+                .send()
+                .await
+                .unwrap()
+                .json::<serde_json::Value>()
+                .await
+                .unwrap()["id"],
+            id.to_string()
+        );
+        raised.recv().await.unwrap();
         notify(" App ".into(), "Notice".into());
         assert_eq!(
             notifications.try_recv().unwrap(),
@@ -557,13 +829,17 @@ mod tests {
         raised.recv().await.unwrap();
         assert_eq!(views.request(host, &path, &headers), Some(owner));
         let mut next = open;
+        next["document"] = json!(document);
         next["id"] = json!(Uuid::new_v4());
         let pending = tokio::spawn(request(next).send());
         let (_ready, cancelled, _, _, _) = received.recv().await.unwrap();
         notify("Stale".into(), String::new());
         assert!(notifications.try_recv().is_err());
         stopped.await.unwrap();
-        assert_eq!(stream.chunk().await.unwrap().unwrap(), format!("{id}\n"));
+        assert_eq!(
+            next_stream.chunk().await.unwrap().unwrap(),
+            format!("{id}\n")
+        );
         assert!(matches!(
             peer_stopped.try_recv(),
             Err(oneshot::error::TryRecvError::Empty)
@@ -578,6 +854,10 @@ mod tests {
         );
         peer_stopped.await.unwrap();
         assert_eq!(pending_peer.await.unwrap().unwrap().status(), 409);
+        assert_eq!(
+            next_stream.chunk().await.unwrap().unwrap(),
+            format!("{other}\n")
+        );
         headers.insert(SET_COOKIE, cookie.clone());
         views.rewrite(owner, &mut headers);
         assert_eq!(headers[SET_COOKIE], cookie);

@@ -14,6 +14,7 @@ research, prototyping, development, integration and completion.
 - [Implementation progress and verification](PROGRESS.md)
 - [Built-in Surface Host implementation and remaining work](SURFACE_HOST.md)
 - [Browser-owned PWA findings and D006 scope decision](PWA_TRANSPORT_FINDINGS.md)
+- [Remembered scoped approval and renewal contract](RENEWAL.md)
 
 ## Repository map
 

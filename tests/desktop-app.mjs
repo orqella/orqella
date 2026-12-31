@@ -26,9 +26,11 @@ const server = createServer((req, res) => {
       res.writeHead(403).end("Unexpected cookie");
       return;
     }
+    const revisit = plainVisits++ > 0;
+    void writeFile("plain-visits", String(plainVisits));
     res.writeHead(200, { "Content-Type": "text/html" }).end(`<!doctype html><h1>Checking plain app</h1><script>
       if (!window.OrqellaClient && !document.cookie &&
-          localStorage.getItem("owner") === ${plainVisits++ ? '"fresh"' : "null"}) {
+          localStorage.getItem("owner") === ${revisit ? '"fresh"' : "null"}) {
         localStorage.setItem("owner", "fresh");
         document.querySelector("h1").textContent = "Isolated plain app";
       }

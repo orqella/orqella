@@ -502,6 +502,9 @@ enum StartupLink {
 
 #[derive(Default)]
 struct AppState {
+    /// Native app windows keep the connection owner alive after Home closes.
+    #[cfg(target_os = "linux")]
+    app_windows: AtomicUsize,
     /// Serialize gateway replacement and origin allocation, not network probes.
     switch: Mutex<()>,
     gateway: Mutex<Option<Gateway>>,
@@ -996,6 +999,10 @@ pub fn run() {
     let app = tauri::Builder::default()
         .manage(state)
         .plugin(tauri_plugin_single_instance::init(|app, argv, _cwd| {
+            if let Some(window) = app.get_webview_window("main") {
+                let _ = window.show();
+                let _ = window.set_focus();
+            }
             handle_deep_links(app, &argv);
         }))
         .plugin(tauri_plugin_deep_link::init())
@@ -1283,12 +1290,41 @@ fn create_main_window(app: &tauri::AppHandle) -> Result<()> {
     }
     let handle = app.clone();
     window.on_window_event(move |event| {
+        #[cfg(target_os = "linux")]
+        if let tauri::WindowEvent::CloseRequested { api, .. } = event
+            && handle
+                .state::<Arc<AppState>>()
+                .app_windows
+                .load(Ordering::SeqCst)
+                > 0
+        {
+            api.prevent_close();
+            if let Some(home) = handle.get_webview_window("main") {
+                let _ = home.hide();
+            }
+            return;
+        }
         if matches!(event, tauri::WindowEvent::Destroyed) {
             dismiss_settings_panel(&handle);
         }
     });
     apply_test_theme(&window);
     Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn retire_hidden_launcher(app: &tauri::AppHandle) {
+    if app
+        .state::<Arc<AppState>>()
+        .app_windows
+        .load(Ordering::SeqCst)
+        == 0
+        && app.get_webview_window("settings").is_none()
+        && let Some(home) = app.get_webview_window("main")
+        && home.is_visible().is_ok_and(|visible| !visible)
+    {
+        let _ = home.close();
+    }
 }
 
 /// Resolve a bundled local page without relying on the remote dashboard URL.
@@ -1674,13 +1710,15 @@ fn open_focus(app: &tauri::AppHandle, query: String) {
     }
     let query = serde_json::json!(query);
     // Recheck in the main document to close the navigation race. A running
-    // desktop may have editors or app windows owned by this very document.
-    let _ = window.eval(format!(r#"
+    // desktop may have editors in this document.
+    let _ = window.eval(format!(
+        r#"
         if (window === top && location.origin === {origin} && location.pathname === "/" &&
             window.OrqellaClient?.client === "desktop" && window.OrqellaShell &&
-            confirm("Open this page in Focus? Unsaved work and application windows may be lost.")) {{
+            confirm("Open this page in Focus? Unsaved dashboard work may be lost.")) {{
             location.assign("/" + {query});
-        }}"#));
+        }}"#
+    ));
 }
 
 fn handle_deep_links(app: &tauri::AppHandle, args: &[String]) {
@@ -1836,6 +1874,8 @@ fn show_settings(app: &tauri::AppHandle) {
                 if !matches!(event, tauri::WindowEvent::Destroyed) {
                     return;
                 }
+                #[cfg(target_os = "linux")]
+                retire_hidden_launcher(&handle);
                 let handle = handle.clone();
                 tauri::async_runtime::spawn(async move {
                     let state = handle.state::<Arc<AppState>>();

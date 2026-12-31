@@ -16,6 +16,11 @@
   function closeWindows() {
     for (const entry of windows.values()) entry.cancel();
   }
+  function leaveLauncher() {
+    for (const entry of windows.values()) {
+      if (!entry.accepted) entry.cancel();
+    }
+  }
   async function watchWindows() {
     const document = crypto.randomUUID();
     const response = await windowCommand({ action: "watch", document });
@@ -39,7 +44,12 @@
       for (;;) windows.get(await line())?.finish();
     })().catch(() => {
       watching = undefined;
-      for (const entry of windows.values()) entry.finish();
+      for (const [id, entry] of windows) {
+        // Losing observation is not evidence that an accepted app closed.
+        // A later launch reacquires its live window through a fresh watcher.
+        if (entry.accepted) windows.delete(id);
+        else entry.cancel();
+      }
     });
     return document;
   }
@@ -64,6 +74,21 @@
         entry.closed = () => { if (!signal.aborted) onClose(); };
         return true;
       }
+      const reused = await windowCommand({ action: "reuse", document, url: target.href }, signal);
+      if (reused.ok) {
+        const { id } = await reused.json();
+        signal.throwIfAborted();
+        const entry = { id, target: target.href, accepted: true,
+          closed: () => { if (!signal.aborted) onClose(); },
+          cancel() {
+            if (windows.delete(id)) windowCommand({ action: "close", id }).catch(() => {});
+          },
+          finish() { if (windows.delete(id)) entry.closed(); },
+        };
+        windows.set(id, entry);
+        return true;
+      }
+      if (reused.status !== 404) return false;
     }
     const id = crypto.randomUUID();
     const cancel = () => {
@@ -87,9 +112,12 @@
       }
       signal.throwIfAborted();
       if (!windows.has(id)) return false;
-      // After acceptance the dashboard document owns the window, not the
-      // module's route. A stale close must not navigate a different page.
+      if (!(await windowCommand({ action: "accept", id }, signal)).ok) return false;
+      signal.throwIfAborted();
+      if (!windows.has(id)) return false;
+      // The native session owns an accepted window, independently of Home.
       signal.removeEventListener("abort", cancel);
+      entry.accepted = true;
       entry.target = target.href;
       entry.closed = () => { if (!signal.aborted) onClose(); };
       return true;
@@ -97,7 +125,7 @@
       if (!entry.closed) cancel();
     }
   }
-  window.addEventListener("pagehide", closeWindows);
+  window.addEventListener("pagehide", leaveLauncher);
   const adapter = Object.freeze({
     version: 1, client: "desktop",
     ...("__SHORTCUT__" ? {
@@ -202,7 +230,7 @@
       clearTimeout(timeout);
       if (session?.privileged === true) notice?.remove();
       else if (session?.privileged === false) {
-        closeWindows();
+        if (session.reconnect_required === true) closeWindows();
         reconnect("Local session ended. Choose Reconnect local service in Desktop Settings. ");
       }
       else reconnect("Local service unavailable. Copy unsaved work before leaving to reconnect. ");

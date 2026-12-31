@@ -19,10 +19,13 @@ The desktop client keeps the hub's existing app-surface contract: a module calls
   The same mount on different machines gets distinct windows. A repeated
   plain launch raises the existing window; a new path or handoff replaces
   only its view. **Close app** (Ctrl+W) closes that app. **Back** (Alt+Left)
-  steps through app history first. Changing dashboard pages leaves accepted
-   windows open. Opening Desktop settings or choosing **Stay** keeps the
-   current page and app windows. Dashboard reload, recovery, gateway
-   retirement and confirmed hub switches retire all views.
+  steps through app history first. Accepted windows survive dashboard page
+  changes, reload, recovery and closure. Closing Home hides its document while
+  app windows keep the native connection alive. Closing the last app retires
+  a hidden Home unless Desktop settings is still open. Reopening Desktop
+  raises Home; relaunching an unchanged app destination raises its live view.
+  Disconnect, Quit, gateway retirement and confirmed hub switches retire apps.
+  A pending launch still belongs to its launching document until acceptance.
   Windows and macOS use `registerFrame` with the
   connected iframe and leased origin before navigating. Dispose the registration
   after failure, cancellation or closure. The gateway rejects path-based apps.
