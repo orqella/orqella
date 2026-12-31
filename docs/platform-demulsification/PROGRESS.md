@@ -1,5 +1,58 @@
 # Implementation evidence
 
+## 31 December 2026 — native Desktop local approval coordinator
+
+The bounded local only native coordinator is in
+`client/desktop/src-tauri/src/approval_coordinator.rs` with only
+`mod approval_coordinator;` added to `client/desktop/src-tauri/src/lib.rs`.
+It owns one `ScopedApprovals` and is compile wired through
+`open_local`/`LocalDaemonTransport`/`DesktopLocalConnection` using existing
+local bootstrap probes and the existing local Home/review/renew endpoints.
+Remote paths return `UnsupportedRemote`; no Serve identity is fabricated.
+
+Identity preflight (fresh local bootstrap, machine/installation and profile
+generation) precedes every keychain credential read/store or network send.
+Review/commit/list/revoke use a native-only Home cookie container with cache
+identity bound to profile generation, verified installation, base URL,
+bootstrap auth fingerprint and parsed session lifetime; 401 invalidates only
+the exact matching cache entry (preserving newer concurrent caches), 403 policy
+denial keeps the cache, safe list reads may refresh once, and writes
+(review/commit/revoke) never replay. Renewal uses a distinct cookie-free client
+with bootstrap proof. Responses are redirect-blocked, length-bounded and
+strictly DTO-validated; the list cap is derived from Core's documented 8 MiB
+`ApprovalStore` serialized bound (valid Core-bounded large lists are accepted,
+oversized responses rejected).
+
+Review results are retained for explicit confirmation; commits are attempted
+once and uncertain results require read-only reconciliation without replay.
+Local Forget returns retained pending purge tokens and remains distinct from
+explicit server revoke; observed `revoked_at` through reconciliation drives
+local pending Forget, and transient failures never mark revoked. Renewal grants
+are opaque single-use handles; consumption is coordinator-owned under fresh
+identity/profile/operation/window-intent/deadline checks, returns only an opaque
+non-serializable redemption request with redacted Debug, invalidates on
+Forget/profile changes, preserves single-use concurrently and prunes consumed
+IDs only after their recorded deadline. Expiry starts conservatively before the
+renew request.
+
+Verification: focused coordinator tests **14 passed, 0 failed, 1 ignored**
+(ignored only for the environment-gated disposable daemon journey); the
+disposable real-daemon local review/commit/renew/reconcile/revoke journey
+passed manually against a temporary `ORQELLA_HOME`, isolated port and module
+with fake keychain/persistence, then removed. Full client workspace:
+**140 passed, 0 failed, 5 ignored** (`orqella-desktop` 81 passed + 1 ignored;
+`orqella-desktop-gateway` 48 + 1 existing ignored; `orqella-desktop-transport`
+11 + 1 existing ignored; two existing integration tests ignored). Client
+`cargo fmt --all -- --check`, `git diff --check`, and strict workspace Clippy
+(`cargo clippy --workspace --all-targets -- -D warnings`) passed.
+
+Explicit boundary: there is **no** Tauri command, UI, window host, deep-link
+launch, advertised capability, real grant redemption host, native checkpoint
+purge bridge/finalize, remote/Serve coordinator support or runtime AppState
+snapshot wiring. `NativeRedemptionRequest` is only a future native-host
+boundary (host must revalidate deadline/current operation immediately before
+one actual redemption, never cache/replay). `open_local` is compile-wired only.
+
 ## 31 December 2026 — native Desktop scoped-approval storage foundation
 
 The first bounded Desktop local-module slice now has native remembered-approval

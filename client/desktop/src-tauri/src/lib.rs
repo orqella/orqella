@@ -2,6 +2,7 @@
 use gtk::prelude::*;
 #[cfg(target_os = "linux")]
 mod app_view;
+mod approval_coordinator;
 mod scoped_approvals;
 mod shortcuts;
 
