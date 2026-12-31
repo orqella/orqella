@@ -47,6 +47,13 @@ visible. No submission is replayed by the manager. Duplicated documents fork
 writable slots; consecutive reloads preserve ancestry until replacement is
 acknowledged. Purge epochs reject late writes from suspended documents.
 
+The handle's `saved()` lists `{ id, updated }` for other matching dirty copies
+after revalidation. `restore(id)` revalidates again and calls the application's
+restore callback with `{ explicit: true }`; automatic ancestry restoration
+uses `{ explicit: false }`. Preserve conflicting in-memory work when importing.
+An explicit restore does not consume its source until a later complete save
+succeeds, and never consumes a source owned by a live window.
+
 `clearOwner()` invalidates all drafts for the verified owner and broadcasts
 the purge before explicit sign-out/disconnect. `close()` only releases the
 manager; ordinary session expiry and document closure preserve saved work.

@@ -82,7 +82,7 @@ export function createCheckpoints({ verify, namespace, notify = () => {} }) {
       const fresh = await check(key);
       if (fresh.binding !== slot.binding || slot.retired || closed ||
           epoch !== await store.epoch(slot.owner, slot.binding)) throw new Error("Checkpoint access changed.");
-      if (!await restore(previous?.state ?? null)) throw new Error("Saved draft could not be restored. Its copy is retained.");
+      if (!await restore(previous?.state ?? null, { explicit: false })) throw new Error("Saved draft could not be restored. Its copy is retained.");
       let pending, writing;
       function save(state, { dirty = true } = {}) {
         let json;
@@ -112,7 +112,38 @@ export function createCheckpoints({ verify, namespace, notify = () => {} }) {
         })().catch(error => { report(error); throw error; }).finally(() => { writing = undefined; });
         return writing;
       }
-      return { save };
+      async function savedRows() {
+        const before = await check(key);
+        if (before.binding !== slot.binding || slot.retired || closed ||
+            epoch !== await store.epoch(slot.owner, slot.binding)) throw new Error("Checkpoint access changed.");
+        const rows = (await store.list()).filter(row => row.destination === namespace && row.slot === key
+          && row.owner === slot.owner && row.binding === slot.binding && row.schema === schema
+          && row.version === version && row.id !== id);
+        const after = await check(key);
+        if (after.binding !== slot.binding || slot.retired || closed ||
+            epoch !== await store.epoch(slot.owner, slot.binding)) throw new Error("Checkpoint access changed.");
+        return rows;
+      }
+      return {
+        save,
+        async saved() {
+          return (await savedRows()).filter(row => row.dirty && row.id !== previous?.id)
+            .sort((a, b) => b.updated - a.updated)
+            .map(({ id, updated }) => ({ id, updated }));
+        },
+        async restore(id) {
+          await writing;
+          const row = (await savedRows()).find(row => row.id === id);
+          if (!row) throw new Error("Saved draft is no longer available for this view.");
+          if (!await restore(row.state, { explicit: true })) {
+            throw new Error("Saved draft could not be restored. Its copy is retained.");
+          }
+          // Application code merges or preserves conflicting in-memory work.
+          // The selected source is consumed only by a later successful save,
+          // and never while another live view owns its root.
+          previous = row;
+        },
+      };
     } catch (error) { slot.retired = true; report(error); throw error; }
   }
   return {

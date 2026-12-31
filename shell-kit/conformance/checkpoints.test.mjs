@@ -73,3 +73,40 @@ test("failed restoration and changed identity retain the original checkpoint", a
   assert.match((await open(page, { restore: false })).error, /could not be restored/);
   assert.equal((await rows(page))[0].state.text, "Retain me");
 });
+
+test("a new window explicitly restores closed work and active copies remain independently writable", async t => {
+  const context = await fixture(t), original = await context.newPage();
+  await original.goto("http://localhost/");
+  await open(original);
+  await original.evaluate(() => slot.save({ text: "Closed work", uncertain: true }));
+  await original.close();
+  const page = await context.newPage();
+  await page.goto("http://localhost/");
+  assert.deepEqual(await open(page), { state: null });
+  const saved = await page.evaluate(() => slot.saved());
+  assert.equal(saved.length, 1);
+  assert.deepEqual(Object.keys(saved[0]).sort(), ["id", "updated"]);
+  await page.evaluate(id => slot.restore(id), saved[0].id);
+  assert.equal(await page.evaluate(() => restored.text), "Closed work");
+  assert.equal((await rows(page)).length, 1);
+  await page.evaluate(() => slot.save({ text: restored.text, uncertain: true }));
+  assert.equal((await rows(page)).length, 1);
+
+  const copy = await context.newPage();
+  await copy.goto("http://localhost/");
+  await open(copy);
+  const active = await copy.evaluate(() => slot.saved());
+  await copy.evaluate(id => slot.restore(id), active[0].id);
+  await copy.evaluate(() => slot.save({ text: "Copy of active work", uncertain: true }));
+  assert.equal((await rows(page)).length, 2);
+  await page.evaluate(() => slot.save({ text: "Original still writable" }));
+  assert.deepEqual((await rows(page)).map(row => row.state.text).sort(), ["Copy of active work", "Original still writable"]);
+
+  const changed = await context.newPage();
+  await changed.goto("http://localhost/");
+  await open(changed, { binding: "another-machine" });
+  assert.deepEqual(await changed.evaluate(() => slot.saved()), []);
+  assert.match(await changed.evaluate(id => slot.restore(id).then(() => "", error => error.message), active[0].id), /no longer available/);
+  await page.evaluate(() => manager.clearOwner());
+  assert.match(await copy.evaluate(() => slot.saved().then(() => "", error => error.message)), /access changed/);
+});

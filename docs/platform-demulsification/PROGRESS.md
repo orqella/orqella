@@ -144,6 +144,23 @@ Consecutive-reload/cross-root UI acceptance passed alongside all 13 backend
 tests, 13 JS unit tests, module/bundle validation and its real-daemon no-download-
 replay journey. Earlier open-item lists above describe their point in time.
 
+## Build saved-work selection
+
+The trusted-host checkpoint handle now lists verified saved-copy metadata and
+explicitly restores a selected copy. Both operations revalidate owner, binding
+and purge generation. Import waits for an in-flight write; a source is retired
+only by a later successful complete save and only while its root is not live.
+
+Dashboard Build offers **Saved work from other windows**. Imports retain
+conflicting current drafts and preserve uncertain submissions. The extended
+real-daemon journey passed closing the old window, importing into a new window
+with its own draft, retaining both, and issuing no further start request.
+The test also now awaits fixture authentication before closing its unlock tab.
+
+Three trusted-host checkpoint browser tests and Kit packaging passed. Dashboard
+syntax checks and all **201 tests** passed. Native connection ownership,
+scoped renewal and platform acceptance remain open.
+
 ## 30 December 2026 — kickoff and normal boot presentation
 
 Owner decisions D001/D002 are accepted: built-in independent hosting; this

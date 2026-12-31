@@ -7,8 +7,12 @@ export function createCheckpoints(options: {
   open(key: string, options: {
     schema: string;
     version?: number;
-    restore(state: unknown): boolean | Promise<boolean>;
-  }): Promise<{ save(state: unknown, options?: { dirty?: boolean }): Promise<void> }>;
+    restore(state: unknown, options: { explicit: boolean }): boolean | Promise<boolean>;
+  }): Promise<{
+    save(state: unknown, options?: { dirty?: boolean }): Promise<void>;
+    saved(): Promise<Array<{ id: string; updated: number }>>;
+    restore(id: string): Promise<void>;
+  }>;
   clearOwner(): Promise<void>;
   close(): Promise<void>;
 };

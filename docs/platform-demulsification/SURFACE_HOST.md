@@ -202,8 +202,9 @@ per-machine tab state. Agent Harness, Files and Terminal now produce checkpoints
 and have real-daemon acceptance journeys. Build consumes the trusted-host
 checkpoint manager in Shell Kit. Its new/edit drafts and uncertain submissions
 remain device-local. Files also restores selection, view mode and virtual-list
-position after checking the directory contents. First-party follow-up (including
-Build recovery after a fully closed window, and native renderer loss) remains
+position after checking the directory contents. Build offers verified saved-work
+selection after closing its window, retaining conflicting drafts. First-party
+follow-up (including native renderer loss) remains
 open; arbitrary forwarded applications own their own state.
 
 ## Remaining before feature discovery
