@@ -19,6 +19,7 @@ test("release lint confines imports, including lazy chunks, to the shipped tree"
 test("release lint distinguishes product UI from shared runtime and native bridge dependencies", () => {
   dashboard("document.querySelector('article'); window.OrqellaClient?.settings?.();");
   checkSource("app.js", "window.__orqellaSessionReady = true;", "official", adapter);
+  checkSource("approvals.js", "global.OrqellaApprovals.mount({});", "official", adapter);
   assert.throws(() => checkSource("app.js", "window.OrqellaSecret()", "official", adapter), /hidden global/);
   checkSource("broker.js", "window.__ORQELLA_MODULE_NESTED=true;", "runtime", adapter);
   for (const source of [
