@@ -74,6 +74,46 @@ independent acceptance completed 31 December 2026):
   the settings deep-link/reload matrix. This is not full M1 physical/
   accessibility acceptance or epic completion.
 
+## 31 December 2026 — local epic integration: grouped settings and D009
+
+The reviewed Dashboard batch and D009 Desktop/Surface Host changes are integrated
+locally without release tags or pushes:
+
+- Core pre-embed commits: `181c0ea` (D009/Surface Host/docs), `24dd2f2`
+  (conformance surfaces reset saved view state before starting at Home) and
+  `b0dacbb` (official `OrqellaApprovals` host-global boundary allowlist).
+- Dashboard commits: `94a7228` (grouped settings, independent Browse apps and
+  D010), `3cf4c02` (Core pin), `b552696` (fleet navigation follows grouped
+  Updates), `7a86689` (Connect attestation) and `92ef5b0` (final Core pin).
+- Core embed commit: `73fe9e0` embeds Dashboard `92ef5b0` in `web/` (Kit
+  `0.1.11`).
+- Pinned hashes: uncompressed Kit tar
+  `931fb543a73021b92dd524acfb9bd4762136bcaf37ebd7ecc031d519d0874d45`;
+  official Kit lock `281e0a7fb278ee9004a5f50f64d3255f01133eed406b1ed0afab25532db3a1b9`;
+  official manifest `ef630a7111ec88fa176bb89dc9d8934f51571d8a640808ca9bc2bf1c77a7939c`;
+  official archive `d506cae374c84d8f0dfc4c1315ff6c376ce834279bdd4ee10160817494036f13`;
+  Atlas manifest `d5c51e462f692a312fad76a1f951aa6dff27fb51fc82e65500e30b7bee4ee151`.
+  Dashboard tree `80a59922b0e6135f7687c1ac7cca35cd33982027c5cd53b9a5bbca0f56661120`.
+- Verification: Dashboard `tests/release.sh` passed with Minisign 2.0.1;
+  `scripts/check-candidate.sh` passed **236 tests**, zero skips/todos, the
+  official package boundary/verification checks, **33 browser scenarios** and
+  simulated desktop/Android/iOS matrix runs; Website exact Core `73fe9e0` gate
+  passed **125 checks**, zero skips/todos, and **60 Python tests**; Mobile exact
+  gate passed **38 checks**, zero skips/todos. Core `cargo fmt --all --check`,
+  strict workspace Clippy, workspace tests (**551 passed, 2 existing ignored**),
+  release build, contract tests (**21 passed**) and boundary tests (**2
+  passed**) passed. Logs are under
+  `/tmp/opencode/platform-demulsification-integration/integration-*.log`.
+- Packaging fixture fixes were confined to test infrastructure: Shell Kit
+  conformance resets saved view state before each surface sequence, Dashboard's
+  fleet navigation driver enters Fleet through Updates, and the official-global
+  allowlist recognizes the existing `OrqellaApprovals` host module.
+
+This remains a local integration batch: no tags, pushes, releases, deployment,
+service restart, physical-device or assistive-technology acceptance; the
+isolated browser preview remains excluded and `views.destinations.v1` is
+unadvertised. M1 final task acceptance and remaining epic gaps stay open.
+
 ## D009 pre-grant app focus
 
 Ordinary root launches can now ask the native owner to focus a freshly verified
