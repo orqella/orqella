@@ -1,5 +1,28 @@
 # Implementation evidence
 
+## D009 pre-grant app focus
+
+Ordinary root launches can now ask the native owner to focus a freshly verified
+exact destination before issuing access. Private paths, templates, handoffs and
+explicit duplicates retain separate-view semantics. Verification failures and
+uncertain native replies stop the activation. Focus does not transfer a new
+close callback or dispose the launcher document.
+
+Mobile's adapter and Android/iOS owners bind matching to the current serving
+machine, target machine, mount, host, configuration binding and Home session
+revision. Only accepted retained views qualify. Mobile uses the existing
+`appWindows` lifetime contract to keep Home's module mounted behind its switcher.
+
+Verification so far: **18 Kit cases**, **36 Mobile adapter cases** and both
+real-daemon Atlas journeys pass. The latter assert that focusing issues no
+additional grant and retains Home. Android builds with **53 JVM cases** passing.
+Fresh exact cross-client pins and iOS native execution remain integration gates.
+
+Website `35b2daf` preserves document slots and app login through interrupted
+renewal. Its exact Core `0eed5fc` gate passed **125 cases**, zero skips/todos,
+and its Python suite passed **60**. Scoped module/card recovery comparisons
+remain stable across a daemon restart without Home.
+
 ## Scoped draft comparison
 
 Module and local-board grants now expose the existing draft comparison routes

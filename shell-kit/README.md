@@ -772,9 +772,9 @@ allow the app to outlive the module that launched it. A native `openApp`
 owns the launch instead of calling `show`. Never try both on failure.
 When `adapter.appWindows` and `adapter.openApp` are both present, keep the
 launcher mounted and omit `onNative` and `onReturn`. An accepted app lives
-in its own window until closed or its native connection session ends.
-Launcher navigation, reload or closure does not own accepted windows.
-Aborting after acceptance detaches callbacks without closing that window.
+in its own native window or retained work view until closed or its connection
+session ends. Launcher navigation, reload or closure does not own accepted
+views. Aborting after acceptance detaches callbacks without closing that view.
 For a native app that takes over the dashboard, pass
 `onNative({title, origin})` to release the launcher after native
 acceptance. Supply `onReturn()` for browser Back or native Close and
@@ -782,10 +782,36 @@ abort the launch controller there. Return to the preceding dashboard
 or shell view; a module page may auto-launch, so offer **Reopen module**
 and **Home** instead of mounting it automatically. Forward never replays
 the app. The kit calls `openApp(app, signal, onClose, confirmHandoff?)` with
-a signal that remains live after acceptance. Invoke `onClose` only for that
-request. For a handoff the adapter must advertise `verifiedHandoff: true`,
-wait for native load, then await `confirmHandoff()` exactly once. Only
-`true` on a still-live request permits opening the destination.
+a signal that remains live after acceptance. `app` contains `{title, url,
+handoff}` and, for a verified focus-capable adapter, the exact `destination`.
+Invoke `onClose` only for that request. For a handoff the adapter must advertise
+`verifiedHandoff: true`, wait for native load, then await `confirmHandoff()`
+exactly once. Only `true` on a still-live request permits opening the
+destination.
+
+When an adapter provides `focusApp(destination, signal)` and the hub advertises
+`apps.destinations.v1`, `presentApp` resolves the app and re-reads
+`GET /api/v1/apps/destination?node=...&mount=...&machine=...` before focusing or
+issuing a grant. The expected machine is `payload.expected.machine`, otherwise
+`info.config.machine_id` for `node: "local"` or `payload.node`. Validate the
+response `node`, `mount`, `host`, `url` and `expected` against the original
+payload and any `payload.expected`. The verified destination contains exactly
+`{hub, node, machine, mount, host, binding}`: `hub` is the serving machine,
+`machine` is the absolute target machine, and `binding` is 64 lowercase hex
+digits. Verification errors and mismatches reject without a grant or legacy
+fallback. A focus hook without `apps.destinations.v1` rejects `unsupported`.
+Adapters without `focusApp` keep the existing flow.
+
+Only an ordinary root launch — no handoff, no nonempty `path_template`, `path`
+absent, empty or `/`, and `duplicate !== true` — calls `focusApp` through the
+existing 15-second client deadline. Only literal `true` means the existing
+exact app was focused: call `onNative({title, origin})` and return without
+requesting `apps.access` or calling `openApp`. Literal `false` proceeds to one
+fresh launch. Errors, timeouts, cancellation and other results reject without
+minting a grant or falling back. Private paths, non-root templates, handoffs
+and `duplicate: true` bypass focus. The fresh verified `expected` binds the
+subsequent `POST /api/v1/apps/access` request, and native `openApp` receives the
+verified `destination` so it records that exact binding.
 
 The kit substitutes `{server_key}` in `path_template` after resolving the
 final origin. It uses a separate, temporary frame for a one-time handoff.

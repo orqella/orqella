@@ -24,6 +24,9 @@ export class HubError extends Error {
   readonly status: number;
   readonly details: unknown;
 }
+export interface AppDestination {
+  hub: string; node: string; machine: string; mount: string; host: string; binding: string;
+}
 export interface Adapter {
   readonly version: 1;
   readonly client: "browser" | "desktop" | "android" | "ios" | "connect";
@@ -41,10 +44,13 @@ export interface Adapter {
     signal?: AbortSignal): Promise<boolean>;
   readonly appUnavailable?: "webview_update" | "transport";
   resolveApp?(app: { mount: string; node: string; host: string }, signal: AbortSignal): string | Promise<string>;
+  /** Focus an existing exact app view. Literal true means focused; false means fresh launch. */
+  focusApp?(destination: AppDestination, signal: AbortSignal): Promise<boolean>;
   readonly verifiedHandoff?: boolean;
   /** Accepted apps live in independent windows owned by this dashboard document. */
   readonly appWindows?: boolean;
-  openApp?(app: { title: string; url: string; handoff: string }, signal: AbortSignal, onClose: () => void,
+  openApp?(app: { title: string; url: string; handoff: string; destination?: AppDestination },
+    signal: AbortSignal, onClose: () => void,
     confirmHandoff?: () => Promise<boolean>): boolean | Promise<boolean>;
   registerFrame?(view: { frame: HTMLIFrameElement; origin: string; kind: "app" | "module" }): () => void;
   fullscreen?(enabled: boolean, signal?: AbortSignal): Promise<boolean>;

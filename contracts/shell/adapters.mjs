@@ -19,7 +19,7 @@ const cases = {
   bookmark: ["setFocusTarget"],
   windowed: ["openApp", "verifiedHandoff", "appWindows"],
   connect: ["sharedOrigin", "transportId", "basePath", "resolveApp", "documentUrl"],
-  mobile: [...mobile, "resolveApp", "openApp", "verifiedHandoff"],
+  mobile: [...mobile, "resolveApp", "focusApp", "openApp", "verifiedHandoff", "appWindows"],
   simulated: ["requireIsolation", "moduleOriginSuffix"],
 };
 assert.deepEqual(new Set(Object.values(cases).flat()), new Set([...adapter.operations, ...adapter.flags]),

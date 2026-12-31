@@ -87,7 +87,7 @@ const profiles = {
 };
 const adapter = {
   version: 1, clients: ["browser", "desktop", "android", "ios", "connect"],
-  operations: ["documentUrl", "resolveApp", "openApp", "registerFrame", "fullscreen", "notify", "settings",
+  operations: ["documentUrl", "resolveApp", "focusApp", "openApp", "registerFrame", "fullscreen", "notify", "settings",
     "openExternal", "download", "disconnect", "switchHub", "openConnectionSettings", "setPullToRefresh",
     "setKeepScreenOn", "setBackgroundKeepAlive", "dashboardChoice", "pagePreference",
     "setFocusTarget", "createFocusShortcut"],
@@ -99,7 +99,8 @@ const sequences = {
   verification: ["active", "paused", "fresh session, inventory and grants", "context or disconnected"],
   worker: ["register", "fetch+port", "http.response or error or cancel", "retire"],
   socket: ["ws.open", "open or error", "ordered messages", "close"],
-  app: ["resolveApp", "apps.access", "optional handoff load + apps.handoff delivered", "destination", "close"],
+  app: ["resolveApp", "optional verified focusApp before grant", "apps.access",
+    "optional handoff load + apps.handoff delivered", "destination", "close"],
   lifecycle: ["preview", "review", "confirm same plan", "verify committed result or reconcile"],
   viewState: ["view-state+port", "verified identity and installation", "restore", "restored outcome",
     "save/discard with sequence ID", "storage acknowledgment or visible error", "retire on withdrawal"],

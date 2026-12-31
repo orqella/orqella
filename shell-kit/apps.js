@@ -96,6 +96,62 @@ export async function resolveApp(payload, { adapter = discoverAdapter(), signal,
   });
 }
 
+const absoluteMachine = value => typeof value === "string" &&
+  /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,95}$/.test(value) && value !== "local";
+const binding = /^[0-9a-f]{64}$/;
+
+function supports(info, feature) {
+  const features = info?.platform?.features;
+  return Array.isArray(features) && features.includes(feature);
+}
+
+function requireDestinations(info) {
+  if (!supports(info, "apps.destinations.v1")) {
+    throw new HubError("unsupported", "Update this hub to verify application destinations.");
+  }
+}
+
+function ordinaryRoot(payload) {
+  return !payload.handoff && !payload.path_template &&
+    (payload.path == null || payload.path === "" || payload.path === "/") &&
+    payload.duplicate !== true;
+}
+
+// Resolve the current descriptor before focusing or issuing a grant. A mismatch
+// or verification failure must never fall back to a legacy launch.
+async function verifyDestination(payload, { hub, info, signal }) {
+  signal.throwIfAborted();
+  const expectedMachine = payload.expected?.machine ??
+    (payload.node === "local" ? info?.config?.machine_id : payload.node);
+  if (!absoluteMachine(expectedMachine)) invalid();
+  const hubMachine = info?.config?.machine_id;
+  if (!absoluteMachine(hubMachine)) invalid();
+  const query = new URLSearchParams({ node: payload.node, mount: payload.mount, machine: expectedMachine });
+  const response = await hub.request(`/api/v1/apps/destination?${query}`, { signal, limit: 4096 });
+  signal.throwIfAborted();
+  if (!response || typeof response !== "object" || Array.isArray(response)) invalid();
+  const canonical = root(payload.url);
+  if (canonical.hostname !== payload.host || canonical.search) invalid();
+  const responseUrl = root(response.url);
+  if (response.node !== payload.node || response.mount !== payload.mount ||
+      response.host !== payload.host || response.host !== responseUrl.hostname ||
+      responseUrl.href !== canonical.href) invalid();
+  const fresh = response.expected;
+  if (!fresh || typeof fresh !== "object" || Array.isArray(fresh) ||
+      !absoluteMachine(fresh.machine) || fresh.machine !== expectedMachine ||
+      typeof fresh.binding !== "string" || !binding.test(fresh.binding)) invalid();
+  if (payload.expected != null &&
+      (fresh.machine !== payload.expected.machine || fresh.binding !== payload.expected.binding)) invalid();
+  if (payload.node === "local" && fresh.machine !== hubMachine) invalid();
+  return {
+    destination: Object.freeze({
+      hub: hubMachine, node: payload.node, machine: fresh.machine,
+      mount: payload.mount, host: payload.host, binding: fresh.binding,
+    }),
+    expected: Object.freeze({ machine: fresh.machine, binding: fresh.binding }),
+  };
+}
+
 function load(frame, url, signal, handoff) {
   signal.throwIfAborted();
   return new Promise((resolve, reject) => {
@@ -122,24 +178,21 @@ function load(frame, url, signal, handoff) {
   });
 }
 
-/** Redeem on the first navigation only. The daemon removes the code before
- * forwarding the untouched path/query to the application. */
-export async function authorizeApp(payload, { hub, info, signal, adapter = discoverAdapter() }) {
-  const app = await resolveApp(payload, { signal, adapter });
+async function authorizeResolved(payload, app, expected, { hub, info, signal, adapter }) {
   signal.throwIfAborted();
-  if (!info?.platform?.features?.includes("apps.access")) {
+  if (!supports(info, "apps.access")) {
     throw new HubError("unsupported", "Update this hub to enable isolated application access.");
   }
-  if (app.handoff && (!info.platform.features.includes("apps.handoff") ||
+  if (app.handoff && (!supports(info, "apps.handoff") ||
       (adapter.openApp && adapter.verifiedHandoff !== true))) {
     throw new HubError("unsupported", "Update the hub and client to verify application sign-in.");
   }
   const { mount, host, node } = payload;
-  if (payload.expected && !info.platform.features.includes("apps.destinations.v1")) {
+  if (expected && !supports(info, "apps.destinations.v1")) {
     throw new HubError("unsupported", "Update this hub to verify application destinations.");
   }
   const grant = await hub.request("/api/v1/apps/access", {
-    method: "POST", body: { host, mount, node, ...(payload.expected && { expected: payload.expected }),
+    method: "POST", body: { host, mount, node, ...(expected && { expected }),
       ...(app.handoff && { handoff: true }) }, signal, limit: 4096,
   });
   signal.throwIfAborted();
@@ -163,6 +216,18 @@ export async function authorizeApp(payload, { hub, info, signal, adapter = disco
   return Object.freeze({ ...app, [first]: launch.href, ...(app.handoff && { confirmHandoff }) });
 }
 
+/** Redeem on the first navigation only. The daemon removes the code before
+ * forwarding the untouched path/query to the application. */
+export async function authorizeApp(payload, { hub, info, signal, adapter = discoverAdapter() }) {
+  const focusApp = adapter.focusApp;
+  const hasFocus = typeof focusApp === "function";
+  if (hasFocus) requireDestinations(info);
+  const app = await resolveApp(payload, { signal, adapter });
+  let expected = payload.expected;
+  if (hasFocus) expected = (await verifyDestination(payload, { hub, info, signal })).expected;
+  return authorizeResolved(payload, app, expected, { hub, info, signal, adapter });
+}
+
 // Keep only an opaque marker in the joint browser history. The iframe's
 // internal navigations come after this entry. Forward cannot relaunch an app.
 function watchBack(signal, onReturn) {
@@ -184,7 +249,29 @@ function watchBack(signal, onReturn) {
 /** The launch signal must outlive the originating module, and be aborted on
  * navigation, session loss or replacement. Retry by remounting the launcher. */
 export async function presentApp(payload, { hub, info, adapter = discoverAdapter(), signal, show, onNative, onReturn }) {
-  const { origin, title, url, handoff, confirmHandoff } = await authorizeApp(payload, { hub, info, signal, adapter });
+  const focusApp = adapter.focusApp;
+  const hasFocus = typeof focusApp === "function";
+  let authorized, destination;
+  if (hasFocus) {
+    requireDestinations(info);
+    const resolved = await resolveApp(payload, { signal, adapter });
+    const verified = await verifyDestination(payload, { hub, info, signal });
+    destination = verified.destination;
+    if (ordinaryRoot(payload)) {
+      const focused = await clientCall(signal, child => focusApp.call(adapter, destination, child));
+      signal.throwIfAborted();
+      if (focused === true) {
+        // Focusing transfers no new ownership or close callback. Keep the
+        // launcher document intact for the native owner's next Home selection.
+        return;
+      }
+      if (focused !== false) throw new HubError("adapter", "The client could not focus this application.");
+    }
+    authorized = await authorizeResolved(payload, resolved, verified.expected, { hub, info, signal, adapter });
+  } else {
+    authorized = await authorizeApp(payload, { hub, info, signal, adapter });
+  }
+  const { origin, title, url, handoff, confirmHandoff } = authorized;
   signal.throwIfAborted();
   if (adapter.openApp) {
     let accepted;
@@ -197,11 +284,12 @@ export async function presentApp(payload, { hub, info, adapter = discoverAdapter
           closed = true;
           onReturn?.();
         };
-        const result = await adapter.openApp({ title, url, handoff }, child, close, handoff ? async () => {
-          if (closed || child.aborted || signal.aborted) return false;
-          verified = await confirmHandoff(child);
-          return verified && !closed;
-        } : undefined);
+        const result = await adapter.openApp({ title, url, handoff, ...(destination && { destination }) },
+          child, close, handoff ? async () => {
+            if (closed || child.aborted || signal.aborted) return false;
+            verified = await confirmHandoff(child);
+            return verified && !closed;
+          } : undefined);
         if (closed) return false;
         if (result === true && !verified) throw new HubError("handoff_failed");
         return result;

@@ -126,6 +126,20 @@ state and pauses access. Renderer/process loss uses D005 checkpoints after
 fresh identity/access validation; retaining a view does not promise unlimited
 native memory.
 
+## D009 — specific navigation opens a separate work view
+
+**Accepted by the owner, 30 December 2026.**
+
+An ordinary launcher activation focuses an existing exact app destination before
+requesting another grant. A specific conversation, deep link or one-time sign-in
+opens a separate view, preserving the existing document and draft. An explicit
+**Open another view** action also requests an independent writable slot.
+
+The owner chose **Separate view** rather than navigating the existing app after
+an unsaved-work prompt. Already issued grants and handoffs cannot be treated as
+delivered merely because another view is open. Changed destination bindings do
+not retarget existing documents.
+
 ## Decisions still needed
 
 - Final supported mobile/PWA transport matrix, informed by physical-device
