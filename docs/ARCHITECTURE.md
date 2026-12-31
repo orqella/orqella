@@ -91,8 +91,11 @@ five minutes and end on revocation. Session-bound HTTP reviews and independently
 authenticated renewal reconstruct local module pages and board cards with current
 grant IDs, and forwarded apps with current mount bindings, using
 `AccessLease::Scoped` rather than a Home session. The store alone never authorizes
-a route. Native/browser owner storage and UI, remote-resource reconstruction and
-standalone host integration remain under development.
+a route. The isolated browser preview has transactional owner storage, explicit
+enrollment UI and separate Home/renewal transports. Its network bridge binds TLS
+to the saved authorized node; an independent identity endpoint checks the machine
+and approval-store installation before credential use. Native owner integration,
+remote-resource reconstruction and standalone work routing remain under development.
 
 Dashboard shells are privileged static applications. The daemon embeds the
 official [`orqella-shell`](https://github.com/orqella/orqella-shell) from the

@@ -53,6 +53,10 @@ copyFileSync(source, join(build, "wasm_js.go"));
 chmodSync(join(build, "wasm_js.go"), 0o644);
 run("patch", ["-p1", "-i", patch]);
 run("patch", ["-p1", "-i", join(root, "wasm-device.patch")]);
+run("patch", ["-p1", "-i", join(root, "wasm-identity.patch")]);
+for (const name of ["identity.go", "identity_js.go", "identity_test.go"]) {
+  copyFileSync(join(root, name), join(build, name));
+}
 
 writeFileSync(
   join(build, "go.mod"),
@@ -64,6 +68,7 @@ require tailscale.com ${TAILSCALE_GO_VERSION}
 `,
 );
 run("go", ["mod", "tidy"]);
+run("go", ["test", "."]);
 run("go", ["build", "-trimpath", "-o", join(vendor, "main.wasm"), "."], {
   env: { ...process.env, GOOS: "js", GOARCH: "wasm" },
 });

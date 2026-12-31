@@ -405,6 +405,12 @@ impl ApprovalStore {
         URL_SAFE_NO_PAD.encode(rand::random::<[u8; 32]>())
     }
 
+    pub fn installation(&self) -> Result<Uuid> {
+        let state = self.state.lock().expect("approval store");
+        state.available()?;
+        Ok(state.data.installation)
+    }
+
     pub fn list(&self) -> Result<Vec<Approval>> {
         let state = self.state.lock().expect("approval store");
         state.available()?;

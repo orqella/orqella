@@ -33,6 +33,7 @@ const preconditions = {
   "approvals.review": "current dashboard session revision, independently verified local/Serve transport, absolute hub identity and fresh local module binding",
   "approvals.commit": "unexpired session-bound review; reverify transport and resource; same action and credential reconcile one result",
   "approvals.renew": "renewal credential plus fresh original transport/device identity and module approval binding; local transport also needs current bootstrap proof; never grants Home access",
+  "approvals.identity": "fresh verified transport identity; local transport also needs current bootstrap proof; returns only the current machine and approval-store installation",
   "pages.access": "dashboard session revision, serving machine, verified destination and enabled page; one-use code expires after 30 seconds",
   "instances.resolve": "checked source installation and grants, verified compatible same-module target revision; never retry actions",
   "instances.access": "dashboard session revision, serving machine and reviewed member receipts; edits require current group revision",

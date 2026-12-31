@@ -2,8 +2,9 @@
 
 Implementation contract for D003/D006. Resource continuity and durable storage
 are implemented. Reviewed enrollment and scoped renewal now have HTTP handlers for
-local modules, forwarded apps and local-card boards. Trusted client UI/storage,
-remote-resource renewal and physical-device support remain open.
+local modules, forwarded apps and local-card boards. The isolated browser preview
+now has trusted enrollment UI/storage and a pinned transport adapter. Standalone
+work routing, remote-resource renewal and physical-device support remain open.
 
 ## Implemented durable store
 
@@ -55,6 +56,12 @@ receipt and renewal credential, fresh original transport identity and a fresh
 module binding. Local connection owners additionally supply the current local
 bootstrap proof. No Home cookie is required. Serve renewal checks the current
 login, node identity and browser policy.
+
+`GET /__orqella/approvals/v1/identity` requires the same marker and independently
+verified transport (including current local bootstrap proof for local callers).
+It returns only the absolute machine and approval-store installation, with
+`no-store`. The connection owner checks these before sending any saved credential.
+It neither creates a Home session nor lists remembered approvals.
 
 Successful renewal reconstructs current module instance/grant IDs and a
 five-minute `AccessLease::Scoped`, then issues a 30-second single-use page code.
@@ -209,6 +216,12 @@ before restoring or displaying private checkpoints after reconnect.
    renewable scoped routing. Remote-resource reconstruction remains open.
 4. Native and isolated-browser connection-owner storage, single-flight renewal,
    lifecycle events and explicit Disconnect/Forget.
+   The isolated browser implementation now persists pending actions and receipts,
+   reconciles an uncertain commit by reading its original action, and shares
+   in-flight renewal only within one view slot. Its trusted preview UI supports
+   review/commit, status checks and local Forget. Its adapter separates Home and
+   renewal jars, pins the verified network node and checks machine/installation.
+   Native owners and routing the resulting view grants remain open.
 5. Trusted standalone host startup and restoration, including offline host assets.
 6. Migration that keeps user content and application-owned storage, with explicit
    review for new authority and no credential copying into work origins.

@@ -1,5 +1,38 @@
 # Implementation evidence
 
+## Browser approval owner and pinned transport
+
+Dashboard `b16ca2a` adds remembered-access inventory and explicit receipt-bound
+revocation to Access & devices. Its full suite passed 202 cases, with the one
+initially skipped real-daemon case passing separately (203 total).
+
+Website's isolated connection preview now supports destination review/commit,
+read-only reconciliation after an uncertain response, status checks and local
+Forget. Pending credentials are persisted before commit; duplicate clicks never
+replay a commit. Device/epoch-bound transactions, per-action tombstones, quotas
+and failed-deletion retry preserve earlier records and prevent late restoration.
+Independent view slots receive independent single-use renewal codes.
+
+The private adapter separates Home and renewal cookie jars, bounds control
+responses and rejects redirects. Core exposes only machine/store installation
+through a marker-gated, independently authenticated identity route. The patched
+WASM adds current peer identity and pinned TLS: it selects the exact authorized
+node address and rechecks that mapping after TLS, rather than resolving a saved
+display name again. Its pure Go identity checks and actual-WASM initialization
+checks pass without joining a real network.
+
+Verification: **550 Rust workspace tests passed**, two existing Minisign-CLI
+ignores; strict Clippy/formatting passed. Kit checks cover 264 operations and
+134 Dashboard paths. Website device/owner/hub/offline/WASM/transport checks passed
+**56 cases, zero skips**; Python site/build checks passed **60** with this Core
+worktree explicitly selected. The phone-width enrollment journey uses the real
+worker, store and HTTP parser with controlled network/hub replies.
+
+Still open: isolated work-origin routing and grant delivery, checkpoint purge
+integration, native owner storage, remote-resource verification, and actual
+network/Android/iPhone acceptance. The preview remains excluded from public
+deployment and does not advertise completed standalone PWA support.
+
 ## Local boards and forwarded-app renewal
 
 Reviewed destinations now use one typed module/app/board contract, advertised as

@@ -22,6 +22,13 @@ build tool: the website's Pages workflow runs it, then copies the generated
   enrollment on the isolated connection origin. Omission keeps the existing
   ephemeral registration default. Persistence and user consent belong to that
   trusted host; this flag does not grant hub/app access.
+- `wasm-identity.patch` and `identity*.go` add `peerIdentity(host)` and
+  `dialTLSPinned(host, port, stableNodeID, callbacks)` for remembered access.
+  Identity comes from the current authorized network map while Running.
+  Pinned TLS dials that node's exact address, verifies the DNS certificate and
+  rechecks the mapping before returning a stream. Unknown, ambiguous or replaced
+  identities pause access. The builder runs the pure identity-selection tests;
+  the WASM smoke test checks both APIs without joining a network.
 
 Generated files are not committed; `vendor/` and `.build/` are gitignored.
 
@@ -35,7 +42,7 @@ npm test          # load the built WASM and assert the patched API exists
 
 `scripts/vendor.mjs` pins the `@tailscale/connect` version.
 `scripts/build-wasm.mjs` pins the Tailscale Go version and applies
-`wasm-dial-tls.patch` and `wasm-device.patch`.
+`wasm-dial-tls.patch`, `wasm-device.patch` and `wasm-identity.patch`.
 
 Gateway transport and UI tests live in the website repository
 (`website/tests/`), next to the code they exercise.

@@ -536,6 +536,10 @@ pub fn router(state: Arc<AppState>) -> Router {
             post(app_access::remembered::revoke),
         )
         .route(
+            "/__orqella/approvals/v1/identity",
+            get(app_access::remembered::identity),
+        )
+        .route(
             "/__orqella/approvals/v1/renew",
             post(app_access::remembered::renew),
         )
@@ -887,7 +891,10 @@ fn requires_marker(method: &Method, path: &str) -> bool {
     matches!(*method, Method::GET | Method::HEAD)
         && (matches!(
             path,
-            "/api/v1/update/check" | "/api/v1/module-index" | "/api/v1/shell/peer-status"
+            "/api/v1/update/check"
+                | "/api/v1/module-index"
+                | "/api/v1/shell/peer-status"
+                | "/__orqella/approvals/v1/identity"
         ) || path.ends_with("/fs/dirs")
             || (path.starts_with("/api/v1/nodes/")
                 && (path.ends_with("/capabilities")

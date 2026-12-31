@@ -1,4 +1,4 @@
-//! Explicit module approval and independently authenticated scoped renewal.
+//! Explicit destination approval and independently authenticated scoped renewal.
 //! Trusted connection owners call these endpoints; work documents never get
 //! renewal credentials or permission to create another remembered approval.
 use super::*;
@@ -184,6 +184,30 @@ async fn module_binding(
 
 fn store(state: &AppState) -> Option<&ApprovalStore> {
     state.approvals.as_ref()
+}
+
+pub(in crate::http) async fn identity(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+) -> Response {
+    let Some((_, transport)) = transport(&state, &headers).await else {
+        return denied();
+    };
+    if matches!(transport, Transport::Local)
+        && !headers.get("x-orqella-bootstrap").is_some_and(|value| {
+            constant_time_eq(value.as_bytes(), state.bootstrap_token.as_bytes())
+        })
+    {
+        return denied();
+    }
+    let Some(installation) = store(&state).and_then(|store| store.installation().ok()) else {
+        return paused();
+    };
+    (
+        [(header::CACHE_CONTROL, "no-store")],
+        Json(json!({ "machine": state.config().machine_id, "installation": installation })),
+    )
+        .into_response()
 }
 
 pub(in crate::http) async fn review(

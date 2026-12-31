@@ -127,6 +127,19 @@ cat "$(dirname "$0")/identity"
     let renewal = json!({ "receipt": receipt, "credential": credential }).to_string();
     headers.remove(header::COOKIE);
     headers.remove("x-orqella-session-revision");
+    let identity = harness
+        .request(
+            Method::GET,
+            "/__orqella/approvals/v1/identity",
+            headers.clone(),
+            None,
+        )
+        .await;
+    assert_eq!(identity.status(), StatusCode::OK);
+    assert_eq!(
+        body_json(identity).await,
+        json!({ "machine": harness.state.config().machine_id, "installation": receipt["installation"] })
+    );
     let response = harness
         .request(
             Method::POST,
@@ -209,6 +222,18 @@ cat "$(dirname "$0")/identity"
         .state
         .update_config(|config| config.tailnet.browser_control = false)
         .unwrap();
+    assert_eq!(
+        harness
+            .request(
+                Method::GET,
+                "/__orqella/approvals/v1/identity",
+                headers.clone(),
+                None
+            )
+            .await
+            .status(),
+        StatusCode::FORBIDDEN
+    );
     assert_eq!(
         harness
             .request(

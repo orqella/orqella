@@ -34,8 +34,13 @@
   identity (also current bootstrap proof for local owners). Renewed pages retain
   module/card-only routing; forwarded apps bind the complete current mount and
   never replay login handoffs during renewal. Board deletion/recreation and
-  membership changes require new review. Trusted client UI/storage and remote-resource renewal are still
-  in development. See the [implementation contract](platform-demulsification/RENEWAL.md).
+  membership changes require new review. The isolated browser preview keeps
+  credentials in its trusted worker's transactional store and uses distinct
+  Home/renewal cookie jars. Its pinned TLS bridge checks the authorized network
+  node and exact address; the independent identity route checks the current
+  machine/store installation without granting Home access. Native owner and
+  remote-resource renewal remain in development.
+  See the [implementation contract](platform-demulsification/RENEWAL.md).
 - Opening `/` returns the shell or entry page without granting access or setting a cookie.
   A browser has either full shell access or none. Run `orqella open` on the
   hub to exchange the local bootstrap capability, use a native client with

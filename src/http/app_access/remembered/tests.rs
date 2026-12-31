@@ -132,6 +132,32 @@ fn owner_headers(state: &AppState) -> HeaderMap {
     headers
 }
 
+#[tokio::test]
+async fn owner_identity_requires_current_independent_proof_and_matches_the_receipt() {
+    let (_root, state, home) = fixture().await;
+    let path = "/__orqella/approvals/v1/identity";
+    let denied = request(&state, &home, Method::GET, path, Value::Null).await;
+    assert_eq!(denied.status(), StatusCode::FORBIDDEN);
+    let headers = owner_headers(&state);
+    let response = request(&state, &headers, Method::GET, path, Value::Null).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
+    let identity = json_body(response).await;
+    let (receipt, _) = enroll(&state, &home).await;
+    assert_eq!(
+        identity,
+        json!({ "machine": "studio", "installation": receipt.installation })
+    );
+    let mut unmarked = headers;
+    unmarked.remove("x-orqella");
+    assert_eq!(
+        request(&state, &unmarked, Method::GET, path, Value::Null)
+            .await
+            .status(),
+        StatusCode::FORBIDDEN
+    );
+}
+
 async fn page(state: &Arc<AppState>, grant: Value) -> HeaderMap {
     let host = url::Url::parse(grant["origin"].as_str().unwrap())
         .unwrap()
