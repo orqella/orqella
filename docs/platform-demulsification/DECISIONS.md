@@ -76,12 +76,23 @@ sign-out and revocation clear affected checkpoints. Never silently evict unsaved
 drafts: storage limits or unavailable storage must be visible, with the current
 document retained. Duplicate views own independent writable slots.
 
+## D006 — isolated remembered browser connection
+
+**Accepted by the owner, 30 December 2026.**
+
+Keep full browser-owned PWA independence in this milestone. Add a dedicated
+trusted connection origin and explicit remembered-browser device enrollment.
+Persistent connection credentials must be isolated from app/module documents.
+The owner accepts the additional deployment, migration and device-testing scope;
+system-Tailscale-only independence is not the chosen milestone reduction.
+
+This authorizes design and implementation, not production DNS/deployment changes,
+silent credential persistence or a claim of physical-device support. Preserve
+existing app storage through a reviewed migration and validate cold start,
+multiple windows, revocation and controller loss before advertising the mode.
+
 ## Decisions still needed
 
-- D004 implementation commitment: dedicated trusted browser connection origin
-  with remembered device state, or a scoped milestone deferral. See
-  [PWA transport findings](PWA_TRANSPORT_FINDINGS.md). Awaiting owner input;
-  the full-independence target remains in effect.
 - Final supported mobile/PWA transport matrix, informed by physical-device
   experiments and D004's scope/complexity review.
 - Release/distribution actions after implementation and platform acceptance.

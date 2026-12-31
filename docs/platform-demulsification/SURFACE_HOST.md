@@ -201,7 +201,8 @@ The conformance modules exercise drafts, uncertain submissions and complete
 per-machine tab state. Agent Harness, Files and Terminal now produce checkpoints
 and have real-daemon acceptance journeys. Build consumes the trusted-host
 checkpoint manager in Shell Kit. Its new/edit drafts and uncertain submissions
-remain device-local. First-party follow-up (including Files selection/scroll,
+remain device-local. Files also restores selection, view mode and virtual-list
+position after checking the directory contents. First-party follow-up (including
 Build recovery after a fully closed window, and native renderer loss) remains
 open; arbitrary forwarded applications own their own state.
 
@@ -215,7 +216,7 @@ Direct test entries support local/verified remote modules, boards and forwarded 
 - Native client launch/connection ownership and default Home launcher behavior.
 - Durable scoped approval and renewal under D003.
 - Remaining first-party restoration and native renderer-loss acceptance.
-- [D004 browser-owned transport product choice](PWA_TRANSPORT_FINDINGS.md) and
+- [D004/D006 isolated browser-owned transport](PWA_TRANSPORT_FINDINGS.md) and
   physical-device acceptance.
 
 This is working incremental implementation, not completion of M2–M4 or a PWA

@@ -46,7 +46,10 @@ to the implementation review; no new cryptographic scheme is proposed.
 This adds a hosted-origin/deployment and persistent-device-login commitment.
 It should not be silently folded into a longer-lived app grant.
 
-## Owner choice required
+## Owner choice — D006
+
+The owner chose **option 1**, full browser independence, on 30 December 2026.
+The options below preserve the decision context.
 
 1. **Keep full browser-owned independence in this milestone** and authorize
    the dedicated trusted connection-origin/persistent-device work. This best
@@ -56,6 +59,7 @@ It should not be silently folded into a longer-lived app grant.
    destinations and independently renewable PWAs on an already reachable
    system route. Embedded-bridge-only icons retain a stated Mobile dependency.
 
-No decision is recorded yet. Native connection ownership, durable scoped
-renewal and first-party recovery still have independent implementation work.
+The additional trusted-origin and remembered-device scope is approved.
+Native connection ownership, durable scoped renewal and first-party recovery
+still have independent implementation work.
 Neither option waives physical-device acceptance.

@@ -13,7 +13,7 @@ research, prototyping, development, integration and completion.
 - [Settings migration inventory](SETTINGS_MAP.md)
 - [Implementation progress and verification](PROGRESS.md)
 - [Built-in Surface Host implementation and remaining work](SURFACE_HOST.md)
-- [Browser-owned PWA findings and pending product choice](PWA_TRANSPORT_FINDINGS.md)
+- [Browser-owned PWA findings and D006 scope decision](PWA_TRANSPORT_FINDINGS.md)
 
 ## Repository map
 

@@ -52,6 +52,7 @@ const source = join(
 copyFileSync(source, join(build, "wasm_js.go"));
 chmodSync(join(build, "wasm_js.go"), 0o644);
 run("patch", ["-p1", "-i", patch]);
+run("patch", ["-p1", "-i", join(root, "wasm-device.patch")]);
 
 writeFileSync(
   join(build, "go.mod"),
@@ -66,6 +67,12 @@ run("go", ["mod", "tidy"]);
 run("go", ["build", "-trimpath", "-o", join(vendor, "main.wasm"), "."], {
   env: { ...process.env, GOOS: "js", GOARCH: "wasm" },
 });
+// Resolve the runtime in the build module: automatic toolchain selection must
+// agree with the compiler which produced main.wasm.
+const goRoot = execFileSync("go", ["env", "GOROOT"], { cwd: build, encoding: "utf8" }).trim();
+copyFileSync(join(goRoot, "lib/wasm/wasm_exec.js"), join(vendor, "wasm_exec.js"));
+copyFileSync(join(root, "worker-client.js"), join(vendor, "worker-client.js"));
+copyFileSync(join(goRoot, "LICENSE"), join(vendor, "LICENSE.go"));
 rmSync(join(vendor, "LICENSE.tailscale"), { force: true });
 copyFileSync(
   join(modCache, `tailscale.com@${TAILSCALE_GO_VERSION}`, "LICENSE"),

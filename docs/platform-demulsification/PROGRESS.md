@@ -99,6 +99,51 @@ journey passed in Chromium with a deterministic login fixture. See
 [PWA findings and the pending owner choice](PWA_TRANSPORT_FINDINGS.md).
 No release promise has been reduced and no physical-device support is claimed.
 
+## D006 — remembered browser connection foundation
+
+The owner chose full browser independence, including a dedicated trusted
+connection origin and explicit persistent-device enrollment. That decision is
+recorded as D006; the earlier pending-choice entry above is historical.
+
+The first actual-WASM worker experiment found that the upstream JS package
+imports DOM-dependent terminal code. Core now packages a separate DOM-free
+loader and its matching Go runtime. The rebuilt client initializes in Chromium
+SharedWorker, exposes the existing stream APIs, and remains available to a
+second window after the first closes. A narrow config flag opts explicitly
+remembered devices into persistent registration; omission stays ephemeral.
+
+Website's separate `connection-host/` preview owns enrollment and lifecycle.
+The public-site build excludes it. Its builder pins a dedicated origin.
+Remembered state is transactional and bounded; Forget retires its generation,
+failed writes stop the runtime, and corrupt state requires explicit recovery.
+An origin-wide lock prevents two worker versions using one saved device.
+
+Seven deterministic browser journeys passed for consent, cold document and
+full browser-process restart, owner-window loss, disconnect, late-writer
+rejection, storage failure, corrupt storage, origin isolation, version exclusion
+and phone/desktop controls. The actual-WASM test does not log in; the lifecycle
+tests substitute network login while exercising the real worker and database.
+Website Python checks passed 60 tests. Current library documentation was
+unavailable through Context7 (authentication required); implementation used the
+pinned source, local declarations and existing project APIs.
+
+This is a connection foundation, not full PWA acceptance. Isolated work origins,
+scoped routing and renewal, migration, offline host assets, real-network and
+physical-device acceptance are still required.
+
+Website's broader source suite passed **76 tests**, with the existing packaged
+two-dashboard journey skipped because its signed package inputs were absent.
+The no-skip release gate remains mandatory; its Core runner now builds the
+actual worker runtime before acceptance. Cross-repository pins are still an
+integration task.
+
+Files selection/scroll follow-up is implemented: the saved view mode and
+virtual-list position restore after the list mounts; selection is filtered
+against current directory entries and cleared on a root/folder change.
+Consecutive-reload/cross-root UI acceptance passed alongside all 13 backend
+tests, 13 JS unit tests, module/bundle validation and its real-daemon no-download-
+replay journey. Earlier open-item lists above describe their point in time.
+
 ## 30 December 2026 — kickoff and normal boot presentation
 
 Owner decisions D001/D002 are accepted: built-in independent hosting; this

@@ -83,6 +83,12 @@ if [[ -z ${PLAYWRIGHT_MODULE:-} ]]; then
 fi
 test "$(jq -er .version "$(dirname "$PLAYWRIGHT_MODULE")/package.json")" = "$version"
 test -x "$CHROMIUM_PATH"
+if [[ $client == connect ]]; then
+  # The worker acceptance uses the real patched runtime, not a skipped source
+  # probe. Build it before the browser suite, and reuse it for the site artifact.
+  (cd gateway-wasm && npm ci && npm run build && npm test)
+  export ORQELLA_GATEWAY_VENDOR="$PWD/gateway-wasm/vendor"
+fi
 cd "$source_dir"
 node --test --test-reporter=tap "${tests[@]}" | tee "$tmp/client.tap"
 grep -qx '# skipped 0' "$tmp/client.tap"
