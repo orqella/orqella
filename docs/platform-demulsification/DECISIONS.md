@@ -110,6 +110,22 @@ Live documents and draft schema migration remain separately checked.
 The owner chose **Keep approvals** rather than requiring fresh review after
 every application update, including affected board cards.
 
+## D008 — retained native Mobile work-view switcher
+
+**Accepted by the owner, 30 December 2026.**
+
+Native Mobile retains independent app and board views behind a compact in-app
+switcher. Returning to an already open destination brings its existing view
+forward; closing is explicit. Home Screen shortcuts open the requested
+destination directly, without making Home the renewal path.
+
+The owner chose **In-app switcher** over OS-level windows first or replacing
+the current work view on each navigation. Switching views is not sign-out,
+revocation or permission to replay a handoff. Device lock conceals retained
+state and pauses access. Renderer/process loss uses D005 checkpoints after
+fresh identity/access validation; retaining a view does not promise unlimited
+native memory.
+
 ## Decisions still needed
 
 - Final supported mobile/PWA transport matrix, informed by physical-device

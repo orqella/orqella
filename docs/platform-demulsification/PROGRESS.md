@@ -1,5 +1,24 @@
 # Implementation evidence
 
+## D008 native work-view presentation
+
+The owner chose the retained in-app Mobile switcher (D008). Android now keeps
+separate keyed renderers through view/Home selection and closes entries
+explicitly. A disposable API-35 emulator journey passed with two production
+app WebViews: independent drafts, original document identity, unchanged viewport
+and scroll, no repeated page loads, and sibling retention after Close.
+The Android app and native bridge built; **47 JVM tests** passed.
+
+The corresponding iOS retained-view presentation and coordinator regression
+test are implemented locally. Swift syntax passes for **19 files**; native
+compilation and the iPhone simulator suite await the owner-approved manual CI
+run. This is live-view switching, not completion of lock/endpoint rebinding,
+renderer-loss checkpoint restoration or native standalone renewal.
+
+Website `2065854` and Mobile `7b4a44f` passed exact Core `5f13294` integration
+with **111** and **30** checks respectively, zero skips/todos. Native switcher
+changes need their own final pinned gate and acceptance evidence.
+
 ## Per-view module broker transport
 
 Kit's optional trusted-host transport now owns initial module HTML, inline
