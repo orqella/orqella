@@ -592,13 +592,17 @@ Crash/failure recovery:
 
 - Core IndexedDB v2→v3 is additive: all existing `views` rows remain exactly
   recoverable. Rows without `purgeScope` are explicitly legacy/unscoped.
-- Embedded Dashboard compatibility caveat: Core `web/` remains at Dashboard
-  `92ef5b0`, whose bundled `js/recovery-store.js` still opens
-  `orqella-view-recovery-v1` at version 2. Core now serves the v3 asset to
-  Surface Host pages on the same daemon origin, so once a v3 page has upgraded
-  that origin's database, the old bundled Dashboard v2 draft code fails to open
-  it (`VersionError`). Updating the embedded Dashboard's vendored Kit is a
-  separate release-gated batch and was deliberately not done here.
+- Embedded Dashboard same-origin compatibility is resolved in this integration:
+  Core `web/` now points to Dashboard `549476d`, which aligned its vendored
+  Kit runtime and `kit.lock.json` together from Core `e7d4f0d`'s exact local
+  `0.1.11` archive, including `checkpoints.js` and `recovery-store.js`
+  (`344dd2c63d4f3e06a3c1d6e37261a5a3c4f21d71cdde20cc9235e311716ae663`). Its
+  browser regressions preserve a v2 Build draft through a same-origin Surface
+  Host v3 upgrade, restore and save it in rendered Build, and preserve drafts
+  in both Dashboard-first/Surface-Host-first orders; **238 Dashboard tests**
+  passed with zero skips/todos. This is a verified local milestone alignment,
+  not a signed public Kit release; the verification gate is unchanged and the
+  public release remains separately user-authorized.
 - Website approval-store v1 data is preserved; existing active/tombstone
   records are readable. Existing remembered approvals with receipts can derive
   a new scope for future writes, but their pre-existing cookie/checkpoint rows

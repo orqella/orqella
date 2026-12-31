@@ -37,12 +37,22 @@ device/owner suite passed, and Python passed **61 tests**. Website's builder
 pins the exact Core `shell-kit/recovery-store.js` SHA-256
 `344dd2c63d4f3e06a3c1d6e37261a5a3c4f21d71cdde20cc9235e311716ae663`.
 
+The same-origin v2/v3 recovery incompatibility was then resolved locally by
+Dashboard `549476d`: it aligned all vendored Kit runtime files and
+`kit.lock.json` together from Core `e7d4f0d`'s exact local `0.1.11` archive
+(`e68af23e54b680ba526770c9de55d436b99a8afa9275c344faf73fe86dc4a14d`),
+including `checkpoints.js` and `recovery-store.js` (`344dd2c6...`). Its browser
+regressions preserve a real v2 Build draft through Surface Host v3 upgrade and
+bidirectional Dashboard/Surface Host opens; the full Dashboard suite passed
+**238 tests, zero skips/todos**, the local candidate/release verifier passed,
+and Connect attestation was regenerated for tree
+`e7566ede9b55b9f03bdfeffb32e4293288bcc8ec11719bea1b69168679b2bfc5`
+(archive `481bbf3c72dae11de653345d43dd8c547a0fa320a6e481f968718f0615c34414`).
+This commit embeds that Dashboard; the signed public Kit release remains
+separately awaiting user authorization and `scripts/verify-kit.sh` is unchanged.
+
 Standalone destination hosting and deployment remain open. No Kit version bump,
-tag, release, or vendored Dashboard change was made. Embedded Dashboard
-`92ef5b0` keeps its old v2 `js/recovery-store.js`; because Core serves the new v3
-asset on the same daemon origin, old Dashboard draft storage cannot open a DB
-already upgraded to v3 (`VersionError`). That incompatible embedded-client
-upgrade remains a separate release-gated follow-up, not part of this slice.
+tag, or release was made.
 
 
 ## D010 startup and small settings pages
