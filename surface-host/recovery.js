@@ -2,10 +2,44 @@ import { mount, sameModuleDocument } from "./surfaces.js";
 import { openRecoveryStore, MAX_CHECKPOINT } from "./recovery-store.js";
 
 const uuid = value => typeof value === "string" && /^[a-f0-9-]{36}$/.test(value);
+const scopeUuid = value => typeof value === "string"
+  && /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/.test(value)
+  && value !== "00000000-0000-0000-0000-000000000000";
 const digest = value => typeof value === "string" && /^[a-f0-9]{64}$/.test(value);
 const schemaName = value => typeof value === "string" && /^[a-zA-Z0-9_.-]{1,96}$/.test(value);
+const identifier = /^[A-Za-z0-9][A-Za-z0-9._-]{0,95}$/;
+const board = /^(?!\.{1,2}$)[A-Za-z0-9._-]{1,80}$/;
+const exact = (value, keys) => value && typeof value === "object" && !Array.isArray(value)
+  && Object.keys(value).length === keys.length && keys.every(key => Object.hasOwn(value, key));
+function validatePurgeScope(value) {
+  if (!exact(value, ["version", "installation", "approval", "generation", "device", "destination"])
+      || value.version !== 1 || !scopeUuid(value.installation) || !scopeUuid(value.approval)
+      || !scopeUuid(value.generation) || !scopeUuid(value.device)
+      || !exact(value.destination, ["kind", "id"])
+      || !["module", "app", "board"].includes(value.destination.kind)
+      || typeof value.destination.id !== "string"
+      || !(value.destination.kind === "board" ? board : identifier).test(value.destination.id)) {
+    throw new Error("Draft purge scope could not be verified.");
+  }
+  return {
+    version: 1, installation: value.installation, approval: value.approval,
+    generation: value.generation, device: value.device,
+    destination: { kind: value.destination.kind, id: value.destination.id },
+  };
+}
+const scopeKey = value => JSON.stringify([
+  "orqella-purge-scope-v1", value.installation, value.approval,
+  value.generation, value.device, value.destination.kind, value.destination.id,
+]);
+function sameScope(a, b) {
+  if (a === undefined && b === undefined) return true;
+  if (a === undefined || b === undefined) return false;
+  try { return scopeKey(validatePurgeScope(a)) === scopeKey(validatePurgeScope(b)); }
+  catch { return false; }
+}
 
-export function createRecovery({ hub, destination, notify }) {
+export function createRecovery({ hub, destination, notify, requirePurgeScope = false }) {
+  if (typeof requirePurgeScope !== "boolean") throw new Error("Invalid draft recovery options.");
   const store = openRecoveryStore();
   const source = uuid(history.state?.orqellaView) ? history.state.orqellaView : null;
   const candidates = [...new Set([source,
@@ -36,9 +70,11 @@ export function createRecovery({ hub, destination, notify }) {
       else lifetime.signal.addEventListener("abort", resolve, { once: true });
     })).catch(failure);
   const channel = new BroadcastChannel("orqella-view-recovery-v1");
-  let closed = false, owner;
+  let closed = false, owner, pageScope;
   const principal = hub.request("/api/v1/views/recovery").then(value => {
     if (!digest(value.owner)) throw new Error("Draft owner could not be verified.");
+    if (Object.hasOwn(value, "purgeScope")) pageScope = validatePurgeScope(value.purgeScope);
+    else if (requirePurgeScope) throw new Error("Draft purge scope could not be verified.");
     owner = value.owner;
     return owner;
   });
@@ -53,15 +89,41 @@ export function createRecovery({ hub, destination, notify }) {
     if (!dirty()) return;
     event.preventDefault(); event.returnValue = "";
   }, { signal: lifetime.signal });
+  const stableEpoch = () => store.epoch(owner, undefined, pageScope);
+  async function requireStable(epoch) {
+    if (pageScope && await store.purgeStatus(pageScope) !== "none") {
+      throw new Error("Saved drafts were cleared or access ended.");
+    }
+    if (epoch !== await stableEpoch()) {
+      throw new Error("Saved drafts were cleared or access ended.");
+    }
+  }
   async function purge(scope, broadcast = true) {
+    if (Object.hasOwn(scope, "purgeScope")) {
+      const value = validatePurgeScope(scope.purgeScope);
+      for (const document of documents) {
+        if (document.purgeScope && sameScope(document.purgeScope, value)) document.revoke();
+      }
+      const result = await store.purgeScope(value);
+      if (broadcast) channel.postMessage({ type: "purge", purgeScope: value });
+      return result;
+    }
     for (const document of documents) {
       if (document.owner === scope.owner && (!scope.binding || document.binding === scope.binding)) document.revoke();
     }
     await store.invalidate(scope);
     if (broadcast) channel.postMessage({ type: "purge", ...scope });
+    return undefined;
   }
   channel.onmessage = ({ data }) => {
-    if (data?.type === "purge" && digest(data.owner) && (!data.binding || digest(data.binding))) {
+    if (data?.type !== "purge") return;
+    if (Object.hasOwn(data, "purgeScope")) {
+      let value;
+      try { value = validatePurgeScope(data.purgeScope); } catch { return; }
+      void purge({ purgeScope: value }, false).catch(failure);
+      return;
+    }
+    if (digest(data.owner) && (!data.binding || digest(data.binding))) {
       void purge(data, false).catch(failure);
     }
   };
@@ -87,15 +149,22 @@ export function createRecovery({ hub, destination, notify }) {
         if (value.type === "access") {
           if (module.recovery_id ? module.recovery_id !== value.module.recovery_id
             : module.permission_revision !== value.module.permission_revision) {
-            if (record.owner) void purge({ owner: record.owner, binding: record.binding }).catch(failure);
+            if (record.owner) void purge(record.purgeScope
+              ? { purgeScope: record.purgeScope } : { owner: record.owner, binding: record.binding }).catch(failure);
             else record.revoke();
           } else module = value.module;
         }
         if (value.type === "paused") paused = true;
         if (value.type === "resumed") paused = false;
         if (value.type === "replaced") { retired = true; port?.close(); }
-        if (value.type === "unavailable" && record.owner) {
-          void purge({ owner: record.owner, binding: record.binding }).catch(failure);
+        if (value.type === "unavailable") {
+          // Only a terminal peer withdrawal/revocation may fence the whole
+          // approval. Transient unavailability or a single-card failure keeps
+          // the checkpoint for later verified revalidation.
+          if (record.owner && value.withdrawal) {
+            void purge(record.purgeScope
+              ? { purgeScope: record.purgeScope } : { owner: record.owner, binding: record.binding }).catch(failure);
+          } else record.revoke();
         }
         if (value.type === "closed" || value.type === "loading") {
           epoch++; busy = false; restored = false;
@@ -106,6 +175,7 @@ export function createRecovery({ hub, destination, notify }) {
     };
     documents.add(record);
     async function verify() {
+      await principal;
       const rows = await hub.target(node.id).modules(life.signal);
       const current = rows.find(row => row.id === module.id);
       if (!sameModuleDocument(module, current)) throw new Error("Draft belongs to a different installation.");
@@ -116,8 +186,14 @@ export function createRecovery({ hub, destination, notify }) {
         },
       });
       if (!digest(result.owner) || !digest(result.binding)) throw new Error("Could not verify draft identity.");
+      let scope;
+      if (Object.hasOwn(result, "purgeScope")) scope = validatePurgeScope(result.purgeScope);
+      if (requirePurgeScope && !scope) throw new Error("Draft purge scope could not be verified.");
+      if (pageScope) {
+        if (!scope || !sameScope(scope, pageScope)) throw new Error("Draft purge scope could not be verified.");
+      } else if (scope) pageScope = scope;
       module = current;
-      return result;
+      return { owner: result.owner, binding: result.binding, ...(scope ? { purgeScope: scope } : {}) };
     }
     function reply(message) { if (!retired && port) port.postMessage(message); }
     window.addEventListener("message", event => {
@@ -136,21 +212,27 @@ export function createRecovery({ hub, destination, notify }) {
         const verified = await verify();
         if (retired || closed || generation !== epoch) return;
         Object.assign(record, verified); owner = verified.owner;
-        const storageEpoch = await store.epoch(record.owner, record.binding);
+        const fence = async () => record.purgeScope ? await store.purgeStatus(record.purgeScope) : "none";
+        const epochOf = () => store.epoch(record.owner, record.binding, record.purgeScope);
+        const storageEpoch = await epochOf();
+        if (await fence() !== "none") throw new Error("Saved drafts were cleared.");
         const rows = await store.list();
         if (retired || closed || generation !== epoch) return;
         const priorIds = (await sources).map(source => `${source}:${slot}`);
         if (retired || closed || generation !== epoch) return;
         previous = [id, ...priorIds].map(id => rows.find(row => row.id === id && row.destination === identity)).find(Boolean);
         if (previous && (previous.owner !== record.owner || previous.binding !== record.binding ||
+            !sameScope(previous.purgeScope, record.purgeScope) ||
             previous.schema !== schema || previous.version !== version)) {
           throw new Error("Saved draft identity, installation or schema changed. The saved copy has been retained.");
         }
-        stamp = { owner: record.owner, binding: record.binding, schema, version };
+        stamp = { owner: record.owner, binding: record.binding, schema, version,
+          ...(record.purgeScope ? { purgeScope: record.purgeScope } : {}) };
         // Revalidate after the asynchronous disk read, before releasing contents.
         const fresh = await verify();
-        if (fresh.owner !== record.owner || fresh.binding !== record.binding) throw new Error("Draft access changed.");
-        if (storageEpoch !== await store.epoch(record.owner, record.binding)) throw new Error("Saved drafts were cleared.");
+        if (fresh.owner !== record.owner || fresh.binding !== record.binding ||
+            !sameScope(fresh.purgeScope, record.purgeScope)) throw new Error("Draft access changed.");
+        if (await fence() !== "none" || storageEpoch !== await epochOf()) throw new Error("Saved drafts were cleared.");
         if (retired || closed || generation !== epoch) return;
         record.dirty = !!previous?.dirty;
         port.onmessage = ({ data }) => {
@@ -170,10 +252,12 @@ export function createRecovery({ hub, destination, notify }) {
           queue = queue.then(async () => {
             if (retired || closed || generation !== epoch) return;
             if (data.type === "discard") {
-              await store.remove(row => row.id === id && row.owner === record.owner);
+              await store.remove(row => row.id === id && row.owner === record.owner
+                && sameScope(row.purgeScope, record.purgeScope));
               if (savedPrevious && savedPrevious.root !== root && navigator.locks) {
                 await navigator.locks.request(`orqella-view:${savedPrevious.root}`, { ifAvailable: true }, lock =>
-                  lock && store.remove(row => row.id === savedPrevious.id && row.owner === record.owner));
+                  lock && store.remove(row => row.id === savedPrevious.id && row.owner === record.owner
+                    && sameScope(row.purgeScope, record.purgeScope)));
               }
               previous = undefined; record.dirty = false;
             } else {
@@ -219,9 +303,13 @@ export function createRecovery({ hub, destination, notify }) {
       const roots = await sources;
       if (!roots.length) return [];
       await principal;
+      const token = await stableEpoch();
+      await requireStable(token);
       const rows = (await store.list()).filter(row => roots.includes(row.root) && row.owner === owner &&
         row.destination === identity && row.module === moduleId && row.machine !== machine(currentNode) &&
+        sameScope(row.purgeScope, pageScope) &&
         row.slot === JSON.stringify([row.machine, moduleId, recoverySlot]));
+      await requireStable(token);
       if (!rows.length) return [];
       const nodes = await hub.nodes(signal), members = [];
       for (const row of rows.slice(0, 16)) {
@@ -237,11 +325,18 @@ export function createRecovery({ hub, destination, notify }) {
             method: "POST", signal, body: { target: { node: id, machine: row.machine, module: moduleId },
               expected: { instance: module.instance_id, grants: module.grant_ids } },
           });
-          if (checked.owner === owner && checked.binding === row.binding) members.push({ node, module });
+          let checkedScope;
+          if (Object.hasOwn(checked, "purgeScope")) checkedScope = validatePurgeScope(checked.purgeScope);
+          if (pageScope && (!checkedScope || !sameScope(checkedScope, pageScope))) {
+            throw new Error("Draft purge scope could not be verified.");
+          }
+          if (checked.owner === owner && checked.binding === row.binding
+              && sameScope(checkedScope ?? pageScope, row.purgeScope)) members.push({ node, module });
           else notify("A saved machine's installation or access changed. Its draft was not restored.");
         } catch { if (!signal.aborted) notify("A saved machine could not be verified. Its checkpoint is retained."); }
       }
       signal.throwIfAborted();
+      await requireStable(token);
       return members;
     },
     async discardAll() {
@@ -251,8 +346,12 @@ export function createRecovery({ hub, destination, notify }) {
     },
     async saved() {
       await principal;
-      return (await store.list()).filter(row => row.owner === owner && row.destination === identity && row.root !== root)
-        .map(({ root, updated, machine, module }) => ({ root, updated, machine, module }));
+      const token = await stableEpoch();
+      await requireStable(token);
+      const rows = (await store.list()).filter(row => row.owner === owner && row.destination === identity
+        && row.root !== root && sameScope(row.purgeScope, pageScope));
+      await requireStable(token);
+      return rows.map(({ root, updated, machine, module }) => ({ root, updated, machine, module }));
     },
     restore(root) {
       if (!uuid(root)) return;

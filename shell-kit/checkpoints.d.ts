@@ -1,8 +1,27 @@
+export interface PurgeScope {
+  version: 1;
+  installation: string;
+  approval: string;
+  generation: string;
+  device: string;
+  destination: { kind: "module" | "app" | "board"; id: string };
+}
 export function clearCheckpoints(owner: string): Promise<void>;
+export function clearCheckpointScope(scope: PurgeScope): Promise<{
+  state: "cleared";
+  scope: PurgeScope;
+  unscopedRetained: number;
+}>;
 export function createCheckpoints(options: {
   namespace: string;
-  verify(key: string): Promise<{ owner: string; binding: string; machine?: string }>;
+  verify(key: string): Promise<{
+    owner: string;
+    binding: string;
+    machine?: string;
+    purgeScope?: PurgeScope;
+  }>;
   notify?(message: string): void;
+  requirePurgeScope?: boolean;
 }): {
   open(key: string, options: {
     schema: string;
@@ -14,5 +33,10 @@ export function createCheckpoints(options: {
     restore(id: string): Promise<void>;
   }>;
   clearOwner(): Promise<void>;
+  clearScope(scope: PurgeScope): Promise<{
+    state: "cleared";
+    scope: PurgeScope;
+    unscopedRetained: number;
+  }>;
   close(): Promise<void>;
 };

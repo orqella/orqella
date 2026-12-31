@@ -1,5 +1,50 @@
 # Implementation evidence
 
+## 31 December 2026 — Core checkpoint purge scope and Core integration
+
+Core's scoped checkpoint storage, HTTP scope metadata, and trusted-host managers
+are implemented for remembered approvals:
+
+- `shell-kit/recovery-store.js` / `.d.ts`: additive v3 IndexedDB storage with
+  versioned owner/binding/origin/scope epochs, permanent pending/cleared scope
+  fences, exact-scope purge across bindings, transactional stale-writer
+  rejection, idempotent same-token origin-purge operations, pending-origin
+  rejection from public `epoch()`, and capacity preservation without eviction.
+- `shell-kit/checkpoints.js` / `.d.ts`: optional verified `purgeScope`
+  propagation, explicit `requirePurgeScope` remembered mode, exact-scope
+  save/saved/restore fencing, slot-only explicit discard, `clearScope` /
+  `clearCheckpointScope`, and exact-scope broadcast retirement while preserving
+  Home/native owner behavior.
+- `surface-host/recovery.js`: server-returned scope propagation without guessing,
+  `requirePurgeScope` option, stable owner/origin/scope epoch checks around
+  pending list/network verification, terminal-withdrawal-only scoped purge, and
+  preservation of drafts across transient unavailable/expiry/offline paths.
+- `src/http/app_access/pages.rs` and remembered-approval tests expose exact
+  scoped `purgeScope` metadata derived from the verified lease, with kind-
+  specific board/product validation by the parallel HTTP batch.
+- `docs/platform-demulsification/CHECKPOINT_PURGE_SCOPE.md` records the
+  contract, migration, limitations, and evidence.
+
+Parent independently ran all **39** scoped plus real-daemon recovery tests with
+a source-match daemon successfully. Local Core validation: `cargo fmt --all
+--check`, `cargo clippy --workspace --all-targets -- -D warnings`, and
+`cargo test --workspace` passed (**555 passed, 2 existing ignored, 0 failed**);
+`git diff --check`, shell-kit boundary/declaration checks, and contract tests
+passed (**23 passed**). Parent accepted the Website coordinator/build slice
+after source review and independent tests: the corrected scoped-renewal journey
+and full Website suite passed **139 tests, zero skips/todos**, the 31-case
+device/owner suite passed, and Python passed **61 tests**. Website's builder
+pins the exact Core `shell-kit/recovery-store.js` SHA-256
+`344dd2c63d4f3e06a3c1d6e37261a5a3c4f21d71cdde20cc9235e311716ae663`.
+
+Standalone destination hosting and deployment remain open. No Kit version bump,
+tag, release, or vendored Dashboard change was made. Embedded Dashboard
+`92ef5b0` keeps its old v2 `js/recovery-store.js`; because Core serves the new v3
+asset on the same daemon origin, old Dashboard draft storage cannot open a DB
+already upgraded to v3 (`VersionError`). That incompatible embedded-client
+upgrade remains a separate release-gated follow-up, not part of this slice.
+
+
 ## D010 startup and small settings pages
 
 Dashboard `72fba6c` implements **Resume last workspace** by default and

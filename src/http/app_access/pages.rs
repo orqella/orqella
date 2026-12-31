@@ -560,6 +560,81 @@ async fn authorized(
     guard_stream(result, Some(owner))
 }
 
+fn valid_board_destination(id: &str) -> bool {
+    // Mirrors the authoritative dashboard ID rules and recovery-store board
+    // identifier: leading punctuation is allowed, but "." and ".." are not.
+    !id.is_empty()
+        && id != "."
+        && id != ".."
+        && id.chars().count() <= 80
+        && id
+            .chars()
+            .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_' | '.'))
+}
+
+fn purge_scope_descriptor(
+    receipt: crate::approvals::Receipt,
+    device: uuid::Uuid,
+    kind: &str,
+    id: &str,
+) -> Option<Value> {
+    if receipt.installation.is_nil()
+        || receipt.id.is_nil()
+        || receipt.generation.is_nil()
+        || device.is_nil()
+    {
+        return None;
+    }
+    let valid = match kind {
+        "board" => valid_board_destination(id),
+        "module" | "app" => util::validate_module_id(id).is_ok(),
+        _ => false,
+    };
+    if !valid {
+        return None;
+    }
+    Some(json!({
+        "version": 1,
+        "installation": receipt.installation.to_string(),
+        "approval": receipt.id.to_string(),
+        "generation": receipt.generation.to_string(),
+        "device": device.to_string(),
+        "destination": { "kind": kind, "id": id },
+    }))
+}
+
+// Derived only from the live verified approval lease and its checked resource.
+// Never accepts a request-supplied scope or exposes approval credentials.
+fn purge_scope(approval: &crate::approvals::ApprovalLease) -> Option<Value> {
+    let receipt = approval.receipt;
+    let scope = approval.scope();
+    let (kind, id) = match &scope.resource {
+        crate::approvals::Resource::Module { id, .. } => ("module", id),
+        crate::approvals::Resource::App { mount, .. } => ("app", mount),
+        crate::approvals::Resource::Board { id, .. } => ("board", id),
+    };
+    purge_scope_descriptor(receipt, scope.owner.device, kind, id)
+}
+
+async fn with_purge_scope(response: Response, purge_scope: Value) -> Response {
+    if response.status() != StatusCode::OK {
+        return response;
+    }
+    let (mut parts, body) = response.into_parts();
+    let Ok(bytes) = axum::body::to_bytes(body, MAX_REQUEST_BYTES).await else {
+        return *denied();
+    };
+    let Ok(mut value) = serde_json::from_slice::<Value>(&bytes) else {
+        return *denied();
+    };
+    value["purgeScope"] = purge_scope;
+    let Ok(bytes) = serde_json::to_vec(&value) else {
+        return *denied();
+    };
+    parts.headers.remove(header::CONTENT_LENGTH);
+    Response::from_parts(parts, Body::from(bytes))
+}
+
 async fn dispatch(
     state: &Arc<AppState>,
     page: &Page,
@@ -588,10 +663,17 @@ async fn dispatch(
         return *denied();
     }
     if path == "/api/v1/views/recovery" && request.method() == Method::GET {
-        return match surface_host::recovery_identity(state, &page.owner) {
-            Some(owner) => Json(json!({ "owner": owner })).into_response(),
-            None => *denied(),
+        let Some(owner) = surface_host::recovery_identity(state, &page.owner) else {
+            return *denied();
         };
+        let mut response = json!({ "owner": owner });
+        if let AccessLease::Scoped { approval, .. } = &page.owner {
+            let Some(purge_scope) = purge_scope(approval) else {
+                return *denied();
+            };
+            response["purgeScope"] = purge_scope;
+        }
+        return Json(response).into_response();
     }
     if path == "/api/v1/views/module/recovery" && request.method() == Method::POST {
         let Ok(body) = axum::body::to_bytes(request.into_body(), MAX_REQUEST_BYTES).await else {
@@ -623,7 +705,15 @@ async fn dispatch(
         let Some(selected) = selected.filter(|p| p.peer.is_none() && p.current(state)) else {
             return *denied();
         };
-        return surface_host::entries::recovery_for(state.clone(), selected.owner, input).await;
+        let response =
+            surface_host::entries::recovery_for(state.clone(), selected.owner.clone(), input).await;
+        let AccessLease::Scoped { approval, .. } = &selected.owner else {
+            return response;
+        };
+        let Some(purge_scope) = purge_scope(approval) else {
+            return *denied();
+        };
+        return with_purge_scope(response, purge_scope).await;
     }
     if let Scope::Group(group) = &page.scope
         && !matches!(
@@ -871,4 +961,52 @@ async fn fleet_link_tracks_verified_node_and_live_instance() {
     fleet.changed = true;
     state.set_fleet_peers(vec![fleet]);
     assert!(page.link_target(&state).is_none());
+}
+
+#[cfg(test)]
+#[test]
+fn purge_scope_accepts_board_ids_outside_module_identifier_rules() {
+    let receipt = crate::approvals::Receipt {
+        installation: uuid::Uuid::new_v4(),
+        id: uuid::Uuid::new_v4(),
+        generation: uuid::Uuid::new_v4(),
+        action: uuid::Uuid::new_v4(),
+    };
+    let device = uuid::Uuid::new_v4();
+    for board_id in ["-board.v1", "_work", ".hidden"] {
+        let descriptor = purge_scope_descriptor(receipt, device, "board", board_id).unwrap();
+        assert_eq!(
+            descriptor,
+            json!({
+                "version": 1,
+                "installation": receipt.installation.to_string(),
+                "approval": receipt.id.to_string(),
+                "generation": receipt.generation.to_string(),
+                "device": device.to_string(),
+                "destination": { "kind": "board", "id": board_id },
+            })
+        );
+        assert!(purge_scope_descriptor(receipt, device, "module", board_id).is_none());
+        assert!(purge_scope_descriptor(receipt, device, "app", board_id).is_none());
+    }
+    assert!(purge_scope_descriptor(receipt, device, "module", "work-1").is_some());
+    let max_board = format!("_{}", "a".repeat(79));
+    assert_eq!(max_board.len(), 80);
+    assert!(purge_scope_descriptor(receipt, device, "board", &max_board).is_some());
+    for bad in ["", ".", "..", "bad id", &"a".repeat(81)] {
+        assert!(
+            purge_scope_descriptor(receipt, device, "board", bad).is_none(),
+            "board id {bad:?} must be rejected"
+        );
+    }
+    let mut nil_receipt = receipt;
+    nil_receipt.installation = uuid::Uuid::nil();
+    assert!(purge_scope_descriptor(nil_receipt, device, "module", "probe").is_none());
+    nil_receipt = receipt;
+    nil_receipt.id = uuid::Uuid::nil();
+    assert!(purge_scope_descriptor(nil_receipt, device, "module", "probe").is_none());
+    nil_receipt = receipt;
+    nil_receipt.generation = uuid::Uuid::nil();
+    assert!(purge_scope_descriptor(nil_receipt, device, "module", "probe").is_none());
+    assert!(purge_scope_descriptor(receipt, uuid::Uuid::nil(), "module", "probe").is_none());
 }

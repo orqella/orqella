@@ -121,6 +121,24 @@ async fn enroll_destination(
     (receipt, credential)
 }
 
+fn expected_purge_scope(state: &Arc<AppState>, receipt: Receipt, kind: &str, id: &str) -> Value {
+    let record = state
+        .approvals
+        .as_ref()
+        .unwrap()
+        .get(receipt)
+        .unwrap()
+        .unwrap();
+    json!({
+        "version": 1,
+        "installation": receipt.installation.to_string(),
+        "approval": receipt.id.to_string(),
+        "generation": receipt.generation.to_string(),
+        "device": record.scope.owner.device.to_string(),
+        "destination": { "kind": kind, "id": id },
+    })
+}
+
 fn owner_headers(state: &AppState) -> HeaderMap {
     let mut headers = HeaderMap::new();
     headers.insert(header::HOST, "orqella.localhost:9477".parse().unwrap());
@@ -328,10 +346,29 @@ async fn scoped_recovery_uses_the_original_principal_and_exact_authorized_module
     let home_response = request(&state, &home, Method::POST, path, body.clone()).await;
     assert_eq!(home_response.status(), StatusCode::OK);
     let home_binding = json_body(home_response).await;
+    assert!(home_binding.get("purgeScope").is_none());
+    assert_eq!(home_binding.as_object().unwrap().len(), 2);
+    let home_owner_response = request(
+        &state,
+        &home,
+        Method::GET,
+        "/api/v1/views/recovery",
+        Value::Null,
+    )
+    .await;
+    assert_eq!(home_owner_response.status(), StatusCode::OK);
+    let home_owner = json_body(home_owner_response).await;
+    assert!(home_owner.get("purgeScope").is_none());
+    assert_eq!(home_owner.as_object().unwrap().len(), 1);
+    let expected_scope = expected_purge_scope(&state, receipt, "module", "probe");
     state.end_session(session(&state, &home).unwrap().id());
     let scoped_response = request(&state, &scoped, Method::POST, path, body.clone()).await;
     assert_eq!(scoped_response.status(), StatusCode::OK);
-    assert_eq!(json_body(scoped_response).await, home_binding);
+    let scoped_recovery = json_body(scoped_response).await;
+    assert_eq!(scoped_recovery["owner"], home_binding["owner"]);
+    assert_eq!(scoped_recovery["binding"], home_binding["binding"]);
+    assert_eq!(scoped_recovery["purgeScope"], expected_scope);
+    assert_eq!(scoped_recovery.as_object().unwrap().len(), 3);
     let owner = json_body(
         request(
             &state,
@@ -344,6 +381,8 @@ async fn scoped_recovery_uses_the_original_principal_and_exact_authorized_module
     )
     .await;
     assert_eq!(owner["owner"], home_binding["owner"]);
+    assert_eq!(owner["purgeScope"], expected_scope);
+    assert_eq!(owner.as_object().unwrap().len(), 2);
     for target in [
         json!({ "node": "local", "machine": "other", "module": "probe" }),
         json!({ "node": "other", "machine": "studio", "module": "probe" }),
@@ -358,7 +397,7 @@ async fn scoped_recovery_uses_the_original_principal_and_exact_authorized_module
             StatusCode::OK
         );
     }
-    let mut stale = body;
+    let mut stale = body.clone();
     stale["expected"]["instance"] = json!(uuid::Uuid::new_v4());
     assert_ne!(
         request(&state, &scoped, Method::POST, path, stale)
@@ -366,6 +405,98 @@ async fn scoped_recovery_uses_the_original_principal_and_exact_authorized_module
             .status(),
         StatusCode::OK
     );
+    let mut injected = body;
+    injected["purgeScope"] = expected_scope.clone();
+    assert_eq!(
+        request(&state, &scoped, Method::POST, path, injected)
+            .await
+            .status(),
+        StatusCode::BAD_REQUEST
+    );
+}
+
+#[tokio::test]
+async fn recovery_purge_scope_reuses_renewal_and_changes_for_fresh_approval() {
+    let (_root, state, headers) = fixture().await;
+    let (first_receipt, first_credential) = enroll(&state, &headers).await;
+    let first_expected = expected_purge_scope(&state, first_receipt, "module", "probe");
+    for _ in 0..2 {
+        let response = renew_record(&state, first_receipt, &first_credential).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let page_headers = page(&state, json_body(response).await).await;
+        let response = request(
+            &state,
+            &page_headers,
+            Method::GET,
+            "/api/v1/views/recovery",
+            Value::Null,
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(json_body(response).await["purgeScope"], first_expected);
+    }
+
+    let (fresh_receipt, fresh_credential) = enroll(&state, &headers).await;
+    assert_ne!(fresh_receipt.id, first_receipt.id);
+    assert_ne!(fresh_receipt.generation, first_receipt.generation);
+    let fresh_expected = expected_purge_scope(&state, fresh_receipt, "module", "probe");
+    assert_ne!(fresh_expected, first_expected);
+    assert_eq!(
+        fresh_expected["installation"],
+        first_expected["installation"]
+    );
+    assert_eq!(fresh_expected["destination"], first_expected["destination"]);
+    let response = renew_record(&state, fresh_receipt, &fresh_credential).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let page_headers = page(&state, json_body(response).await).await;
+    let response = request(
+        &state,
+        &page_headers,
+        Method::GET,
+        "/api/v1/views/recovery",
+        Value::Null,
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let recovered = json_body(response).await;
+    assert_eq!(recovered["purgeScope"], fresh_expected);
+    assert_ne!(recovered["purgeScope"], first_expected);
+}
+
+#[tokio::test]
+async fn invalid_purge_scope_destination_cannot_enter_existing_approval_validation() {
+    let (_root, state, headers) = fixture().await;
+    let (receipt, _) = enroll(&state, &headers).await;
+    let store = state.approvals.as_ref().unwrap();
+    let mut base = store.get(receipt).unwrap().unwrap().scope;
+    for resource in [
+        Resource::Module {
+            id: "..".into(),
+            approval: "a".repeat(64),
+        },
+        Resource::Board {
+            id: ".".into(),
+            epoch: uuid::Uuid::new_v4(),
+            cards: vec![],
+        },
+        Resource::App {
+            mount: "bad id".into(),
+            binding: "b".repeat(64),
+        },
+    ] {
+        base.resource = resource;
+        assert!(
+            store
+                .remember(
+                    uuid::Uuid::new_v4(),
+                    base.clone(),
+                    "Invalid".into(),
+                    &ApprovalStore::new_credential(),
+                )
+                .is_err()
+        );
+    }
+    assert_eq!(store.list().unwrap().len(), 1);
 }
 
 #[tokio::test]
@@ -703,6 +834,17 @@ async fn remembered_board_rebuilds_cards_after_restart_and_preserves_order_and_n
     let grant = json_body(response).await;
     assert_eq!(grant["title"], "Renamed");
     let page_headers = page(&state, grant).await;
+    let expected_scope = expected_purge_scope(&state, receipt, "board", "work");
+    let response = request(
+        &state,
+        &page_headers,
+        Method::GET,
+        "/api/v1/views/recovery",
+        Value::Null,
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(json_body(response).await["purgeScope"], expected_scope);
     let response = request(
         &state,
         &page_headers,
@@ -749,6 +891,29 @@ async fn remembered_board_rebuilds_cards_after_restart_and_preserves_order_and_n
     assert_eq!(recovered.status(), StatusCode::OK);
     let recovered = json_body(recovered).await;
     assert!(recovered["binding"].as_str().is_some_and(|s| s.len() == 64));
+    assert_eq!(recovered["purgeScope"], expected_scope);
+    let lights = modules
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|m| m["id"] == "lights")
+        .unwrap();
+    let lights_recovery = request(
+        &state,
+        &page_headers,
+        Method::POST,
+        recovery_path,
+        json!({
+            "target": { "node": "local", "machine": "studio", "module": "lights" },
+            "expected": { "instance": lights["instance_id"], "grants": lights["grant_ids"] },
+        }),
+    )
+    .await;
+    assert_eq!(lights_recovery.status(), StatusCode::OK);
+    assert_eq!(
+        json_body(lights_recovery).await["purgeScope"],
+        expected_scope
+    );
     let mut outside = recovery_body.clone();
     outside["target"]["module"] = json!("probe");
     assert_ne!(
@@ -830,6 +995,133 @@ async fn remembered_board_rebuilds_cards_after_restart_and_preserves_order_and_n
         .status(),
         StatusCode::OK
     );
+}
+
+#[tokio::test]
+async fn board_card_and_standalone_module_recovery_scopes_are_distinct() {
+    let (root, state, headers) = fixture().await;
+    let source = root.path().join("dual");
+    std::fs::create_dir(&source).unwrap();
+    std::fs::write(source.join("index.html"), "<p>Standalone entry</p>").unwrap();
+    std::fs::write(source.join("card.html"), "<p>Board card</p>").unwrap();
+    std::fs::write(
+        source.join("module.toml"),
+        "schema = 1\nid = \"dual\"\nname = \"Dual\"\nversion = \"1.0.0\"\nentry = \"index.html\"\noverview = \"card.html\"\npermissions = [\"storage\"]\n",
+    )
+    .unwrap();
+    state.modules.install_from_path(&source).unwrap();
+    save_board(&state, 0, json!({"dual": true}), "Work").await;
+
+    let (board_receipt, board_credential) =
+        enroll_destination(&state, &headers, json!({ "kind": "board", "id": "work" })).await;
+    let response = renew_record(&state, board_receipt, &board_credential).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let board_headers = page(&state, json_body(response).await).await;
+    let board_scope = expected_purge_scope(&state, board_receipt, "board", "work");
+    let board_owner = json_body(
+        request(
+            &state,
+            &board_headers,
+            Method::GET,
+            "/api/v1/views/recovery",
+            Value::Null,
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(board_owner["purgeScope"], board_scope);
+    let board_modules = json_body(
+        request(
+            &state,
+            &board_headers,
+            Method::GET,
+            "/api/v1/nodes/local/modules",
+            Value::Null,
+        )
+        .await,
+    )
+    .await;
+    let card = board_modules
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|m| m["id"] == "dual")
+        .unwrap();
+    let card_recovered = request(
+        &state,
+        &board_headers,
+        Method::POST,
+        "/api/v1/views/module/recovery",
+        json!({
+            "target": { "node": "local", "machine": "studio", "module": "dual" },
+            "expected": { "instance": card["instance_id"], "grants": card["grant_ids"] },
+        }),
+    )
+    .await;
+    assert_eq!(card_recovered.status(), StatusCode::OK);
+    assert_eq!(json_body(card_recovered).await["purgeScope"], board_scope);
+
+    let (module_receipt, module_credential) =
+        enroll_destination(&state, &headers, json!({ "kind": "module", "id": "dual" })).await;
+    let response = renew_record(&state, module_receipt, &module_credential).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let module_headers = page(&state, json_body(response).await).await;
+    let module_scope = expected_purge_scope(&state, module_receipt, "module", "dual");
+    let module_owner = json_body(
+        request(
+            &state,
+            &module_headers,
+            Method::GET,
+            "/api/v1/views/recovery",
+            Value::Null,
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(module_owner["purgeScope"], module_scope);
+    let module_modules = json_body(
+        request(
+            &state,
+            &module_headers,
+            Method::GET,
+            "/api/v1/nodes/local/modules",
+            Value::Null,
+        )
+        .await,
+    )
+    .await;
+    let standalone = module_modules
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|m| m["id"] == "dual")
+        .unwrap();
+    let standalone_recovered = request(
+        &state,
+        &module_headers,
+        Method::POST,
+        "/api/v1/views/module/recovery",
+        json!({
+            "target": { "node": "local", "machine": "studio", "module": "dual" },
+            "expected": { "instance": standalone["instance_id"], "grants": standalone["grant_ids"] },
+        }),
+    )
+    .await;
+    assert_eq!(standalone_recovered.status(), StatusCode::OK);
+    assert_eq!(
+        json_body(standalone_recovered).await["purgeScope"],
+        module_scope
+    );
+    assert_eq!(
+        board_scope["destination"],
+        json!({ "kind": "board", "id": "work" })
+    );
+    assert_eq!(
+        module_scope["destination"],
+        json!({ "kind": "module", "id": "dual" })
+    );
+    assert_eq!(module_scope["installation"], board_scope["installation"]);
+    assert_ne!(module_scope, board_scope);
 }
 
 #[tokio::test]
