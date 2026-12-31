@@ -10,8 +10,8 @@ const appDestination = { host: launch.host, mount: "demo", node: "local", title:
 const review = { node: "studio", review: digest };
 const approvalReceipt = { installation: revision, id: revision, generation: revision, action: revision };
 export const examples = {
-  "approvals.review": [{ machine: "studio", module: "sample", device: revision, action: revision, label: "Editor" },
-    { machine: "studio", module: "sample", label: "Editor" }],
+  "approvals.review": [{ machine: "studio", destination: { kind: "module", id: "sample" }, device: revision, action: revision, label: "Editor" },
+    { machine: "studio", destination: { kind: "module", id: "sample" }, label: "Editor" }],
   "approvals.commit": [{ review: revision, credential: "A".repeat(43) }, { review: revision, credential: "short" }],
   "approvals.revoke": [approvalReceipt, { id: revision }],
   "views.moduleEntry": [{ target: { node: "local", machine: "desk", module: "sample" }, path: "/" }, { path: "/" }],
@@ -125,7 +125,7 @@ const direct = { installed: true, enabled: true, running: true, serve_configured
 export const responses = {
   "approvals.list": [{ approvals: [] }, { approvals: [{}] }],
   "approvals.review": [{ review: revision, action: revision, device: revision, machine: "studio",
-    module: "sample", name: "Sample", permissions: ["storage"], expires_in_secs: 120 }, { review: revision }],
+    destination: { kind: "module", id: "sample" }, resource: { name: "Sample", permissions: ["storage"] }, expires_in_secs: 120 }, { review: revision }],
   "approvals.commit": [{ receipt: approvalReceipt }, { receipt: { id: revision } }],
   "approvals.revoke": [{ ok: true }, { ok: false }],
   "views.moduleEntry": [{ code: "synthetic", expires_in_secs: 30 }, { code: "synthetic" }],

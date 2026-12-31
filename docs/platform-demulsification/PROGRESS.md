@@ -1,5 +1,29 @@
 # Implementation evidence
 
+## Local boards and forwarded-app renewal
+
+Reviewed destinations now use one typed module/app/board contract, advertised as
+`views.approvals.local.v1`. Local-card boards reconstruct fresh module grants,
+bind the durable board epoch and exact card set, retain rename/layout changes,
+and stop removed cards independently. Missing/unverified or remote cards cannot
+be silently dropped from review. A deleted/recreated board needs fresh consent.
+
+Forwarded apps reconstruct a scoped grant against the machine and complete mount
+binding. Renewal/redemption performs no upstream work or login handoff. Existing
+app cookies remain app-owned. Mount changes retire the affected live generation;
+idle response streams terminate rather than continuing on a replaced service.
+
+Verification: **548 tests passed in the full Rust workspace**, with two existing
+Minisign-CLI ignores. A subsequent Serve-identity integration case passed with a
+controlled `whois` fixture: no Home cookie during renewal, exact node/login
+reverification, denied reassignment, and policy reenablement never reviving the
+old page. Strict Clippy, formatting, whitespace and Kit archive checks pass.
+The nine in-module HTTP tests include board restart/rename, membership changes,
+deletion/recreation, scoped card RPC and app cookie/no-handoff/idle-stream checks.
+
+Physical Serve transport and trusted client enrollment/storage are still open;
+this fixture is not a real phone or network acceptance claim.
+
 ## Reviewed module enrollment and scoped HTTP renewal
 
 The hub now derives approval scopes from verified transport identity and fresh

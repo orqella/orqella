@@ -359,14 +359,20 @@ bind("approvals.list", row({ approvals: array(row({
   receipt: approvalReceipt, label: string, created_at: instant, revoked_at: nullable(instant),
   scope: row({ owner: row({ principal: array(integer(0, 255), { minItems: 32, maxItems: 32 }),
     device: uuid, transport: approvalTransport }), target: approvalTarget, resource: approvalResource }),
-}), { maxItems: 4096 }) }));
+}), { maxItems: 4096 }) }), null, "views.approvals.local.v1");
+const approvalDestination = union(
+  input({ kind: choice("module", "app"), id: moduleId }),
+  input({ kind: literal("board"), id: dashboard.id }));
 bind("approvals.review", row({ review: uuid, action: uuid, device: uuid, machine: moduleId,
-  module: moduleId, name: string, permissions, expires_in_secs: integer(1) }),
-  input({ machine: moduleId, module: moduleId, device: uuid, action: uuid,
-    label: bytes({ ...string, pattern: "^[^\\u0000-\\u001f\\u007f-\\u009f]*$" }, 200) }));
+  destination: approvalDestination, resource: union(row({ name: string, permissions }),
+    row({ name: string, host: id }),
+    row({ name: string, cards: array(row({ module: moduleId, name: string, machine: moduleId, permissions }), { minItems: 1, maxItems: 128 }) })),
+  expires_in_secs: integer(1) }),
+  input({ machine: moduleId, destination: approvalDestination, device: uuid, action: uuid,
+    label: bytes({ ...string, pattern: "^[^\\u0000-\\u001f\\u007f-\\u009f]*$" }, 200) }), "views.approvals.local.v1");
 bind("approvals.commit", row({ receipt: approvalReceipt }),
-  input({ review: uuid, credential: { ...string, pattern: "^[A-Za-z0-9_-]{43}$" } }));
-bind("approvals.revoke", row({ ok }), approvalReceipt);
+  input({ review: uuid, credential: { ...string, pattern: "^[A-Za-z0-9_-]{43}$" } }), "views.approvals.local.v1");
+bind("approvals.revoke", row({ ok }), approvalReceipt, "views.approvals.local.v1");
 bind("views.recoveryStatus", row({ owner: digest }), null, "modules.recovery.v1");
 bind("views.signOut", row({ ok: literal(true) }), input({}), "modules.recovery.v1");
 bind("views.moduleRecovery", row({ owner: digest, binding: digest }),

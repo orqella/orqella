@@ -5,6 +5,8 @@ use dashboards::{SharedDashboard, home_snapshot};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicBool, Ordering};
 
+pub(in crate::http::app_access) mod remembered;
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(in crate::http) struct RequestBody {
@@ -329,11 +331,13 @@ impl Board {
             })?
             .clone();
         let mut lease = owner.clone();
-        let AccessLease::Session { card, .. } = &mut lease else {
-            return None;
+        let card = match &mut lease {
+            AccessLease::Session { card, .. } | AccessLease::Scoped { card, .. } => card,
+            _ => return None,
         };
-        let AccessLease::Session { card: watch, .. } = selected.owner else {
-            return None;
+        let watch = match selected.owner {
+            AccessLease::Session { card, .. } | AccessLease::Scoped { card, .. } => card,
+            _ => return None,
         };
         *card = watch;
         selected.owner = lease;

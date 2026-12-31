@@ -74,13 +74,21 @@ async fn request(
 }
 
 async fn enroll(state: &Arc<AppState>, headers: &HeaderMap) -> (Receipt, String) {
+    enroll_destination(state, headers, json!({ "kind": "module", "id": "probe" })).await
+}
+
+async fn enroll_destination(
+    state: &Arc<AppState>,
+    headers: &HeaderMap,
+    destination: Value,
+) -> (Receipt, String) {
     let response = request(
         state,
         headers,
         Method::POST,
         "/api/v1/views/approvals/review",
         json!({
-            "machine": "studio", "module": "probe", "device": uuid::Uuid::new_v4(),
+            "machine": "studio", "destination": destination, "device": uuid::Uuid::new_v4(),
             "action": uuid::Uuid::new_v4(), "label": "Test editor",
         }),
     )
@@ -345,7 +353,7 @@ async fn review_rechecks_content_and_renewal_requires_independent_proof_and_mark
         Method::POST,
         "/api/v1/views/approvals/review",
         json!({
-            "machine": "studio", "module": "probe", "device": uuid::Uuid::new_v4(),
+            "machine": "studio", "destination": { "kind": "module", "id": "probe" }, "device": uuid::Uuid::new_v4(),
             "action": uuid::Uuid::new_v4(), "label": "Changed editor",
         }),
     )
@@ -386,7 +394,7 @@ async fn retired_review_and_different_principal_cannot_commit_or_revoke() {
         Method::POST,
         "/api/v1/views/approvals/review",
         json!({
-            "machine": "studio", "module": "probe", "device": uuid::Uuid::new_v4(),
+            "machine": "studio", "destination": { "kind": "module", "id": "probe" }, "device": uuid::Uuid::new_v4(),
             "action": uuid::Uuid::new_v4(), "label": "Stale review",
         }),
     )
@@ -524,6 +532,7 @@ async fn policy_changes_end_scoped_stream_generations_without_erasing_consent() 
         id: uuid::Uuid::new_v4(),
         approval,
         home: None,
+        card: None,
     };
     assert!(lease.valid());
     state
@@ -545,4 +554,340 @@ async fn policy_changes_end_scoped_stream_generations_without_erasing_consent() 
     )
     .await;
     assert_eq!(response.status(), StatusCode::OK);
+}
+
+async fn board_fixture(root: &std::path::Path, state: &Arc<AppState>) {
+    for id in ["weather", "lights", "extra"] {
+        let path = root.join(id);
+        std::fs::create_dir(&path).unwrap();
+        std::fs::write(path.join("card.html"), "<p>Remembered card</p>").unwrap();
+        std::fs::write(path.join("module.toml"), format!(
+            "schema = 1\nid = \"{id}\"\nname = \"{id}\"\nversion = \"1.0.0\"\noverview = \"card.html\"\npermissions = [\"storage\"]\n"
+        )).unwrap();
+        state.modules.install_from_path(&path).unwrap();
+    }
+    save_board(state, 0, json!({"weather":true,"lights":true}), "Work").await;
+}
+
+async fn save_board(state: &Arc<AppState>, revision: u64, visible: Value, name: &str) {
+    let response = dashboards::save_dashboards(State(state.clone()), Json(serde_json::from_value(json!({
+        "revision": revision, "dashboards": [{ "id": "work", "name": name, "visible": visible }]
+    })).unwrap())).await;
+    assert_eq!(response.status(), StatusCode::OK);
+}
+
+async fn renew_record(state: &Arc<AppState>, receipt: Receipt, credential: &str) -> Response {
+    request(
+        state,
+        &owner_headers(state),
+        Method::POST,
+        "/__orqella/approvals/v1/renew",
+        json!({ "receipt": receipt, "credential": credential }),
+    )
+    .await
+}
+
+#[tokio::test]
+async fn remembered_board_rebuilds_cards_after_restart_and_preserves_order_and_names() {
+    let (root, state, headers) = fixture().await;
+    board_fixture(root.path(), &state).await;
+    let (receipt, credential) =
+        enroll_destination(&state, &headers, json!({ "kind": "board", "id": "work" })).await;
+    let config = (*state.config()).clone();
+    drop(state);
+    let state = AppState::new(Paths::from_root(root.path()).unwrap(), config)
+        .await
+        .unwrap();
+    save_board(&state, 1, json!({"lights":true,"weather":true}), "Renamed").await;
+    let response = renew_record(&state, receipt, &credential).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let grant = json_body(response).await;
+    assert_eq!(grant["title"], "Renamed");
+    let page_headers = page(&state, grant).await;
+    let response = request(
+        &state,
+        &page_headers,
+        Method::GET,
+        "/api/v1/home-dashboard",
+        Value::Null,
+    )
+    .await;
+    let board = json_body(response).await;
+    assert_eq!(board["cards"].as_array().unwrap().len(), 2);
+    assert_eq!(board["name"], "Renamed");
+    let response = request(
+        &state,
+        &page_headers,
+        Method::GET,
+        "/api/v1/nodes/local/modules",
+        Value::Null,
+    )
+    .await;
+    let modules = json_body(response).await;
+    let card = modules
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|m| m["id"] == "weather")
+        .unwrap();
+    assert_eq!(modules.as_array().unwrap().len(), 2);
+    let response = request(
+        &state,
+        &page_headers,
+        Method::POST,
+        "/api/v1/nodes/local/modules/weather/rpc",
+        json!({
+            "method": "storage.set", "params": { "key": "draft", "value": "kept" },
+            "instance_id": card["instance_id"], "grant_ids": card["grant_ids"],
+        }),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    save_board(
+        &state,
+        2,
+        json!({"lights":true,"weather":true,"extra":true}),
+        "Renamed",
+    )
+    .await;
+    assert_ne!(
+        request(
+            &state,
+            &page_headers,
+            Method::GET,
+            "/m/extra/overview",
+            Value::Null
+        )
+        .await
+        .status(),
+        StatusCode::OK
+    );
+    assert_eq!(
+        renew_record(&state, receipt, &credential).await.status(),
+        StatusCode::FORBIDDEN
+    );
+    // Removing one card retires that live card without invalidating its sibling.
+    save_board(&state, 3, json!({"lights":true,"weather":false}), "Renamed").await;
+    assert_ne!(
+        request(
+            &state,
+            &page_headers,
+            Method::GET,
+            "/m/weather/overview",
+            Value::Null
+        )
+        .await
+        .status(),
+        StatusCode::OK
+    );
+    assert_eq!(
+        request(
+            &state,
+            &page_headers,
+            Method::GET,
+            "/m/lights/overview",
+            Value::Null
+        )
+        .await
+        .status(),
+        StatusCode::OK
+    );
+}
+
+#[tokio::test]
+async fn board_deletion_recreation_and_incomplete_remote_review_require_new_approval() {
+    let (root, state, headers) = fixture().await;
+    board_fixture(root.path(), &state).await;
+    let (receipt, credential) =
+        enroll_destination(&state, &headers, json!({ "kind": "board", "id": "work" })).await;
+    let response = renew_record(&state, receipt, &credential).await;
+    let page_headers = page(&state, json_body(response).await).await;
+    let response = dashboards::save_dashboards(
+        State(state.clone()),
+        Json(
+            serde_json::from_value(json!({
+                "revision": 1, "dashboards": []
+            }))
+            .unwrap(),
+        ),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_ne!(
+        request(
+            &state,
+            &page_headers,
+            Method::GET,
+            "/api/v1/home-dashboard",
+            Value::Null
+        )
+        .await
+        .status(),
+        StatusCode::OK
+    );
+    save_board(&state, 2, json!({"weather":true,"lights":true}), "Work").await;
+    assert_eq!(
+        renew_record(&state, receipt, &credential).await.status(),
+        StatusCode::CONFLICT
+    );
+    // A new review creates the new board epoch; it cannot reactivate the old receipt.
+    enroll_destination(&state, &headers, json!({ "kind": "board", "id": "work" })).await;
+    assert_eq!(
+        renew_record(&state, receipt, &credential).await.status(),
+        StatusCode::FORBIDDEN
+    );
+    save_board(
+        &state,
+        3,
+        json!({"weather":true,"server:remote":true}),
+        "Work",
+    )
+    .await;
+    let response = request(
+        &state,
+        &headers,
+        Method::POST,
+        "/api/v1/views/approvals/review",
+        json!({
+            "machine": "studio", "destination": { "kind": "board", "id": "work" },
+            "device": uuid::Uuid::new_v4(), "action": uuid::Uuid::new_v4(), "label": "Remote board"
+        }),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::CONFLICT);
+    assert_eq!(state.approvals.as_ref().unwrap().list().unwrap().len(), 2);
+}
+
+#[tokio::test]
+async fn remembered_app_keeps_login_without_handoff_replay_and_retires_idle_streams() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let (_root, state, headers) = fixture().await;
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let upstream = format!("http://{}", listener.local_addr().unwrap());
+    let calls = Arc::new(AtomicUsize::new(0));
+    let count = calls.clone();
+    let app = Router::new()
+        .route(
+            "/events",
+            get(|| async {
+                Response::builder()
+                    .header(header::CONTENT_TYPE, "text/event-stream")
+                    .body(Body::from_stream(stream::pending::<
+                        std::result::Result<axum::body::Bytes, std::io::Error>,
+                    >()))
+                    .unwrap()
+            }),
+        )
+        .fallback(move |headers: HeaderMap| {
+            let count = count.clone();
+            async move {
+                count.fetch_add(1, Ordering::SeqCst);
+                assert_eq!(headers[header::COOKIE], "login=retained");
+                assert!(!headers.contains_key("x-orqella-bootstrap"));
+                Json(json!({ "logged_in": true }))
+            }
+        });
+    let server = tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+    state
+        .update_config(|config| {
+            config.proxy.push(crate::config::ProxyConfig {
+                id: "editor".into(),
+                title: "Editor".into(),
+                base_url: upstream,
+                host: Some("editor.orqella.localhost".into()),
+                websocket: true,
+                frame: false,
+                rewrite_origin: false,
+            })
+        })
+        .unwrap();
+    let (receipt, credential) =
+        enroll_destination(&state, &headers, json!({ "kind": "app", "id": "editor" })).await;
+    state.end_session(session(&state, &headers).unwrap().id());
+    let grant = json_body(renew_record(&state, receipt, &credential).await).await;
+    let mut app_headers = HeaderMap::new();
+    app_headers.insert(
+        header::HOST,
+        "editor.orqella.localhost:9477".parse().unwrap(),
+    );
+    let response = request(
+        &state,
+        &app_headers,
+        Method::GET,
+        &format!(
+            "/p/editor/?__orqella_access={}",
+            grant["code"].as_str().unwrap()
+        ),
+        Value::Null,
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::SEE_OTHER);
+    let cookie = response.headers()[header::SET_COOKIE]
+        .to_str()
+        .unwrap()
+        .split(';')
+        .next()
+        .unwrap()
+        .to_owned();
+    app_headers.insert(
+        header::COOKIE,
+        format!("{cookie}; login=retained").parse().unwrap(),
+    );
+    assert_eq!(
+        calls.load(Ordering::SeqCst),
+        0,
+        "Renewal and redemption must not replay upstream work"
+    );
+    let response = request(&state, &app_headers, Method::GET, "/p/editor/", Value::Null).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(json_body(response).await["logged_in"], true);
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    let response = request(
+        &state,
+        &app_headers,
+        Method::GET,
+        "/p/editor/events",
+        Value::Null,
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = response.into_body();
+    let record = state
+        .approvals
+        .as_ref()
+        .unwrap()
+        .get(receipt)
+        .unwrap()
+        .unwrap();
+    let lease = state
+        .approvals
+        .as_ref()
+        .unwrap()
+        .renew(receipt, &credential, &record.scope)
+        .unwrap()
+        .unwrap();
+    state
+        .update_config(|config| config.proxy[0].base_url = "http://127.0.0.1:1".into())
+        .unwrap();
+    assert!(!lease.valid());
+    let ended =
+        tokio::time::timeout(Duration::from_secs(1), axum::body::to_bytes(body, 1024)).await;
+    assert!(
+        ended.is_ok(),
+        "Changing the mount must terminate an idle app stream"
+    );
+    assert_eq!(
+        renew_record(&state, receipt, &credential).await.status(),
+        StatusCode::FORBIDDEN
+    );
+    assert_ne!(
+        request(&state, &app_headers, Method::GET, "/p/editor/", Value::Null)
+            .await
+            .status(),
+        StatusCode::OK
+    );
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    server.abort();
 }

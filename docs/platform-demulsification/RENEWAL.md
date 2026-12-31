@@ -1,9 +1,9 @@
 # Remembered scoped approval — implementation contract
 
 Implementation contract for D003/D006. Resource continuity and durable storage
-are implemented. Reviewed local-module enrollment and scoped renewal now have
-HTTP handlers; trusted client UI/storage, app/board renewal and physical-device
-support remain open.
+are implemented. Reviewed enrollment and scoped renewal now have HTTP handlers for
+local modules, forwarded apps and local-card boards. Trusted client UI/storage,
+remote-resource renewal and physical-device support remain open.
 
 ## Implemented durable store
 
@@ -26,15 +26,18 @@ identity and scope. It is **not** a dashboard session or a routable page grant.
 HTTP handlers must still perform fresh verification and reconstruct the scoped
 resource grants before exposing renewal.
 
-## Implemented local-module HTTP flow
+## Implemented local-destination HTTP flow
 
 `POST /api/v1/views/approvals/review` accepts the absolute hub machine ID,
-module ID, connection-owner device UUID, action UUID and display label. A current
+`destination: { kind: "module" | "app" | "board", id }`, connection-owner device
+UUID, action UUID and display label. A current
 Home session/revision and independently verified local or Serve transport are
 required. The server derives the principal, transport node and fresh D007 module
 binding; caller-supplied scope or inventory metadata cannot grant authority.
-The review returns the module name and granted permissions, expires after two
-minutes, and is bound to the original live session.
+The review returns the destination's name and access: granted module permissions,
+the app's host, or each board card's machine and permissions. It expires after
+two minutes and is bound to the original live session. Feature discovery is
+`views.approvals.local.v1`; it does not promise remote-card or native-PWA support.
 
 The trusted connection owner saves a random renewal credential before
 `POST /api/v1/views/approvals/commit`. Commit rechecks transport, resource and
@@ -60,6 +63,21 @@ Source transport is checked on page requests; authority expiry and revocation
 also end scoped streams. Relevant policy changes retire live generations without
 deleting consent; a subsequent verified renewal constructs new generations.
 The renewal credential belongs to the trusted owner, never the page.
+
+Boards additionally bind a persistent definition epoch and the exact set of
+fresh per-card module approvals. Rename and layout/order changes preserve
+approval. Deletion/recreation or membership changes cannot inherit the old
+review. Live card removal stops that card's routes without interrupting its
+siblings. A new visible card never enters an existing grant. Boards containing
+remote cards or missing/unverified requested cards require a complete supported
+review; the handler never silently approves a partial local subset.
+
+Forwarded apps bind the current machine and complete proxy configuration.
+Renewal issues a host-only app grant with no login handoff. The application's
+own cookie/storage remains its responsibility; renewal does not contact its
+upstream or repeat any application action. Every app request verifies the scoped
+owner's transport and current binding. Mount replacement retires its live lease
+generation, including idle streams.
 
 Revocation drops live generation senders before writing. A failed write reports
 incomplete revocation and pauses renewal; explicitly retrying the revocation
@@ -185,10 +203,10 @@ before restoring or displaying private checkpoints after reconnect.
 
 1. **Implemented:** durable hub store, bounded records, atomic commits and
    revocation generations.
-2. **Implemented for local module destinations:** reviewed enrollment and scoped
+2. **Implemented for local destinations:** reviewed enrollment and scoped
    renewal with identity derived from verified server-side transport context.
-3. **Implemented for module pages:** renewable scoped routing. App and board
-   reconstruction remain open.
+3. **Implemented for module pages, forwarded apps and local-card boards:**
+   renewable scoped routing. Remote-resource reconstruction remains open.
 4. Native and isolated-browser connection-owner storage, single-flight renewal,
    lifecycle events and explicit Disconnect/Forget.
 5. Trusted standalone host startup and restoration, including offline host assets.

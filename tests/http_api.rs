@@ -21,6 +21,10 @@ const HOST: &str = "orqella.localhost:9477";
 
 static TAILSCALE_BIN_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
+#[cfg(unix)]
+#[path = "http_api/remembered.rs"]
+mod remembered;
+
 struct Harness {
     _root: tempfile::TempDir,
     paths: Paths,

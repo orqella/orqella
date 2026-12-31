@@ -500,9 +500,12 @@ impl AppState {
                 || previous.tailnet.serve_port != updated.tailnet.serve_port
                 || previous.tailnet.browser_control != updated.tailnet.browser_control
                 || previous.tailnet.browser_users != updated.tailnet.browser_users;
-            if all || tailnet {
+            if all || tailnet || previous.proxy != updated.proxy {
                 approvals.retire_live(|scope| {
-                    all || !matches!(scope.owner.transport, crate::approvals::Transport::Local)
+                    all || tailnet
+                        && !matches!(scope.owner.transport, crate::approvals::Transport::Local)
+                        || matches!(&scope.resource, crate::approvals::Resource::App { mount, .. }
+                            if previous.proxy(mount) != updated.proxy(mount))
                 });
             }
         }

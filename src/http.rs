@@ -1013,6 +1013,9 @@ async fn host_and_csrf(
     let mut handoff = None;
     let mut app_binding = None;
     if local_app_path && let Some((mount, node)) = app_route_for_state(&state, request.headers()) {
+        if !app_access::source_matches(&state, request.headers(), request.uri()).await {
+            return StatusCode::UNAUTHORIZED.into_response();
+        }
         match app_access::check(&state, &request, &mount, node.as_deref()) {
             Ok((owner, delivery, binding)) => {
                 access = Some(owner);

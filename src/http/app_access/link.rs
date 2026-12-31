@@ -83,7 +83,7 @@ fn device(id: &TailnetIdentity) -> String {
 impl Link {
     fn principal(&self, state: &AppState, access: &Access) -> Option<[u8; 32]> {
         let grant = access.cookies.get(&self.grant)?;
-        state.session_principal(state.session_grant(&grant.session)?.id())
+        state.session_principal(state.session_grant(grant.authority.session()?)?.id())
     }
 
     pub(super) fn grant(&self) -> &str {

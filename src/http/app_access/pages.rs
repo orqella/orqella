@@ -346,6 +346,7 @@ pub(super) fn renewed_local(
             id: uuid::Uuid::new_v4(),
             approval,
             home: None,
+            card: None,
         },
         peer: None,
         destination: None,

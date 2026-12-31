@@ -88,10 +88,11 @@ It conveys no access itself; see the [renewal contract](platform-demulsification
 The local `ApprovalStore` persists scoped device/destination approvals separately
 from sessions and content backups. Reconstructed approval leases expire after
 five minutes and end on revocation. Session-bound HTTP reviews and independently
-authenticated renewal reconstruct local module pages with current grant IDs,
-using `AccessLease::Scoped` rather than a Home session. The store alone never
-authorizes a route. Native/browser owner storage and UI, app/board reconstruction
-and standalone host integration remain under development.
+authenticated renewal reconstruct local module pages and board cards with current
+grant IDs, and forwarded apps with current mount bindings, using
+`AccessLease::Scoped` rather than a Home session. The store alone never authorizes
+a route. Native/browser owner storage and UI, remote-resource reconstruction and
+standalone host integration remain under development.
 
 Dashboard shells are privileged static applications. The daemon embeds the
 official [`orqella-shell`](https://github.com/orqella/orqella-shell) from the

@@ -7,6 +7,9 @@ use crate::approvals::{
 };
 use crate::modules::store::InstalledModule;
 
+mod resource;
+use resource::{Destination, Snapshot};
+
 const REVIEW_TTL: Duration = Duration::from_secs(120);
 
 #[derive(Clone)]
@@ -22,7 +25,7 @@ pub(super) struct Review {
 #[serde(deny_unknown_fields)]
 pub(in crate::http) struct ReviewRequest {
     machine: String,
-    module: String,
+    destination: Destination,
     device: uuid::Uuid,
     action: uuid::Uuid,
     label: String,
@@ -125,6 +128,37 @@ fn session(state: &AppState, headers: &HeaderMap) -> Option<AccessLease> {
     pages::parent(state, headers, &state.config().machine_id).ok()
 }
 
+pub(super) async fn app_source_matches(
+    state: &AppState,
+    headers: &HeaderMap,
+    owner: &Owner,
+) -> bool {
+    if app_route_for_state(state, headers).is_none() {
+        return false;
+    }
+    match &owner.transport {
+        Transport::Local => {
+            let config = state.config();
+            !config.server.allow_remote
+                && config.server.dashboard
+                && !request_is_https(headers)
+                && !headers.contains_key("tailscale-user-login")
+                && !headers.contains_key("tailscale-funnel-request")
+                && owner.principal == local_principal()
+        }
+        Transport::Tailnet { node } => {
+            if !link::available(state) {
+                return false;
+            }
+            home::source(state, headers).await.is_some_and(|identity| {
+                &identity.node_id == node
+                    && AppState::serve_principal(&identity.login_name) == owner.principal
+            })
+        }
+        Transport::Pair { .. } => false,
+    }
+}
+
 async fn module_binding(
     state: &Arc<AppState>,
     machine: &str,
@@ -176,10 +210,11 @@ pub(in crate::http) async fn review(
     if state.session_principal(session.id()) != Some(principal) {
         return denied();
     }
-    let Some((module, approval)) = module_binding(&state, &body.machine, &body.module).await else {
+    let Some(snapshot) = Snapshot::load(&state, &body.machine, &body.destination, true).await
+    else {
         return changed();
     };
-    if !session.valid() {
+    if !session.valid() || !snapshot.unchanged(&state).await {
         return denied();
     }
     let scope = Scope {
@@ -192,10 +227,7 @@ pub(in crate::http) async fn review(
             machine: body.machine,
             transport: Transport::Local,
         },
-        resource: Resource::Module {
-            id: body.module,
-            approval,
-        },
+        resource: snapshot.resource(),
     };
     let mut access = state.app_access.lock().expect("app grants");
     access
@@ -207,8 +239,8 @@ pub(in crate::http) async fn review(
     let id = uuid::Uuid::new_v4();
     let response = json!({
         "review": id, "action": body.action, "device": body.device,
-        "machine": scope.target.machine, "module": module.manifest.id,
-        "name": module.manifest.name, "permissions": module.state.granted_permissions,
+        "machine": scope.target.machine, "destination": body.destination,
+        "resource": snapshot.presentation(),
         "expires_in_secs": REVIEW_TTL.as_secs(),
     });
     access.reviews.insert(
@@ -247,13 +279,17 @@ pub(in crate::http) async fn commit(
     if !source_matches(&state, &headers, &review.scope.owner, false).await {
         return denied();
     }
-    let Resource::Module { id, approval } = &review.scope.resource else {
+    let Some(snapshot) = Snapshot::load(
+        &state,
+        &review.scope.target.machine,
+        &Destination::from(&review.scope.resource),
+        false,
+    )
+    .await
+    else {
         return changed();
     };
-    let Some((_, current)) = module_binding(&state, &review.scope.target.machine, id).await else {
-        return changed();
-    };
-    if &current != approval {
+    if snapshot.resource() != review.scope.resource || !snapshot.unchanged(&state).await {
         return changed();
     }
     let owned = state.clone();
@@ -369,21 +405,20 @@ pub(in crate::http) async fn renew(
     if !matches!(record.scope.target.transport, Transport::Local) {
         return changed();
     }
-    let Resource::Module { id, .. } = &record.scope.resource else {
-        return changed();
-    };
-    let Some((module, binding)) = module_binding(&state, &record.scope.target.machine, id).await
+    let Some(snapshot) = Snapshot::load(
+        &state,
+        &record.scope.target.machine,
+        &Destination::from(&record.scope.resource),
+        false,
+    )
+    .await
     else {
         return changed();
     };
-    let id = id.clone();
     let mut current = record.scope;
-    current.resource = Resource::Module {
-        id,
-        approval: binding,
-    };
+    current.resource = snapshot.resource();
     match store.renew(body.receipt, &body.credential, &current) {
-        Ok(Some(approval)) => pages::renewed_local(&state, approval, &module),
+        Ok(Some(approval)) => snapshot.offer(&state, approval).await,
         Ok(None) => denied(),
         Err(_) => paused(),
     }
