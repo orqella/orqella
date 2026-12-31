@@ -4,9 +4,22 @@ use super::*;
 pub(super) mod entries;
 
 fn recovery_owner(state: &AppState, headers: &HeaderMap) -> Option<String> {
-    use sha2::{Digest, Sha256};
     let lease = state.session_grant(cookie_value(headers, "orqella_session")?)?;
-    let principal = state.session_principal(lease.id())?;
+    recovery_identity(state, &lease)
+}
+
+pub(in crate::http) fn recovery_identity(
+    state: &AppState,
+    lease: &crate::pairing::AccessLease,
+) -> Option<String> {
+    use sha2::{Digest, Sha256};
+    if !lease.valid() {
+        return None;
+    }
+    let principal = match lease {
+        crate::pairing::AccessLease::Scoped { approval, .. } => approval.scope().owner.principal,
+        _ => state.session_principal(lease.id())?,
+    };
     let config = state.config();
     Some(hex::encode(
         Sha256::new()

@@ -296,6 +296,79 @@ async fn explicit_review_renews_after_home_closes_and_routes_only_the_reviewed_m
 }
 
 #[tokio::test]
+async fn scoped_recovery_uses_the_original_principal_and_exact_authorized_module() {
+    let (_root, state, home) = fixture().await;
+    let (receipt, credential) = enroll(&state, &home).await;
+    let response = request(
+        &state,
+        &owner_headers(&state),
+        Method::POST,
+        "/__orqella/approvals/v1/renew",
+        json!({ "receipt": receipt, "credential": credential }),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let scoped = page(&state, json_body(response).await).await;
+    let modules = json_body(
+        request(
+            &state,
+            &scoped,
+            Method::GET,
+            "/api/v1/nodes/local/modules",
+            Value::Null,
+        )
+        .await,
+    )
+    .await;
+    let body = json!({
+        "target": { "node": "local", "machine": "studio", "module": "probe" },
+        "expected": { "instance": modules[0]["instance_id"], "grants": modules[0]["grant_ids"] },
+    });
+    let path = "/api/v1/views/module/recovery";
+    let home_response = request(&state, &home, Method::POST, path, body.clone()).await;
+    assert_eq!(home_response.status(), StatusCode::OK);
+    let home_binding = json_body(home_response).await;
+    state.end_session(session(&state, &home).unwrap().id());
+    let scoped_response = request(&state, &scoped, Method::POST, path, body.clone()).await;
+    assert_eq!(scoped_response.status(), StatusCode::OK);
+    assert_eq!(json_body(scoped_response).await, home_binding);
+    let owner = json_body(
+        request(
+            &state,
+            &scoped,
+            Method::GET,
+            "/api/v1/views/recovery",
+            Value::Null,
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(owner["owner"], home_binding["owner"]);
+    for target in [
+        json!({ "node": "local", "machine": "other", "module": "probe" }),
+        json!({ "node": "other", "machine": "studio", "module": "probe" }),
+        json!({ "node": "local", "machine": "studio", "module": "other" }),
+    ] {
+        let mut changed = body.clone();
+        changed["target"] = target;
+        assert_ne!(
+            request(&state, &scoped, Method::POST, path, changed)
+                .await
+                .status(),
+            StatusCode::OK
+        );
+    }
+    let mut stale = body;
+    stale["expected"]["instance"] = json!(uuid::Uuid::new_v4());
+    assert_ne!(
+        request(&state, &scoped, Method::POST, path, stale)
+            .await
+            .status(),
+        StatusCode::OK
+    );
+}
+
+#[tokio::test]
 async fn restart_reconstructs_current_instances_without_a_dashboard_session() {
     let (root, state, headers) = fixture().await;
     let (receipt, credential) = enroll(&state, &headers).await;
@@ -657,6 +730,33 @@ async fn remembered_board_rebuilds_cards_after_restart_and_preserves_order_and_n
         .find(|m| m["id"] == "weather")
         .unwrap();
     assert_eq!(modules.as_array().unwrap().len(), 2);
+    // Overview-only cards have the same recovery binding as Home, but only
+    // while the card belongs to this reviewed board.
+    assert_eq!(card["has_page"], false);
+    let recovery_body = json!({
+        "target": { "node": "local", "machine": "studio", "module": "weather" },
+        "expected": { "instance": card["instance_id"], "grants": card["grant_ids"] },
+    });
+    let recovery_path = "/api/v1/views/module/recovery";
+    let recovered = request(
+        &state,
+        &page_headers,
+        Method::POST,
+        recovery_path,
+        recovery_body.clone(),
+    )
+    .await;
+    assert_eq!(recovered.status(), StatusCode::OK);
+    let recovered = json_body(recovered).await;
+    assert!(recovered["binding"].as_str().is_some_and(|s| s.len() == 64));
+    let mut outside = recovery_body.clone();
+    outside["target"]["module"] = json!("probe");
+    assert_ne!(
+        request(&state, &page_headers, Method::POST, recovery_path, outside)
+            .await
+            .status(),
+        StatusCode::OK
+    );
     let response = request(
         &state,
         &page_headers,
@@ -694,6 +794,18 @@ async fn remembered_board_rebuilds_cards_after_restart_and_preserves_order_and_n
     );
     // Removing one card retires that live card without invalidating its sibling.
     save_board(&state, 3, json!({"lights":true,"weather":false}), "Renamed").await;
+    assert_ne!(
+        request(
+            &state,
+            &page_headers,
+            Method::POST,
+            recovery_path,
+            recovery_body
+        )
+        .await
+        .status(),
+        StatusCode::OK
+    );
     assert_ne!(
         request(
             &state,

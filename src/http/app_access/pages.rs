@@ -587,6 +587,44 @@ async fn dispatch(
     {
         return *denied();
     }
+    if path == "/api/v1/views/recovery" && request.method() == Method::GET {
+        return match surface_host::recovery_identity(state, &page.owner) {
+            Some(owner) => Json(json!({ "owner": owner })).into_response(),
+            None => *denied(),
+        };
+    }
+    if path == "/api/v1/views/module/recovery" && request.method() == Method::POST {
+        let Ok(body) = axum::body::to_bytes(request.into_body(), MAX_REQUEST_BYTES).await else {
+            return StatusCode::BAD_REQUEST.into_response();
+        };
+        let Ok(input) = serde_json::from_slice::<surface_host::entries::Recovery>(&body) else {
+            return StatusCode::BAD_REQUEST.into_response();
+        };
+        let Some(module) = input.local_module(&state.config().machine_id) else {
+            return *denied();
+        };
+        let selected = if let Scope::Board(board) = &page.scope {
+            board.route(
+                state,
+                &format!("/api/v1/nodes/local/modules/{module}/rpc"),
+                &page.owner,
+            )
+        } else if page.peer.is_none()
+            && page.launch.module == module
+            && matches!(
+                page.scope,
+                Scope::Module | Scope::View { .. } | Scope::Card { .. }
+            )
+        {
+            Some(page.clone())
+        } else {
+            None
+        };
+        let Some(selected) = selected.filter(|p| p.peer.is_none() && p.current(state)) else {
+            return *denied();
+        };
+        return surface_host::entries::recovery_for(state.clone(), selected.owner, input).await;
+    }
     if let Scope::Group(group) = &page.scope
         && !matches!(
             path,
@@ -722,6 +760,7 @@ async fn dispatch(
             let theme = theme::resolve(&state.paths.config_dir, &state.config().theme);
             Json(json!({"api":{"current":crate::shells::API_VERSION},"sdk_protocol":crate::shells::SDK_PROTOCOL,
                 "broker_protocol":crate::shells::BROKER_PROTOCOL,"platform":capabilities::platform(),
+                "config":{"machine_id":state.config().machine_id},
                 "page":{"module":module,"node":node},"theme":{"id":theme.id,"color_scheme":theme.scheme,"stamp":theme.stamp()}})).into_response()
         }
         "/api/v1/nodes" => {

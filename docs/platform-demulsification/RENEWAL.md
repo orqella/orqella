@@ -71,6 +71,15 @@ also end scoped streams. Relevant policy changes retire live generations without
 deleting consent; a subsequent verified renewal constructs new generations.
 The renewal credential belongs to the trusted owner, never the page.
 
+Scoped module and board sessions expose `GET /api/v1/views/recovery` and
+`POST /api/v1/views/module/recovery` using the same original-principal and
+installation/code/access comparison identities as Home. The latter requires
+the exact authorized local module or currently present board card, absolute
+machine identity, current instance and complete grant IDs. Overview-only cards
+can checkpoint too. No draft data is sent to these endpoints, and the returned
+digests cannot authorize an operation. Scoped `/api/v1/info` includes
+`config.machine_id` for the host's destination check.
+
 Boards additionally bind a persistent definition epoch and the exact set of
 fresh per-card module approvals. Rename and layout/order changes preserve
 approval. Deletion/recreation or membership changes cannot inherit the old

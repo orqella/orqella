@@ -1,5 +1,21 @@
 # Implementation evidence
 
+## Scoped draft comparison
+
+Module and local-board grants now expose the existing draft comparison routes
+through their scoped session. Owner identity comes from the original approved
+principal; module recovery binds the exact authorized machine/module and current
+instance/grants. Overview-only cards are supported. Removed cards cannot obtain
+a comparison through their old board. The scoped info response includes the
+absolute machine identity needed by the destination host.
+
+Verification: **551 Rust workspace tests passed**, two existing Minisign-CLI
+ignores; strict Clippy, formatting and the release build passed. The independent
+browser/daemon journey now runs a real Kit session through the document port and
+checks module/card recovery bindings across daemon restart without Home.
+This exposes comparisons only; checkpoint restoration, purging and independent
+destination UI still need their browser/native integration.
+
 ## D008 native work-view presentation
 
 The owner chose the retained in-app Mobile switcher (D008). Android now keeps
@@ -10,14 +26,17 @@ and scroll, no repeated page loads, and sibling retention after Close.
 The Android app and native bridge built; **47 JVM tests** passed.
 
 The corresponding iOS retained-view presentation and coordinator regression
-test are implemented locally. Swift syntax passes for **19 files**; native
-compilation and the iPhone simulator suite await the owner-approved manual CI
-run. This is live-view switching, not completion of lock/endpoint rebinding,
+test are pushed in Mobile `6184bbd`. Swift syntax passes for **19 files**; the
+owner-approved [iPhone simulator run](https://github.com/orqella/mobile/actions/runs/52895830643)
+built the native bridge/app and passed **46 tests**, including all **8 WebKit
+surface cases**. This is live-view switching, not completion of lock/endpoint rebinding,
 renderer-loss checkpoint restoration or native standalone renewal.
 
-Website `2065854` and Mobile `7b4a44f` passed exact Core `5f13294` integration
-with **111** and **30** checks respectively, zero skips/todos. Native switcher
-changes need their own final pinned gate and acceptance evidence.
+Website `cfc153f` implements document-bound worker ports with independent slots,
+cancellation, bounded stream/socket delivery and no replay. Its exact gate
+against Core `e36c4e1` passed **120** checks, with a subsequent passing
+stale-generation case; Mobile's switcher gate passed **30** checks. Neither
+gate skipped cases. Mobile acceptance documentation is pushed in `0f512d2`.
 
 ## Per-view module broker transport
 

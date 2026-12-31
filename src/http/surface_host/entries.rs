@@ -50,23 +50,39 @@ pub(in crate::http) struct Recovery {
     expected: Expected,
 }
 
+impl Recovery {
+    pub(in crate::http) fn local_module(&self, machine: &str) -> Option<&str> {
+        (self.target.node == "local" && self.target.machine == machine)
+            .then_some(self.target.module.as_str())
+    }
+}
+
 // Comparison identities, never authority. Draft contents never reach the daemon.
 pub(in crate::http) async fn recovery(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
     Json(input): Json<Recovery>,
 ) -> Response {
-    use sha2::{Digest, Sha256};
     let Some(session) = cookie_value(&headers, "orqella_session") else {
         return StatusCode::UNAUTHORIZED.into_response();
     };
     let Some(lease) = state.session_grant(session) else {
         return StatusCode::UNAUTHORIZED.into_response();
     };
-    let Some(owner) = recovery_owner(&state, &headers) else {
+    recovery_for(state, lease, input).await
+}
+
+// The scoped caller must first match the target to its authorized page/card.
+pub(in crate::http) async fn recovery_for(
+    state: Arc<AppState>,
+    lease: crate::pairing::AccessLease,
+    input: Recovery,
+) -> Response {
+    use sha2::{Digest, Sha256};
+    let Some(owner) = recovery_identity(&state, &lease) else {
         return StatusCode::UNAUTHORIZED.into_response();
     };
-    let Some(current) = instance(&state, &input.target).await else {
+    let Some(current) = instance(&state, &input.target, false).await else {
         return module_pages::unverified_destination();
     };
     if current["instance"] != json!(input.expected.instance)
@@ -84,14 +100,14 @@ pub(in crate::http) async fn recovery(
             .ok()
             .flatten()
     } else {
-        inventory_row(&state, &input.target)
+        inventory_row(&state, &input.target, false)
             .await
             .and_then(|row| row["recovery_id"].as_str().map(str::to_owned))
     };
     let Some(recovery) = recovery else {
         return module_pages::unverified_destination();
     };
-    if instance(&state, &input.target).await.as_ref() != Some(&current) {
+    if instance(&state, &input.target, false).await.as_ref() != Some(&current) {
         return module_pages::unverified_destination();
     }
     if !lease.valid() {
@@ -115,7 +131,7 @@ pub(in crate::http) async fn recovery(
         .into_response()
 }
 
-async fn inventory_row(state: &Arc<AppState>, target: &Target) -> Option<Value> {
+async fn inventory_row(state: &Arc<AppState>, target: &Target, page_only: bool) -> Option<Value> {
     if util::validate_module_id(&target.module).is_err() {
         return None;
     }
@@ -137,7 +153,7 @@ async fn inventory_row(state: &Arc<AppState>, target: &Target) -> Option<Value> 
     let row = rows.iter().find(|row| {
         row["id"] == target.module
             && row["enabled"] == true
-            && row["has_page"] == true
+            && (row["has_page"] == true || !page_only && row["has_overview"] == true)
             && (target.node == "local" || row["node_scope"] != "hub")
     })?;
     uuid::Uuid::parse_str(row["instance_id"].as_str()?).ok()?;
@@ -145,8 +161,8 @@ async fn inventory_row(state: &Arc<AppState>, target: &Target) -> Option<Value> 
     Some(row.clone())
 }
 
-async fn instance(state: &Arc<AppState>, target: &Target) -> Option<Value> {
-    let row = inventory_row(state, target).await?;
+async fn instance(state: &Arc<AppState>, target: &Target, page_only: bool) -> Option<Value> {
+    let row = inventory_row(state, target, page_only).await?;
     // Reopening after installation/code/grant changes requires a fresh launch.
     Some(json!({
         "instance": row["instance_id"], "resume": row["resume_id"],
@@ -171,7 +187,7 @@ pub(in crate::http) async fn prepare(
     {
         return StatusCode::BAD_REQUEST.into_response();
     }
-    let Some(instance) = instance(&state, &input.target).await else {
+    let Some(instance) = instance(&state, &input.target, true).await else {
         return module_pages::unverified_destination();
     };
     if input.expected.as_ref().is_some_and(|expected| {
@@ -231,7 +247,7 @@ pub(in crate::http) async fn consume(
     if entry.until <= Instant::now() || entry.target != input.target {
         return module_pages::unverified_destination();
     }
-    if instance(&state, &entry.target).await.as_ref() != Some(&entry.instance) {
+    if instance(&state, &entry.target, true).await.as_ref() != Some(&entry.instance) {
         return module_pages::unverified_destination();
     }
     if !state.session_valid(session) {

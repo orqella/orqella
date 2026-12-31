@@ -368,6 +368,7 @@ impl Board {
                 let theme = theme::resolve(&state.paths.config_dir, &state.config().theme);
                 Json(json!({"api":{"current":crate::shells::API_VERSION},"sdk_protocol":crate::shells::SDK_PROTOCOL,
                     "broker_protocol":crate::shells::BROKER_PROTOCOL,"platform":capabilities::platform(),
+                    "config":{"machine_id":state.config().machine_id},
                     "board":true,"theme":{"id":theme.id,"color_scheme":theme.scheme,"stamp":theme.stamp()}})).into_response()
             }
             "/api/v1/nodes" => {
