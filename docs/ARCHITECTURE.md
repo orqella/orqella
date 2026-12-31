@@ -80,6 +80,11 @@ authorization still uses the existing session and module checks. The complete
 destination feature is not advertised while remaining host services and
 standalone renewal remain under development.
 
+Module detail also exposes `approval_continuity`: a freshly checked comparison
+identity for remembered scoped access. Unlike document/draft continuity, it can
+survive a managed same-publisher signed update with unchanged reviewed authority.
+It conveys no access itself; see the [renewal contract](platform-demulsification/RENEWAL.md).
+
 Dashboard shells are privileged static applications. The daemon embeds the
 official [`orqella-shell`](https://github.com/orqella/orqella-shell) from the
 `web/` submodule for recovery. Independently released products coexist:

@@ -10,6 +10,10 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, RwLock, Weak};
 use std::time::{Duration, Instant};
 
+mod approval;
+#[cfg(test)]
+mod approval_tests;
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ModuleState {
     #[serde(default = "default_true")]
@@ -36,6 +40,8 @@ pub struct ModuleState {
     // Draft restoration survives process restart, but never a grant review.
     #[serde(default)]
     recovery_epoch: uuid::Uuid,
+    #[serde(default)]
+    approval: approval::Continuity,
     #[serde(skip)]
     code_digest: Arc<std::sync::OnceLock<Option<String>>>,
     #[serde(skip)]
@@ -121,6 +127,7 @@ impl Default for ModuleState {
             agent_lineage: uuid::Uuid::new_v4(),
             document_epoch: uuid::Uuid::new_v4(),
             recovery_epoch: uuid::Uuid::new_v4(),
+            approval: Default::default(),
             code_digest: Default::default(),
             instance_signer: Default::default(),
             config_changes: ConfigChanges::default(),
@@ -375,6 +382,7 @@ pub(crate) fn reconcile_restored_grants(state_file: &Path, modules: &Path) -> Re
             if let Some(fields) = record.as_object_mut() {
                 changed |= fields.remove("document_epoch").is_some();
                 changed |= fields.remove("recovery_epoch").is_some();
+                changed |= fields.remove("approval").is_some();
             }
         }
     }
@@ -803,6 +811,10 @@ impl ModuleStore {
                 .get(&manifest.id)
                 .cloned()
                 .unwrap_or_else(|| conservative_module_state(&manifest));
+            let previous_authority = (
+                state.granted_permissions.clone(),
+                state.policy_fingerprint.clone(),
+            );
             let (values, changes) = merge_config(state.config, &manifest, None);
             state.config = values;
             if !changes.removed.is_empty() || !changes.reset.is_empty() {
@@ -851,6 +863,14 @@ impl ModuleStore {
                 .filter(|permission| !state.granted_permissions.contains(permission))
                 .cloned()
                 .collect();
+            let authority_changed = previous_authority
+                != (
+                    state.granted_permissions.clone(),
+                    state.policy_fingerprint.clone(),
+                );
+            if state.approval.reconcile(&root, authority_changed) {
+                reconciled.push(manifest.id.clone());
+            }
             let mut access = LiveGrants::default();
             access.publish(&state);
             modules.insert(
@@ -1053,6 +1073,7 @@ impl ModuleStore {
         let mut module = self.get(id).context("module not found")?;
         if module.state.enabled != enabled {
             module.state.document_epoch = uuid::Uuid::new_v4();
+            module.state.approval.rotate();
             module.state.code_digest = Default::default();
             module.state.instance_signer = Default::default();
             module.state.enabled = enabled;
@@ -1352,6 +1373,7 @@ impl ModuleStore {
                 .unwrap_or_else(uuid::Uuid::new_v4),
             document_epoch: uuid::Uuid::new_v4(),
             recovery_epoch: uuid::Uuid::new_v4(),
+            approval: Default::default(),
             code_digest: Default::default(),
             instance_signer: Default::default(),
             config_changes,
@@ -1674,13 +1696,14 @@ impl ModuleStore {
                 }
             );
         }
-        let state = Self::next_state(
+        let mut state = Self::next_state(
             &change,
             previous.as_ref(),
             plan.source_changed,
             plan.git_signer.clone(),
             plan.signer_changed,
         );
+        state.approval = self.next_approval(&change, previous.as_ref(), &state, &plan);
         let mut candidate = self.state.read().expect("state lock").clone();
         candidate.modules.insert(id.clone(), state.clone());
         match &change.mode {
@@ -1937,6 +1960,11 @@ impl ModuleStore {
         module.state.review = uuid::Uuid::new_v4();
         module.state.permission_changes = PermissionChanges::default();
         module.state.recovery_epoch = uuid::Uuid::new_v4();
+        if approval::permissions(&module.state.granted_permissions)
+            != approval::permissions(&permissions)
+        {
+            module.state.approval.rotate();
+        }
         module.state.granted_permissions = permissions.clone();
         module.state.policy_fingerprint = backend_policy_fingerprint(&module.manifest);
         module.state.pending_permissions = module

@@ -697,13 +697,19 @@ pub(super) async fn module_detail(
             // snapshot as the live instance. Never hash a whole inventory on boot.
             let machine = state.config().machine_id.clone();
             let snapshot = module.clone();
-            let continuity = tokio::task::spawn_blocking(move || snapshot.resume_id(&machine))
-                .await
-                .ok()
-                .flatten();
+            let store = Arc::clone(&state.modules);
+            let (continuity, approval) = tokio::task::spawn_blocking(move || {
+                (
+                    snapshot.resume_id(&machine),
+                    store.approval_id(&snapshot, &machine),
+                )
+            })
+            .await
+            .unwrap_or_default();
             Json(json!({
                 "manifest": module.manifest.summary(),
                 "page_continuity": continuity,
+                "approval_continuity": approval,
                 "enabled": module.state.enabled,
                 "granted_permissions": module.state.granted_permissions,
                 "grant_ids": module.grant_ids(),

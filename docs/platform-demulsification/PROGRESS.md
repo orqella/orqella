@@ -1,5 +1,23 @@
 # Implementation evidence
 
+## Remembered approval continuity — D007
+
+The owner chose to retain approvals through ordinary verified same-publisher
+updates. Module state now persists a separate approval lineage, retaining it only
+for managed signed updates with unchanged installation/source and authority.
+Local/unsigned edits, new publishers, new or removed permissions, changed policy,
+disable/enable, reinstall and restore require a new approval identity.
+
+Module detail exposes freshly checked `approval_continuity` metadata; normal
+inventory polling does not hash every tree. This does not enable durable renewal
+yet. Existing document and draft identities remain separate.
+
+Verification: **526 Rust tests passed**, two existing Minisign-CLI tests ignored;
+strict workspace Clippy and formatting passed. Four new lifecycle tests cover
+actual signed updates, process restart, stale snapshots, changed trust/code,
+pending permission additions, source/publisher replacement, local updates and
+restore/reinstallation.
+
 ## 30 December 2026 — Surface Host draft/history recovery
 
 - Recorded D005 and implemented the optional SDK `viewState` contract.

@@ -93,7 +93,7 @@ multiple windows, revocation and controller loss before advertising the mode.
 
 ## D007 — remembered approvals across application updates
 
-**Pending owner input.**
+**Accepted by the owner, 30 December 2026.**
 
 D003 settles expiry, restart and changed identity/permissions, but does not
 explicitly settle ordinary code updates from the same trusted publisher.
@@ -101,18 +101,17 @@ The existing module recovery fingerprint includes the code digest. Reusing it
 unchanged for durable approvals would require renewed app/board approval after
 every code update, even when the installation, publisher and permissions match.
 
-Proposed behavior: keep remembered approval through normal verified updates
+Keep remembered approval through normal verified updates
 from the same trusted publisher, with the same installation and reviewed
 permissions. A changed publisher, installation or relevant access still requires
 review. Unsigned/local code changes do not receive this publisher-based exemption.
 Live documents and draft schema migration remain separately checked.
 
-Alternative: bind approval to exact code and require fresh review for every
-application update, including affected board cards.
+The owner chose **Keep approvals** rather than requiring fresh review after
+every application update, including affected board cards.
 
 ## Decisions still needed
 
-- D007: ordinary application updates and remembered approval.
 - Final supported mobile/PWA transport matrix, informed by physical-device
   experiments and D004's scope/complexity review.
 - Release/distribution actions after implementation and platform acceptance.

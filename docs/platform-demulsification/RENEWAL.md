@@ -3,6 +3,25 @@
 Design for D003/D006. This document does not establish implemented renewal or
 physical-device support.
 
+## Implemented resource continuity
+
+Module state now has a separate persisted approval lineage. Managed updates keep
+it only when both old and new trees verify under the same currently trusted
+publisher, source and authority. The recorded complete code snapshot must still
+match; local/unsigned changes, permission changes, changed surfaces, disabled
+installations, reinstalls and restore cannot inherit it. Pending permission
+additions also require review. A no-op permission save keeps this lineage.
+
+`GET /api/v1/modules/{id}` supplies `approval_continuity` comparison metadata
+after fresh file and publisher checks, off the async executor. Ordinary inventory
+polls do not rehash every installed module. The value is not a credential and
+does not yet enable enrollment or renewal. `page_continuity` and draft recovery
+remain stricter, independent identities.
+
+The current execution-policy comparison includes backend commands/artifacts,
+MCP declarations and sandbox policy. Changes to those reviewed controls remain
+authority changes even in a signed release.
+
 ## Separate owners
 
 1. **Connection enrollment** belongs to a native connection owner or the isolated
@@ -61,9 +80,11 @@ its per-request checks. Merely extending a current dashboard lease is inadequate
 Module `instance_id` and `grant_ids` change on restart. Obtain fresh IDs for
 each reconstructed live page. The existing `recovery_id` binds installation,
 code, permission-review epoch and policy, but also changes on ordinary updates.
-**D007 is pending:** settle whether publisher-verified ordinary updates retain
-approval before choosing the durable comparison. Do not reuse `recovery_id`
-unchanged and accidentally impose a review after every update.
+**D007 is accepted:** publisher-verified ordinary updates retain approval with
+the same installation and reviewed authority. Use a separate approval lineage;
+do not reuse `recovery_id` and impose a review after every update. Unsigned/local
+updates, source/publisher changes, permission changes and restore rotate that
+lineage. Draft compatibility and live-document continuity remain independent.
 For remote modules, also retain the verified machine and transport node identity.
 A bare module ID, display name or `resume_id` without the permission epoch cannot
 stand in for that review. Boards additionally bind their durable definition
@@ -83,7 +104,7 @@ fresh lease, and never resend application messages automatically.
 | Offline route | Keep drafts and approval; show reconnecting; do not replay writes. |
 | Missing/replaced app, machine or installation | Stop renewal; explain the changed destination. |
 | Changed relevant permissions or board scope | Require fresh review; do not silently widen authority. |
-| Ordinary same-publisher code update | D007 owner decision pending; live-document and draft compatibility remain separate checks. |
+| Ordinary same-publisher code update | Keep remembered approval when verified and authority is unchanged; check live-document and draft compatibility separately. |
 | Application sign-out | Respect the application's login state; keep Orqella approval separate. |
 | Orqella Disconnect/Forget | End the affected connection/leases, erase its local renewal credentials and checkpoints. |
 | Owner revocation | Persist revocation, retire live leases, and clear affected checkpoints when clients observe it. |
