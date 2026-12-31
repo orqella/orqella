@@ -218,6 +218,24 @@ Website's full suite passed **77 tests with zero skips**, including real WASM
 SharedWorker initialization and the packaged multi-dashboard journey. Website
 `7310ada` records that evidence. Release pins and D006 scoped routing remain open.
 
+## Isolated connection-host offline startup
+
+Website `1b771e1` packages a versioned static-asset service worker.
+It verifies each file before activation, preserves the last complete build on
+failure, and waits for open documents to close before activating an update.
+Only the enumerated startup files are cached; device state, app responses and
+mutations are not part of this cache.
+
+Three Chromium journeys passed: offline browser-process restart with remembered
+identity and explicit Forget; incomplete/queued updates preserving the live
+document; and the actual WASM runtime cold-starting offline without enrollment.
+The full Website suite passed **80 tests with zero skips**, its Python suite
+passed **60 tests**, and source syntax checks passed.
+
+This covers the connection preview's startup assets. Independent destination
+routing, scoped renewal, migration, production deployment and physical Android/
+iPhone acceptance remain open.
+
 ## 30 December 2026 — kickoff and normal boot presentation
 
 Owner decisions D001/D002 are accepted: built-in independent hosting; this
