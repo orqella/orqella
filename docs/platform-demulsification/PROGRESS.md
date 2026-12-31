@@ -1,5 +1,47 @@
 # Implementation evidence
 
+## 31 December 2026 — native Desktop scoped-approval storage foundation
+
+The first bounded Desktop local-module slice now has native remembered-approval
+ownership/storage only, in `client/desktop/src-tauri/src/scoped_approvals.rs`
+with only `mod scoped_approvals;` added to `client/desktop/src-tauri/src/lib.rs`.
+The credential exists only behind the injected vault boundary; production
+`KeyringVault` reuses the existing `keyring_entry` API with no plaintext
+fallback. Additive private metadata (`scoped-approvals-v1.json`) uses the
+existing atomic config-file pattern beside `profile.json`, holds no credential,
+and is held under an exclusive lifetime `scoped-approvals-v1.lock` so a second
+owner refuses with `AlreadyOpen`. Exact hub installation/machine, device,
+module destination, action, receipt and immutable purge scope are validated;
+duplicate loaded receipt IDs/generations are rejected along with duplicate
+actions, and corrupt storage bytes are preserved. Prepare uses a durable
+non-authoritative `Preparing` intent before keychain storage and persists
+cleanup-pending state when possible, so an uncertain prepare cannot become
+authority after restart.
+
+Explicit Forget is split into `begin_forget` (durable immutable-scope,
+credential-free tombstone + keychain removal) and `finalize_forget` (typed
+token bound to action/local-generation/device/scope plus matching
+`PurgeCompletion` after an injected durable checkpoint fence+purge), with
+same-token idempotent retries and stale/mismatched token rejection.
+Legacy/unconfirmed intents use the explicit no-checkpoint branch. A future
+native checkpoint bridge is **not** implemented; `CheckpointPurge` /
+`PurgeCompletion` are the tested trusted-caller boundary only. There is **no**
+Tauri command, UI, window ownership, transport, hub HTTP coordinator, native
+checkpoint purge execution or end-to-end Forget claim yet.
+
+Verification: focused `scoped_approvals` tests **21 passed, 0 failed** (parent
+independently passed the final 21 focused tests and inspected duplicate
+validation). Client workspace: **126 passed, 0 failed, 4 existing ignored**
+(`orqella-desktop` 67 including the 21 foundation tests;
+`orqella-desktop-gateway` 48 passed + 1 existing soak ignored;
+`orqella-desktop-transport` 11 passed + 1 existing Tailnet probe ignored; two
+existing integration tests ignored for display/Minisign). Client
+`cargo fmt --all -- --check`, `git diff --check`, and strict workspace Clippy
+(`cargo clippy --workspace --all-targets -- -D warnings`) passed. Tests used
+injected fake keychain/persistence/purge only; no real OS keychain mutation,
+push, release, deployment, restart or paid CI was performed. Coordinator
+transport/UI/checkpoint-purge work remains the next slice.
+
 ## 31 December 2026 — bounded standalone browser local-module preview
 
 The standalone browser destination host is verified for the bounded
