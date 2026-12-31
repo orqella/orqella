@@ -23,10 +23,19 @@ checks pass without joining a real network.
 
 Verification: **550 Rust workspace tests passed**, two existing Minisign-CLI
 ignores; strict Clippy/formatting passed. Kit checks cover 264 operations and
-134 Dashboard paths. Website device/owner/hub/offline/WASM/transport checks passed
-**56 cases, zero skips**; Python site/build checks passed **60** with this Core
-worktree explicitly selected. The phone-width enrollment journey uses the real
-worker, store and HTTP parser with controlled network/hub replies.
+134 Dashboard paths. Exact client gates against Core `3ccfa62` (embedded
+Dashboard `2344a76`) passed **100 Website cases** and **30 Mobile cases**, with
+zero skips/todos. Python site/build checks passed **60** with this Core worktree
+explicitly selected. Dashboard's exact packaged conformance passed **33**.
+Website enrollment landed in `8cfde73`; Mobile pins landed in `440bcec`.
+
+Website's scoped HTTP owner now redeems separate grants into independent view
+jars, preserves in-memory app login on renewal and closes matching handles on
+local Forget. A real disposable-daemon journey discovers module/board/app
+destinations, enrolls them, restarts the daemon and renews all three without
+Home cookies or Home session creation. Only the pinned network/Serve boundary
+is substituted. Browser fixtures cover cold owner restoration and view isolation.
+Streaming/WebSocket ownership and document routing remain integration work.
 
 Still open: isolated work-origin routing and grant delivery, checkpoint purge
 integration, native owner storage, remote-resource verification, and actual
