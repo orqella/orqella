@@ -593,16 +593,20 @@ Crash/failure recovery:
 - Core IndexedDB v2→v3 is additive: all existing `views` rows remain exactly
   recoverable. Rows without `purgeScope` are explicitly legacy/unscoped.
 - Embedded Dashboard same-origin compatibility is resolved in this integration:
-  Core `web/` now points to Dashboard `549476d`, which aligned its vendored
-  Kit runtime and `kit.lock.json` together from Core `e7d4f0d`'s exact local
+  Core `web/` points to Dashboard `cb938e8` (following `549476d`), which aligned
+  its vendored Kit runtime and `kit.lock.json` together from Core's exact local
   `0.1.11` archive, including `checkpoints.js` and `recovery-store.js`
-  (`344dd2c63d4f3e06a3c1d6e37261a5a3c4f21d71cdde20cc9235e311716ae663`). Its
-  browser regressions preserve a v2 Build draft through a same-origin Surface
-  Host v3 upgrade, restore and save it in rendered Build, and preserve drafts
-  in both Dashboard-first/Surface-Host-first orders; **238 Dashboard tests**
-  passed with zero skips/todos. This is a verified local milestone alignment,
-  not a signed public Kit release; the verification gate is unchanged and the
-  public release remains separately user-authorized.
+  (`344dd2c63d4f3e06a3c1d6e37261a5a3c4f21d71cdde20cc9235e311716ae663`). Core
+  packaging fix `5c96051` excludes generated caches/junk during archive staging
+  with a deterministic regression test; the clean archive is compressed
+  `a8d1d5154bad43d4cde2d2a45d4a735a3fa7d2e72c721fef874a2bb3545f455d`
+  (uncompressed `202e8987d109351c5dd97972938fc798a25cbd484e34137fdc9e0d7f67d13e32`).
+  Dashboard's browser regressions preserve a v2 Build draft through a
+  same-origin Surface Host v3 upgrade, restore and save it in rendered Build,
+  and preserve drafts in both Dashboard-first/Surface-Host-first orders; **238
+  Dashboard tests** passed with zero skips/todos. This is a verified local
+  milestone alignment, not a signed public Kit release; the verification gate
+  is unchanged and the public release remains separately user-authorized.
 - Website approval-store v1 data is preserved; existing active/tombstone
   records are readable. Existing remembered approvals with receipts can derive
   a new scope for future writes, but their pre-existing cookie/checkpoint rows

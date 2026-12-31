@@ -37,18 +37,30 @@ device/owner suite passed, and Python passed **61 tests**. Website's builder
 pins the exact Core `shell-kit/recovery-store.js` SHA-256
 `344dd2c63d4f3e06a3c1d6e37261a5a3c4f21d71cdde20cc9235e311716ae663`.
 
-The same-origin v2/v3 recovery incompatibility was then resolved locally by
-Dashboard `549476d`: it aligned all vendored Kit runtime files and
-`kit.lock.json` together from Core `e7d4f0d`'s exact local `0.1.11` archive
-(`e68af23e54b680ba526770c9de55d436b99a8afa9275c344faf73fe86dc4a14d`),
-including `checkpoints.js` and `recovery-store.js` (`344dd2c6...`). Its browser
+The same-origin v2/v3 recovery incompatibility was resolved locally by
+Dashboard `549476d`, which aligned all vendored Kit runtime files and
+`kit.lock.json` together from Core's exact local `0.1.11` archive, including
+`checkpoints.js` and `recovery-store.js` (`344dd2c6...`). Its browser
 regressions preserve a real v2 Build draft through Surface Host v3 upgrade and
 bidirectional Dashboard/Surface Host opens; the full Dashboard suite passed
 **238 tests, zero skips/todos**, the local candidate/release verifier passed,
-and Connect attestation was regenerated for tree
-`e7566ede9b55b9f03bdfeffb32e4293288bcc8ec11719bea1b69168679b2bfc5`
-(archive `481bbf3c72dae11de653345d43dd8c547a0fa320a6e481f968718f0615c34414`).
-This commit embeds that Dashboard; the signed public Kit release remains
+and Connect attestation was regenerated for the unchanged runtime tree
+`e7566ede9b55b9f03bdfeffb32e4293288bcc8ec11719bea1b69168679b2bfc5`.
+
+Packaging correction Core `5c96051` stages Shell Kit directories through narrow
+exclusions for generated caches and known build junk and adds
+`tests/shell-kit-archive.test.mjs` proving clean and artifact-injected source
+copies produce identical archive bytes while retaining every required runtime,
+conformance and contract asset. The clean archive is compressed
+`a8d1d5154bad43d4cde2d2a45d4a735a3fa7d2e72c721fef874a2bb3545f455d`
+(uncompressed `202e8987d109351c5dd97972938fc798a25cbd484e34137fdc9e0d7f67d13e32`).
+Dashboard `cb938e8` updates only its lock archive hash to that clean value,
+keeping vendored runtime bytes and Connect tree unchanged; after the required
+package/candidate rerun its official manifest is
+`48e2408381c04143ecc87c7c7e9ae1512ed21b4dc8efb2b9ddce12fcca2c1361`,
+archive `62eb0bb97ff5152aa0ff8e18d24e0023ab67726a6e65818f0caf8ccaf4318789`
+and lock `a25b70a3a34dc206641bcaa680dcd0c2a57470a7af39fcc6eb0faac1fbb93f07`.
+This commit embeds Dashboard `cb938e8`; the signed public Kit release remains
 separately awaiting user authorization and `scripts/verify-kit.sh` is unchanged.
 
 Standalone destination hosting and deployment remain open. No Kit version bump,
