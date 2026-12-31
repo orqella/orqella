@@ -1,5 +1,26 @@
 # Implementation evidence
 
+## Cross-repository integration and Mobile launcher ownership
+
+Core's embedded Dashboard now follows the epic branch and its fresh packaged
+Connect attestation. All **201 Dashboard tests** and **33 packaged conformance
+scenarios** passed, including the scoped recovery navigation. Core's full
+workspace passed **526 tests**, with two existing Minisign-CLI ignores, and
+the release build passed.
+
+Mobile `f129ad9` transfers accepted-app lifetime away from the launcher document:
+route cancellation and page departure detach the observer, pending launches
+still cancel, and explicit Disconnect/Switch hub ends accepted views.
+**28 adapter tests** and **two Atlas Chromium journeys** passed; the latter
+use real daemon/adapter code with a simulated native message sink.
+Native endpoint replacement, recovery/lock ownership and physical-device
+acceptance remain open.
+
+The client runner now checks every vendored Kit runtime listed by the pinned
+lock, including destination and recovery helpers. Website and Mobile fixture
+pins must follow this Core integration commit; durable scoped renewal is still
+pending.
+
 ## Remembered approval continuity — D007
 
 The owner chose to retain approvals through ordinary verified same-publisher
