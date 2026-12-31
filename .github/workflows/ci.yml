@@ -79,7 +79,7 @@ jobs:
           cargo test --locked --lib minisign2 -- --ignored
           cargo build --locked --release
           sh shell-kit/archive.sh
-          node --test contracts/shell/adapters.test.mjs
+          node --test tests/shell-kit-archive.test.mjs contracts/shell/adapters.test.mjs
           bash tests/shell-kit-release.sh
           npm install --prefix "$RUNNER_TEMP/kit-browser" --ignore-scripts --save-exact playwright@1.64.1 typescript@5.9.3
           npm audit --prefix "$RUNNER_TEMP/kit-browser" --audit-level=high
