@@ -58,9 +58,12 @@ process-local `Instant`, watch receivers or live session IDs as durable authorit
 Existing `Page`/app routing must consume the reconstructed scoped lease and keep
 its per-request checks. Merely extending a current dashboard lease is inadequate.
 
-Module `instance_id` and `grant_ids` change on restart. Use the existing
-`recovery_id` (installation, code, permission-review epoch and policy) for the
-durable comparison, then obtain fresh instance/grant IDs for the live page.
+Module `instance_id` and `grant_ids` change on restart. Obtain fresh IDs for
+each reconstructed live page. The existing `recovery_id` binds installation,
+code, permission-review epoch and policy, but also changes on ordinary updates.
+**D007 is pending:** settle whether publisher-verified ordinary updates retain
+approval before choosing the durable comparison. Do not reuse `recovery_id`
+unchanged and accidentally impose a review after every update.
 For remote modules, also retain the verified machine and transport node identity.
 A bare module ID, display name or `resume_id` without the permission epoch cannot
 stand in for that review. Boards additionally bind their durable definition
@@ -80,6 +83,7 @@ fresh lease, and never resend application messages automatically.
 | Offline route | Keep drafts and approval; show reconnecting; do not replay writes. |
 | Missing/replaced app, machine or installation | Stop renewal; explain the changed destination. |
 | Changed relevant permissions or board scope | Require fresh review; do not silently widen authority. |
+| Ordinary same-publisher code update | D007 owner decision pending; live-document and draft compatibility remain separate checks. |
 | Application sign-out | Respect the application's login state; keep Orqella approval separate. |
 | Orqella Disconnect/Forget | End the affected connection/leases, erase its local renewal credentials and checkpoints. |
 | Owner revocation | Persist revocation, retire live leases, and clear affected checkpoints when clients observe it. |
