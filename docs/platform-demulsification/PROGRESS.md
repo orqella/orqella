@@ -46,6 +46,14 @@ browser epic, board/app/group standalone hosting, production deployment,
 physical-device acceptance, or a signed release. No tag, push, deployment or
 signed release was made.
 
+Owner decision D011 records that signed Shell Kit publication is deferred until
+the epic is ready. Local source contract versioning and reviewed migration notes
+may advance during development, without a Kit tag, signed release or public
+deployment; public signed-artifact consumer CI remains an acknowledged
+integration blocker until final release and verification is never bypassed.
+Later release permission is not inferred automatically: readiness review
+precedes publication, and this batch remains unpushed pending parent review.
+
 ## 31 December 2026 — Core checkpoint purge scope and Core integration
 
 Core's scoped checkpoint storage, HTTP scope metadata, and trusted-host managers

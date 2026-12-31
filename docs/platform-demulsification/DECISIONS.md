@@ -153,8 +153,24 @@ This restores supported navigation and recoverable work, not arbitrary process
 memory. Private paths, one-time sign-in links and submissions are never replayed.
 Choosing Home does not discard drafts or revoke access.
 
+## D011 — defer signed Shell Kit publication until epic readiness
+
+**Accepted by the owner, 31 December 2026.**
+
+Signed Shell Kit publication is deferred until the standalone epic is ready.
+Continue the current local standalone preview integration batch unchanged:
+the source contract version and reviewed migration note may advance locally
+(for example to Shell Kit `0.1.12`), but there is no signed Kit release, tag
+or public deployment now. Public signed-artifact consumer CI remains an
+acknowledged integration blocker until the final release; never bypass
+signature, checksum or contract verification. Do not infer permission for a
+later release automatically: a readiness review will precede publication.
+There is no need to ask about release timing again during development, and
+this batch remains unpushed pending parent review.
+
 ## Decisions still needed
 
 - Final supported mobile/PWA transport matrix, informed by physical-device
   experiments and D004's scope/complexity review.
-- Release/distribution actions after implementation and platform acceptance.
+- Signed Shell Kit publication and other release/distribution actions after
+  the readiness review, implementation and platform acceptance.
