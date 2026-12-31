@@ -998,6 +998,120 @@ async fn remembered_board_rebuilds_cards_after_restart_and_preserves_order_and_n
 }
 
 #[tokio::test]
+async fn scoped_pages_serve_only_exact_shared_assets() {
+    let (root, state, headers) = fixture().await;
+    board_fixture(root.path(), &state).await;
+    std::fs::create_dir_all(&state.paths.config_dir).unwrap();
+    std::fs::write(
+        state.paths.config_dir.join("theme.css"),
+        "\n:root { --private-scoped-theme: private; }\n",
+    )
+    .unwrap();
+    let theme = crate::theme::resolve(&state.paths.config_dir, &state.config().theme).css;
+    assert!(!theme.contains("--private-scoped-theme"));
+    let module_css = crate::theme::platform_asset("module.css").unwrap();
+    let logo = crate::theme::platform_asset("logo.png").unwrap();
+
+    let (module_receipt, module_credential) = enroll(&state, &headers).await;
+    let response = renew_record(&state, module_receipt, &module_credential).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let module_page = page(&state, json_body(response).await).await;
+
+    let (board_receipt, board_credential) =
+        enroll_destination(&state, &headers, json!({ "kind": "board", "id": "work" })).await;
+    let response = renew_record(&state, board_receipt, &board_credential).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let board_page = page(&state, json_body(response).await).await;
+
+    for page_headers in [&module_page, &board_page] {
+        for path in [
+            "/assets/theme.css",
+            "/assets/themes/current.css",
+            "/assets/themes/current.css?v=fixture",
+        ] {
+            let response = request(&state, page_headers, Method::GET, path, Value::Null).await;
+            assert_eq!(response.status(), StatusCode::OK, "{path}");
+            assert_eq!(
+                response.headers()[header::CONTENT_TYPE],
+                "text/css; charset=utf-8"
+            );
+            assert_eq!(
+                response.headers()[header::CACHE_CONTROL],
+                "private, no-store"
+            );
+            let body = axum::body::to_bytes(response.into_body(), 1024 * 1024)
+                .await
+                .unwrap();
+            assert_eq!(body.as_ref(), theme.as_bytes(), "{path}");
+            assert!(
+                !std::str::from_utf8(&body)
+                    .unwrap()
+                    .contains("--private-scoped-theme")
+            );
+        }
+
+        let response = request(
+            &state,
+            page_headers,
+            Method::GET,
+            "/assets/module.css",
+            Value::Null,
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert!(
+            response.headers()[header::CONTENT_TYPE]
+                .to_str()
+                .unwrap()
+                .starts_with("text/css")
+        );
+        assert_eq!(
+            response.headers()[header::CACHE_CONTROL],
+            "private, no-store"
+        );
+        let body = axum::body::to_bytes(response.into_body(), 1024 * 1024)
+            .await
+            .unwrap();
+        assert_eq!(body.as_ref(), module_css.as_slice());
+
+        let response = request(
+            &state,
+            page_headers,
+            Method::GET,
+            "/assets/logo.png",
+            Value::Null,
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(response.headers()[header::CONTENT_TYPE], "image/png");
+        assert_eq!(
+            response.headers()[header::CACHE_CONTROL],
+            "private, no-store"
+        );
+        let body = axum::body::to_bytes(response.into_body(), 1024 * 1024)
+            .await
+            .unwrap();
+        assert_eq!(body.as_ref(), logo.as_slice());
+
+        for path in [
+            "/assets/themes/daybreak.css",
+            "/assets/themes/current.css/extra",
+            "/assets/logo.png/extra",
+            "/assets/theme.css/extra",
+            "/assets/_shell/anything/theme.css",
+            "/assets/other.png",
+            "/n/remote/m/sample/assets/theme.css",
+        ] {
+            let response = request(&state, page_headers, Method::GET, path, Value::Null).await;
+            assert!(
+                !response.status().is_success(),
+                "{path} must remain unavailable on scoped pages"
+            );
+        }
+    }
+}
+
+#[tokio::test]
 async fn board_card_and_standalone_module_recovery_scopes_are_distinct() {
     let (root, state, headers) = fixture().await;
     let source = root.path().join("dual");

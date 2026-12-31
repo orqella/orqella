@@ -216,13 +216,44 @@ export function createInventory(hub: Session): {
   }>>;
   close(): void;
 };
+export interface ScopedRecoveryScope {
+  readonly version: 1;
+  readonly installation: string;
+  readonly approval: string;
+  readonly generation: string;
+  readonly device: string;
+  readonly destination: { readonly kind: "module" | "app" | "board"; readonly id: string };
+}
+export interface ScopedApprovalOption {
+  readonly scope: ScopedRecoveryScope;
+}
+export interface ScopedAdoptionContext {
+  readonly signal: AbortSignal;
+  readonly expectedRevision: string;
+  readonly revision: string;
+  readonly pauseGeneration: number;
+  readonly approvalScope: ScopedRecoveryScope;
+  request(path: string, options?: RequestOptions & { method?: string; body?: unknown }): Promise<unknown>;
+}
+export interface ScopedAdoption {
+  expectedRevision: string;
+  revision: string;
+  pauseGeneration: number;
+  approvalScope: ScopedRecoveryScope;
+  validate(context: ScopedAdoptionContext): boolean | Promise<boolean>;
+}
 export interface Session {
   readonly adapter: Adapter;
   readonly state: SessionState;
+  readonly revision: string | null;
+  readonly pauseGeneration: number;
+  /** Establish the exact initial remembered approval scope once before any pause. */
+  establishScopedApproval(input: ScopedApprovalOption): void;
   connect(): Promise<SessionState>;
   check(): Promise<SessionState>;
   suspend(): SessionState;
   resume(): Promise<SessionState>;
+  adoptScopedRevision(input: ScopedAdoption): Promise<SessionState>;
   subscribe(listener: (state: SessionState) => void): () => void;
   describe(): Promise<HubInfo>;
   availability(requirements?: Requirements, signal?: AbortSignal): Promise<Availability>;
@@ -254,4 +285,6 @@ export function createSession(options?: {
   onState?: (state: SessionState) => void;
   timeout?: number;
   transport?: typeof fetch;
+  /** Explicit opt-in for fixed-scope approval adoption; default remains disabled. */
+  scopedApproval?: true;
 }): Session;

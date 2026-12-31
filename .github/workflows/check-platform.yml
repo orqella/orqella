@@ -35,7 +35,7 @@ jobs:
           bash contracts/shell/released.sh "$RUNNER_TEMP/candidate"
           node --test tests/shell-kit-archive.test.mjs contracts/shell/adapters.test.mjs
           cd "$RUNNER_TEMP/candidate"
-          node --test --test-reporter=tap conformance/{boundaries,session,compare,traffic,dispatch,actions,client}.test.mjs | tee "$RUNNER_TEMP/fast.tap"
+          node --test --test-reporter=tap conformance/{boundaries,session,scoped-adoption,compare,traffic,dispatch,actions,client}.test.mjs | tee "$RUNNER_TEMP/fast.tap"
           grep -qx '# skipped 0' "$RUNNER_TEMP/fast.tap"
           grep -qx '# todo 0' "$RUNNER_TEMP/fast.tap"
       - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable

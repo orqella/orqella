@@ -635,6 +635,16 @@ async fn with_purge_scope(response: Response, purge_scope: Value) -> Response {
     Response::from_parts(parts, Body::from(bytes))
 }
 
+fn shared_asset(path: &str) -> bool {
+    matches!(
+        path,
+        "/assets/theme.css"
+            | "/assets/module.css"
+            | "/assets/themes/current.css"
+            | "/assets/logo.png"
+    )
+}
+
 async fn dispatch(
     state: &Arc<AppState>,
     page: &Page,
@@ -716,10 +726,8 @@ async fn dispatch(
         return with_purge_scope(response, purge_scope).await;
     }
     if let Scope::Group(group) = &page.scope
-        && !matches!(
-            path,
-            "/" | "/__orqella/session" | "/assets/theme.css" | "/assets/module.css"
-        )
+        && !matches!(path, "/" | "/__orqella/session")
+        && !shared_asset(path)
     {
         return group.dispatch(state, &page.owner, request).await;
     }
@@ -727,9 +735,8 @@ async fn dispatch(
         if !matches!(*request.method(), Method::GET | Method::HEAD) {
             return *denied();
         }
-        match path {
-            "/" | "/__orqella/session" | "/assets/theme.css" | "/assets/module.css" => (),
-            _ => return board.read(state, path).await,
+        if !matches!(path, "/" | "/__orqella/session") && !shared_asset(path) {
+            return board.read(state, path).await;
         }
     }
     if request.method() == Method::POST && path == format!("{root}/modules/{module}/rpc") {
@@ -791,7 +798,7 @@ async fn dispatch(
         }
     }
     if path.starts_with(&prefix)
-        || matches!(path, "/assets/module.css" | "/assets/theme.css")
+        || shared_asset(path)
         || path == format!("{root}/module-access")
         || path == format!("{root}/capabilities")
     {
@@ -961,6 +968,33 @@ async fn fleet_link_tracks_verified_node_and_live_instance() {
     fleet.changed = true;
     state.set_fleet_peers(vec![fleet]);
     assert!(page.link_target(&state).is_none());
+}
+
+#[cfg(test)]
+#[test]
+fn shared_scoped_asset_allowlist_is_exact() {
+    for path in [
+        "/assets/theme.css",
+        "/assets/module.css",
+        "/assets/themes/current.css",
+        "/assets/logo.png",
+    ] {
+        assert!(shared_asset(path), "{path}");
+    }
+    for path in [
+        "/assets/themes/daybreak.css",
+        "/assets/themes/",
+        "/assets/themes/current.css/extra",
+        "/assets/logo.png/extra",
+        "/assets/theme.css/extra",
+        "/assets/module.css/extra",
+        "/assets/other.png",
+        "/assets/_shell/id/theme.css",
+        "/n/remote/m/sample/assets/theme.css",
+        "/m/sample/assets/theme.css",
+    ] {
+        assert!(!shared_asset(path), "{path}");
+    }
 }
 
 #[cfg(test)]

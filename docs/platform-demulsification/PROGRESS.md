@@ -1,5 +1,51 @@
 # Implementation evidence
 
+## 31 December 2026 — bounded standalone browser local-module preview
+
+The standalone browser destination host is verified for the bounded
+local-module preview: a trusted Website destination can renew a local module
+approval without Home, mount the module from the isolated work origin, preserve
+the document and draft across ordinary renewal/restart, and apply exact-scope
+Forget. Core scoped pages expose the exact public shared assets needed by the
+browser broker (`/assets/theme.css`, `/assets/themes/current.css`,
+`/assets/module.css`, `/assets/logo.png`) without private theme overrides, and
+Core Kit exposes the scoped CAS adoption API with focused session/adoption
+coverage. This batch promotes the accumulated local Shell Kit contract to
+development version `0.1.12` with a reviewed migration digest for scoped
+approval adoption (opt-in only; ordinary default/CAS resume semantics remain
+unchanged), updates the explicit conformance workflow lists and Atlas build
+input, and commits the Core slice locally without a tag or signed release.
+
+Verification on the current Core tree:
+
+- `cargo fmt --all -- --check`, `git diff --check`, and strict workspace Clippy
+  (`cargo clippy --workspace --all-targets -- -D warnings`) passed.
+- `cargo test --workspace`: **557 passed, 0 failed, 2 ignored** (the existing
+  pinned Minisign 2 CLI checks).
+- Kit session, scoped-adoption, boundary and contract tests passed with zero
+  skips (**87** extracted fast conformance tests plus **31** targeted archive,
+  session, scoped-adoption, compare, boundary and adapter checks);
+  deterministic Shell Kit archive regression passed while clean and
+  artifact-injected source copies produced identical archive bytes.
+- TypeScript 5.9.3 strict declaration/consumer check passed on the extracted
+  Kit using the cached artifact.
+- Core release contract comparison against the authentic published `0.1.11`
+  release fixture passed with reviewed digest
+  `d4537140c74aa8307880f44383c8f718064cbc2b3e309045726abd7cf6a004ff`.
+- Website review2 evidence: full no-skip Website suite **166 passed** and
+  Python suite **63 passed**; parent independently passed **58**
+  destination/device checks and **28** scoped CAS checks.
+- Shell Kit `0.1.12` deterministic archive (two clean builds) passed:
+  compressed `308a7159bc8ec77d8f54af5c80b385e1720ccdd73ba6028348f3539e277eb7ea`,
+  uncompressed tar
+  `c82abb7cc62c2831e4724ff311b76f9730dc0e1f73a116c79cb95e9418223e70`.
+
+This evidence is bounded local integration readiness for the standalone
+local-module preview only. It does not claim completion of the full standalone
+browser epic, board/app/group standalone hosting, production deployment,
+physical-device acceptance, or a signed release. No tag, push, deployment or
+signed release was made.
+
 ## 31 December 2026 — Core checkpoint purge scope and Core integration
 
 Core's scoped checkpoint storage, HTTP scope metadata, and trusted-host managers

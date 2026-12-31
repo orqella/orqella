@@ -1,5 +1,5 @@
-// Orqella Shell Kit 0.1.11 · MIT · browser ES module, no runtime dependencies.
-export const version = "0.1.11";
+// Orqella Shell Kit 0.1.12 · MIT · browser ES module, no runtime dependencies.
+export const version = "0.1.12";
 export const recovery = "/__orqella/recovery";
 
 /** Call after rendering usable navigation, before waiting for optional peers. */
@@ -427,8 +427,42 @@ export function machineLabels(nodes) {
 }
 
 /** A session owns its checks and requests. No proof is retained between calls. */
+
+const scopedUuid = value => typeof value === "string"
+  && /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/.test(value)
+  && value !== "00000000-0000-0000-0000-000000000000";
+const scopeIdentifier = /^[A-Za-z0-9][A-Za-z0-9._-]{0,95}$/;
+const scopeBoard = /^(?!\.{1,2}$)[A-Za-z0-9._-]{1,80}$/;
+const exactKeys = (value, keys) => value && typeof value === "object" && !Array.isArray(value)
+  && Object.keys(value).length === keys.length && keys.every(key => Object.hasOwn(value, key));
+function scopedRecoveryScope(value) {
+  if (!exactKeys(value, ["version", "installation", "approval", "generation", "device", "destination"])
+      || value.version !== 1 || !scopedUuid(value.installation) || !scopedUuid(value.approval)
+      || !scopedUuid(value.generation) || !scopedUuid(value.device)
+      || !exactKeys(value.destination, ["kind", "id"])
+      || !["module", "app", "board"].includes(value.destination.kind)
+      || typeof value.destination.id !== "string"
+      || !(value.destination.kind === "board" ? scopeBoard : scopeIdentifier).test(value.destination.id)) {
+    throw new HubError("scope", "Invalid scoped approval recovery scope.");
+  }
+  return Object.freeze({
+    version: 1, installation: value.installation, approval: value.approval,
+    generation: value.generation, device: value.device,
+    destination: Object.freeze({ kind: value.destination.kind, id: value.destination.id }),
+  });
+}
+const sameRecoveryScope = (a, b) => a.version === b.version
+  && a.installation === b.installation && a.approval === b.approval
+  && a.generation === b.generation && a.device === b.device
+  && a.destination.kind === b.destination.kind && a.destination.id === b.destination.id;
+const sessionKey = /^[0-9a-f]{64}$/;
+
 export function createSession({ host = globalThis, adapter = discoverAdapter(host), onState = () => {},
-  timeout = 15000, transport = host.fetch.bind(host) } = {}) {
+  timeout = 15000, transport = host.fetch.bind(host), scopedApproval = false } = {}) {
+  if (scopedApproval !== false && scopedApproval !== true) {
+    throw new HubError("options", "Invalid scoped approval option.");
+  }
+  let scopedScope;
   let state = Object.freeze({ phase: "starting", kind: "local" });
   let checking;
   let starting;
@@ -436,6 +470,8 @@ export function createSession({ host = globalThis, adapter = discoverAdapter(hos
   let retry;
   let revision;
   let suspended = false;
+  let pauseGeneration = 0;
+  let adoption;
   let generation = 0;
   let checkedNavigation;
   let verifiedWake;
@@ -447,9 +483,16 @@ export function createSession({ host = globalThis, adapter = discoverAdapter(hos
     try { Promise.resolve(listener(state)).catch(() => console.error("Session listener failed")); }
     catch { console.error("Session listener failed"); }
   }
+  function cancelAdoption() {
+    if (!adoption) return;
+    const active = adoption;
+    adoption = undefined;
+    active.controller.abort();
+  }
   function transition(phase, code, kind = state.kind) {
     if (state.phase !== "closed") {
       const previous = state.phase;
+      if (adoption && (phase !== "reconnecting" || !suspended)) cancelAdoption();
       state = Object.freeze({ phase, kind, code });
       clearTimeout(retry);
       if (previous === "authorized" && phase !== "authorized") {
@@ -473,7 +516,8 @@ export function createSession({ host = globalThis, adapter = discoverAdapter(hos
     }
     return state;
   }
-  async function send(path, { method = "GET", body, signal, headers, stream, limit = 8 * 1024 * 1024, timeoutMs = timeout } = {}) {
+  async function send(path, { method = "GET", body, signal, headers, stream, limit = 8 * 1024 * 1024, timeoutMs = timeout } = {},
+    headerRevision = revision) {
     if (state.phase === "closed") throw new HubError("closed", "The session has closed");
     if (signal?.aborted) throw new HubError("cancelled", "Request cancelled");
     if (!Number.isSafeInteger(limit) || limit < 1 || !Number.isSafeInteger(timeoutMs) || timeoutMs < 1 || timeoutMs > 2147483647) {
@@ -490,7 +534,7 @@ export function createSession({ host = globalThis, adapter = discoverAdapter(hos
       const pending = transport(path, {
         method, cache: "no-store", credentials: "same-origin", redirect: "error", signal: control.signal,
         headers: { "X-Orqella": "1", ...headers,
-          ...(revision && path.startsWith("/api/v1/") && { "X-Orqella-Session-Revision": revision }),
+          ...(headerRevision && path.startsWith("/api/v1/") && { "X-Orqella-Session-Revision": headerRevision }),
           ...(body === undefined ? {} : { "Content-Type": binary || "application/json" }) },
         body: body === undefined || binary ? body : JSON.stringify(body),
       });
@@ -595,8 +639,7 @@ export function createSession({ host = globalThis, adapter = discoverAdapter(hos
   }
   async function exchange(path, options) {
     if (state.phase !== "authorized") throw new HubError("locked", "Verify the hub session first");
-    if (typeof path !== "string" || !path.startsWith("/api/v1/") || /[\\#\p{Cc}]/u.test(path) ||
-        path.split("?", 1)[0].split("/").some(part => /^(?:\.|%2e){1,2}$|%(?:2f|5c|00)/i.test(part))) {
+    if (!validRequestPath(path)) {
       throw new HubError("path", "Expected a hub API path");
     }
     const current = generation;
@@ -945,20 +988,144 @@ export function createSession({ host = globalThis, adapter = discoverAdapter(hos
       },
     });
   }
+
+  function validRequestPath(path) {
+    return typeof path === "string" && path.startsWith("/api/v1/") && !/[\\#\p{Cc}]/u.test(path) &&
+      !path.split("?", 1)[0].split("/").some(part => /^(?:\.|%2e){1,2}$|%(?:2f|5c|00)/i.test(part));
+  }
+  function establishScopedApproval(input) {
+    if (!scopedApproval) throw new HubError("scope", "Scoped approval identity is not enabled.");
+    if (!exactKeys(input, ["scope"])) throw new HubError("options", "Invalid scoped approval scope.");
+    if (scopedScope) throw new HubError("scope", "Scoped approval identity is already established.");
+    if (state.phase !== "authorized") throw new HubError("locked", "Authorize the initial scoped session first.");
+    if (!sessionKey.test(revision)) throw new HubError("scope", "Scoped session revision is unavailable.");
+    if (pauseGeneration !== 0 || adoption) {
+      throw new HubError("stale", "Scoped approval must be established on the initial connection.");
+    }
+    scopedScope = scopedRecoveryScope(input.scope);
+  }
+  async function adoptScopedRevision(input) {
+    if (!scopedApproval || !scopedScope) {
+      throw new HubError("scope", "Scoped approval identity is not established.");
+    }
+    if (!exactKeys(input, ["expectedRevision", "revision", "pauseGeneration", "approvalScope", "validate"])
+        || !sessionKey.test(input.expectedRevision) || !sessionKey.test(input.revision)
+        || !Number.isSafeInteger(input.pauseGeneration) || typeof input.validate !== "function") {
+      throw new HubError("options", "Invalid scoped session adoption.");
+    }
+    if (state.phase !== "reconnecting" || !suspended) {
+      throw new HubError("locked", "Suspend this scoped session before adopting a revision.");
+    }
+    if (adoption) throw new HubError("busy", "Scoped session adoption is already in progress.");
+    if (revision !== input.expectedRevision || pauseGeneration !== input.pauseGeneration) {
+      throw new HubError("stale", "Scoped session adoption preconditions changed.");
+    }
+    let approvalScope;
+    try { approvalScope = scopedRecoveryScope(input.approvalScope); }
+    catch { throw new HubError("scope", "Invalid approved recovery scope."); }
+    if (!sameRecoveryScope(approvalScope, scopedScope)) {
+      throw new HubError("scope", "Approved recovery scope changed.");
+    }
+    const token = {
+      controller: new AbortController(), expectedRevision: input.expectedRevision,
+      revision: input.revision, pauseGeneration,
+    };
+    adoption = token;
+    const live = () => {
+      if (adoption !== token || token.controller.signal.aborted || state.phase !== "reconnecting" ||
+          !suspended || pauseGeneration !== token.pauseGeneration || revision !== token.expectedRevision) {
+        throw new HubError("stale", "Scoped session adoption was superseded.");
+      }
+    };
+    const verifyCandidate = async () => {
+      const session = await send("/__orqella/session", { limit: 65536, signal: token.controller.signal });
+      live();
+      if (typeof session?.privileged !== "boolean") throw new HubError("network", "Session status unavailable");
+      if (session.privileged !== true || session.dashboard !== true || session.reconnect_required === true ||
+          !sessionKey.test(session.session_revision) || session.session_revision !== token.revision) {
+        throw new HubError("rejected", "Scoped session revision was not freshly verified.");
+      }
+    };
+    try {
+      await verifyCandidate();
+      const request = async (path, options = {}) => {
+        live();
+        if (!validRequestPath(path)) throw new HubError("path", "Expected a hub API path");
+        if (!options || typeof options !== "object" || Array.isArray(options)) {
+          throw new HubError("options", "Invalid scoped validation request.");
+        }
+        const keys = ["method", "body", "signal", "limit", "timeoutMs"];
+        if (!Object.keys(options).every(key => keys.includes(key))) {
+          throw new HubError("options", "Invalid scoped validation request.");
+        }
+        const { method = "GET", body, signal, limit, timeoutMs } = options;
+        const read = method === "GET" && body === undefined;
+        const recovery = method === "POST" && path === "/api/v1/views/module/recovery";
+        if (!read && !recovery) throw new HubError("options", "Scoped validation requests are read-only.");
+        if (signal !== undefined && !(signal instanceof AbortSignal)) {
+          throw new HubError("options", "Invalid scoped validation signal.");
+        }
+        const combined = signal ? AbortSignal.any([token.controller.signal, signal]) : token.controller.signal;
+        const result = await send(path, { method, body, signal: combined, limit, timeoutMs }, token.revision);
+        live();
+        return result;
+      };
+      let accepted;
+      try {
+        accepted = await input.validate(Object.freeze({
+          signal: token.controller.signal, expectedRevision: token.expectedRevision,
+          revision: token.revision, pauseGeneration: token.pauseGeneration,
+          approvalScope: scopedScope, request,
+        }));
+      } catch (error) {
+        live();
+        throw error instanceof HubError ? error : new HubError("rejected", "Scoped session validation failed.");
+      }
+      live();
+      if (accepted !== true) throw new HubError("rejected", "Scoped session validation was not accepted.");
+      await verifyCandidate();
+      live();
+      adoption = undefined;
+      token.controller.abort();
+      suspended = false;
+      revision = token.revision;
+      return transition("authorized");
+    } catch (error) {
+      const superseded = token.controller.signal.aborted || state.phase !== "reconnecting" || !suspended ||
+        pauseGeneration !== token.pauseGeneration || revision !== token.expectedRevision;
+      if (adoption === token) adoption = undefined;
+      token.controller.abort();
+      if (superseded) throw new HubError("stale", "Scoped session adoption was superseded.");
+      throw error;
+    }
+  }
   return Object.freeze({
-    adapter, get state() { return state; }, connect, check, describe, availability, request, stream, flushLayout, target,
+    adapter, get state() { return state; },
+    get revision() { return revision ?? null; },
+    get pauseGeneration() { return pauseGeneration; },
+    connect, check, describe, availability, request, stream, flushLayout, target,
+    establishScopedApproval, adoptScopedRevision,
     suspend() {
       if (state.phase !== "authorized" && state.phase !== "reconnecting") return state;
+      cancelAdoption();
+      pauseGeneration++;
       suspended = true;
       return transition("reconnecting", "suspended");
     },
-    resume() { suspended = false; return check(); },
+    resume() {
+      cancelAdoption();
+      pauseGeneration++;
+      suspended = false;
+      return check();
+    },
     subscribe(listener) {
       if (state.phase !== "closed") listeners.add(listener);
       return () => listeners.delete(listener);
     },
     nodes: async signal => checkedMachines(await request("/api/v1/nodes", { signal })),
     close() {
+      cancelAdoption();
+      pauseGeneration++;
       generation++;
       for (const control of inflight) control.abort();
       transition("closed");
