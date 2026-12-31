@@ -522,6 +522,23 @@ pub fn router(state: Arc<AppState>) -> Router {
             get(app_access::destination::peer),
         )
         .route("/api/v1/pages/access", post(app_access::pages::issue))
+        .route("/api/v1/views/approvals", get(app_access::remembered::list))
+        .route(
+            "/api/v1/views/approvals/review",
+            post(app_access::remembered::review),
+        )
+        .route(
+            "/api/v1/views/approvals/commit",
+            post(app_access::remembered::commit),
+        )
+        .route(
+            "/api/v1/views/approvals/revoke",
+            post(app_access::remembered::revoke),
+        )
+        .route(
+            "/__orqella/approvals/v1/renew",
+            post(app_access::remembered::renew),
+        )
         .route(
             "/api/v1/instances",
             post(app_access::pages::instances::handle),
@@ -862,7 +879,8 @@ fn requires_marker(method: &Method, path: &str) -> bool {
         *method,
         Method::POST | Method::PUT | Method::PATCH | Method::DELETE
     ) {
-        return path.starts_with("/api/") && !path.starts_with("/api/v1/peer/");
+        return (path.starts_with("/api/") && !path.starts_with("/api/v1/peer/"))
+            || path == "/__orqella/approvals/v1/renew";
     }
     // These reads perform network work or expose metadata. Require the
     // marker to prevent cross-site requests from an image or frame.

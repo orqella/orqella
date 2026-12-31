@@ -16,6 +16,11 @@ GET /__orqella/recovery recovery.index public core html
 GET /__orqella/ui/{key} launch.product chooser core html
 GET /__orqella/view/v1 views.entry public modules html
 GET /__orqella/view-assets/{file} views.asset public modules js
+POST /__orqella/approvals/v1/renew approvals.renew approval+ modules json
+GET /api/v1/views/approvals approvals.list shell modules json
+POST /api/v1/views/approvals/review approvals.review shell modules json
+POST /api/v1/views/approvals/commit approvals.commit shell modules json
+POST /api/v1/views/approvals/revoke approvals.revoke shell modules json
 GET /__orqella/control.js recovery.control public core js
 GET /__orqella/reconnect.js recovery.reconnect public core js
 GET /__orqella/shortcut.js recovery.shortcut public core js

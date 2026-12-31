@@ -346,6 +346,27 @@ bind("apps.entry", row({ code: id, expires_in_secs: integer(1) }),
   input({ node: moduleId, mount: moduleId, machine: moduleId }, { path: string, handoff: string }), "apps.destinations.v1");
 bind("apps.consume", ref("BoundAppDestination"), input({ code: id, node: moduleId, mount: moduleId, machine: moduleId }), "apps.destinations.v1");
 const moduleEntryTarget = input({ node: moduleId, machine: moduleId, module: moduleId });
+const approvalReceipt = input({ installation: uuid, id: uuid, generation: uuid, action: uuid });
+const approvalTransport = union(row({ kind: literal("local") }), row({ kind: literal("tailnet"), node: id }),
+  row({ kind: literal("pair"), credential: digest, node: nullable(id) }));
+const approvalTarget = row({ machine: moduleId, transport: approvalTransport });
+const approvalResource = union(row({ kind: literal("module"), id: moduleId, approval: digest }),
+  row({ kind: literal("app"), mount: moduleId, binding: digest }),
+  row({ kind: literal("board"), id, epoch: uuid, cards: array(row({
+    target: approvalTarget, module: moduleId, approval: digest,
+  }), { maxItems: 128 }) }));
+bind("approvals.list", row({ approvals: array(row({
+  receipt: approvalReceipt, label: string, created_at: instant, revoked_at: nullable(instant),
+  scope: row({ owner: row({ principal: array(integer(0, 255), { minItems: 32, maxItems: 32 }),
+    device: uuid, transport: approvalTransport }), target: approvalTarget, resource: approvalResource }),
+}), { maxItems: 4096 }) }));
+bind("approvals.review", row({ review: uuid, action: uuid, device: uuid, machine: moduleId,
+  module: moduleId, name: string, permissions, expires_in_secs: integer(1) }),
+  input({ machine: moduleId, module: moduleId, device: uuid, action: uuid,
+    label: bytes({ ...string, pattern: "^[^\\u0000-\\u001f\\u007f-\\u009f]*$" }, 200) }));
+bind("approvals.commit", row({ receipt: approvalReceipt }),
+  input({ review: uuid, credential: { ...string, pattern: "^[A-Za-z0-9_-]{43}$" } }));
+bind("approvals.revoke", row({ ok }), approvalReceipt);
 bind("views.recoveryStatus", row({ owner: digest }), null, "modules.recovery.v1");
 bind("views.signOut", row({ ok: literal(true) }), input({}), "modules.recovery.v1");
 bind("views.moduleRecovery", row({ owner: digest, binding: digest }),

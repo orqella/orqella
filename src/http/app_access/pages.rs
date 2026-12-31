@@ -187,7 +187,7 @@ fn fleet_continuity(peer: &crate::config::PeerConfig, entry: &Value) -> Option<S
         .then(|| format!("{}\0{id}", peer.tailnet_node_id))
 }
 
-fn parent(
+pub(super) fn parent(
     state: &AppState,
     headers: &HeaderMap,
     machine: &str,
@@ -280,8 +280,9 @@ pub(in crate::http) async fn issue(
 fn offer(state: &AppState, mut page: Page, mut response: Value) -> Response {
     // Reuse parent expiry, revocation and pairing checks, never its socket
     // or media identity. The independent browser gets a third generation.
-    let AccessLease::Session { id, home, .. } = &mut page.owner else {
-        return *denied();
+    let (id, home) = match &mut page.owner {
+        AccessLease::Session { id, home, .. } | AccessLease::Scoped { id, home, .. } => (id, home),
+        AccessLease::Peer(_) => return *denied(),
     };
     *id = uuid::Uuid::new_v4();
     *home = Some(page._live.subscribe());
@@ -311,6 +312,55 @@ fn offer(state: &AppState, mut page: Page, mut response: Value) -> Response {
     response["code"] = json!(code);
     pages.codes.insert(code, (now + TTL, Arc::new(page)));
     ([(header::CACHE_CONTROL, "no-store")], Json(response)).into_response()
+}
+
+pub(super) fn renewed_local(
+    state: &AppState,
+    approval: crate::approvals::ApprovalLease,
+    module: &crate::modules::store::InstalledModule,
+) -> Response {
+    let scope = approval.scope();
+    let crate::approvals::Resource::Module { id, .. } = &scope.resource else {
+        return *denied();
+    };
+    if id != &module.manifest.id
+        || !matches!(scope.target.transport, crate::approvals::Transport::Local)
+    {
+        return *denied();
+    }
+    let digest = fingerprint(&format!(
+        "{}\0local\0{}\0{}",
+        scope.target.machine, scope.target.machine, id
+    ));
+    let page = Page {
+        scope: Scope::View {
+            grants: json!(module.grant_ids()),
+        },
+        launch: Launch {
+            node: "local".into(),
+            module: id.clone(),
+            machine: scope.target.machine.clone(),
+        },
+        host: format!("{}.pages.orqella.invalid", hex::encode(&digest[..24])),
+        owner: AccessLease::Scoped {
+            id: uuid::Uuid::new_v4(),
+            approval,
+            home: None,
+        },
+        peer: None,
+        destination: None,
+        instance: module
+            .grant_id("")
+            .map(|id| id.to_string())
+            .unwrap_or_default(),
+        binding: None,
+        _live: tokio::sync::watch::channel(()).0,
+    };
+    offer(
+        state,
+        page,
+        json!({ "title": module.manifest.name, "expires_in_secs": TTL.as_secs(), "lease_expires_in_secs": 300 }),
+    )
 }
 
 fn resolve(state: &AppState, request: &Request<Body>) -> Option<(Arc<Page>, bool)> {
@@ -355,6 +405,12 @@ pub(in crate::http) async fn serve(
     let Some((page, redeem)) = resolve(&state, &request) else {
         return *denied();
     };
+    if let AccessLease::Scoped { approval, .. } = &page.owner
+        && !remembered::source_matches(&state, request.headers(), &approval.scope().owner, false)
+            .await
+    {
+        return *denied();
+    }
     if let AccessLease::Session {
         pair: Some(pair), ..
     } = &page.owner

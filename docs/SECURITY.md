@@ -28,8 +28,12 @@
   hashes are stored there. Renewed approval leases are short-lived and require
   exact freshly verified identity/resource bindings; they are not full-dashboard
   sessions. Revocation ends live leases before persistence, and a write failure
-  pauses renewal and reports incomplete revocation. HTTP enrollment/renewal is
-  not enabled yet. See the [implementation contract](platform-demulsification/RENEWAL.md).
+  pauses renewal and reports incomplete revocation. Local-module HTTP enrollment
+  requires a current session-bound review and reverified transport/resource;
+  independent renewal requires the saved credential and fresh original transport
+  identity (also current bootstrap proof for local owners). Renewed pages retain
+  module-only routing. Trusted client UI/storage and app/board renewal are still
+  in development. See the [implementation contract](platform-demulsification/RENEWAL.md).
 - Opening `/` returns the shell or entry page without granting access or setting a cookie.
   A browser has either full shell access or none. Run `orqella open` on the
   hub to exchange the local bootstrap capability, use a native client with

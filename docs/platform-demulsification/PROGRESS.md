@@ -1,5 +1,26 @@
 # Implementation evidence
 
+## Reviewed module enrollment and scoped HTTP renewal
+
+The hub now derives approval scopes from verified transport identity and fresh
+module bindings. Two-minute session-bound reviews commit idempotently; list and
+revocation are original-principal-scoped. Renewal works without Home, verifies
+the original transport and D007 binding, reconstructs current instance/grant IDs,
+and issues a five-minute module-only lease with a 30-second page redemption code.
+Relevant policy changes retire live generations while keeping remembered consent.
+Failed revocation can be explicitly retried through its authenticated route.
+
+Verification: **545 Rust tests passed**, two existing Minisign-CLI ignores;
+strict Clippy and formatting passed. Six new HTTP integration cases cover closed
+Home, restart, module RPC routing, changed content, retired reviews, principal
+ownership, failed revocation/retry and live lease retirement on policy change.
+Kit archive generation checks **263 operations and 134 Dashboard paths**,
+including the new approval request/response schemas, and offline documentation.
+
+Trusted enrollment UI and connection-owner credential storage, actual Serve
+transport journeys, app/board reconstruction and independent client startup remain
+open. This is server-side module renewal evidence, not milestone completion.
+
 ## Durable scoped approval storage
 
 Core now owns a private, versioned, exclusively locked approval store outside

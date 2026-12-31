@@ -395,6 +395,14 @@ impl AppState {
     /// recovered route may mint fresh proof, never revive a previous cookie.
     pub(crate) fn withdraw_native_sessions(&self, status: &crate::tailnet::TailnetStatus) {
         let enabled = self.config().tailnet.enabled;
+        if let Some(approvals) = &self.approvals {
+            approvals.retire_live(|scope| match &scope.owner.transport {
+                crate::approvals::Transport::Tailnet { node } => {
+                    !enabled || status.verified_node(node).is_none()
+                }
+                _ => false,
+            });
+        }
         let verified = |lease: &PairLease| {
             lease.tailnet_node_id.as_deref().is_none_or(|node| {
                 enabled
@@ -484,6 +492,20 @@ impl AppState {
         let updated = Arc::new(candidate);
         let previous = std::mem::replace(&mut *guard, updated.clone());
         drop(guard);
+        if let Some(approvals) = &self.approvals {
+            let all = previous.machine_id != updated.machine_id
+                || previous.server.allow_remote != updated.server.allow_remote
+                || previous.server.dashboard != updated.server.dashboard;
+            let tailnet = previous.tailnet.enabled != updated.tailnet.enabled
+                || previous.tailnet.serve_port != updated.tailnet.serve_port
+                || previous.tailnet.browser_control != updated.tailnet.browser_control
+                || previous.tailnet.browser_users != updated.tailnet.browser_users;
+            if all || tailnet {
+                approvals.retire_live(|scope| {
+                    all || !matches!(scope.owner.transport, crate::approvals::Transport::Local)
+                });
+            }
+        }
         if previous.machine_id != updated.machine_id
             || previous.tailnet.enabled != updated.tailnet.enabled
             || previous.tailnet.serve_port != updated.tailnet.serve_port
@@ -956,11 +978,12 @@ impl AppState {
     // Bind durable reviews to the verified login, not a forwarded header,
     // transient browser node ID, cookie or route.
     pub(crate) fn issue_serve_session(&self, login: &str) -> String {
+        self.new_session(None, Self::serve_principal(login))
+    }
+
+    pub(crate) fn serve_principal(login: &str) -> [u8; 32] {
         let login = login.trim().to_ascii_lowercase();
-        self.new_session(
-            None,
-            Sha256::digest(format!("serve-owner-v1\0{login}")).into(),
-        )
+        Sha256::digest(format!("serve-owner-v1\0{login}")).into()
     }
 
     pub(crate) fn session_principal(&self, id: uuid::Uuid) -> Option<[u8; 32]> {
@@ -1157,9 +1180,14 @@ impl AppState {
         supplied: &str,
     ) -> Option<(Option<AccessLease>, Option<uuid::Uuid>)> {
         let delegated = |lease: &Option<AccessLease>| match lease {
-            Some(AccessLease::Session {
-                id, home: Some(_), ..
-            }) => Some(*id),
+            Some(
+                AccessLease::Session {
+                    id, home: Some(_), ..
+                }
+                | AccessLease::Scoped {
+                    id, home: Some(_), ..
+                },
+            ) => Some(*id),
             _ => None,
         };
         let current = crate::pairing::current_access();
@@ -1209,8 +1237,10 @@ impl AppState {
     pub(crate) fn access_generation(&self, id: uuid::Uuid) -> Option<AccessLease> {
         // A delegated page generation is only addressable through its
         // authenticated route, never by presenting its media token alone.
-        if let Some(lease @ AccessLease::Session { home: Some(_), .. }) =
-            crate::pairing::current_access()
+        if let Some(
+            lease @ (AccessLease::Session { home: Some(_), .. }
+            | AccessLease::Scoped { home: Some(_), .. }),
+        ) = crate::pairing::current_access()
         {
             return (lease.id() == id && lease.valid()).then_some(lease);
         }

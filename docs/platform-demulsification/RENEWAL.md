@@ -1,7 +1,9 @@
 # Remembered scoped approval — implementation contract
 
 Implementation contract for D003/D006. Resource continuity and durable storage
-are implemented; HTTP enrollment/renewal and physical-device support remain open.
+are implemented. Reviewed local-module enrollment and scoped renewal now have
+HTTP handlers; trusted client UI/storage, app/board renewal and physical-device
+support remain open.
 
 ## Implemented durable store
 
@@ -23,6 +25,41 @@ current process, after an exact comparison against freshly supplied verified
 identity and scope. It is **not** a dashboard session or a routable page grant.
 HTTP handlers must still perform fresh verification and reconstruct the scoped
 resource grants before exposing renewal.
+
+## Implemented local-module HTTP flow
+
+`POST /api/v1/views/approvals/review` accepts the absolute hub machine ID,
+module ID, connection-owner device UUID, action UUID and display label. A current
+Home session/revision and independently verified local or Serve transport are
+required. The server derives the principal, transport node and fresh D007 module
+binding; caller-supplied scope or inventory metadata cannot grant authority.
+The review returns the module name and granted permissions, expires after two
+minutes, and is bound to the original live session.
+
+The trusted connection owner saves a random renewal credential before
+`POST /api/v1/views/approvals/commit`. Commit rechecks transport, resource and
+session, then reconciles the action against the durable store. No plaintext
+credential is returned or exposed to a module. Repeating the same reviewed action
+with the same credential returns its original receipt.
+
+`GET /api/v1/views/approvals` and `POST /api/v1/views/approvals/revoke` require
+the current Home session/revision and expose only the original principal's
+records. A failed revocation can be explicitly retried through the same route
+while renewal remains paused.
+
+`POST /__orqella/approvals/v1/renew` requires `X-Orqella: 1`, the exact durable
+receipt and renewal credential, fresh original transport identity and a fresh
+module binding. Local connection owners additionally supply the current local
+bootstrap proof. No Home cookie is required. Serve renewal checks the current
+login, node identity and browser policy.
+
+Successful renewal reconstructs current module instance/grant IDs and a
+five-minute `AccessLease::Scoped`, then issues a 30-second single-use page code.
+The page routes only the reviewed module and its granted host operations.
+Source transport is checked on page requests; authority expiry and revocation
+also end scoped streams. Relevant policy changes retire live generations without
+deleting consent; a subsequent verified renewal constructs new generations.
+The renewal credential belongs to the trusted owner, never the page.
 
 Revocation drops live generation senders before writing. A failed write reports
 incomplete revocation and pauses renewal; explicitly retrying the revocation
@@ -46,8 +83,8 @@ additions also require review. A no-op permission save keeps this lineage.
 `GET /api/v1/modules/{id}` supplies `approval_continuity` comparison metadata
 after fresh file and publisher checks, off the async executor. Ordinary inventory
 polls do not rehash every installed module. The value is not a credential and
-does not yet enable enrollment or renewal. `page_continuity` and draft recovery
-remain stricter, independent identities.
+does not itself authorize enrollment or renewal. `page_continuity` and draft
+recovery remain stricter, independent identities.
 
 The current execution-policy comparison includes backend commands/artifacts,
 MCP declarations and sandbox policy. Changes to those reviewed controls remain
@@ -148,9 +185,10 @@ before restoring or displaying private checkpoints after reconnect.
 
 1. **Implemented:** durable hub store, bounded records, atomic commits and
    revocation generations.
-2. Reviewed enrollment and scoped renewal endpoints with explicit identity input
-   from verified server-side transport context.
-3. `Page`, app and board routing through renewable scoped leases.
+2. **Implemented for local module destinations:** reviewed enrollment and scoped
+   renewal with identity derived from verified server-side transport context.
+3. **Implemented for module pages:** renewable scoped routing. App and board
+   reconstruction remain open.
 4. Native and isolated-browser connection-owner storage, single-flight renewal,
    lifecycle events and explicit Disconnect/Forget.
 5. Trusted standalone host startup and restoration, including offline host assets.

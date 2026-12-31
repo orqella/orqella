@@ -11,6 +11,7 @@ pub(super) mod destination;
 pub(super) mod home;
 pub(crate) mod link;
 pub(super) mod pages;
+pub(super) mod remembered;
 
 const COOKIE: &str = "orqella_app_access";
 const CODE: &str = "__orqella_access";
@@ -145,6 +146,7 @@ impl Grant {
 
 #[derive(Default)]
 pub(crate) struct Access {
+    reviews: HashMap<uuid::Uuid, remembered::Review>,
     pub(in crate::http) module_entries: HashMap<String, surface_host::entries::Entry>,
     entries: HashMap<String, destination::Entry>,
     pub(crate) links: HashMap<String, link::Link>,

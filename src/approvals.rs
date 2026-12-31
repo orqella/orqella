@@ -139,11 +139,16 @@ pub struct ApprovalStore {
 #[derive(Clone, Debug)]
 pub struct ApprovalLease {
     pub receipt: Receipt,
+    scope: Scope,
     expires: Instant,
     live: watch::Receiver<()>,
 }
 
 impl ApprovalLease {
+    pub fn scope(&self) -> &Scope {
+        &self.scope
+    }
+
     pub fn valid(&self) -> bool {
         Instant::now() < self.expires && self.live.has_changed().is_ok()
     }
@@ -411,6 +416,18 @@ impl ApprovalStore {
             .collect())
     }
 
+    pub fn get(&self, receipt: Receipt) -> Result<Option<Approval>> {
+        let state = self.state.lock().expect("approval store");
+        // Read-only identity metadata remains available for authorizing an
+        // explicit retry of a failed revocation. This never creates a lease.
+        Ok(state
+            .data
+            .records
+            .iter()
+            .find(|record| record.approval.receipt == receipt)
+            .map(|record| record.approval.clone()))
+    }
+
     /// Commit one explicit, freshly reviewed action. Reconciliation with the
     /// same action and credential returns its original result, never new access.
     pub fn remember(
@@ -490,7 +507,7 @@ impl ApprovalStore {
         credential: &str,
         current: &Scope,
     ) -> Result<Option<ApprovalLease>> {
-        let state = self.state.lock().expect("approval store");
+        let mut state = self.state.lock().expect("approval store");
         state.available()?;
         if credential.len() != 43 {
             return Ok(None);
@@ -512,13 +529,30 @@ impl ApprovalStore {
         });
         Ok(found.then(|| ApprovalLease {
             receipt,
+            scope: current,
             expires: Instant::now() + LEASE_TTL,
             live: state
                 .live
-                .get(&receipt.id)
-                .expect("active approval generation")
+                .entry(receipt.id)
+                .or_insert_with(|| watch::channel(()).0)
                 .subscribe(),
         }))
+    }
+
+    /// Retire live transport/resource generations without deleting remembered
+    /// consent. Only a fresh verified renewal can construct another lease.
+    pub fn retire_live(&self, affected: impl Fn(&Scope) -> bool) {
+        let mut state = self.state.lock().expect("approval store");
+        let ids: Vec<_> = state
+            .data
+            .records
+            .iter()
+            .filter(|r| affected(&r.approval.scope))
+            .map(|r| r.approval.receipt.id)
+            .collect();
+        for id in ids {
+            state.live.remove(&id);
+        }
     }
 
     /// End live leases before attempting the durable write. A failed write is
