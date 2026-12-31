@@ -1,5 +1,29 @@
 # Implementation evidence
 
+## Per-view module broker transport
+
+Kit's optional trusted-host transport now owns initial module HTML, inline
+assets, nested documents, HTTP and asynchronous socket opens. Mounts using it
+require an isolated origin. Existing path/header filtering, response limits and
+module/machine binding still apply; pause and disposal cancel pending opens and
+cannot attach a late socket. Default browser transport remains available.
+
+Verification: **550 Rust workspace tests passed**, two existing Minisign-CLI
+ignores; strict Clippy and formatting passed. The affected broker/session/
+dispatch/boundary suites passed **65** cases. Browser wire checks passed **3**;
+the extracted Kit's asset/isolated journeys passed **3**, including three
+per-view transports with ambient fetch/socket access disabled in the host.
+The Kit archive checks **264 operations / 134 Dashboard paths**.
+
+Website `0f7c8e8` passed its exact **108-case** gate against Core `647f819`.
+Its next local adapter bridges scoped handles into the Kit contract, rejects
+redirects and discards prefetched response bytes on pause. The disposable-daemon
+journey loads actual module HTML through the extracted broker after independent
+renewal. Full pinned cross-client verification of this broker revision is next.
+
+Independent work-origin deployment, document ports, continuity/checkpoint
+integration and physical phone acceptance remain open.
+
 ## Browser approval owner and pinned transport
 
 Dashboard `b16ca2a` adds remembered-access inventory and explicit receipt-bound

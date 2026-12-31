@@ -63,6 +63,28 @@ The caller owns unload warnings, copy/discard UI, and any restoration chooser.
 
 ## First dashboard
 
+### View-owned module transport
+
+`mount(..., { transport })` and `createModuleBroker({ transport, ... })` accept
+an optional trusted-host `ModuleTransport`. Its `fetch(path, init)` returns a
+standard `Response`; its `socket(path, protocols, { signal })` returns a socket
+handle, or a promise for one. Socket events must begin after that promise
+resolves, so the broker can attach listeners. See `broker.d.ts` for the handle.
+
+The host binds this transport to one verified writable view. The broker still
+filters every path to the assigned module and machine, strips caller authority
+headers, bounds responses and passes cancellation signals. Initial documents,
+inlined assets, nested documents, HTTP and sockets all use the supplied handle.
+Custom-transport mounts require an isolated module origin; they cannot fall back
+to direct iframe loading. Pausing cancels pending socket opens as well as active
+I/O, and resuming never replays a request or message.
+
+This hook does not supply authorization, renewal or a work-origin deployment.
+The connection owner must validate the original identity and document generation
+before delivering data, keep its cookies private and honor `redirect: "error"`.
+Do not replace global `fetch`/`WebSocket`, share Home credentials with a view or
+execute returned module HTML on the connection origin.
+
 For a static ES module build, run `node conformance/boundaries.mjs product
 PATH_TO_WEB` from the extracted kit. This optional lint checks literal imports
 against the build folder and flags dependencies on the official UI or private

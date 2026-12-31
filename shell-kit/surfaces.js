@@ -337,7 +337,7 @@ export function moduleContext({ module, node, surface, theme, client, isolated =
 
 /** Bind only after checking frame-ready's source, origin and nonce. Each
  * document owns one private port, request budget and cancellation signal. */
-export function openModuleChannel({ frame, nonce, origin, isCurrent, request, onReady, onFocus, onShortcut }) {
+export function openModuleChannel({ frame, nonce, origin, isCurrent, request, onReady, onFocus, onShortcut, transport }) {
   if (!nonce || !frame.isConnected || !frame.contentWindow ||
       (origin !== "null" && (new URL(origin).origin !== origin ||
         (origin === location.origin && !sharedConnect(globalThis.OrqellaClient))))) {
@@ -439,7 +439,7 @@ export function openModuleChannel({ frame, nonce, origin, isCurrent, request, on
       nested.set(id, job);
       try {
         const html = await nestedDocument(nestedScope, path,
-          AbortSignal.any([current, job.signal, AbortSignal.timeout(15000)]));
+          AbortSignal.any([current, job.signal, AbortSignal.timeout(15000)]), transport);
         if (live() && !current.aborted && !job.signal.aborted) port1.postMessage({ ...response, ok: true, result: html });
       } catch {
         if (live() && !current.aborted && !job.signal.aborted) fail();
@@ -1083,7 +1083,7 @@ export function surfaceStartup(notify, timeout = 15000) {
 
 /** One handle per document container, including duplicate cards on different targets. */
 export function mount(container, { hub, module, node, surface = "page", theme, path = "/", standalone = false,
-  instanceTabs = false, viewState = false, handlers = {}, microphone, onEvent: listener = () => {}, timeout = 15000 }) {
+  instanceTabs = false, viewState = false, handlers = {}, microphone, transport, onEvent: listener = () => {}, timeout = 15000 }) {
   const failed = () => console.error("Module surface listener failed");
   function onEvent(event) {
     try { Promise.resolve(listener(event)).catch(failed); } catch { failed(); }
@@ -1096,6 +1096,7 @@ export function mount(container, { hub, module, node, surface = "page", theme, p
   const policy = createOriginPolicy(hub.adapter);
   if (!policy.usable(scoped)) throw new HubError("isolation", "This client requires an isolated origin");
   const origin = policy.originFor(scoped);
+  if (transport && !origin) throw new HubError("isolation", "Custom module transport requires an isolated origin");
   const messageOrigin = policy.messageOrigin(scoped);
   const frame = document.createElement("iframe");
   frame.title = `${module.name} · ${node.name} · ${surface}`;
@@ -1146,7 +1147,7 @@ export function mount(container, { hub, module, node, surface = "page", theme, p
     startup.progress("announced");
     documentId = event.data.documentId;
     channel = openModuleChannel({
-      frame, nonce, origin: messageOrigin,
+      frame, nonce, origin: messageOrigin, transport,
       isCurrent: () => !disposed && (paused || hub.state.phase === "authorized"),
       request: (request, signal) => dispatchModuleRequest({ target, module, request, handlers, signal, microphone }),
       onReady: documentId ? startup.ready : undefined,
@@ -1167,7 +1168,7 @@ export function mount(container, { hub, module, node, surface = "page", theme, p
     nonce = fresh;
     if (origin) {
       broker = createModuleBroker({
-        module: scoped, origin, surface, nonce,
+        module: scoped, origin, surface, nonce, transport,
         isCurrent: () => !disposed && frame.isConnected && (paused || hub.state.phase === "authorized"),
       });
     }

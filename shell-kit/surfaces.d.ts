@@ -2,6 +2,7 @@ import type { Adapter, Machine, Module, Session, Theme } from "./kit.js";
 import type { Target } from "./kit.js";
 import type { Microphone } from "./recording.js";
 import type { App } from "./apps.js";
+import type { ModuleTransport } from "./broker.js";
 export { createMicrophone } from "./recording.js";
 
 export type Surface = "page" | "overview" | "settings";
@@ -66,6 +67,7 @@ export interface ModuleContext {
 }
 export function openModuleChannel(options: {
   frame: HTMLIFrameElement; nonce: string; origin: string;
+  transport?: ModuleTransport;
   isCurrent(): boolean;
   request(data: { id: string; method: string; params?: unknown; nonce: string }, signal: AbortSignal): unknown;
   onReady?(): void;
@@ -159,6 +161,6 @@ export type SurfaceEvent = StartupEvent | { type: "closed" | "paused" | "resumed
   { type: "scroll"; atTop: boolean } | { type: "height"; height: number };
 export function mount(container: Element, options: View & {
   hub: Session; surface?: Surface; path?: string; timeout?: number; standalone?: boolean; instanceTabs?: boolean; viewState?: boolean;
-  microphone?: Microphone;
+  microphone?: Microphone; transport?: ModuleTransport;
   handlers?: HostHandlers; onEvent?: (event: SurfaceEvent) => void;
 }): Handle;
