@@ -18,6 +18,19 @@ real-daemon Atlas journeys pass. The latter assert that focusing issues no
 additional grant and retains Home. Android builds with **53 JVM cases** passing.
 Fresh exact cross-client pins and iOS native execution remain integration gates.
 
+The integrated Core `79b1425` / Dashboard `ff95c32` gate now passes **38 Mobile**
+and **125 Website** checks, with zero skips/todos. Core's **551 Rust tests** pass
+(two existing Minisign-CLI ignores), as do strict Clippy, formatting and release
+build. Dashboard passes **203 tests**, **33 packaged scenarios**, and the release
+input/candidate checks using its pinned verifier. Mobile implementation is pushed
+in `e9457c8`; iOS validation and subsequent evidence are tracked in Mobile's
+`NATIVE_WORK_VIEWS.md`.
+
+Desktop D009 completion remains open: its existing adapter reuses after grant
+issuance, and its GTK host replaces the same app window for a new handoff.
+Separate native window/document ownership must be integrated with its stable
+app storage and exact destination binding before claiming D009 for Desktop.
+
 Website `35b2daf` preserves document slots and app login through interrupted
 renewal. Its exact Core `0eed5fc` gate passed **125 cases**, zero skips/todos,
 and its Python suite passed **60**. Scoped module/card recovery comparisons

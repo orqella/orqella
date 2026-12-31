@@ -140,6 +140,19 @@ an unsaved-work prompt. Already issued grants and handoffs cannot be treated as
 delivered merely because another view is open. Changed destination bindings do
 not retarget existing documents.
 
+## D010 — resume the last workspace on ordinary startup
+
+**Accepted by the owner, 30 December 2026.**
+
+An ordinary launch defaults to **Resume last workspace**, after fresh identity
+and access checks. General settings offers **Always open Home** as a device-local
+alternative. Explicit app/module/settings shortcuts still open their requested
+destination. Refresh and Back/Forward preserve the current view.
+
+This restores supported navigation and recoverable work, not arbitrary process
+memory. Private paths, one-time sign-in links and submissions are never replayed.
+Choosing Home does not discard drafts or revoke access.
+
 ## Decisions still needed
 
 - Final supported mobile/PWA transport matrix, informed by physical-device
