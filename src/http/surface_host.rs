@@ -96,6 +96,8 @@ pub(super) async fn entry(State(state): State<Arc<AppState>>, headers: HeaderMap
 pub(super) async fn asset(Path(file): Path<String>) -> Response {
     let source = match file.as_str() {
         "host.js" => include_str!("../../surface-host/host.js"),
+        "scoped-adapter.js" => include_str!("../../surface-host/scoped-adapter.js"),
+        "scoped-host.js" => include_str!("../../surface-host/scoped-host.js"),
         "board.js" => include_str!("../../surface-host/board.js"),
         "app.js" => include_str!("../../surface-host/app.js"),
         "services.js" => include_str!("../../surface-host/services.js"),

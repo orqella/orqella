@@ -135,6 +135,8 @@ jobs:
           node --test --test-reporter=tap --test-concurrency=4 conformance/*.test.mjs | tee "$RUNNER_TEMP/kit.tap"
           grep -qx '# skipped 0' "$RUNNER_TEMP/kit.tap"
           grep -qx '# todo 0' "$RUNNER_TEMP/kit.tap"
+          cd "$GITHUB_WORKSPACE"
+          node --test tests/scoped-surface-host/scoped-host.test.mjs
       - name: Check dashboard recovery and module keyboard focus across engines
         if: github.event_name == 'workflow_dispatch'
         run: |

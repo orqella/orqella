@@ -1319,3 +1319,117 @@ Remaining: draft/history handling and renderer-loss recovery, native connection
 ownership, durable scoped renewal, cross-repository integration and physical
 device acceptance. No milestone is marked complete; `views.destinations.v1`
 remains unadvertised.
+
+## 31 December 2026 — scoped Surface Host injected transport slice
+
+The built-in Surface Host has a scoped module-only startup selected by an
+explicit top-level adapter injected before `host.js`. No production Desktop
+GTK/window command, native bridge, capability advertisement or UI is added.
+With no adapter the default Home-mode host code runs unchanged. A present but
+invalid/non-local adapter fails closed and never falls back to Home; URL flags
+do not enable the scoped path. The JS owner/property/frozen checks are
+structural compatibility checks only, not native ownership/security proof: a
+production bridge must inject from its trusted native main frame and own the
+cookie jar, transport isolation, candidate switching and terminal signal.
+
+The scoped path reuses Core `createSession({scopedApproval:true})`,
+`establishScopedApproval`, `createRecovery({requirePurgeScope:true,
+verifiedScope})`, Kit origin policy/broker/CAS, Core SDK `viewState` and the
+existing IndexedDB `recovery-store.js`/`checkpoints.js`. It accepts only a
+local single module with an isolated browser origin ID and rejects boards,
+apps, remote modules, multi-instance modules and modules declaring frame
+origins. Scoped startup hides Home, Help and sign-out controls and never calls
+Home-only routes or sign-out; minimal `/api/v1/info` identity is accepted
+without requiring the full dashboard/config schema. The adapter receives a
+frozen non-secret control for `suspend`, `adopt`, `conceal`, `dispose` and
+state; credentials, raw grants and lease cookies never cross it.
+
+Startup now reads/validates `/__orqella/session` first and sends the exact
+session revision on every scoped `/api/` probe, with a stability check before
+mount. Candidate adoption likewise reads the candidate session, binds every
+probe to the candidate revision and checks session stability before invoking
+Kit `adoptScopedRevision`; the validation callback distinguishes valid
+identity/scope mismatch from transient transport/session/validation failures.
+Only valid disagreeing owner/binding/scope/identity/module evidence enters the
+changed/Reopen state with copyable DOM. Ordinary 401/403 (Core's response for
+lease expiry, invalid page cookie/source, policy denial and revocation alike)
+and transient probe failures pause and retain the DOM/checkpoints, never purge.
+Only the explicitly trusted adapter `conceal` terminal signal (Forget or proven
+approval revocation) removes private content and calls Core exact-scope
+`forgetScope`. Failed purge remains concealed but is retryable for the same
+scope without caching a rejected promise; a pending Core fence resumes
+idempotently and sibling scopes survive. No module document or request is
+replayed. Adoption additionally has explicit operation-generation and
+single-flight ownership: concurrent `adopt()` calls share one attempt;
+`suspend()` during adoption invalidates the attempt and bumps Kit's pause
+generation while keeping the view paused; `conceal`, `dispose` and cross-window
+same-scope purge permanently supersede it. All await/catch/success paths check
+the generation and terminal state before changing state or starting more I/O,
+so stale attempts cannot revive authorized transport or overwrite terminal or
+newer state. Deterministic held-probe WebKit cases cover concurrent adopt,
+suspend during CAS validation, conceal/dispose during validation and
+cross-window same-scope purge during adoption (DOM hidden, no post-terminal
+I/O, sibling scope intact, ordinary-pause retry succeeds with same DOM/no
+replay).
+
+`surface-host/recovery.js` gained only exported existing validators, optional
+`verifiedScope`, narrow `onPurge` and `forgetScope`; no Rust checkpoint
+database or parallel host state machine exists. Source/fixtures/harnesses are
+in `surface-host/{scoped-adapter,scoped-host}.js`,
+`tests/scoped-surface-host/` (including `scoped-host.test.mjs`, outside the archived Kit conformance tree).
+
+Verification (logs/artifacts under `/tmp/opencode/scoped-surface-host*`;
+detailed result `/tmp/opencode/scoped-surface-host-result.md`):
+
+- Chromium `tests/scoped-surface-host/scoped-host.test.mjs`: **3 passed**, now enforcing
+  `/__orqella/session` first and exact revision headers in the fixture;
+  covers structural adapter rejection/no Home fallback, non-local destinations
+  before reads, and unsupported module shapes before mount/Home routes.
+- Existing default `surface-host.test.mjs`: **9 passed, 0 failed** against the
+  rebuilt Core daemon (incremental build 3.5s using the existing target cache).
+- Kit recovery/CAS regressions (`scoped-adoption`, `recovery-store`,
+  `checkpoints`, `recovery-scope`): **29 passed, 0 failed**.
+- Real WebKitGTK 2.54.3 fixture probe (`tests/scoped-surface-host/run.sh`):
+  **18 cases passed** with zero browser cookies/authorization headers:
+  startup-first/session-revision enforcement (fixture rejects missing/wrong
+  revision like Core), basic mount/draft, renewal DOM/no-module-fetch, ordinary
+  pause/retry, **expired 401** and **policy 403** paused/checkpoint retention and
+  retry, transient failure at every candidate probe including both CAS
+  validation probes with same-marker/draft recovery and zero module replay,
+  changed identity Reopen, Forget and trusted revocation conceal+exact purge,
+  failed-purge pending-fence retry with sibling survival, restart restore,
+  two duplicate windows with independent roots, and five deterministic held
+  control-race cases: concurrent adopt shares one attempt/no second probes,
+  suspend during CAS validation invalidates success and retries same DOM/no
+  replay, conceal/dispose during CAS validation returns terminal state with no
+  post-terminal I/O, and cross-window same-scope purge during adoption conceals
+  the adopting DOM, stays stale-safe and leaves the sibling scope intact.
+- Real disposable Core daemon + real scoped page (`run-real.sh`): **10/10
+  checks passed** with actual Core-cookie/revision enforcement, actual
+  remembered approval review/commit/renew, actual page redemption and actual
+  module served from the real daemon. Startup first request is
+  `/__orqella/session`; all 10 initial API probes bind the page revision.
+  Invalid candidate cookie returns real Core 401 but stays paused with DOM and
+  real draft checkpoint retained; valid candidate (new real page revision)
+  adopts with one document/boot, same marker/draft and revision-bound probes
+  only; explicit conceal purges the real scoped checkpoint scope while sibling
+  data survives. No browser cookies/authorization headers reach work requests.
+- Website builder compatibility was checked in an isolated copied checkout with
+  only the required `recovery.js` pin changed to
+  `a5cd732aff43ab884f7d98ac6e592bdb756e2ef7be731d1c2ba46fd084bdb403`:
+  `test_connection_build.py` **6 passed**. The published Website pin was NOT
+  modified because Core is uncommitted. After Core acceptance/commit, Website
+  `scripts/build_connection.py` must update `CORE_FILES["recovery.js"]` to the
+  committed Core file hash (currently the hash above) and rerun its connection
+  builder/destination tests.
+- No full Rust rebuild/test, commit, push, release, deploy, paid CI, subagents,
+  user data, keychain or service restart were used. One initial default-host
+  run had the previously observed unrelated flaky Playwright 503 route-parse
+  failure; focused and full reruns passed without a test change.
+
+Remaining outside this slice: production native injection/bridge and
+coordinator redemption/jar, persisted-port collision/unavailable policy,
+native Forget integration and optional tiny durability fence journal, full
+real-daemon multi-window/restart journey, Website pin integration after accepted
+Core commit, and UI/product controls. Process-retention/restart checkpoint
+behavior is shown; power-loss durability is not claimed.

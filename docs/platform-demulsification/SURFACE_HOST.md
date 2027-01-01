@@ -239,3 +239,66 @@ Direct test entries support local/verified remote modules, boards and forwarded 
 
 This is working incremental implementation, not completion of M2–M4 or a PWA
 independence claim.
+
+## Scoped trusted-top injection
+
+`host.js` can run as a scoped module host when a native trusted top frame
+injects the explicit `__orqellaScopedHostV1` property before its module script.
+URL flags and module-settable globals are not accepted. The property must be a
+non-writable/non-configurable own value of the top window, and the frozen
+adapter must name that exact window and origin and provide the complete
+version-1 keys. An invalid or foreign adapter fails closed without entering the
+Home host.
+
+These JavaScript owner/property/frozen checks are **structural compatibility
+checks, not a security boundary by themselves**. A hostile same-origin script
+or preload can define a value before `host.js`; it is not proof of native
+main-frame ownership. A production native bridge must inject the adapter from
+its trusted native main frame before loading `host.js`, and must own the scoped
+cookie jar, request/response isolation, candidate lease switching and
+terminal Forget/revocation signalling outside page JavaScript. This slice ships
+no production native injection or bridge.
+
+The adapter supplies only a local module destination, a validated work-origin
+suffix, two trusted transports (trusted-top requests and module broker
+fetches/sockets), and `attach(control)`. Credentials, raw grants and candidate
+lease details never cross this boundary. The scoped path uses the existing Kit
+`createSession({ scopedApproval: true })`, `establishScopedApproval`,
+`createRecovery({ requirePurgeScope: true, verifiedScope })`, and
+`mountTabbed`/Core SDK view-state protocol. Before mount it reads minimal
+info (identity only), local inventory, page recovery owner, and per-module
+recovery owner/binding/purge scope; it requires isolation and a browser origin
+ID, and rejects boards, apps, remote modules, multi-instance modules and
+modules declaring frame origins with explicit unavailable messages. It does
+not call Home-only routes, sign-out or require the full dashboard/config info
+schema.
+
+Startup first reads/validates `/__orqella/session`, then binds all scoped API
+probes to that exact session revision (with an unchanged-revision check before
+mount). Candidate probes are likewise revision-bound and stability-checked.
+The attached frozen control exposes `suspend`, `adopt`, `conceal`, `dispose`
+and a non-secret state snapshot. Adoption has an explicit operation generation
+and single-flight promise: concurrent `adopt()` calls share that attempt and
+cannot start another Kit CAS. `suspend()` during an attempt invalidates its
+generation and increments Kit's own pause generation, so stale success/catch
+paths cannot reactivate I/O and the view remains paused for retry.
+`conceal`, `dispose` and a cross-window same-scope purge permanently supersede
+the attempt; every post-await success/change/pause path checks the generation
+and terminal state before mutating state or issuing another request. Stale
+attempts return the terminal state or a paused superseded result rather than
+overwriting a newer authorized state. Adoption uses the existing Kit scoped
+CAS with candidate read-only session, info, inventory and recovery probes;
+module work is fenced while suspended/candidate. Only a valid recovery/identity response
+that disagrees with the verified owner, binding, purge scope, installation or
+module enters the changed state with copyable DOM and explicit Reopen;
+transient network/session/validation errors and source map to ordinary paused
+retry without changing DOM. 401/403 is never interpreted as revocation: Core
+returns it for ordinary lease expiry, invalid page cookie/source or policy
+denial as well as revocation. Only the explicitly trusted adapter terminal
+`conceal` signal (Forget or proven approval revocation) removes the private
+document and runs Core's exact-scope `forgetScope`; failed purge keeps the
+document concealed and a later `conceal` call retries the same scope
+idempotently, completing before reporting success. Cross-window purge
+broadcasts also retire the scoped document. Restart restore remains Core
+recovery store + the Saved drafts action, using the same persistent trusted
+origin/profile. Scoped startup hides Home, Help and sign-out controls.

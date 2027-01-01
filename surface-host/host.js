@@ -6,6 +6,33 @@ import { createApp } from "./app.js";
 import { createServices } from "./services.js";
 import { mountTabbed } from "./instance-tabs.js";
 import { createRecovery } from "./recovery.js";
+import { readScopedHost } from "./scoped-adapter.js";
+
+let scopedAdapter = null, scopedAdapterError = null;
+try { scopedAdapter = readScopedHost(window); } catch (error) { scopedAdapterError = error; }
+
+function scopedHostFailure(error) {
+  const status = document.querySelector("#status");
+  const unsupported = error?.message === "This app host currently supports local module views only.";
+  if (status) status.textContent = unsupported
+    ? "This app view is not supported by this host."
+    : "This app host could not be verified. Reopen it from Orqella.";
+  for (const id of ["retry", "savedDrafts", "signOut", "appLaunch", "openAnotherView", "refreshBoard"]) {
+    const control = document.querySelector(`#${id}`);
+    if (control) control.hidden = true;
+  }
+  const home = document.querySelector('header a[href="/"]');
+  if (home) home.hidden = true;
+  for (const help of document.querySelectorAll('aside a[href^="/__orqella/recovery"]')) help.hidden = true;
+  document.querySelector("main")?.replaceChildren();
+  document.title = "App unavailable · Orqella";
+}
+
+if (scopedAdapter) {
+  void import("./scoped-host.js").then(({ startScopedHost }) => startScopedHost(scopedAdapter)).catch(scopedHostFailure);
+} else if (scopedAdapterError) {
+  scopedHostFailure(scopedAdapterError);
+} else {
 
 // Private, single-use launch envelopes never survive in history or storage.
 function takeEntry(key) {
@@ -380,3 +407,5 @@ window.addEventListener("pageshow", event => {
   else if (event.persisted) message("This app view was closed. Reopen it to reconnect.", "Reopen app");
 });
 void start();
+
+}

@@ -11,7 +11,7 @@ const identifier = /^[A-Za-z0-9][A-Za-z0-9._-]{0,95}$/;
 const board = /^(?!\.{1,2}$)[A-Za-z0-9._-]{1,80}$/;
 const exact = (value, keys) => value && typeof value === "object" && !Array.isArray(value)
   && Object.keys(value).length === keys.length && keys.every(key => Object.hasOwn(value, key));
-function validatePurgeScope(value) {
+export function validatePurgeScope(value) {
   if (!exact(value, ["version", "installation", "approval", "generation", "device", "destination"])
       || value.version !== 1 || !scopeUuid(value.installation) || !scopeUuid(value.approval)
       || !scopeUuid(value.generation) || !scopeUuid(value.device)
@@ -31,15 +31,18 @@ const scopeKey = value => JSON.stringify([
   "orqella-purge-scope-v1", value.installation, value.approval,
   value.generation, value.device, value.destination.kind, value.destination.id,
 ]);
-function sameScope(a, b) {
+export function sameScope(a, b) {
   if (a === undefined && b === undefined) return true;
   if (a === undefined || b === undefined) return false;
   try { return scopeKey(validatePurgeScope(a)) === scopeKey(validatePurgeScope(b)); }
   catch { return false; }
 }
 
-export function createRecovery({ hub, destination, notify, requirePurgeScope = false }) {
-  if (typeof requirePurgeScope !== "boolean") throw new Error("Invalid draft recovery options.");
+export function createRecovery({ hub, destination, notify, onPurge, verifiedScope, requirePurgeScope = false }) {
+  if (typeof requirePurgeScope !== "boolean" || (onPurge !== undefined && typeof onPurge !== "function")) {
+    throw new Error("Invalid draft recovery options.");
+  }
+  const initialScope = verifiedScope === undefined ? undefined : validatePurgeScope(verifiedScope);
   const store = openRecoveryStore();
   const source = uuid(history.state?.orqellaView) ? history.state.orqellaView : null;
   const candidates = [...new Set([source,
@@ -70,11 +73,14 @@ export function createRecovery({ hub, destination, notify, requirePurgeScope = f
       else lifetime.signal.addEventListener("abort", resolve, { once: true });
     })).catch(failure);
   const channel = new BroadcastChannel("orqella-view-recovery-v1");
-  let closed = false, owner, pageScope;
+  let closed = false, owner, pageScope = initialScope;
   const principal = hub.request("/api/v1/views/recovery").then(value => {
     if (!digest(value.owner)) throw new Error("Draft owner could not be verified.");
-    if (Object.hasOwn(value, "purgeScope")) pageScope = validatePurgeScope(value.purgeScope);
-    else if (requirePurgeScope) throw new Error("Draft purge scope could not be verified.");
+    if (Object.hasOwn(value, "purgeScope")) {
+      const scope = validatePurgeScope(value.purgeScope);
+      if (pageScope && !sameScope(scope, pageScope)) throw new Error("Draft purge scope changed.");
+      pageScope = scope;
+    } else if (requirePurgeScope && !pageScope) throw new Error("Draft purge scope could not be verified.");
     owner = value.owner;
     return owner;
   });
@@ -106,6 +112,7 @@ export function createRecovery({ hub, destination, notify, requirePurgeScope = f
       }
       const result = await store.purgeScope(value);
       if (broadcast) channel.postMessage({ type: "purge", purgeScope: value });
+      try { onPurge?.({ purgeScope: value }); } catch (error) { failure(error); }
       return result;
     }
     for (const document of documents) {
@@ -113,6 +120,7 @@ export function createRecovery({ hub, destination, notify, requirePurgeScope = f
     }
     await store.invalidate(scope);
     if (broadcast) channel.postMessage({ type: "purge", ...scope });
+    try { onPurge?.(scope); } catch (error) { failure(error); }
     return undefined;
   }
   channel.onmessage = ({ data }) => {
@@ -343,6 +351,10 @@ export function createRecovery({ hub, destination, notify, requirePurgeScope = f
       await principal;
       await purge({ owner });
       notify("Saved drafts for this signed-in owner were cleared on this device.");
+    },
+    async forgetScope(value) {
+      const scope = validatePurgeScope(value);
+      return purge({ purgeScope: scope });
     },
     async saved() {
       await principal;
