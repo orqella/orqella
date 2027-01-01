@@ -2309,3 +2309,95 @@ Explicit remaining gaps / next step:
   different hub remains future work.
 - Keychain behavior uses the existing fail-closed `KeyringVault`; tests inject
   fake vault/connection/window host and no user keychain/daemon data is touched.
+
+## 1 January 2027 — Native remembered-module launch contract (Shell Kit 0.1.13, uncommitted)
+
+This Core/gateway/client-adapter prerequisite batch follows accepted runtime
+commit `97b6ae2` (`Wire lazy scoped-host runtime into Desktop AppState`). The
+contract changes remain intentionally uncommitted for parent review. No
+Dashboard/Website UI/pin/worktree changes, public launch UI, broad hub API,
+`views.destinations.v1` advertisement, forwarded-app `openApp`/`focusApp`
+overload, push, tag, signed release/deployment, service restart, paid CI,
+subagent or user keychain/data mutation was performed.
+
+Implementation:
+
+- `orqella-desktop-gateway/src/remembered_modules.rs`: distinct shell-only
+  `/__orqella/native/remembered-modules` endpoint with exact Host, per-run
+  native token, trusted Origin/Sec-Fetch-Site, 16 KiB bounded JSON with
+  `deny_unknown_fields`, and an async Home authority guard callback backed by
+  the actual `/__orqella/session` + revision-guarded `/api/v1/info` source
+  (revalidated before/after each guarded decision and before returning pending
+  responses). The guard response reader uses a hard incremental stream cap and
+  request/body timeout instead of buffering unbounded chunked replies. Typed
+  non-secret camelCase DTOs cover `availability`, `list`, `status`, `review`,
+  `confirm`, `reconcile`, `cancel`, `open` (explicit `duplicate`), `forget`,
+  `retryForget`; open success echoes the bound action; opaque UUID actions,
+  canonical module IDs, no arbitrary hub URL/credential/receipt fields.
+- `desktop/src-tauri/src/remembered_modules.rs`: production handler installed
+  only on Linux local gateways (remote/non-Linux absent -> typed `unsupported`
+  and capability off). It captures navigation session, scoped profile
+  generation, gateway origin and expected machine, rechecks local+Home guard
+  after the runtime provider await before any stateful command, and propagates
+  an async guard into runtime/lifecycle decision points. Guard failure stops
+  new grants/windows/purge/ack/commit attempts where reachable; an already
+  accepted server mutation is never claimed rolled back or replayed (durable
+  list/status/reconcile stay truthful). Pending local review/launch retirement
+  covers review cancellation RAII, guard-invalid review/confirm/cancel cleanup,
+  stale-cancel cleanup at the lifecycle guard, outer post-review guard drop
+  cleanup, open/lifecycle cancellation cleanup and window/slot closure on stale
+  guard. RAII cleanup targets only exact never-sent pending reviews; Remembered
+  and UnconfirmedCommitAttempted D012 markers and newer review identities are
+  preserved.
+- `scoped_host/{runtime,lifecycle}.rs` + `approval_coordinator.rs`: additive
+  guarded command variants and cleanup hooks; no lifecycle state machine
+  redesign. Runtime manager remains internal; existing unguarded callers/tests
+  use no-op guards. Coordinator review future drop retires unconfirmed local
+  record; lifecycle open owner/forget stages check guard before subsequent
+  side effects; runtime open cleans pending slot/host on cancellation or stale
+  guard; no std/guard mutex held across Home I/O and no background polling.
+- `orqella-desktop-gateway/src/adapter.js`: distinct `rememberedModuleViews`
+  capability and all remembered-module methods, separated from
+  `openApp`/`focusApp`. Each operation reads fresh Home session/revision/
+  machine context before/after, validates exact action echo (and module echo on
+  review; bound action on open), aligns label/resource/permission/list bounds
+  to authoritative UTF-8 byte and count limits, validates malformed types with
+  typed errors, maps native transport failures to stable `unavailable` while
+  preserving abort/`connection_changed` semantics, and discards stale pending
+  results on revision/pagehide/abort.
+- `shell-kit/kit.d.ts` + local development Kit `0.1.13` bump with signed-policy
+  D011 reviewed migration `docs/shell/migrations/0.1.12-to-0.1.13.md`; updated
+  reviewed digest `c643a68d5a572168fc36da6007a574ee7ec464c3d4600657b53fcf47ac3da716`
+  (`kit.d.ts`, `protocols.json` additive only). Existing required `kit.js` pin
+  `de98a4271fe763563a3eda1962e0fda7bd18fc815f6101e3ecae04acde98858d` is
+  unchanged in this fix batch. Contract inventories/tests and CI test lists
+  include the new remembered contract.
+
+Verification:
+
+- `cargo test --workspace`: **317 passed, 0 failed, 8 ignored**
+  (`orqella-desktop` lib 254 + 4 ignored; gateway 52 + 1; transport 11 + 1;
+  existing local_smoke/updater ignored). Runtime manager **21 passed**;
+  Desktop remembered-module unit+integration tests **9 passed** (real gateway
+  endpoint + production `handler_with_provider`, isolated real runtime with
+  fake vault/window/connection, normal review/confirm/open/focus/duplicate,
+  held init/confirm/open/forget stale-context rejection, stale cancel at
+  lifecycle guard, accepted-commit truthful reconciliation); coordinator
+  cancellation and pending-vs-uncertain/newer-review cleanup tests passed.
+- `cargo fmt --all -- --check`, strict default Clippy, strict harness-feature
+  Clippy and `git diff --check` passed.
+- Real production manager WebKit harness: **3/3 phases passed** (`main`,
+  `restart`, `daemon-restart`). Isolated Desktop D009/Sway journey passed
+  against the newly built executable (forwarded-app behavior unaffected).
+- Contract checks: `contracts/shell/adapters.test.mjs`,
+  `native-windows.test.mjs`, `remembered-modules.test.mjs` **28 passed**;
+  `contracts/shell/compile.mjs` passed (**264 operations, 134 dashboard
+  paths**); Shell Kit archive and compare tests passed; strict TypeScript
+  5.9.3 declaration/consumer check passed.
+- Shell Kit `0.1.13` deterministic archive rebuilt; compare against authentic
+  `0.1.12` extraction passed with reviewed digest
+  `c643a68d5a572168fc36da6007a574ee7ec464c3d4600657b53fcf47ac3da716`;
+  compressed archive sha256
+  `aed40f214d4180d12af9c5cf8228fdf20fca42894d442c3d5708cdc9b44e77e4`.
+
+Next: public Dashboard UI integration in a separate batch using this contract.

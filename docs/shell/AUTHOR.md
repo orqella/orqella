@@ -14,14 +14,14 @@ and your product have independent versions. Check the **served document**
 and hub capabilities rather than comparing their release numbers.
 
 From [core releases](https://github.com/orqella/orqella/releases) choose
-the matching release (`shell-kit-v0.1.12` for this guide) once published.
+the matching release (`shell-kit-v0.1.13` for this guide) once published.
 Download the archive, `.sha256` and `.sha256.minisig` together. Obtain `release/orqella-update.pub`
 independently from a trusted core distribution. From a fresh directory,
 substitute that key's path below. Stop if verification fails.
 
 ```sh
 set -e
-archive=orqella-shell-kit-0.1.12.tar.gz
+archive=orqella-shell-kit-0.1.13.tar.gz
 minisign -VHm "$archive.sha256" -x "$archive.sha256.minisig" -p /trusted/orqella/release/orqella-update.pub
 sha256sum "$archive" | cmp - "$archive.sha256"
 mkdir kit

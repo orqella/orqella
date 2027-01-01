@@ -157,7 +157,7 @@ pub(crate) const TRUSTED_ASSETS: &[PinnedAsset] = &[
         "/__orqella/view-assets/kit.js",
         AssetClass::TrustedScript,
         "text/javascript; charset=utf-8",
-        "784b4e48ccb253e4000bb7bd3c91582a45c92a5e147770680de84af014f27cd5",
+        "de98a4271fe763563a3eda1962e0fda7bd18fc815f6101e3ecae04acde98858d",
         core_bytes!("shell-kit/kit.js"),
     ),
     asset(

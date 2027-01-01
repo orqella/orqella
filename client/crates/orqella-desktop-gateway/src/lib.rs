@@ -9,7 +9,7 @@ use anyhow::{Context, Result, bail};
 use axum::Router;
 use axum::body::Body;
 use axum::extract::ws::{CloseFrame, Message as ClientMessage, WebSocket, WebSocketUpgrade};
-use axum::extract::{FromRequestParts, Path, Request, State};
+use axum::extract::{DefaultBodyLimit, FromRequestParts, Path, Request, State};
 use axum::http::header::{
     CACHE_CONTROL, CONNECTION, CONTENT_SECURITY_POLICY, CONTENT_TYPE, COOKIE, HOST, LOCATION,
     ORIGIN, REFERER, SEC_WEBSOCKET_PROTOCOL, SET_COOKIE, TRANSFER_ENCODING, UPGRADE,
@@ -37,10 +37,22 @@ use tracing::{debug, warn};
 use uuid::Uuid;
 
 mod app_view;
+mod remembered_modules;
 #[cfg(all(test, target_os = "linux"))]
 mod tls_tests;
 use app_view::native_app_view;
 pub use app_view::{AppView, AppViewOpener};
+use remembered_modules::native_remembered_modules;
+pub use remembered_modules::{
+    RememberedHomeContext, RememberedModuleAvailability, RememberedModuleAvailabilityReason,
+    RememberedModuleCancel, RememberedModuleCommand, RememberedModuleConfirm,
+    RememberedModuleConfirmPhase, RememberedModuleError, RememberedModuleErrorCode,
+    RememberedModuleForgetPhase, RememberedModuleForgetState, RememberedModuleFuture,
+    RememberedModuleGuard, RememberedModuleGuardFuture, RememberedModuleHandler,
+    RememberedModuleOpen, RememberedModuleOpenState, RememberedModuleReconcile,
+    RememberedModuleReconcilePhase, RememberedModuleRequest, RememberedModuleResponse,
+    RememberedModuleReview, RememberedModuleSummary, RememberedModuleSummaryPhase,
+};
 
 /// The hub endpoint the gateway forwards to.
 #[derive(Debug, Clone)]
@@ -450,6 +462,7 @@ impl Drop for AppListener {
 
 struct AppOriginManager {
     views: app_view::Views,
+    remembered_modules: RwLock<Option<RememberedModuleHandler>>,
     store: Option<OriginStore>,
     allocating: tokio::sync::Mutex<()>,
     live: tokio::sync::watch::Receiver<()>,
@@ -936,6 +949,7 @@ impl Gateway {
         let (live, receiver) = tokio::sync::watch::channel(());
         let manager = Arc::new(AppOriginManager {
             views: Default::default(),
+            remembered_modules: RwLock::new(None),
             store,
             allocating: tokio::sync::Mutex::new(()),
             live: receiver,
@@ -1057,6 +1071,14 @@ impl Gateway {
         self.manager.views.install(opener);
     }
 
+    pub fn set_remembered_module_handler(&self, handler: RememberedModuleHandler) {
+        *self
+            .manager
+            .remembered_modules
+            .write()
+            .expect("remembered module handler") = Some(handler);
+    }
+
     pub fn set_shortcut_creator(&self, creator: ShortcutCreator) {
         *self
             .manager
@@ -1132,7 +1154,12 @@ async fn spawn_shell_listener(
         .route("/__orqella/native/notify", post(native_notify))
         .route("/__orqella/native/settings", post(native_settings))
         .route("/__orqella/native/shortcut", post(native_shortcut))
-        .route("/__orqella/native/fullscreen", post(native_fullscreen));
+        .route("/__orqella/native/fullscreen", post(native_fullscreen))
+        .route(
+            "/__orqella/native/remembered-modules",
+            post(native_remembered_modules)
+                .layer(DefaultBodyLimit::max(remembered_modules::MAX_REQUEST_BYTES)),
+        );
     #[cfg(debug_assertions)]
     {
         app = app.route("/__orqella/native/test-download", any(test_download));
@@ -1450,6 +1477,20 @@ async fn native_shim(
         .replace(
             "__APP_VIEW__",
             if state.manager.views.enabled() {
+                "yes"
+            } else {
+                "no"
+            },
+        )
+        .replace(
+            "__REMEMBERED_MODULE_VIEWS__",
+            if state
+                .manager
+                .remembered_modules
+                .read()
+                .expect("remembered module handler")
+                .is_some()
+            {
                 "yes"
             } else {
                 "no"

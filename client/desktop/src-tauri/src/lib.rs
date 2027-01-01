@@ -3,6 +3,8 @@ use gtk::prelude::*;
 #[cfg(target_os = "linux")]
 mod app_view;
 mod approval_coordinator;
+#[cfg(target_os = "linux")]
+mod remembered_modules;
 mod scoped_approvals;
 mod scoped_host;
 mod shortcuts;
@@ -3974,6 +3976,15 @@ async fn start_gateway(
                     profile_key,
                     &hub.config.machine_id,
                 ));
+                #[cfg(target_os = "linux")]
+                if remote.is_none() {
+                    gateway.set_remembered_module_handler(remembered_modules::handler(
+                        app,
+                        state,
+                        &gateway.base_url,
+                        &hub.config.machine_id,
+                    ));
+                }
                 let settings_app = app.clone();
                 let settings_opener: SettingsOpener = Arc::new(move || {
                     let app = settings_app.clone();

@@ -1819,6 +1819,33 @@ pub struct ApprovalCoordinator<P: ApprovalPersistence, V: CredentialVault, T: Lo
     clock: Box<dyn Fn() -> Instant + Send + Sync>,
 }
 
+/// Drop guard for an in-flight explicit review. If the request future is
+/// dropped/canceled before the pending review is accepted, retire only that
+/// exact unconfirmed local record/credential; never touch a committed action.
+struct ReviewCleanup<'a, P, V, T>
+where
+    P: ApprovalPersistence,
+    V: CredentialVault,
+    T: LocalHubTransport,
+{
+    coordinator: &'a ApprovalCoordinator<P, V, T>,
+    action: Uuid,
+    armed: bool,
+}
+
+impl<P, V, T> Drop for ReviewCleanup<'_, P, V, T>
+where
+    P: ApprovalPersistence,
+    V: CredentialVault,
+    T: LocalHubTransport,
+{
+    fn drop(&mut self) {
+        if self.armed {
+            self.coordinator.cleanup_unconfirmed(self.action);
+        }
+    }
+}
+
 impl<P: ApprovalPersistence, V: CredentialVault, T: LocalHubTransport>
     ApprovalCoordinator<P, V, T>
 {
@@ -1882,6 +1909,28 @@ impl<P: ApprovalPersistence, V: CredentialVault, T: LocalHubTransport>
         Ok(state.store.describe(action)?)
     }
 
+    /// Retire a pending explicit review that was never confirmed. Local-only:
+    /// no network, no hub revoke and no action on any already-authoritative
+    /// commit/remembered record.
+    pub(crate) fn discard_unconfirmed_review(&self, action: Uuid) -> bool {
+        if action.is_nil() {
+            return false;
+        }
+        let mut state = self.lock_state();
+        let pending = state.pending_reviews.remove(&action).is_some();
+        let unconfirmed = matches!(
+            state
+                .store
+                .describe(action)
+                .ok()
+                .flatten()
+                .map(|summary| summary.state),
+            Some(ApprovalState::Unconfirmed(_))
+        );
+        cleanup_unconfirmed(&mut state.store, action);
+        pending || unconfirmed
+    }
+
     fn lock_state(&self) -> std::sync::MutexGuard<'_, CoordinatorState<P, V>> {
         let now = self.now();
         let mut state = self.state.lock().expect("approval coordinator");
@@ -1929,11 +1978,17 @@ impl<P: ApprovalPersistence, V: CredentialVault, T: LocalHubTransport>
             action,
             label,
         };
+        let mut cleanup = ReviewCleanup {
+            coordinator: self,
+            action,
+            armed: true,
+        };
         let review_started = self.now();
         let reply = match self.transport.review(&verified, &request).await {
             Ok(reply) => reply,
             Err(error) => {
                 self.cleanup_unconfirmed(action);
+                cleanup.armed = false;
                 return Err(map_call_error(error));
             }
         };
@@ -1941,6 +1996,7 @@ impl<P: ApprovalPersistence, V: CredentialVault, T: LocalHubTransport>
             Ok(validated) => validated,
             Err(error) => {
                 self.cleanup_unconfirmed(action);
+                cleanup.armed = false;
                 return Err(error);
             }
         };
@@ -1948,19 +2004,23 @@ impl<P: ApprovalPersistence, V: CredentialVault, T: LocalHubTransport>
         let deadline = review_started + Duration::from_secs(offer.expires_in_secs);
         if self.now() >= deadline {
             self.cleanup_unconfirmed(action);
+            cleanup.armed = false;
             return Err(CoordinatorError::ReviewExpired);
         }
         {
             let mut state = self.lock_state();
             if self.ensure_current(&verified).is_err() {
                 cleanup_unconfirmed(&mut state.store, action);
+                cleanup.armed = false;
                 return Err(CoordinatorError::ConnectionChanged);
             }
             if let Err(error) = state.store.validate_operation(&operation) {
+                cleanup.armed = false;
                 return Err(CoordinatorError::Store(error));
             }
             if state.pending_reviews.contains_key(&action) {
                 cleanup_unconfirmed(&mut state.store, action);
+                cleanup.armed = false;
                 return Err(CoordinatorError::InvalidResponse);
             }
             let resource_name = offer.resource_name;
@@ -1975,6 +2035,7 @@ impl<P: ApprovalPersistence, V: CredentialVault, T: LocalHubTransport>
                     deadline,
                 },
             );
+            cleanup.armed = false;
             Ok(ReviewOffer {
                 action,
                 module_id,
@@ -4621,6 +4682,107 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
+    async fn canceled_review_future_retires_unconfirmed_local_record() {
+        let fixture = Fixture::new();
+        let (entered_tx, entered_rx) = oneshot::channel();
+        let (_response_tx, response_rx) = oneshot::channel();
+        fixture.transport.state.lock().unwrap().review_hold = Some(Hold {
+            entered: Some(entered_tx),
+            response: Some(response_rx),
+        });
+        let coordinator = fixture.coordinator.clone();
+        let review = tokio::spawn(async move {
+            coordinator
+                .review_module("notes".into(), "Notes".into())
+                .await
+        });
+        entered_rx.await.unwrap();
+        let action = fixture.transport.last_action().unwrap();
+        review.abort();
+        assert!(review.await.unwrap_err().is_cancelled());
+        assert!(fixture.coordinator.approval_summaries().unwrap().is_empty());
+        assert!(matches!(
+            fixture.describe_via_store(action),
+            ApprovalState::ForgottenLocalOnly
+        ));
+        assert!(
+            fixture
+                .coordinator
+                .state
+                .lock()
+                .unwrap()
+                .pending_reviews
+                .is_empty()
+        );
+    }
+
+    #[tokio::test]
+    async fn discard_unconfirmed_review_preserves_newer_review_and_d012_uncertainty() {
+        let fixture = Fixture::new();
+        let first = fixture
+            .coordinator
+            .review_module("notes".into(), "Notes".into())
+            .await
+            .unwrap();
+        let second = fixture
+            .coordinator
+            .review_module("other".into(), "Other".into())
+            .await
+            .unwrap();
+        assert_ne!(first.action, second.action);
+        assert!(fixture.coordinator.discard_unconfirmed_review(first.action));
+        assert!(matches!(
+            fixture.describe_via_store(first.action),
+            ApprovalState::ForgottenLocalOnly
+        ));
+        assert!(matches!(
+            fixture.describe_via_store(second.action),
+            ApprovalState::Unconfirmed(_)
+        ));
+        assert!(matches!(
+            fixture
+                .coordinator
+                .confirm_review(second.action)
+                .await
+                .unwrap(),
+            CommitOutcome::Remembered { action } if action == second.action
+        ));
+        assert!(
+            !fixture
+                .coordinator
+                .discard_unconfirmed_review(second.action)
+        );
+        assert!(matches!(
+            fixture.describe_via_store(second.action),
+            ApprovalState::Remembered { .. }
+        ));
+
+        let uncertain = fixture
+            .coordinator
+            .review_module("third".into(), "Third".into())
+            .await
+            .unwrap();
+        fixture.transport.state.lock().unwrap().lose_commit_response = true;
+        assert!(matches!(
+            fixture
+                .coordinator
+                .confirm_review(uncertain.action)
+                .await
+                .unwrap(),
+            CommitOutcome::Uncertain { action } if action == uncertain.action
+        ));
+        assert!(
+            !fixture
+                .coordinator
+                .discard_unconfirmed_review(uncertain.action)
+        );
+        assert!(matches!(
+            fixture.describe_via_store(uncertain.action),
+            ApprovalState::UnconfirmedCommitAttempted(_)
+        ));
+    }
+
+    #[tokio::test]
     async fn held_renewal_response_is_discarded_after_local_forget() {
         let fixture = Fixture::new();
         let (action_a, _) = fixture.remember("notes").await;
@@ -5199,6 +5361,7 @@ pub(crate) mod tests {
         oversized_list: bool,
         redirect_hit: usize,
         hold_list: Option<ListHold>,
+        commit_gate: Option<Gate>,
         revoke_gate: Option<Gate>,
         page_host: String,
         page_cookie: String,
@@ -5231,6 +5394,7 @@ pub(crate) mod tests {
             oversized_list: false,
             redirect_hit: 0,
             hold_list: None,
+            commit_gate: None,
             revoke_gate: None,
             page_host: format!("{}.pages.orqella.invalid", "a".repeat(48)),
             page_cookie: "c".repeat(32),
@@ -5753,6 +5917,15 @@ pub(crate) mod tests {
         if let Some(response) = session_gate(&state.lock().unwrap(), &headers) {
             return response;
         }
+        let gate = state.lock().unwrap().commit_gate.take();
+        if let Some(gate) = gate {
+            if let Some(entered) = gate.entered {
+                let _ = entered.send(());
+            }
+            if let Some(release) = gate.release {
+                let _ = release.await;
+            }
+        }
         let review = body["review"]
             .as_str()
             .and_then(|value| Uuid::parse_str(value).ok());
@@ -6088,6 +6261,16 @@ pub(crate) mod tests {
             let (entered_tx, entered_rx) = oneshot::channel();
             let (release_tx, release_rx) = oneshot::channel();
             self.server_state.lock().unwrap().revoke_gate = Some(Gate {
+                entered: Some(entered_tx),
+                release: Some(release_rx),
+            });
+            (entered_rx, release_tx)
+        }
+
+        pub(crate) fn hold_next_commit(&self) -> (oneshot::Receiver<()>, oneshot::Sender<()>) {
+            let (entered_tx, entered_rx) = oneshot::channel();
+            let (release_tx, release_rx) = oneshot::channel();
+            self.server_state.lock().unwrap().commit_gate = Some(Gate {
                 entered: Some(entered_tx),
                 release: Some(release_rx),
             });

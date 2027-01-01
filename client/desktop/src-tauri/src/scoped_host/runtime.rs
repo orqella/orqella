@@ -12,8 +12,8 @@ use super::bridge::WindowPhase;
 use super::bridge::{BackendFuture, ScopedHostBackend, WindowRecord};
 use super::lease::ScopedHostError;
 use super::lifecycle::{
-    FocusTarget, FocusTargetState, ForgetLifecycleOutcome, HiddenPurgeExecutor, LifecycleError,
-    LifecycleHooks, OpenedWindow, RenewalOutcome, ScopedHostLifecycle,
+    CommandGuard, FocusTarget, FocusTargetState, ForgetLifecycleOutcome, HiddenPurgeExecutor,
+    LifecycleError, LifecycleHooks, OpenedWindow, RenewalOutcome, ScopedHostLifecycle,
 };
 use super::listener::{ListenerError, ScopedHostListener};
 use super::owner::{ScopedHostOwner, ScopedHostOwnerEvent};
@@ -571,6 +571,7 @@ pub(crate) enum RememberedOpenState {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct RememberedOpenOutcome {
     pub(crate) state: RememberedOpenState,
+    pub(crate) action: Uuid,
     pub(crate) intent: WindowIntentId,
 }
 
@@ -605,6 +606,19 @@ pub(crate) trait NativeWindowHost: Send + Sync + 'static {
 /// return its verified machine/installation, or fail closed.
 pub(crate) trait LocalHealthProbe: Send + Sync + 'static {
     fn verify<'a>(&'a self) -> BackendFuture<'a, Result<(String, Uuid), String>>;
+}
+
+pub(crate) type RuntimeCommandGuard = CommandGuard;
+
+async fn command_guard_allows(
+    guard: Option<&RuntimeCommandGuard>,
+) -> Result<(), ScopedHostRuntimeError> {
+    if let Some(guard) = guard
+        && !guard().await
+    {
+        return Err(ScopedHostRuntimeError::ConnectionChanged);
+    }
+    Ok(())
 }
 
 #[cfg(target_os = "linux")]
@@ -1024,6 +1038,77 @@ impl Drop for OpeningReservation<'_> {
     }
 }
 
+struct PendingOpenedCleanup<'a> {
+    lifecycle: &'a ScopedHostLifecycle,
+    record: Arc<WindowRecord>,
+    armed: bool,
+}
+
+impl<'a> PendingOpenedCleanup<'a> {
+    fn new(lifecycle: &'a ScopedHostLifecycle, record: Arc<WindowRecord>) -> Self {
+        Self {
+            lifecycle,
+            record,
+            armed: true,
+        }
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for PendingOpenedCleanup<'_> {
+    fn drop(&mut self) {
+        if self.armed {
+            self.lifecycle.handle_window_closed(&self.record);
+        }
+    }
+}
+
+struct PendingReviewCleanup<'a, P, V, C>
+where
+    P: ApprovalPersistence + Send + Sync + 'static,
+    V: CredentialVault + Send + Sync + 'static,
+    C: LocalConnectionProbe + 'static,
+{
+    owner: &'a ScopedHostOwner<P, V, C>,
+    action: Uuid,
+    armed: bool,
+}
+
+impl<'a, P, V, C> PendingReviewCleanup<'a, P, V, C>
+where
+    P: ApprovalPersistence + Send + Sync + 'static,
+    V: CredentialVault + Send + Sync + 'static,
+    C: LocalConnectionProbe + 'static,
+{
+    fn new(owner: &'a ScopedHostOwner<P, V, C>, action: Uuid) -> Self {
+        Self {
+            owner,
+            action,
+            armed: true,
+        }
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl<P, V, C> Drop for PendingReviewCleanup<'_, P, V, C>
+where
+    P: ApprovalPersistence + Send + Sync + 'static,
+    V: CredentialVault + Send + Sync + 'static,
+    C: LocalConnectionProbe + 'static,
+{
+    fn drop(&mut self) {
+        if self.armed {
+            self.owner.discard_unconfirmed_review(self.action);
+        }
+    }
+}
+
 #[derive(Default)]
 struct RuntimeTaskState {
     local_monitor: Option<tokio::task::JoinHandle<()>>,
@@ -1383,13 +1468,26 @@ where
         module: String,
         label: Option<String>,
     ) -> Result<RememberedReview, ScopedHostRuntimeError> {
+        self.review_guarded(module, label, None).await
+    }
+
+    pub(crate) async fn review_guarded(
+        &self,
+        module: String,
+        label: Option<String>,
+        guard: Option<&RuntimeCommandGuard>,
+    ) -> Result<RememberedReview, ScopedHostRuntimeError> {
         self.reject_unsupported_remote()?;
+        command_guard_allows(guard).await?;
         let label = label.unwrap_or_else(|| module.clone());
         let offer = self
             .owner
             .review_module(module, label)
             .await
             .map_err(map_coordinator_error)?;
+        let mut cleanup = PendingReviewCleanup::new(&self.owner, offer.action);
+        command_guard_allows(guard).await?;
+        cleanup.disarm();
         Ok(RememberedReview {
             action: offer.action,
             module: offer.module_id,
@@ -1403,16 +1501,32 @@ where
         &self,
         action: Uuid,
     ) -> Result<RememberedConfirm, ScopedHostRuntimeError> {
+        self.confirm_guarded(action, None).await
+    }
+
+    pub(crate) async fn confirm_guarded(
+        &self,
+        action: Uuid,
+        guard: Option<&RuntimeCommandGuard>,
+    ) -> Result<RememberedConfirm, ScopedHostRuntimeError> {
         self.reject_unsupported_remote()?;
         if action.is_nil() {
             return Err(ScopedHostRuntimeError::InvalidInput);
         }
-        match self
+        if let Err(error) = command_guard_allows(guard).await {
+            self.owner.discard_unconfirmed_review(action);
+            return Err(error);
+        }
+        let outcome = self
             .owner
             .confirm_review(action)
             .await
-            .map_err(map_coordinator_error)?
-        {
+            .map_err(map_coordinator_error)?;
+        if let Err(error) = command_guard_allows(guard).await {
+            self.owner.discard_unconfirmed_review(action);
+            return Err(error);
+        }
+        match outcome {
             CommitOutcome::Remembered { action } => Ok(RememberedConfirm {
                 action,
                 phase: RememberedConfirmPhase::Remembered,
@@ -1424,7 +1538,7 @@ where
                 forget: None,
             }),
             CommitOutcome::ForgottenPending { action } => {
-                let forget = self.forget_state(action).await?;
+                let forget = self.forget_state_guarded(action, guard).await?;
                 Ok(RememberedConfirm {
                     action,
                     phase: RememberedConfirmPhase::PendingForget,
@@ -1438,10 +1552,19 @@ where
         &self,
         action: Uuid,
     ) -> Result<RememberedReconcile, ScopedHostRuntimeError> {
+        self.reconcile_guarded(action, None).await
+    }
+
+    pub(crate) async fn reconcile_guarded(
+        &self,
+        action: Uuid,
+        guard: Option<&RuntimeCommandGuard>,
+    ) -> Result<RememberedReconcile, ScopedHostRuntimeError> {
         self.reject_unsupported_remote()?;
         if action.is_nil() {
             return Err(ScopedHostRuntimeError::InvalidInput);
         }
+        command_guard_allows(guard).await?;
         let outcome = self
             .owner
             .reconcile_approval(action)
@@ -1449,6 +1572,7 @@ where
             .map_err(map_coordinator_error)?;
         let super::owner::ScopedHostReconcileOutcome { result, events } = outcome;
         self.lifecycle.apply_external_owner_events(&events);
+        command_guard_allows(guard).await?;
         match result {
             CoordinatorReconcile::Remembered => Ok(RememberedReconcile {
                 action,
@@ -1461,7 +1585,7 @@ where
                 forget: None,
             }),
             CoordinatorReconcile::Revoked(_) => {
-                let forget = self.forget_state(action).await?;
+                let forget = self.forget_state_guarded(action, guard).await?;
                 let phase = if forget.phase == RememberedForgetPhase::Forgotten {
                     RememberedReconcilePhase::Revoked
                 } else {
@@ -1477,9 +1601,21 @@ where
     }
 
     pub(crate) async fn cancel(&self, action: Uuid) -> Result<(), ScopedHostRuntimeError> {
+        self.cancel_guarded(action, None).await
+    }
+
+    pub(crate) async fn cancel_guarded(
+        &self,
+        action: Uuid,
+        guard: Option<&RuntimeCommandGuard>,
+    ) -> Result<(), ScopedHostRuntimeError> {
         self.reject_unsupported_remote()?;
         if action.is_nil() {
             return Err(ScopedHostRuntimeError::InvalidInput);
+        }
+        if let Err(error) = command_guard_allows(guard).await {
+            self.owner.discard_unconfirmed_review(action);
+            return Err(error);
         }
         let summary = self
             .owner
@@ -1488,11 +1624,24 @@ where
             .ok_or(ScopedHostRuntimeError::NotFound)?;
         match summary.state {
             ApprovalState::Preparing(_) | ApprovalState::Unconfirmed(_) => {
-                let outcome = self
+                let outcome = match self
                     .lifecycle
-                    .forget_and_revoke(action)
+                    .forget_and_revoke_guarded(action, guard)
                     .await
-                    .map_err(map_lifecycle_error)?;
+                {
+                    Ok(outcome) => outcome,
+                    Err(error) => {
+                        let mapped = map_lifecycle_error(error);
+                        if mapped == ScopedHostRuntimeError::ConnectionChanged {
+                            self.owner.discard_unconfirmed_review(action);
+                        }
+                        return Err(mapped);
+                    }
+                };
+                if let Err(error) = command_guard_allows(guard).await {
+                    self.owner.discard_unconfirmed_review(action);
+                    return Err(error);
+                }
                 match outcome.progress {
                     ForgetProgress::Forgotten => Ok(()),
                     ForgetProgress::Pending { .. } => Err(ScopedHostRuntimeError::CleanupPending),
@@ -1505,9 +1654,21 @@ where
         }
     }
 
+    pub(crate) fn discard_pending_review(&self, action: Uuid) -> bool {
+        self.owner.discard_unconfirmed_review(action)
+    }
+
     pub(crate) async fn open(
         &self,
         request: RememberedOpenRequest,
+    ) -> Result<RememberedOpenOutcome, ScopedHostRuntimeError> {
+        self.open_with_guard(request, None).await
+    }
+
+    async fn open_with_guard(
+        &self,
+        request: RememberedOpenRequest,
+        guard: Option<&RuntimeCommandGuard>,
     ) -> Result<RememberedOpenOutcome, ScopedHostRuntimeError> {
         self.reject_unsupported_remote()?;
         if request.module.is_empty() {
@@ -1518,19 +1679,29 @@ where
             Some(_) => return Err(ScopedHostRuntimeError::InvalidInput),
             None => self.resolve_action(&request.module)?,
         };
+        command_guard_allows(guard).await?;
         let lock = self.action_lock(action);
         let _guard = lock.lock().await;
+        command_guard_allows(guard).await?;
         self.sync_connection_fence();
         let purge_scope = self.verify_remembered_binding(action, &request.module)?;
-        if !request.duplicate
-            && let Some(outcome) = self
+        if !request.duplicate {
+            command_guard_allows(guard).await?;
+            if let Some(outcome) = self
                 .focus_existing(action, &request.module, &purge_scope)
                 .await?
-        {
-            return Ok(outcome);
+            {
+                command_guard_allows(guard).await?;
+                return Ok(outcome);
+            }
         }
+        command_guard_allows(guard).await?;
         let intent = WindowIntentId::new();
-        let opened = match self.lifecycle.open_initial(action, intent).await {
+        let opened = match self
+            .lifecycle
+            .open_initial_guarded(action, intent, guard)
+            .await
+        {
             Ok(opened) => opened,
             Err(error) => {
                 let mapped = map_lifecycle_error(error);
@@ -1541,16 +1712,38 @@ where
                 });
             }
         };
+        let mut cleanup = PendingOpenedCleanup::new(&self.lifecycle, opened.record.clone());
+        if let Err(error) = command_guard_allows(guard).await {
+            cleanup.disarm();
+            let _ = self.lifecycle.close_window(intent).await;
+            return Err(error);
+        }
         if let Err(error) = self.open_managed_window(&opened).await {
+            cleanup.disarm();
             tracing::warn!(%error, "native scoped window build failed; closing owner slot");
             let _ = self.lifecycle.close_window(intent).await;
             return Err(ScopedHostRuntimeError::WindowHostUnavailable);
         }
+        if let Err(error) = command_guard_allows(guard).await {
+            cleanup.disarm();
+            let _ = self.lifecycle.close_window(intent).await;
+            return Err(error);
+        }
+        cleanup.disarm();
         self.mark_recent(intent);
         Ok(RememberedOpenOutcome {
             state: RememberedOpenState::Opened,
+            action,
             intent,
         })
+    }
+
+    pub(crate) async fn open_guarded(
+        &self,
+        request: RememberedOpenRequest,
+        guard: RuntimeCommandGuard,
+    ) -> Result<RememberedOpenOutcome, ScopedHostRuntimeError> {
+        self.open_with_guard(request, Some(&guard)).await
     }
 
     pub(crate) async fn duplicate(
@@ -1603,6 +1796,7 @@ where
         self.mark_recent(intent);
         Ok(RememberedOpenOutcome {
             state: RememberedOpenState::Opened,
+            action,
             intent,
         })
     }
@@ -1611,15 +1805,25 @@ where
         &self,
         action: Uuid,
     ) -> Result<RememberedForgetState, ScopedHostRuntimeError> {
+        self.forget_guarded(action, None).await
+    }
+
+    pub(crate) async fn forget_guarded(
+        &self,
+        action: Uuid,
+        guard: Option<&RuntimeCommandGuard>,
+    ) -> Result<RememberedForgetState, ScopedHostRuntimeError> {
         self.reject_unsupported_remote()?;
         if action.is_nil() {
             return Err(ScopedHostRuntimeError::InvalidInput);
         }
+        command_guard_allows(guard).await?;
         let outcome = self
             .lifecycle
-            .forget_and_revoke(action)
+            .forget_and_revoke_guarded(action, guard)
             .await
             .map_err(map_lifecycle_error)?;
+        command_guard_allows(guard).await?;
         Ok(forget_dto(action, outcome.progress))
     }
 
@@ -1627,25 +1831,37 @@ where
         &self,
         action: Uuid,
     ) -> Result<RememberedForgetState, ScopedHostRuntimeError> {
+        self.retry_forget_guarded(action, None).await
+    }
+
+    pub(crate) async fn retry_forget_guarded(
+        &self,
+        action: Uuid,
+        guard: Option<&RuntimeCommandGuard>,
+    ) -> Result<RememberedForgetState, ScopedHostRuntimeError> {
         self.reject_unsupported_remote()?;
         if action.is_nil() {
             return Err(ScopedHostRuntimeError::InvalidInput);
         }
+        command_guard_allows(guard).await?;
         let outcome = self
             .lifecycle
-            .retry_forget(action)
+            .retry_forget_guarded(action, guard)
             .await
             .map_err(map_lifecycle_error)?;
+        command_guard_allows(guard).await?;
         Ok(forget_dto(action, outcome.progress))
     }
 
-    async fn forget_state(
+    async fn forget_state_guarded(
         &self,
         action: Uuid,
+        guard: Option<&RuntimeCommandGuard>,
     ) -> Result<RememberedForgetState, ScopedHostRuntimeError> {
+        command_guard_allows(guard).await?;
         let outcome = self
             .lifecycle
-            .forget_and_revoke(action)
+            .forget_and_revoke_guarded(action, guard)
             .await
             .map_err(map_lifecycle_error)?;
         Ok(forget_dto(action, outcome.progress))
@@ -1840,6 +2056,7 @@ where
                     self.mark_recent(intent);
                     return Ok(Some(RememberedOpenOutcome {
                         state: RememberedOpenState::Focused,
+                        action,
                         intent,
                     }));
                 }
@@ -2573,6 +2790,7 @@ mod tests {
             focused,
             RememberedOpenOutcome {
                 state: RememberedOpenState::Focused,
+                action,
                 intent: first.intent,
             }
         );
@@ -2607,6 +2825,7 @@ mod tests {
             focused,
             RememberedOpenOutcome {
                 state: RememberedOpenState::Focused,
+                action,
                 intent: duplicate.intent,
             }
         );
@@ -3598,6 +3817,109 @@ mod tests {
         assert!(!second_target.local_purge_complete);
         assert!(!second_target.hub_revoke_complete);
         assert!(!rig.runtime.has_connection_retry_task());
+        rig.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn canceled_open_future_retires_pending_local_slot_and_releases_hook_once() {
+        let rig = TestRig::new().await;
+        let action = rig.remember("notes").await;
+        let (entered, _release) = rig.host.hold_next_open();
+        let open_task = {
+            let runtime = rig.runtime.clone();
+            tokio::spawn(async move {
+                runtime
+                    .open(RememberedOpenRequest {
+                        action: Some(action),
+                        module: "notes".into(),
+                        duplicate: false,
+                    })
+                    .await
+            })
+        };
+        tokio::time::timeout(Duration::from_secs(2), entered)
+            .await
+            .expect("host open entered")
+            .unwrap();
+        open_task.abort();
+        assert!(open_task.await.unwrap_err().is_cancelled());
+        assert_eq!(rig.runtime.lifecycle().window_count(), 0);
+        assert_eq!(rig.acquired.load(Ordering::SeqCst), 1);
+        assert_eq!(rig.released.load(Ordering::SeqCst), 1);
+        assert_eq!(rig.host.active_count(), 0);
+        rig.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn dropped_review_during_post_review_guard_retires_only_exact_pending_review() {
+        let rig = TestRig::new().await;
+        let calls = Arc::new(AtomicUsize::new(0));
+        let (entered_tx, entered_rx) = oneshot::channel();
+        let (release_tx, release_rx) = oneshot::channel();
+        let entered: Arc<Mutex<Option<oneshot::Sender<()>>>> =
+            Arc::new(Mutex::new(Some(entered_tx)));
+        let release: Arc<Mutex<Option<oneshot::Receiver<()>>>> =
+            Arc::new(Mutex::new(Some(release_rx)));
+        let guard: RuntimeCommandGuard = Arc::new(move || {
+            let call = calls.fetch_add(1, Ordering::SeqCst);
+            if call == 0 {
+                return Box::pin(async { true });
+            }
+            let entered = entered.lock().unwrap().take();
+            let release = release.lock().unwrap().take();
+            Box::pin(async move {
+                if let Some(entered) = entered {
+                    let _ = entered.send(());
+                }
+                if let Some(release) = release {
+                    let _ = release.await;
+                }
+                true
+            })
+        });
+        let review_task = {
+            let runtime = rig.runtime.clone();
+            let guard = guard.clone();
+            tokio::spawn(async move {
+                runtime
+                    .review_guarded("notes".into(), Some("Notes".into()), Some(&guard))
+                    .await
+            })
+        };
+        tokio::time::timeout(Duration::from_secs(2), entered_rx)
+            .await
+            .expect("post-review guard entered")
+            .unwrap();
+        review_task.abort();
+        assert!(review_task.await.unwrap_err().is_cancelled());
+        assert!(rig.owner.approval_summaries().unwrap().is_empty());
+        let _ = release_tx.send(());
+        // A newer explicit review gets a distinct action and is not swept by
+        // the canceled review's exact-action cleanup.
+        let newer = rig
+            .runtime
+            .review("notes".into(), Some("Notes".into()))
+            .await
+            .expect("newer review");
+        assert_eq!(newer.action, {
+            let summaries = rig.owner.approval_summaries().unwrap();
+            assert_eq!(summaries.len(), 1);
+            summaries[0].action
+        });
+        let confirmed = rig
+            .runtime
+            .confirm(newer.action)
+            .await
+            .expect("confirm newer");
+        assert_eq!(confirmed.phase, RememberedConfirmPhase::Remembered);
+        assert!(matches!(
+            rig.owner
+                .approval_summary(newer.action)
+                .unwrap()
+                .unwrap()
+                .state,
+            ApprovalState::Remembered { .. }
+        ));
         rig.shutdown().await;
     }
 

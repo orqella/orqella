@@ -13,6 +13,7 @@
     body: JSON.stringify(body),
   });
   const windowCommand = (body, signal) => post("/__orqella/native/app-view", body, signal);
+  const rememberedCommand = (body, signal) => post("/__orqella/native/remembered-modules", body, signal);
   const windows = new Map();
   let watching;
   function closeWindows() {
@@ -159,6 +160,259 @@
     if (response.status === 404) return false;
     throw new Error("App focus was not confirmed");
   }
+  const rememberedUuid = v => typeof v === "string" &&
+    /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/.test(v);
+  const rememberedError = (code, message) => Object.assign(new Error(message), { code });
+  const rememberedInvalid = () => rememberedError("unavailable", "Invalid remembered module response.");
+  const rememberedSummaryPhases = new Set(["preparing", "unconfirmed", "uncertain", "remembered",
+    "pending-forget", "pending-forget-commit", "pending-forget-revoke", "local-only", "forgotten"]);
+  const rememberedErrorCodes = new Set(["keychain_unavailable", "cleanup_pending", "review_expired",
+    "review_changed", "uncertain_commit", "not_remembered", "ambiguous", "forget_pending", "unsupported",
+    "unavailable", "invalid_input", "storage_unavailable", "storage_corrupt", "invalid_state", "not_found",
+    "connection_changed", "identity_mismatch", "denied", "hidden_purge_unavailable", "window_unavailable",
+    "profile_unavailable", "listener_unavailable", "not_pending_review", "unauthorized", "internal"]);
+  const rememberedAction = value => {
+    if (!rememberedUuid(value)) throw rememberedError("invalid_input", "Invalid remembered module action.");
+    return value;
+  };
+  const rememberedModule = value => {
+    if (!identifier(value) || value === "local") {
+      throw rememberedError("invalid_input", "Invalid remembered module.");
+    }
+    return value;
+  };
+  const rememberedUtf8Length = value => {
+    let bytes = 0;
+    for (const character of value) {
+      const codePoint = character.codePointAt(0);
+      bytes += codePoint <= 0x7f ? 1 : codePoint <= 0x7ff ? 2 : codePoint < 0x10000 ? 3 : 4;
+    }
+    return bytes;
+  };
+  const rememberedControl = value => /[\u0000-\u001f\u007f-\u009f]/.test(value);
+  const rememberedText = (value, maxBytes) => typeof value === "string" &&
+    rememberedUtf8Length(value) <= maxBytes && !rememberedControl(value);
+  const rememberedLabel = value => {
+    if (!rememberedText(value, 200)) {
+      throw rememberedError("invalid_input", "Invalid remembered module label.");
+    }
+    return value;
+  };
+  const rememberedSummary = value => {
+    if (!value || typeof value !== "object" || Array.isArray(value) ||
+        !rememberedUuid(value.action) || typeof value.module !== "string" ||
+        !rememberedText(value.label, 200) || !rememberedSummaryPhases.has(value.phase) ||
+        typeof value.localPurgeComplete !== "boolean" || typeof value.hubRevokeComplete !== "boolean") {
+      throw rememberedInvalid();
+    }
+    if (!(identifier(value.module) ||
+        (["local-only", "forgotten"].includes(value.phase) && value.module === ""))) throw rememberedInvalid();
+    return { action: value.action, module: value.module, label: value.label, phase: value.phase,
+      localPurgeComplete: value.localPurgeComplete, hubRevokeComplete: value.hubRevokeComplete };
+  };
+  const rememberedReview = value => {
+    if (!value || typeof value !== "object" || Array.isArray(value) ||
+        !rememberedUuid(value.action) || !identifier(value.module) ||
+        !rememberedText(value.resourceName, 512) || value.resourceName.length === 0 ||
+        !Number.isSafeInteger(value.expiresInSecs) || value.expiresInSecs <= 0 ||
+        !Array.isArray(value.permissions) || value.permissions.length > 256 ||
+        value.permissions.some(permission => !rememberedText(permission, 256) || permission.length === 0)) {
+      throw rememberedInvalid();
+    }
+    return { action: value.action, module: value.module, resourceName: value.resourceName,
+      permissions: [...value.permissions], expiresInSecs: value.expiresInSecs };
+  };
+  const rememberedConfirm = value => {
+    if (!value || typeof value !== "object" || Array.isArray(value) ||
+        !rememberedUuid(value.action) ||
+        !["remembered", "pending-forget", "uncertain"].includes(value.phase)) throw rememberedInvalid();
+    return { action: value.action, phase: value.phase };
+  };
+  const rememberedReconcile = value => {
+    if (!value || typeof value !== "object" || Array.isArray(value) ||
+        !rememberedUuid(value.action) ||
+        !["remembered", "not_remembered", "revoked", "pending"].includes(value.phase)) throw rememberedInvalid();
+    return { action: value.action, phase: value.phase };
+  };
+  const rememberedForget = value => {
+    if (!value || typeof value !== "object" || Array.isArray(value) ||
+        !rememberedUuid(value.action) ||
+        !["pending", "forgotten", "local-only"].includes(value.phase) ||
+        typeof value.localPurgeComplete !== "boolean" || typeof value.hubRevokeComplete !== "boolean") {
+      throw rememberedInvalid();
+    }
+    return { action: value.action, phase: value.phase,
+      localPurgeComplete: value.localPurgeComplete, hubRevokeComplete: value.hubRevokeComplete };
+  };
+  async function rememberedHome(signal, current) {
+    const active = AbortSignal.any([signal, AbortSignal.timeout(3000)].filter(Boolean));
+    const read = async (path, headers) => {
+      current();
+      let response;
+      try {
+        response = await fetch(path, { signal: active, headers, redirect: "error", cache: "no-store" });
+      } catch (error) {
+        current();
+        if (error?.name === "AbortError") throw error;
+        throw rememberedError("unavailable", "Remembered module access is unavailable.");
+      }
+      if (!response.ok) {
+        throw rememberedError(response.status === 401 || response.status === 403 ? "unauthorized" : "unavailable",
+          "Remembered module access is unavailable.");
+      }
+      let result;
+      try { result = await response.json(); } catch (_) { throw rememberedError("unavailable", "Invalid remembered module session."); }
+      current();
+      return result;
+    };
+    const session = await read("/__orqella/session", { "X-Orqella": "1" });
+    if (session.privileged !== true || session.dashboard === false || session.reconnect_required === true ||
+        !digest(session.session_revision)) {
+      throw rememberedError("unauthorized", "Dashboard session is not authorized.");
+    }
+    const info = await read("/api/v1/info", { "X-Orqella": "1",
+      "X-Orqella-Session-Revision": session.session_revision });
+    const machine = info?.config?.machine_id;
+    if (!identifier(machine)) throw rememberedError("unavailable", "Local machine identity is unavailable.");
+    const key = JSON.stringify(["remembered-v1", machine, session.session_revision]);
+    if (key.length > 1024) throw rememberedError("unavailable", "Local machine identity is invalid.");
+    return key;
+  }
+  async function rememberedRequest(command, fields, signal, validate) {
+    const started = generation;
+    const current = () => {
+      signal?.throwIfAborted();
+      if (retired || started !== generation) {
+        throw rememberedError("unavailable", "Dashboard disconnected.");
+      }
+    };
+    current();
+    const home = await rememberedHome(signal, current);
+    current();
+    let response;
+    try {
+      response = await rememberedCommand({ command, home, ...fields }, signal);
+    } catch (error) {
+      if (error?.name === "AbortError" || error?.name === "TimeoutError") throw error;
+      current();
+      if (["connection_changed", "unavailable", "unauthorized"].includes(error?.code)) throw error;
+      throw rememberedError("unavailable", "Remembered module access is unavailable.");
+    }
+    let payload = null;
+    try { payload = await response.json(); } catch (_) { payload = null; }
+    current();
+    const after = await rememberedHome(signal, current);
+    current();
+    if (after !== home) {
+      throw rememberedError("connection_changed", "The dashboard session changed; retry explicitly.");
+    }
+    if (!response.ok) {
+      const error = payload?.error;
+      if (error && typeof error.code === "string" && rememberedErrorCodes.has(error.code) &&
+          typeof error.message === "string") {
+        throw rememberedError(error.code, error.message);
+      }
+      throw rememberedError("unavailable", "Remembered module operation failed.");
+    }
+    return validate(payload);
+  }
+  async function rememberedModuleAvailability(signal) {
+    return rememberedRequest("availability", {}, signal, value => {
+      if (!value || typeof value !== "object" || Array.isArray(value) ||
+          typeof value.available !== "boolean" ||
+          !["ready", "remote", "unsupported", "unavailable"].includes(value.reason)) throw rememberedInvalid();
+      return { available: value.available, reason: value.reason };
+    });
+  }
+  async function listRememberedModules(signal) {
+    return rememberedRequest("list", {}, signal, value => {
+      if (!Array.isArray(value) || value.length > 4096) throw rememberedInvalid();
+      return value.map(rememberedSummary);
+    });
+  }
+  async function statusRememberedModule(action, signal) {
+    const id = rememberedAction(action);
+    return rememberedRequest("status", { action: id }, signal, value => {
+      const summary = rememberedSummary(value);
+      if (summary.action !== id) throw rememberedInvalid();
+      return summary;
+    });
+  }
+  async function reviewRememberedModule(input, signal) {
+    if (!input || typeof input !== "object" || Array.isArray(input)) {
+      throw rememberedError("invalid_input", "Invalid remembered module review.");
+    }
+    const module = rememberedModule(input.module);
+    const fields = { module };
+    if (input.label !== undefined) fields.label = rememberedLabel(input.label);
+    return rememberedRequest("review", fields, signal, value => {
+      const review = rememberedReview(value);
+      if (review.module !== module) throw rememberedInvalid();
+      return review;
+    });
+  }
+  async function confirmRememberedModule(action, signal) {
+    const id = rememberedAction(action);
+    return rememberedRequest("confirm", { action: id }, signal, value => {
+      const confirmed = rememberedConfirm(value);
+      if (confirmed.action !== id) throw rememberedInvalid();
+      return confirmed;
+    });
+  }
+  async function reconcileRememberedModule(action, signal) {
+    const id = rememberedAction(action);
+    return rememberedRequest("reconcile", { action: id }, signal, value => {
+      const reconciled = rememberedReconcile(value);
+      if (reconciled.action !== id) throw rememberedInvalid();
+      return reconciled;
+    });
+  }
+  async function cancelRememberedModule(action, signal) {
+    const id = rememberedAction(action);
+    return rememberedRequest("cancel", { action: id }, signal, value => {
+      if (!value || typeof value !== "object" || Array.isArray(value) ||
+          value.action !== id || value.canceled !== true) throw rememberedInvalid();
+      return { action: value.action, canceled: true };
+    });
+  }
+  async function openRememberedModule(input, signal) {
+    if (!input || typeof input !== "object" || Array.isArray(input)) {
+      throw rememberedError("invalid_input", "Invalid remembered module open request.");
+    }
+    const fields = { module: rememberedModule(input.module), duplicate: input.duplicate === true };
+    if (input.duplicate !== undefined && typeof input.duplicate !== "boolean") {
+      throw rememberedError("invalid_input", "Invalid remembered module duplicate option.");
+    }
+    if (input.action !== undefined) fields.action = rememberedAction(input.action);
+    return rememberedRequest("open", fields, signal, value => {
+      if (!value || typeof value !== "object" || Array.isArray(value) ||
+          !["focused", "opened", "not_remembered", "ambiguous"].includes(value.state) ||
+          !Object.hasOwn(value, "action")) throw rememberedInvalid();
+      if (["focused", "opened"].includes(value.state)) {
+        if (!rememberedUuid(value.action) ||
+            (fields.action !== undefined && value.action !== fields.action)) throw rememberedInvalid();
+      } else if (value.action !== null) {
+        throw rememberedInvalid();
+      }
+      return { state: value.state, action: value.action };
+    });
+  }
+  async function forgetRememberedModule(action, signal) {
+    const id = rememberedAction(action);
+    return rememberedRequest("forget", { action: id }, signal, value => {
+      const forget = rememberedForget(value);
+      if (forget.action !== id) throw rememberedInvalid();
+      return forget;
+    });
+  }
+  async function retryRememberedModuleForget(action, signal) {
+    const id = rememberedAction(action);
+    return rememberedRequest("retryForget", { action: id }, signal, value => {
+      const forget = rememberedForget(value);
+      if (forget.action !== id) throw rememberedInvalid();
+      return forget;
+    });
+  }
   window.addEventListener("pagehide", leaveLauncher);
   window.addEventListener("pageshow", event => {
     if (event.persisted) retired = false;
@@ -178,6 +432,19 @@
       },
     } : {}),
     ...("__APP_VIEW__" === "yes" ? { focusApp, openApp, verifiedHandoff: true, appWindows: true } : {}),
+    ...("__REMEMBERED_MODULE_VIEWS__" === "yes" ? {
+      rememberedModuleViews: true,
+      rememberedModuleAvailability,
+      listRememberedModules,
+      statusRememberedModule,
+      reviewRememberedModule,
+      confirmRememberedModule,
+      reconcileRememberedModule,
+      cancelRememberedModule,
+      openRememberedModule,
+      forgetRememberedModule,
+      retryRememberedModuleForget,
+    } : {}),
     async resolveApp({ node, mount, host }, signal) {
       const started = generation;
       if (retired) throw new Error("Dashboard disconnected");

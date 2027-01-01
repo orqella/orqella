@@ -513,6 +513,10 @@ where
         self.coordinator.approval_summaries()
     }
 
+    pub(crate) fn discard_unconfirmed_review(&self, action: Uuid) -> bool {
+        self.coordinator.discard_unconfirmed_review(action)
+    }
+
     pub(crate) fn approval_summary(
         &self,
         action: Uuid,

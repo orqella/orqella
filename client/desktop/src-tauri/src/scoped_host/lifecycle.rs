@@ -117,6 +117,52 @@ impl From<ListenerError> for LifecycleError {
     }
 }
 
+/// Async authority revalidation callback propagated from the trusted Home
+/// command boundary into stateful lifecycle stages. It must not hold a mutex
+/// across its I/O; `false` stops the guarded command before its next side
+/// effect.
+pub(crate) type CommandGuard =
+    Arc<dyn Fn() -> BackendFuture<'static, bool> + Send + Sync + 'static>;
+
+async fn command_guard_allows(guard: Option<&CommandGuard>) -> Result<(), LifecycleError> {
+    if let Some(guard) = guard
+        && !guard().await
+    {
+        return Err(LifecycleError::Coordinator(
+            CoordinatorError::ConnectionChanged,
+        ));
+    }
+    Ok(())
+}
+
+struct OpenOwnerCleanup {
+    backend: Arc<dyn ScopedHostBackend>,
+    intent: WindowIntentId,
+    armed: bool,
+}
+
+impl OpenOwnerCleanup {
+    fn new(backend: Arc<dyn ScopedHostBackend>, intent: WindowIntentId) -> Self {
+        Self {
+            backend,
+            intent,
+            armed: true,
+        }
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for OpenOwnerCleanup {
+    fn drop(&mut self) {
+        if self.armed {
+            let _ = self.backend.close_window(self.intent);
+        }
+    }
+}
+
 /// Narrow app-layer lifetime hooks. Production AppState wiring can map these
 /// to `acquire_native_window`/`release_native_window` later; the harness maps
 /// them to the same counters. Hidden purge hosts never call them.
@@ -1116,7 +1162,19 @@ impl ScopedHostLifecycle {
         intent: WindowIntentId,
         token: ActionToken,
     ) -> Result<OpenedWindow, LifecycleError> {
+        self.open_initial_with_token_guarded(action, intent, token, None)
+            .await
+    }
+
+    async fn open_initial_with_token_guarded(
+        &self,
+        action: Uuid,
+        intent: WindowIntentId,
+        token: ActionToken,
+        guard: Option<&CommandGuard>,
+    ) -> Result<OpenedWindow, LifecycleError> {
         self.ensure_action_token(token)?;
+        command_guard_allows(guard).await?;
         let grant = match self.backend.request_renewal(action, intent).await {
             Ok(grant) => grant,
             Err(error) => {
@@ -1125,6 +1183,7 @@ impl ScopedHostLifecycle {
             }
         };
         self.ensure_action_token(token)?;
+        command_guard_allows(guard).await?;
         if grant.action() != action || grant.window_intent() != intent {
             return Err(LifecycleError::InvalidState("renewal grant mismatch"));
         }
@@ -1136,6 +1195,7 @@ impl ScopedHostLifecycle {
             }
         };
         self.ensure_action_token(token)?;
+        command_guard_allows(guard).await?;
         let lease_action = lease.receipt().action;
         let hub = lease.hub().machine.clone();
         let module_id = match lease.destination() {
@@ -1148,9 +1208,12 @@ impl ScopedHostLifecycle {
         let binding = WindowBinding::from_lease(&lease);
         self.backend.open_window(intent, binding)?;
         let opened_owner = true;
+        let mut owner_cleanup = OpenOwnerCleanup::new(self.backend.clone(), intent);
         let result: Result<OpenedWindow, LifecycleError> = async {
+            command_guard_allows(guard).await?;
             let attempt = self.backend.prepare_candidate(intent, lease).await?;
             self.ensure_action_token(token)?;
+            command_guard_allows(guard).await?;
             if attempt.window_intent != intent
                 || attempt.action != action
                 || attempt.purge_scope != scope
@@ -1171,6 +1234,7 @@ impl ScopedHostLifecycle {
                 )
                 .await?;
             self.ensure_action_token(token)?;
+            command_guard_allows(guard).await?;
             let snapshot = self.backend.window_snapshot(intent)?;
             let active_matches = snapshot.state == WindowState::Active
                 && snapshot.candidate.is_none()
@@ -1204,6 +1268,7 @@ impl ScopedHostLifecycle {
                     ));
                 }
             }
+            command_guard_allows(guard).await?;
             let descriptor = WindowDescriptor::new(
                 intent,
                 hub,
@@ -1257,6 +1322,7 @@ impl ScopedHostLifecycle {
             })
         }
         .await;
+        owner_cleanup.disarm();
         match result {
             Ok(opened) => Ok(opened),
             Err(error) => {
@@ -1278,13 +1344,24 @@ impl ScopedHostLifecycle {
         action: Uuid,
         intent: WindowIntentId,
     ) -> Result<OpenedWindow, LifecycleError> {
+        self.open_initial_guarded(action, intent, None).await
+    }
+
+    pub(crate) async fn open_initial_guarded(
+        &self,
+        action: Uuid,
+        intent: WindowIntentId,
+        guard: Option<&CommandGuard>,
+    ) -> Result<OpenedWindow, LifecycleError> {
         if action.is_nil() {
             return Err(LifecycleError::InvalidState("nil action"));
         }
         let lock = self.action_lock(action);
         let _guard = lock.lock().await;
+        command_guard_allows(guard).await?;
         let token = self.capture_action_token(action)?;
-        self.open_initial_with_token(action, intent, token).await
+        self.open_initial_with_token_guarded(action, intent, token, guard)
+            .await
     }
 
     async fn reject_attempt(
@@ -2092,7 +2169,8 @@ impl ScopedHostLifecycle {
         &self,
         action: Uuid,
         progress: ForgetProgress,
-    ) -> ForgetProgress {
+        guard: Option<&CommandGuard>,
+    ) -> Result<ForgetProgress, LifecycleError> {
         if !matches!(
             progress,
             ForgetProgress::Pending {
@@ -2101,14 +2179,16 @@ impl ScopedHostLifecycle {
                 ..
             }
         ) {
-            return progress;
+            return Ok(progress);
         }
+        command_guard_allows(guard).await?;
         let mut current = progress;
         if let Ok(outcome) = self.backend.retry_forget_with_revoke(action).await {
             self.apply_sync_owner_events(&outcome.events);
             current = outcome.progress;
         }
-        current
+        command_guard_allows(guard).await?;
+        Ok(current)
     }
 
     async fn resolve_forget_progress(
@@ -2116,15 +2196,16 @@ impl ScopedHostLifecycle {
         action: Uuid,
         progress: ForgetProgress,
         prior_error: Option<String>,
-    ) -> ForgetLifecycleOutcome {
+        guard: Option<&CommandGuard>,
+    ) -> Result<ForgetLifecycleOutcome, LifecycleError> {
         let mut error = prior_error;
         match progress {
-            ForgetProgress::Forgotten => ForgetLifecycleOutcome {
+            ForgetProgress::Forgotten => Ok(ForgetLifecycleOutcome {
                 progress: ForgetProgress::Forgotten,
                 cleared_live: 0,
                 hidden_purge_used: false,
                 error,
-            },
+            }),
             ForgetProgress::Pending {
                 token: Some(token), ..
             } => {
@@ -2132,7 +2213,7 @@ impl ScopedHostLifecycle {
                     Ok(target) => target,
                     Err(failure) => {
                         error = Some(format!("pending forget target unavailable: {failure}"));
-                        return ForgetLifecycleOutcome {
+                        return Ok(ForgetLifecycleOutcome {
                             progress: ForgetProgress::Pending {
                                 token: Some(token),
                                 local_purge_complete: false,
@@ -2141,12 +2222,12 @@ impl ScopedHostLifecycle {
                             cleared_live: 0,
                             hidden_purge_used: false,
                             error,
-                        };
+                        });
                     }
                 };
                 if target.action != action || target.token.as_ref() != Some(&token) {
                     error = Some("pending forget token does not match durable target".into());
-                    return ForgetLifecycleOutcome {
+                    return Ok(ForgetLifecycleOutcome {
                         progress: ForgetProgress::Pending {
                             token: Some(token),
                             local_purge_complete: target.local_purge_complete,
@@ -2155,16 +2236,22 @@ impl ScopedHostLifecycle {
                         cleared_live: 0,
                         hidden_purge_used: false,
                         error,
-                    };
+                    });
                 }
-                match self.complete_forget_token(action, &token, &target).await {
+                match self
+                    .complete_forget_token(action, &token, &target, guard)
+                    .await
+                {
                     Ok(mut outcome) => {
                         if outcome.error.is_none() {
                             outcome.error = error;
                         }
-                        outcome
+                        Ok(outcome)
                     }
-                    Err(failure) => ForgetLifecycleOutcome {
+                    Err(LifecycleError::Coordinator(CoordinatorError::ConnectionChanged)) => Err(
+                        LifecycleError::Coordinator(CoordinatorError::ConnectionChanged),
+                    ),
+                    Err(failure) => Ok(ForgetLifecycleOutcome {
                         progress: ForgetProgress::Pending {
                             token: Some(token),
                             local_purge_complete: target.local_purge_complete,
@@ -2173,10 +2260,11 @@ impl ScopedHostLifecycle {
                         cleared_live: 0,
                         hidden_purge_used: false,
                         error: Some(failure.to_string()),
-                    },
+                    }),
                 }
             }
             ForgetProgress::Pending { token: None, .. } => {
+                command_guard_allows(guard).await?;
                 match self.backend.retry_forget_with_revoke(action).await {
                     Ok(retry) => {
                         self.apply_sync_owner_events(&retry.events);
@@ -2187,22 +2275,23 @@ impl ScopedHostLifecycle {
                                     action,
                                     retry.progress,
                                     error,
+                                    guard,
                                 ))
                                 .await
                             }
-                            other => ForgetLifecycleOutcome {
+                            other => Ok(ForgetLifecycleOutcome {
                                 progress: other,
                                 cleared_live: 0,
                                 hidden_purge_used: false,
                                 error,
-                            },
+                            }),
                         }
                     }
                     Err(failure) => {
                         if error.is_none() {
                             error = Some(format!("receipt-less Forget retry failed: {failure}"));
                         }
-                        ForgetLifecycleOutcome {
+                        Ok(ForgetLifecycleOutcome {
                             progress: ForgetProgress::Pending {
                                 token: None,
                                 local_purge_complete: false,
@@ -2211,7 +2300,7 @@ impl ScopedHostLifecycle {
                             cleared_live: 0,
                             hidden_purge_used: false,
                             error,
-                        }
+                        })
                     }
                 }
             }
@@ -2223,6 +2312,7 @@ impl ScopedHostLifecycle {
         action: Uuid,
         token: &ForgetToken,
         target: &ForgetRetryTarget,
+        guard: Option<&CommandGuard>,
     ) -> Result<ForgetLifecycleOutcome, LifecycleError> {
         if target.action != action || token.action() != action {
             return Err(LifecycleError::InvalidState("forget action mismatch"));
@@ -2237,11 +2327,13 @@ impl ScopedHostLifecycle {
         let mut hidden_purge_used = false;
         let mut error = None;
         if !target.local_purge_complete {
+            command_guard_allows(guard).await?;
             let cleared = self.conceal_matching_windows(action, token).await;
             cleared_live = cleared.cleared_live;
             let mut evidence =
                 cleared.total_matching > 0 && cleared.cleared_live == cleared.total_matching;
             if !evidence {
+                command_guard_allows(guard).await?;
                 match self.run_hidden_purge(&scope).await {
                     Ok(()) => {
                         evidence = true;
@@ -2253,6 +2345,7 @@ impl ScopedHostLifecycle {
                 }
             }
             if evidence {
+                command_guard_allows(guard).await?;
                 let completion = PurgeCompletion::from_verified_bridge(token);
                 match self
                     .backend
@@ -2268,10 +2361,10 @@ impl ScopedHostLifecycle {
                 }
             }
             if error.is_none() {
-                progress = self.retry_hub_after_local(action, progress).await;
+                progress = self.retry_hub_after_local(action, progress, guard).await?;
             }
         } else {
-            progress = self.retry_hub_after_local(action, progress).await;
+            progress = self.retry_hub_after_local(action, progress, guard).await?;
         }
         let _ = self.flush_all_window_deliveries().await;
         Ok(ForgetLifecycleOutcome {
@@ -2292,16 +2385,26 @@ impl ScopedHostLifecycle {
         &self,
         action: Uuid,
     ) -> Result<ForgetLifecycleOutcome, LifecycleError> {
+        self.forget_and_revoke_guarded(action, None).await
+    }
+
+    pub(crate) async fn forget_and_revoke_guarded(
+        &self,
+        action: Uuid,
+        guard: Option<&CommandGuard>,
+    ) -> Result<ForgetLifecycleOutcome, LifecycleError> {
         if action.is_nil() {
             return Err(LifecycleError::InvalidState("nil action"));
         }
+        command_guard_allows(guard).await?;
         let outcome = self.backend.begin_forget_with_revoke(action)?;
         self.fence_action_sync(action, &outcome.events);
         let lock = self.forget_lock(action);
         let _guard = lock.lock().await;
+        command_guard_allows(guard).await?;
         let result = self
-            .resolve_forget_progress(action, outcome.progress, None)
-            .await;
+            .resolve_forget_progress(action, outcome.progress, None, guard)
+            .await?;
         let _ = self.flush_all_window_deliveries().await;
         Ok(result)
     }
@@ -2329,8 +2432,8 @@ impl ScopedHostLifecycle {
                 .collect();
             self.fence_action_sync(action, &events);
             let outcome = self
-                .resolve_forget_progress(action, progress_from_target(&target), None)
-                .await;
+                .resolve_forget_progress(action, progress_from_target(&target), None, None)
+                .await?;
             outcomes.push(outcome);
         }
         self.coord.lock().expect("lifecycle state").startup_ready = true;
@@ -2346,11 +2449,21 @@ impl ScopedHostLifecycle {
         &self,
         action: Uuid,
     ) -> Result<ForgetLifecycleOutcome, LifecycleError> {
+        self.retry_forget_guarded(action, None).await
+    }
+
+    pub(crate) async fn retry_forget_guarded(
+        &self,
+        action: Uuid,
+        guard: Option<&CommandGuard>,
+    ) -> Result<ForgetLifecycleOutcome, LifecycleError> {
         if action.is_nil() {
             return Err(LifecycleError::InvalidState("nil action"));
         }
+        command_guard_allows(guard).await?;
         let lock = self.forget_lock(action);
         let _guard = lock.lock().await;
+        command_guard_allows(guard).await?;
         let target = self.backend.pending_forget_target(action)?;
         if target.action != action {
             return Err(LifecycleError::InvalidState("forget target mismatch"));
@@ -2363,8 +2476,8 @@ impl ScopedHostLifecycle {
             .collect();
         self.fence_action_sync(action, &events);
         let outcome = self
-            .resolve_forget_progress(action, progress_from_target(&target), None)
-            .await;
+            .resolve_forget_progress(action, progress_from_target(&target), None, guard)
+            .await?;
         let _ = self.flush_all_window_deliveries().await;
         Ok(outcome)
     }
@@ -2389,8 +2502,8 @@ impl ScopedHostLifecycle {
                 .collect();
             self.fence_action_sync(action, &events);
             outcomes.push(
-                self.resolve_forget_progress(action, progress_from_target(&target), None)
-                    .await,
+                self.resolve_forget_progress(action, progress_from_target(&target), None, None)
+                    .await?,
             );
         }
         let _ = self.flush_all_window_deliveries().await;

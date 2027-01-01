@@ -27,6 +27,33 @@ export class HubError extends Error {
 export interface AppDestination {
   hub: string; node: string; machine: string; mount: string; host: string; binding: string;
 }
+export interface RememberedModuleAvailability {
+  available: boolean;
+  reason: "ready" | "remote" | "unsupported" | "unavailable";
+}
+export interface RememberedModuleSummary {
+  action: string; module: string; label: string;
+  phase: "preparing" | "unconfirmed" | "uncertain" | "remembered" | "pending-forget" |
+    "pending-forget-commit" | "pending-forget-revoke" | "local-only" | "forgotten";
+  localPurgeComplete: boolean; hubRevokeComplete: boolean;
+}
+export interface RememberedReview {
+  action: string; module: string; resourceName: string; permissions: string[]; expiresInSecs: number;
+}
+export interface RememberedConfirm {
+  action: string; phase: "remembered" | "pending-forget" | "uncertain";
+}
+export interface RememberedReconcile {
+  action: string; phase: "remembered" | "not_remembered" | "revoked" | "pending";
+}
+export interface RememberedForgetState {
+  action: string; phase: "pending" | "forgotten" | "local-only";
+  localPurgeComplete: boolean; hubRevokeComplete: boolean;
+}
+export interface RememberedModuleOpen {
+  state: "focused" | "opened" | "not_remembered" | "ambiguous";
+  action: string | null;
+}
 export interface Adapter {
   readonly version: 1;
   readonly client: "browser" | "desktop" | "android" | "ios" | "connect";
@@ -52,6 +79,19 @@ export interface Adapter {
   openApp?(app: { title: string; url: string; handoff: string; destination?: AppDestination },
     signal: AbortSignal, onClose: () => void,
     confirmHandoff?: () => Promise<boolean>): boolean | Promise<boolean>;
+  /** Distinct local native remembered-module management; never forwarded-app openApp/focusApp. */
+  readonly rememberedModuleViews?: boolean;
+  rememberedModuleAvailability?(signal: AbortSignal): Promise<RememberedModuleAvailability>;
+  listRememberedModules?(signal?: AbortSignal): Promise<RememberedModuleSummary[]>;
+  statusRememberedModule?(action: string, signal: AbortSignal): Promise<RememberedModuleSummary>;
+  reviewRememberedModule?(input: { module: string; label?: string }, signal: AbortSignal): Promise<RememberedReview>;
+  confirmRememberedModule?(action: string, signal: AbortSignal): Promise<RememberedConfirm>;
+  reconcileRememberedModule?(action: string, signal: AbortSignal): Promise<RememberedReconcile>;
+  cancelRememberedModule?(action: string, signal: AbortSignal): Promise<{ action: string; canceled: true }>;
+  openRememberedModule?(input: { action?: string; module: string; duplicate?: boolean }, signal: AbortSignal):
+    Promise<RememberedModuleOpen>;
+  forgetRememberedModule?(action: string, signal: AbortSignal): Promise<RememberedForgetState>;
+  retryRememberedModuleForget?(action: string, signal: AbortSignal): Promise<RememberedForgetState>;
   registerFrame?(view: { frame: HTMLIFrameElement; origin: string; kind: "app" | "module" }): () => void;
   fullscreen?(enabled: boolean, signal?: AbortSignal): Promise<boolean>;
   notify?(title: string, body?: string, signal?: AbortSignal): Promise<boolean>;
