@@ -21,8 +21,9 @@
 #![allow(dead_code)]
 
 use super::scoped_approvals::{
-    ApprovalError, ApprovalPersistence, ApprovalState, CredentialVault, Destination,
-    FilePersistence, ForgetBegin, HubIdentity, KeyringVault, Operation, Receipt, ReconcileOutcome,
+    ApprovalError, ApprovalPersistence, ApprovalState, CommitReceiptOutcome, CredentialVault,
+    Destination, FilePersistence, ForgetBegin, ForgetProgress, ForgetRetryTarget, ForgetToken,
+    HubIdentity, KeyringVault, Operation, PurgeCompletion, Receipt, ReconcileOutcome,
     ScopedApprovals, VerifiedApproval, VerifiedReview,
 };
 use serde::de::DeserializeOwned;
@@ -32,7 +33,7 @@ use std::fmt;
 use std::future::Future;
 use std::path::Path;
 use std::pin::Pin;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use uuid::Uuid;
 
@@ -209,8 +210,17 @@ pub struct ReviewOffer {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum CommitOutcome {
-    Remembered { action: Uuid },
-    Uncertain { action: Uuid },
+    Remembered {
+        action: Uuid,
+    },
+    Uncertain {
+        action: Uuid,
+    },
+    /// The commit response proved success after combined Forget was already
+    /// pending; its receipt was adopted for revocation/purge, not remembered.
+    ForgottenPending {
+        action: Uuid,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1312,6 +1322,7 @@ struct CoordinatorState<P: ApprovalPersistence, V: CredentialVault> {
     pending_reviews: BTreeMap<Uuid, PendingReview>,
     commit_attempts: BTreeSet<Uuid>,
     consumed_grants: BTreeMap<Uuid, Instant>,
+    forget_locks: BTreeMap<Uuid, Arc<tokio::sync::Mutex<()>>>,
 }
 
 pub struct ApprovalCoordinator<P: ApprovalPersistence, V: CredentialVault, T: LocalHubTransport> {
@@ -1340,6 +1351,7 @@ impl<P: ApprovalPersistence, V: CredentialVault, T: LocalHubTransport>
                 pending_reviews: BTreeMap::new(),
                 commit_attempts: BTreeSet::new(),
                 consumed_grants: BTreeMap::new(),
+                forget_locks: BTreeMap::new(),
             }),
             transport,
             clock: Box::new(clock),
@@ -1461,7 +1473,11 @@ impl<P: ApprovalPersistence, V: CredentialVault, T: LocalHubTransport>
         let (operation, commit_request) = {
             let mut state = self.lock_state();
             let Some(pending) = state.pending_reviews.get(&action).cloned() else {
-                if state.commit_attempts.contains(&action) {
+                let durable_attempt = matches!(
+                    state.store.describe(action)?.map(|summary| summary.state),
+                    Some(ApprovalState::UnconfirmedCommitAttempted(_))
+                );
+                if state.commit_attempts.contains(&action) || durable_attempt {
                     return Err(CoordinatorError::ReviewAlreadyCommitted);
                 }
                 return Err(CoordinatorError::NoPendingReview);
@@ -1487,6 +1503,12 @@ impl<P: ApprovalPersistence, V: CredentialVault, T: LocalHubTransport>
             let authorization = state
                 .store
                 .authorize_commit(&pending.operation, &pending.verified)?;
+            // Durably distinguish "commit may have reached the hub" before the
+            // one request is sent. A crash/restart or lost response can now
+            // reconcile by exact action instead of assuming no approval exists.
+            let operation = state
+                .store
+                .mark_commit_attempt(action, &pending.operation)?;
             state.pending_reviews.remove(&action);
             state.commit_attempts.insert(action);
             (
@@ -1503,10 +1525,19 @@ impl<P: ApprovalPersistence, V: CredentialVault, T: LocalHubTransport>
                 if self.ensure_current(&verified).is_err() {
                     return Err(CoordinatorError::ConnectionChanged);
                 }
-                match state.store.confirm_receipt(&operation, reply.receipt) {
-                    Ok(()) => {
+                match state
+                    .store
+                    .record_commit_receipt(action, &operation, reply.receipt)
+                {
+                    Ok(CommitReceiptOutcome::Remembered) => {
                         state.commit_attempts.remove(&action);
+                        state.pending_reviews.remove(&action);
                         Ok(CommitOutcome::Remembered { action })
+                    }
+                    Ok(CommitReceiptOutcome::ForgetPending(_)) => {
+                        state.commit_attempts.remove(&action);
+                        state.pending_reviews.remove(&action);
+                        Ok(CommitOutcome::ForgottenPending { action })
                     }
                     Err(error) => {
                         state.commit_attempts.insert(action);
@@ -1517,9 +1548,11 @@ impl<P: ApprovalPersistence, V: CredentialVault, T: LocalHubTransport>
             Err(error) => {
                 if commit_failure_is_definite(&error) {
                     let mapped = map_call_error(error);
-                    self.cleanup_after_definite_commit_failure(action);
+                    self.cleanup_after_definite_commit_failure(action, Some(&operation));
                     Err(mapped)
                 } else {
+                    // Keep the durable/in-memory may-have-committed marker;
+                    // only exact-action reconciliation may resolve it.
                     Ok(CommitOutcome::Uncertain { action })
                 }
             }
@@ -1543,6 +1576,7 @@ impl<P: ApprovalPersistence, V: CredentialVault, T: LocalHubTransport>
                 .ok_or(CoordinatorError::NotFound)?;
             let metadata = match &summary.state {
                 ApprovalState::Unconfirmed(metadata)
+                | ApprovalState::UnconfirmedCommitAttempted(metadata)
                 | ApprovalState::Remembered { metadata, .. } => metadata.clone(),
                 _ => return Err(CoordinatorError::NotRemembered),
             };
@@ -1652,6 +1686,251 @@ impl<P: ApprovalPersistence, V: CredentialVault, T: LocalHubTransport>
         state.pending_reviews.remove(&action);
         state.commit_attempts.remove(&action);
         Ok(state.store.begin_forget(action)?)
+    }
+
+    /// Explicit user Forget: durably persist the exact immutable receipt/hub/
+    /// device/scope and pending hub-revoke intent, retire local authority and
+    /// return exact-scope local purge work. No hub request is made here; an
+    /// offline/missing Home session leaves the same retryable pending state.
+    pub fn begin_forget_with_revoke(
+        &self,
+        action: Uuid,
+    ) -> Result<ForgetProgress, CoordinatorError> {
+        if action.is_nil() {
+            return Err(CoordinatorError::InvalidInput("action"));
+        }
+        let mut state = self.lock_state();
+        state.pending_reviews.remove(&action);
+        // Keep commit_attempts: an in-flight/late commit may finish after
+        // combined Forget starts and must adopt its receipt rather than
+        // resurrect remembered authority.
+        Ok(state.store.begin_combined_forget(action)?)
+    }
+
+    /// Record the native checkpoint bridge's verified durable purge completion
+    /// independently of hub revocation. A stale/wrong completion never marks
+    /// the local half complete and no hub request is made here.
+    pub fn acknowledge_forget_purge(
+        &self,
+        action: Uuid,
+        token: &ForgetToken,
+        completion: &PurgeCompletion,
+    ) -> Result<ForgetProgress, CoordinatorError> {
+        if action.is_nil() {
+            return Err(CoordinatorError::InvalidInput("action"));
+        }
+        let mut state = self.lock_state();
+        state.pending_reviews.remove(&action);
+        Ok(state
+            .store
+            .acknowledge_combined_purge(action, token, completion)?)
+    }
+
+    /// Explicit retry of the pending half of a combined Forget using a fresh
+    /// verified local identity and native Home session. Per-action retries are
+    /// single-flight. A matching approvals-list entry is reconciled before one
+    /// idempotent revoke mutation; receipt-less may-have-committed intents
+    /// reconcile by exact action and never finalize while commit is in flight.
+    pub async fn retry_forget_with_revoke(
+        &self,
+        action: Uuid,
+    ) -> Result<ForgetProgress, CoordinatorError> {
+        if action.is_nil() {
+            return Err(CoordinatorError::InvalidInput("action"));
+        }
+        let retry_lock = {
+            let mut state = self.lock_state();
+            state
+                .forget_locks
+                .entry(action)
+                .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
+                .clone()
+        };
+        let _retry_guard = retry_lock.lock().await;
+
+        let target = {
+            let mut state = self.lock_state();
+            let summary = state
+                .store
+                .describe(action)?
+                .ok_or(CoordinatorError::NotFound)?;
+            match &summary.state {
+                ApprovalState::ForgetPending {
+                    receipt: Some(_),
+                    purge_scope: Some(_),
+                    ..
+                }
+                | ApprovalState::ForgetPendingCommit(_)
+                | ApprovalState::ForgetPendingRevoke { .. }
+                | ApprovalState::ForgottenRevoked
+                | ApprovalState::ForgottenLocalOnly => {
+                    // Upgrades an older scoped local-only tombstone
+                    // conservatively; old finalized local-only records return
+                    // a distinct error and are never promoted to D012 done.
+                    match state.store.begin_combined_forget(action)? {
+                        ForgetProgress::Forgotten => return Ok(ForgetProgress::Forgotten),
+                        ForgetProgress::Pending { .. } => {}
+                    }
+                }
+                _ => return Err(CoordinatorError::NotRemembered),
+            }
+            state.pending_reviews.remove(&action);
+            state.store.combined_forget_target(action)?
+        };
+        if target.hub_revoke_complete {
+            return Ok(progress_from_target(&target));
+        }
+
+        let (_snapshot, verified) = self.fresh_identity().await?;
+        {
+            let state = self.lock_state();
+            self.ensure_current(&verified)?;
+            self.ensure_forget_identity(&verified, &target)?;
+            let current = state.store.combined_forget_target(action)?;
+            if current != target {
+                return Err(CoordinatorError::Changed);
+            }
+            if current.hub_revoke_complete {
+                return Ok(progress_from_target(&current));
+            }
+        }
+
+        // Reconcile before any revoke mutation. A missing list, transient
+        // network/Home-auth failure, or non-matching response never proves
+        // revocation and never triggers a blind revoke retry.
+        let list = match self.transport.list(&verified).await {
+            Ok(list) => list,
+            Err(LocalCallError::ConnectionChanged) => {
+                return Err(CoordinatorError::ConnectionChanged);
+            }
+            Err(LocalCallError::UnsupportedRemote) => {
+                return Err(CoordinatorError::UnsupportedRemote);
+            }
+            Err(_) => return self.pending_forget_progress(action),
+        };
+        self.ensure_current(&verified)?;
+
+        let receipt = if target.receipt.is_none() {
+            // Receipt-less may-have-committed intent: match by exact action and
+            // validate full scope before adopting a receipt.
+            let mut matches = list
+                .approvals
+                .iter()
+                .filter(|item| item.receipt.action == action);
+            let Some(listed) = matches.next() else {
+                // Absence in one list response, timing, or empty in-memory
+                // tracking cannot prove a delayed/spawn_blocking commit will
+                // not become visible later. Stay durably pending with local
+                // authority retired and remote status unresolved; never invent
+                // a receipt/scope or finalize as complete.
+                let state = self.lock_state();
+                self.ensure_current(&verified)?;
+                let current = state.store.combined_forget_target(action)?;
+                return Ok(progress_from_target(&current));
+            };
+            if matches.next().is_some() {
+                return Err(CoordinatorError::InvalidResponse);
+            }
+            let listed = validate_listed_approval(
+                &verified,
+                &target.metadata,
+                target.device,
+                action,
+                listed,
+            )?;
+            let (current, adopted) = {
+                let mut state = self.lock_state();
+                self.ensure_current(&verified)?;
+                let before = state.store.combined_forget_target(action)?;
+                let adopted = before.receipt.is_none();
+                if adopted {
+                    state.store.adopt_combined_receipt(action, listed.receipt)?;
+                }
+                (state.store.combined_forget_target(action)?, adopted)
+            };
+            let Some(current_receipt) = current.receipt else {
+                return Err(CoordinatorError::Changed);
+            };
+            if current_receipt != listed.receipt {
+                return Err(CoordinatorError::Changed);
+            }
+            let _ = adopted;
+            if listed.revoked {
+                return self.confirm_hub_revoke_and_progress(action, current_receipt, &verified);
+            }
+            current_receipt
+        } else {
+            let expected = target.receipt.ok_or(CoordinatorError::Changed)?;
+            let mut matches = list
+                .approvals
+                .iter()
+                .filter(|item| item.receipt == expected);
+            let Some(listed) = matches.next() else {
+                return self.pending_forget_progress(action);
+            };
+            if matches.next().is_some() {
+                return Err(CoordinatorError::InvalidResponse);
+            }
+            let listed = validate_listed_approval(
+                &verified,
+                &target.metadata,
+                target.device,
+                action,
+                listed,
+            )?;
+            if listed.revoked {
+                return self.confirm_hub_revoke_and_progress(action, expected, &verified);
+            }
+            expected
+        };
+
+        match self.transport.revoke(&verified, receipt).await {
+            Ok(reply) if reply.ok => {
+                self.ensure_current(&verified)?;
+                self.confirm_hub_revoke_and_progress(action, receipt, &verified)
+            }
+            Ok(_) => self.pending_forget_progress(action),
+            Err(LocalCallError::ConnectionChanged) => Err(CoordinatorError::ConnectionChanged),
+            Err(LocalCallError::UnsupportedRemote) => Err(CoordinatorError::UnsupportedRemote),
+            // Offline, response loss/uncertain, missing/expired native Home
+            // auth or a denied revoke leave the durable pending record visible
+            // for a later explicit retry/reconciliation.
+            Err(_) => self.pending_forget_progress(action),
+        }
+    }
+
+    fn ensure_forget_identity(
+        &self,
+        verified: &VerifiedLocalIdentity,
+        target: &ForgetRetryTarget,
+    ) -> Result<(), CoordinatorError> {
+        if target.metadata.hub
+            != (HubIdentity {
+                machine: verified.machine.clone(),
+                installation: verified.installation,
+            })
+        {
+            return Err(CoordinatorError::IdentityMismatch);
+        }
+        Ok(())
+    }
+
+    fn pending_forget_progress(&self, action: Uuid) -> Result<ForgetProgress, CoordinatorError> {
+        let state = self.lock_state();
+        Ok(progress_from_target(
+            &state.store.combined_forget_target(action)?,
+        ))
+    }
+
+    fn confirm_hub_revoke_and_progress(
+        &self,
+        action: Uuid,
+        receipt: Receipt,
+        verified: &VerifiedLocalIdentity,
+    ) -> Result<ForgetProgress, CoordinatorError> {
+        let mut state = self.lock_state();
+        self.ensure_current(verified)?;
+        Ok(state.store.confirm_hub_revoke(action, receipt)?)
     }
 
     /// Request one validated native renewal grant for an explicit window-intent
@@ -1863,11 +2142,25 @@ impl<P: ApprovalPersistence, V: CredentialVault, T: LocalHubTransport>
         cleanup_unconfirmed(&mut state.store, action);
     }
 
-    fn cleanup_after_definite_commit_failure(&self, action: Uuid) {
+    fn cleanup_after_definite_commit_failure(&self, action: Uuid, operation: Option<&Operation>) {
         let mut state = self.lock_state();
         state.commit_attempts.remove(&action);
         state.pending_reviews.remove(&action);
-        cleanup_unconfirmed(&mut state.store, action);
+        let summary = state
+            .store
+            .describe(action)
+            .ok()
+            .flatten()
+            .map(|summary| summary.state);
+        match summary {
+            Some(ApprovalState::Unconfirmed(_)) => cleanup_unconfirmed(&mut state.store, action),
+            Some(ApprovalState::UnconfirmedCommitAttempted(_)) => {
+                if let Some(operation) = operation {
+                    let _ = state.store.cleanup_unconfirmed_attempt(action, operation);
+                }
+            }
+            _ => {}
+        }
     }
 }
 
@@ -2107,6 +2400,14 @@ fn validate_listed_approval(
     })
 }
 
+fn progress_from_target(target: &ForgetRetryTarget) -> ForgetProgress {
+    ForgetProgress::Pending {
+        token: target.token.clone(),
+        local_purge_complete: target.local_purge_complete,
+        hub_revoke_complete: target.hub_revoke_complete,
+    }
+}
+
 fn map_identity_call_error(error: LocalCallError) -> CoordinatorError {
     match error {
         LocalCallError::LocalUnavailable | LocalCallError::Uncertain => {
@@ -2160,7 +2461,8 @@ fn commit_failure_is_definite(error: &LocalCallError) -> bool {
 mod tests {
     use super::*;
     use crate::scoped_approvals::{
-        ApprovalPersistence, CredentialVault, PersistenceError, SecretCredential, VaultError,
+        ApprovalPersistence, CheckpointPurge, CredentialVault, PersistenceError, PurgeError,
+        SecretCredential, VaultError,
     };
     use axum::extract::State;
     use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
@@ -2230,6 +2532,7 @@ mod tests {
 
     struct PersistState {
         bytes: Option<Vec<u8>>,
+        fail_save: bool,
     }
 
     #[derive(Clone)]
@@ -2237,7 +2540,10 @@ mod tests {
 
     impl FakePersistence {
         fn new() -> Self {
-            Self(Arc::new(StdMutex::new(PersistState { bytes: None })))
+            Self(Arc::new(StdMutex::new(PersistState {
+                bytes: None,
+                fail_save: false,
+            })))
         }
     }
 
@@ -2247,7 +2553,11 @@ mod tests {
         }
 
         fn save(&mut self, bytes: &[u8]) -> Result<(), PersistenceError> {
-            self.0.lock().unwrap().bytes = Some(bytes.to_vec());
+            let mut state = self.0.lock().unwrap();
+            if state.fail_save {
+                return Err(PersistenceError::Unavailable);
+            }
+            state.bytes = Some(bytes.to_vec());
             Ok(())
         }
     }
@@ -2326,11 +2636,16 @@ mod tests {
         review_hold: Option<Hold<ReviewReply>>,
         commit_tamper: CommitTamper,
         commit_error: Option<LocalCallError>,
+        commit_hold: Option<Hold<CommitReply>>,
+        lose_commit_response: bool,
+        delayed_commit_receipt: Option<Receipt>,
         list_reply: ListReply,
         list_error: Option<LocalCallError>,
+        list_hold: Option<Hold<ListReply>>,
         list_tamper: ListTamper,
         revoke_ok: bool,
         revoke_error: Option<LocalCallError>,
+        revoke_lost: bool,
         renew_reply: RenewReply,
         renew_error: Option<LocalCallError>,
         renew_tamper: RenewTamper,
@@ -2411,11 +2726,16 @@ mod tests {
                     review_hold: None,
                     commit_tamper: CommitTamper::None,
                     commit_error: None,
+                    commit_hold: None,
+                    lose_commit_response: false,
+                    delayed_commit_receipt: None,
                     list_reply: default_list,
                     list_error: Some(LocalCallError::Uncertain),
+                    list_hold: None,
                     list_tamper: ListTamper::None,
                     revoke_ok: true,
                     revoke_error: None,
+                    revoke_lost: false,
                     renew_reply: default_renew_reply(),
                     renew_error: None,
                     renew_tamper: RenewTamper::None,
@@ -2448,12 +2768,38 @@ mod tests {
             self.state.lock().unwrap().last_review_action
         }
 
+        fn last_revoke_receipt(&self) -> Option<Receipt> {
+            self.calls()
+                .iter()
+                .rev()
+                .find(|call| call.method == "revoke")
+                .and_then(|call| call.receipt)
+        }
+
         fn set_identity(&self, identity: Result<VerifiedLocalIdentity, CoordinatorError>) {
             self.state.lock().unwrap().identity = identity;
         }
 
         fn set_snapshot(&self, snapshot: LocalConnectionSnapshot) {
             self.state.lock().unwrap().snapshot = snapshot;
+        }
+
+        fn publish_delayed_commit(
+            &self,
+            identity: &VerifiedLocalIdentity,
+            device: Uuid,
+            module: &str,
+        ) -> Receipt {
+            let mut state = self.state.lock().unwrap();
+            let receipt = state
+                .delayed_commit_receipt
+                .take()
+                .expect("expected delayed server commit receipt");
+            state.list_error = None;
+            state.revoke_error = None;
+            state.revoke_ok = true;
+            state.list_reply = list_reply_for_receipt(identity, receipt, device, module, None);
+            receipt
         }
     }
 
@@ -2632,7 +2978,7 @@ mod tests {
             identity: &'a VerifiedLocalIdentity,
             request: &'a CommitRequest,
         ) -> CoordFuture<'a, Result<CommitReply, LocalCallError>> {
-            let result = {
+            let (hold, result) = {
                 let mut state = self.state.lock().unwrap();
                 let action_before = state.last_review_action;
                 state.calls.push(FakeCall {
@@ -2646,7 +2992,8 @@ mod tests {
                     receipt: None,
                 });
                 self.events.lock().unwrap().push("commit".into());
-                if let Some(error) = state.commit_error.clone() {
+                let hold = state.commit_hold.take();
+                let result = if let Some(error) = state.commit_error.clone() {
                     Err(error)
                 } else if let Some(action) = state.last_review_action {
                     let mut receipt = Receipt {
@@ -2663,19 +3010,38 @@ mod tests {
                         CommitTamper::Action => receipt.action = Uuid::new_v4(),
                     }
                     state.last_receipt = Some(receipt);
-                    Ok(CommitReply { receipt })
+                    if state.lose_commit_response {
+                        // Simulate a server-side commit that survives lost
+                        // response/process restart and becomes visible later.
+                        state.delayed_commit_receipt = Some(receipt);
+                        Err(LocalCallError::Uncertain)
+                    } else {
+                        Ok(CommitReply { receipt })
+                    }
                 } else {
                     Err(LocalCallError::InvalidResponse)
-                }
+                };
+                (hold, result)
             };
-            Box::pin(async move { result })
+            Box::pin(async move {
+                if let Some(hold) = hold {
+                    if let Some(entered) = hold.entered {
+                        let _ = entered.send(());
+                    }
+                    if let Some(response) = hold.response {
+                        return response.await.unwrap_or(Err(LocalCallError::Uncertain));
+                    }
+                    return Err(LocalCallError::Uncertain);
+                }
+                result
+            })
         }
 
         fn list<'a>(
             &'a self,
             _identity: &'a VerifiedLocalIdentity,
         ) -> CoordFuture<'a, Result<ListReply, LocalCallError>> {
-            let result = {
+            let (hold, result) = {
                 let mut state = self.state.lock().unwrap();
                 state.calls.push(FakeCall {
                     method: "list",
@@ -2688,7 +3054,8 @@ mod tests {
                     receipt: None,
                 });
                 self.events.lock().unwrap().push("list".into());
-                if let Some(error) = state.list_error.clone() {
+                let hold = state.list_hold.take();
+                let result = if let Some(error) = state.list_error.clone() {
                     Err(error)
                 } else if state.list_tamper != ListTamper::None {
                     let original = state.identity.clone().ok();
@@ -2700,9 +3067,21 @@ mod tests {
                     }
                 } else {
                     Ok(state.list_reply.clone())
-                }
+                };
+                (hold, result)
             };
-            Box::pin(async move { result })
+            Box::pin(async move {
+                if let Some(hold) = hold {
+                    if let Some(entered) = hold.entered {
+                        let _ = entered.send(());
+                    }
+                    if let Some(response) = hold.response {
+                        return response.await.unwrap_or(Err(LocalCallError::Uncertain));
+                    }
+                    return Err(LocalCallError::Uncertain);
+                }
+                result
+            })
         }
 
         fn revoke<'a>(
@@ -2724,7 +3103,15 @@ mod tests {
                 });
                 self.events.lock().unwrap().push("revoke".into());
                 let _ = identity;
-                if let Some(error) = state.revoke_error.clone() {
+                if state.revoke_lost {
+                    state.revoke_lost = false;
+                    for approval in &mut state.list_reply.approvals {
+                        if approval.receipt == receipt {
+                            approval.revoked_at = Some("2026-12-31T00:00:00.000Z".into());
+                        }
+                    }
+                    Err(LocalCallError::Uncertain)
+                } else if let Some(error) = state.revoke_error.clone() {
                     Err(error)
                 } else {
                     Ok(RevokeReply {
@@ -2790,6 +3177,7 @@ mod tests {
 
     struct Fixture {
         events: Arc<StdMutex<Vec<String>>>,
+        persistence: FakePersistence,
         vault: FakeVault,
         transport: FakeTransport,
         coordinator: Arc<ApprovalCoordinator<FakePersistence, FakeVault, FakeTransport>>,
@@ -2798,11 +3186,12 @@ mod tests {
     impl Fixture {
         fn new() -> Self {
             let events = Arc::new(StdMutex::new(Vec::new()));
+            let persistence = FakePersistence::new();
             let vault = FakeVault::new(events.clone());
             let transport = FakeTransport::new(events.clone());
             let coordinator = Arc::new(
                 ApprovalCoordinator::open_with(
-                    FakePersistence::new(),
+                    persistence.clone(),
                     vault.clone(),
                     transport.clone(),
                 )
@@ -2810,10 +3199,34 @@ mod tests {
             );
             Self {
                 events,
+                persistence,
                 vault,
                 transport,
                 coordinator,
             }
+        }
+
+        fn describe_via_store(&self, action: Uuid) -> ApprovalState {
+            self.coordinator
+                .state
+                .lock()
+                .unwrap()
+                .store
+                .describe(action)
+                .unwrap()
+                .unwrap()
+                .state
+        }
+
+        fn restart(&mut self) {
+            self.coordinator = Arc::new(
+                ApprovalCoordinator::open_with(
+                    self.persistence.clone(),
+                    self.vault.clone(),
+                    self.transport.clone(),
+                )
+                .unwrap(),
+            );
         }
 
         async fn remember(&self, module: &str) -> (Uuid, Receipt) {
@@ -2836,12 +3249,13 @@ mod tests {
 
     fn fixture_with_clock(clock: Arc<StdMutex<Instant>>) -> Fixture {
         let events = Arc::new(StdMutex::new(Vec::new()));
+        let persistence = FakePersistence::new();
         let vault = FakeVault::new(events.clone());
         let transport = FakeTransport::new(events.clone());
         let clock_handle = clock.clone();
         let coordinator = Arc::new(
             ApprovalCoordinator::open_with_clock(
-                FakePersistence::new(),
+                persistence.clone(),
                 vault.clone(),
                 transport.clone(),
                 move || *clock_handle.lock().unwrap(),
@@ -2850,9 +3264,24 @@ mod tests {
         );
         Fixture {
             events,
+            persistence,
             vault,
             transport,
             coordinator,
+        }
+    }
+
+    /// Clearly labelled test fake for the future native checkpoint bridge. It
+    /// constructs a completion only inside `CheckpointPurge::fence_and_purge`.
+    #[derive(Default)]
+    struct FakeBridgePurge {
+        calls: Vec<ForgetToken>,
+    }
+
+    impl CheckpointPurge for FakeBridgePurge {
+        fn fence_and_purge(&mut self, token: &ForgetToken) -> Result<PurgeCompletion, PurgeError> {
+            self.calls.push(token.clone());
+            Ok(PurgeCompletion::fake_bridge(token))
         }
     }
 
@@ -3597,7 +4026,7 @@ mod tests {
                     .unwrap()
                     .unwrap()
                     .state,
-                ApprovalState::Unconfirmed(_)
+                ApprovalState::UnconfirmedCommitAttempted(_)
             ));
             // Commit was attempted; no automatic replay.
             assert_eq!(fixture.transport.call_count("commit"), 1);
@@ -4046,6 +4475,1245 @@ mod tests {
             let _ = axum::serve(listener, app).await;
         });
         (server_state, format!("http://{address}"), handle)
+    }
+
+    #[tokio::test]
+    async fn combined_forget_persists_intent_purges_and_revokes_independently_across_restart() {
+        let mut fixture = Fixture::new();
+        let (action, receipt) = fixture.remember("notes").await;
+        let (other, other_receipt) = fixture.remember("other").await;
+        let device = fixture
+            .transport
+            .state
+            .lock()
+            .unwrap()
+            .last_review_device
+            .unwrap();
+        let intent = WindowIntentId::new();
+        let stale_grant = fixture
+            .coordinator
+            .request_renewal(action, intent)
+            .await
+            .unwrap();
+        let stale_offer = fixture
+            .coordinator
+            .review_module("stale".into(), "Stale".into())
+            .await
+            .unwrap();
+        let calls_before = fixture.transport.calls().len();
+        let token = match fixture
+            .coordinator
+            .begin_forget_with_revoke(action)
+            .unwrap()
+        {
+            ForgetProgress::Pending {
+                token: Some(token),
+                local_purge_complete: false,
+                hub_revoke_complete: false,
+            } => token,
+            other => panic!("expected pending combined Forget, got {other:?}"),
+        };
+        assert_eq!(token.action(), action);
+        assert!(matches!(
+            fixture.describe_via_store(action),
+            ApprovalState::ForgetPendingRevoke {
+                local_purge_complete: false,
+                hub_revoke_complete: false,
+                ..
+            }
+        ));
+        let started = fixture.transport.calls();
+        assert!(
+            started[calls_before..]
+                .iter()
+                .all(|call| !matches!(call.method, "list" | "revoke"))
+        );
+        assert!(
+            !fixture
+                .vault
+                .state
+                .lock()
+                .unwrap()
+                .entries
+                .contains_key(&action)
+        );
+        assert!(matches!(
+            fixture
+                .coordinator
+                .consume_renewal_grant(&stale_grant, intent)
+                .await,
+            Err(CoordinatorError::Store(ApprovalError::Forgotten))
+        ));
+        assert!(matches!(
+            fixture.coordinator.request_renewal(action, intent).await,
+            Err(CoordinatorError::NotRemembered)
+        ));
+        assert_eq!(
+            fixture
+                .coordinator
+                .begin_forget_with_revoke(stale_offer.action)
+                .unwrap(),
+            ForgetProgress::Forgotten
+        );
+        assert_eq!(
+            fixture.coordinator.confirm_review(stale_offer.action).await,
+            Err(CoordinatorError::NoPendingReview)
+        );
+        assert!(matches!(
+            fixture.describe_via_store(other),
+            ApprovalState::Remembered { receipt: r, .. } if r == other_receipt
+        ));
+        assert!(
+            fixture
+                .vault
+                .state
+                .lock()
+                .unwrap()
+                .entries
+                .contains_key(&other)
+        );
+        // Close/restart without Forget preserves approval and credential.
+        fixture.restart();
+        assert!(matches!(
+            fixture.describe_via_store(other),
+            ApprovalState::Remembered { .. }
+        ));
+        assert!(
+            fixture
+                .vault
+                .state
+                .lock()
+                .unwrap()
+                .entries
+                .contains_key(&other)
+        );
+
+        let mut bridge = FakeBridgePurge::default();
+        let completion = bridge.fence_and_purge(&token).unwrap();
+        assert!(matches!(
+            fixture
+                .coordinator
+                .acknowledge_forget_purge(action, &token, &completion)
+                .unwrap(),
+            ForgetProgress::Pending {
+                local_purge_complete: true,
+                hub_revoke_complete: false,
+                ..
+            }
+        ));
+        fixture.restart();
+        assert!(matches!(
+            fixture.describe_via_store(action),
+            ApprovalState::ForgetPendingRevoke {
+                local_purge_complete: true,
+                hub_revoke_complete: false,
+                ..
+            }
+        ));
+
+        fixture.transport.state.lock().unwrap().list_error = Some(LocalCallError::Unauthorized);
+        let revokes_before = fixture.transport.call_count("revoke");
+        assert!(matches!(
+            fixture
+                .coordinator
+                .retry_forget_with_revoke(action)
+                .await
+                .unwrap(),
+            ForgetProgress::Pending {
+                local_purge_complete: true,
+                hub_revoke_complete: false,
+                ..
+            }
+        ));
+        assert_eq!(fixture.transport.call_count("revoke"), revokes_before);
+
+        let identity = fixture.transport.identity();
+        let list = list_reply_for_receipt(&identity, receipt, device, "notes", None);
+        {
+            let mut state = fixture.transport.state.lock().unwrap();
+            state.list_error = None;
+            state.list_reply = list;
+            state.revoke_ok = true;
+        }
+        assert_eq!(
+            fixture
+                .coordinator
+                .retry_forget_with_revoke(action)
+                .await
+                .unwrap(),
+            ForgetProgress::Forgotten
+        );
+        assert_eq!(fixture.transport.call_count("revoke"), revokes_before + 1);
+        assert_eq!(fixture.transport.last_revoke_receipt().unwrap(), receipt);
+        assert_eq!(
+            fixture.describe_via_store(action),
+            ApprovalState::ForgottenRevoked
+        );
+        let calls_done = fixture.transport.calls().len();
+        assert_eq!(
+            fixture
+                .coordinator
+                .retry_forget_with_revoke(action)
+                .await
+                .unwrap(),
+            ForgetProgress::Forgotten
+        );
+        assert_eq!(fixture.transport.calls().len(), calls_done);
+        assert!(matches!(
+            fixture.describe_via_store(other),
+            ApprovalState::Remembered { .. }
+        ));
+        assert!(
+            !fixture
+                .vault
+                .state
+                .lock()
+                .unwrap()
+                .entries
+                .contains_key(&action)
+        );
+    }
+
+    #[tokio::test]
+    async fn combined_forget_reconciles_lost_revoke_response_without_replaying_revoke() {
+        let mut fixture = Fixture::new();
+        let (action, receipt) = fixture.remember("notes").await;
+        let device = fixture
+            .transport
+            .state
+            .lock()
+            .unwrap()
+            .last_review_device
+            .unwrap();
+        let token = match fixture
+            .coordinator
+            .begin_forget_with_revoke(action)
+            .unwrap()
+        {
+            ForgetProgress::Pending {
+                token: Some(token), ..
+            } => token,
+            other => panic!("expected pending, got {other:?}"),
+        };
+        let mut bridge = FakeBridgePurge::default();
+        let completion = bridge.fence_and_purge(&token).unwrap();
+        fixture
+            .coordinator
+            .acknowledge_forget_purge(action, &token, &completion)
+            .unwrap();
+        let identity = fixture.transport.identity();
+        {
+            let mut state = fixture.transport.state.lock().unwrap();
+            state.list_error = None;
+            state.list_reply = list_reply_for_receipt(&identity, receipt, device, "notes", None);
+            state.revoke_lost = true;
+        }
+        let revokes_before = fixture.transport.call_count("revoke");
+        assert!(matches!(
+            fixture
+                .coordinator
+                .retry_forget_with_revoke(action)
+                .await
+                .unwrap(),
+            ForgetProgress::Pending {
+                local_purge_complete: true,
+                hub_revoke_complete: false,
+                ..
+            }
+        ));
+        assert_eq!(fixture.transport.call_count("revoke"), revokes_before + 1);
+        fixture.restart();
+        assert_eq!(
+            fixture
+                .coordinator
+                .retry_forget_with_revoke(action)
+                .await
+                .unwrap(),
+            ForgetProgress::Forgotten
+        );
+        assert_eq!(fixture.transport.call_count("revoke"), revokes_before + 1);
+
+        let (observed, observed_receipt) = fixture.remember("observed").await;
+        let observed_device = fixture
+            .transport
+            .state
+            .lock()
+            .unwrap()
+            .last_review_device
+            .unwrap();
+        let observed_token = match fixture
+            .coordinator
+            .begin_forget_with_revoke(observed)
+            .unwrap()
+        {
+            ForgetProgress::Pending {
+                token: Some(token), ..
+            } => token,
+            other => panic!("expected pending, got {other:?}"),
+        };
+        let observed_completion = bridge.fence_and_purge(&observed_token).unwrap();
+        fixture
+            .coordinator
+            .acknowledge_forget_purge(observed, &observed_token, &observed_completion)
+            .unwrap();
+        {
+            let mut state = fixture.transport.state.lock().unwrap();
+            state.list_error = None;
+            state.list_reply = list_reply_for_receipt(
+                &identity,
+                observed_receipt,
+                observed_device,
+                "observed",
+                Some("2026-12-31T00:00:00.000Z"),
+            );
+        }
+        let revokes_before_observed = fixture.transport.call_count("revoke");
+        assert_eq!(
+            fixture
+                .coordinator
+                .retry_forget_with_revoke(observed)
+                .await
+                .unwrap(),
+            ForgetProgress::Forgotten
+        );
+        assert_eq!(
+            fixture.transport.call_count("revoke"),
+            revokes_before_observed
+        );
+    }
+
+    #[tokio::test]
+    async fn combined_forget_offline_revoke_after_local_purge_retries_without_finalizing_early() {
+        let mut fixture = Fixture::new();
+        let (action, receipt) = fixture.remember("notes").await;
+        let device = fixture
+            .transport
+            .state
+            .lock()
+            .unwrap()
+            .last_review_device
+            .unwrap();
+        let token = match fixture
+            .coordinator
+            .begin_forget_with_revoke(action)
+            .unwrap()
+        {
+            ForgetProgress::Pending {
+                token: Some(token), ..
+            } => token,
+            other => panic!("expected pending, got {other:?}"),
+        };
+        let mut bridge = FakeBridgePurge::default();
+        let completion = bridge.fence_and_purge(&token).unwrap();
+        fixture
+            .coordinator
+            .acknowledge_forget_purge(action, &token, &completion)
+            .unwrap();
+        let identity = fixture.transport.identity();
+        {
+            let mut state = fixture.transport.state.lock().unwrap();
+            state.list_error = None;
+            state.list_reply = list_reply_for_receipt(&identity, receipt, device, "notes", None);
+            state.revoke_error = Some(LocalCallError::LocalUnavailable);
+        }
+        let revokes_before = fixture.transport.call_count("revoke");
+        assert!(matches!(
+            fixture
+                .coordinator
+                .retry_forget_with_revoke(action)
+                .await
+                .unwrap(),
+            ForgetProgress::Pending {
+                local_purge_complete: true,
+                hub_revoke_complete: false,
+                ..
+            }
+        ));
+        assert_eq!(fixture.transport.call_count("revoke"), revokes_before + 1);
+        assert_eq!(
+            fixture.describe_via_store(action),
+            ApprovalState::ForgetPendingRevoke {
+                metadata: match fixture.describe_via_store(action) {
+                    ApprovalState::ForgetPendingRevoke { metadata, .. } => metadata,
+                    _ => unreachable!(),
+                },
+                receipt,
+                purge_scope: token.scope().clone(),
+                local_purge_complete: true,
+                hub_revoke_complete: false,
+            }
+        );
+        fixture.restart();
+        fixture.transport.state.lock().unwrap().revoke_error = None;
+        assert_eq!(
+            fixture
+                .coordinator
+                .retry_forget_with_revoke(action)
+                .await
+                .unwrap(),
+            ForgetProgress::Forgotten
+        );
+        assert_eq!(fixture.transport.call_count("revoke"), revokes_before + 2);
+        assert_eq!(fixture.transport.last_revoke_receipt().unwrap(), receipt);
+    }
+
+    #[tokio::test]
+    async fn combined_forget_hub_first_then_local_purge_needs_no_second_revoke_and_identity_changes_stop_network()
+     {
+        let mut fixture = Fixture::new();
+        let (hub_first, receipt) = fixture.remember("notes").await;
+        let device = fixture
+            .transport
+            .state
+            .lock()
+            .unwrap()
+            .last_review_device
+            .unwrap();
+        let token = match fixture
+            .coordinator
+            .begin_forget_with_revoke(hub_first)
+            .unwrap()
+        {
+            ForgetProgress::Pending {
+                token: Some(token), ..
+            } => token,
+            other => panic!("expected pending, got {other:?}"),
+        };
+        let identity = fixture.transport.identity();
+        {
+            let mut state = fixture.transport.state.lock().unwrap();
+            state.list_error = None;
+            state.list_reply = list_reply_for_receipt(&identity, receipt, device, "notes", None);
+            state.revoke_ok = true;
+        }
+        assert!(matches!(
+            fixture
+                .coordinator
+                .retry_forget_with_revoke(hub_first)
+                .await
+                .unwrap(),
+            ForgetProgress::Pending {
+                local_purge_complete: false,
+                hub_revoke_complete: true,
+                ..
+            }
+        ));
+        fixture.restart();
+        let calls_after_revoke = fixture.transport.calls().len();
+        let mut bridge = FakeBridgePurge::default();
+        let completion = bridge.fence_and_purge(&token).unwrap();
+        assert_eq!(
+            fixture
+                .coordinator
+                .acknowledge_forget_purge(hub_first, &token, &completion)
+                .unwrap(),
+            ForgetProgress::Forgotten
+        );
+        assert_eq!(fixture.transport.calls().len(), calls_after_revoke);
+
+        let (identity_action, _) = fixture.remember("identity").await;
+        let identity_token = match fixture
+            .coordinator
+            .begin_forget_with_revoke(identity_action)
+            .unwrap()
+        {
+            ForgetProgress::Pending {
+                token: Some(token), ..
+            } => token,
+            other => panic!("expected pending, got {other:?}"),
+        };
+        let identity_completion = bridge.fence_and_purge(&identity_token).unwrap();
+        fixture
+            .coordinator
+            .acknowledge_forget_purge(identity_action, &identity_token, &identity_completion)
+            .unwrap();
+        let calls_before = fixture.transport.calls().len();
+        fixture.transport.state.lock().unwrap().identity = Err(CoordinatorError::ConnectionChanged);
+        assert_eq!(
+            fixture
+                .coordinator
+                .retry_forget_with_revoke(identity_action)
+                .await,
+            Err(CoordinatorError::ConnectionChanged)
+        );
+        assert_eq!(fixture.transport.calls().len(), calls_before);
+        assert!(matches!(
+            fixture.describe_via_store(identity_action),
+            ApprovalState::ForgetPendingRevoke {
+                local_purge_complete: true,
+                hub_revoke_complete: false,
+                ..
+            }
+        ));
+        fixture.transport.state.lock().unwrap().identity = Ok(VerifiedLocalIdentity {
+            machine: identity.machine.clone(),
+            installation: Uuid::new_v4(),
+            profile_generation: identity.profile_generation,
+        });
+        assert_eq!(
+            fixture
+                .coordinator
+                .retry_forget_with_revoke(identity_action)
+                .await,
+            Err(CoordinatorError::IdentityMismatch)
+        );
+        assert_eq!(fixture.transport.calls().len(), calls_before);
+        fixture.transport.state.lock().unwrap().identity = Ok(identity.clone());
+        let identity_receipt = fixture.transport.last_receipt().unwrap();
+        let identity_device = fixture
+            .transport
+            .state
+            .lock()
+            .unwrap()
+            .last_review_device
+            .unwrap();
+        {
+            let mut state = fixture.transport.state.lock().unwrap();
+            state.list_error = None;
+            state.list_reply = list_reply_for_receipt(
+                &identity,
+                identity_receipt,
+                identity_device,
+                "identity",
+                None,
+            );
+            state.revoke_ok = true;
+        }
+        assert_eq!(
+            fixture
+                .coordinator
+                .retry_forget_with_revoke(identity_action)
+                .await
+                .unwrap(),
+            ForgetProgress::Forgotten
+        );
+    }
+
+    #[tokio::test]
+    async fn combined_forget_reconciles_uncertain_commit_by_action_for_remembered_revoked_and_absent_hub_states()
+     {
+        async fn uncertain_offer(fixture: &mut Fixture) -> (Uuid, Uuid) {
+            let offer = fixture
+                .coordinator
+                .review_module("notes".into(), "Notes".into())
+                .await
+                .unwrap();
+            let device = fixture
+                .transport
+                .state
+                .lock()
+                .unwrap()
+                .last_review_device
+                .unwrap();
+            fixture.transport.state.lock().unwrap().commit_error = Some(LocalCallError::Uncertain);
+            assert_eq!(
+                fixture
+                    .coordinator
+                    .confirm_review(offer.action)
+                    .await
+                    .unwrap(),
+                CommitOutcome::Uncertain {
+                    action: offer.action
+                }
+            );
+            assert!(matches!(
+                fixture.describe_via_store(offer.action),
+                ApprovalState::UnconfirmedCommitAttempted(_)
+            ));
+            // Durable marker survives restart even though in-memory attempts do not.
+            let commits_before = fixture.transport.call_count("commit");
+            fixture.restart();
+            assert_eq!(
+                fixture.coordinator.confirm_review(offer.action).await,
+                Err(CoordinatorError::ReviewAlreadyCommitted)
+            );
+            assert_eq!(fixture.transport.call_count("commit"), commits_before);
+            (offer.action, device)
+        }
+
+        // Lost commit response, hub actually remembered: combined Forget adopts
+        // exact receipt by action, revokes, and needs the local purge ack too.
+        let mut fixture = Fixture::new();
+        let (action, device) = uncertain_offer(&mut fixture).await;
+        let identity = fixture.transport.identity();
+        let receipt = Receipt {
+            installation: identity.installation,
+            id: Uuid::new_v4(),
+            generation: Uuid::new_v4(),
+            action,
+        };
+        fixture.transport.state.lock().unwrap().last_receipt = Some(receipt);
+        let pending = fixture
+            .coordinator
+            .begin_forget_with_revoke(action)
+            .unwrap();
+        assert!(matches!(
+            pending,
+            ForgetProgress::Pending {
+                token: None,
+                local_purge_complete: false,
+                hub_revoke_complete: false
+            }
+        ));
+        assert!(matches!(
+            fixture.describe_via_store(action),
+            ApprovalState::ForgetPendingCommit(_)
+        ));
+        assert!(
+            !fixture
+                .vault
+                .state
+                .lock()
+                .unwrap()
+                .entries
+                .contains_key(&action)
+        );
+        {
+            let mut state = fixture.transport.state.lock().unwrap();
+            state.list_error = None;
+            state.revoke_error = None;
+            state.revoke_ok = true;
+            state.list_reply = list_reply_for_receipt(&identity, receipt, device, "notes", None);
+        }
+        let revokes_before = fixture.transport.call_count("revoke");
+        let adopted = fixture
+            .coordinator
+            .retry_forget_with_revoke(action)
+            .await
+            .unwrap();
+        let token = match adopted {
+            ForgetProgress::Pending {
+                token: Some(token),
+                local_purge_complete: false,
+                hub_revoke_complete: true,
+            } => token,
+            other => panic!("expected adopted pending token, got {other:?}"),
+        };
+        assert_eq!(token.scope().approval, receipt.id);
+        assert_eq!(token.scope().generation, receipt.generation);
+        assert_eq!(fixture.transport.call_count("revoke"), revokes_before + 1);
+        assert_eq!(fixture.transport.last_revoke_receipt().unwrap(), receipt);
+        let mut bridge = FakeBridgePurge::default();
+        let completion = bridge.fence_and_purge(&token).unwrap();
+        assert_eq!(
+            fixture
+                .coordinator
+                .acknowledge_forget_purge(action, &token, &completion)
+                .unwrap(),
+            ForgetProgress::Forgotten
+        );
+        assert_eq!(
+            fixture.describe_via_store(action),
+            ApprovalState::ForgottenRevoked
+        );
+
+        // Hub list already shows the matching uncertain commit revoked: adopt
+        // receipt and complete without another revoke call.
+        let mut fixture = Fixture::new();
+        let (action, device) = uncertain_offer(&mut fixture).await;
+        let identity = fixture.transport.identity();
+        let receipt = Receipt {
+            installation: identity.installation,
+            id: Uuid::new_v4(),
+            generation: Uuid::new_v4(),
+            action,
+        };
+        fixture
+            .coordinator
+            .begin_forget_with_revoke(action)
+            .unwrap();
+        {
+            let mut state = fixture.transport.state.lock().unwrap();
+            state.list_error = None;
+            state.revoke_ok = true;
+            state.list_reply = list_reply_for_receipt(
+                &identity,
+                receipt,
+                device,
+                "notes",
+                Some("2026-12-31T00:00:00.000Z"),
+            );
+        }
+        let revoked_before = fixture.transport.call_count("revoke");
+        let adopted = fixture
+            .coordinator
+            .retry_forget_with_revoke(action)
+            .await
+            .unwrap();
+        let token = match adopted {
+            ForgetProgress::Pending {
+                token: Some(token),
+                local_purge_complete: false,
+                hub_revoke_complete: true,
+            } => token,
+            other => panic!("expected revoked adoption, got {other:?}"),
+        };
+        assert_eq!(fixture.transport.call_count("revoke"), revoked_before);
+        let completion = bridge.fence_and_purge(&token).unwrap();
+        assert_eq!(
+            fixture
+                .coordinator
+                .acknowledge_forget_purge(action, &token, &completion)
+                .unwrap(),
+            ForgetProgress::Forgotten
+        );
+
+        // Absent list, elapsed time, and empty in-memory tracking never prove
+        // that a delayed commit cannot appear later. Keep durable pending with
+        // authority retired and remote status unresolved; do not invent a
+        // receipt/scope or report Forgotten.
+        let mut fixture = Fixture::new();
+        let (action, _) = uncertain_offer(&mut fixture).await;
+        fixture
+            .coordinator
+            .begin_forget_with_revoke(action)
+            .unwrap();
+        {
+            let mut state = fixture.transport.state.lock().unwrap();
+            state.list_error = None;
+            state.list_reply = ListReply {
+                approvals: Vec::new(),
+            };
+        }
+        let revokes_before = fixture.transport.call_count("revoke");
+        for _ in 0..2 {
+            let pending = fixture
+                .coordinator
+                .retry_forget_with_revoke(action)
+                .await
+                .unwrap();
+            assert_eq!(
+                pending,
+                ForgetProgress::Pending {
+                    token: None,
+                    local_purge_complete: false,
+                    hub_revoke_complete: false,
+                }
+            );
+            assert!(pending.local_authority_retired());
+            assert!(pending.remote_status_unresolved());
+            assert!(matches!(
+                fixture.describe_via_store(action),
+                ApprovalState::ForgetPendingCommit(_)
+            ));
+        }
+        assert_eq!(fixture.transport.call_count("revoke"), revokes_before);
+    }
+
+    #[tokio::test]
+    async fn combined_forget_held_commit_and_absent_list_wait_for_late_commit_receipt() {
+        let fixture = Fixture::new();
+        let offer = fixture
+            .coordinator
+            .review_module("notes".into(), "Notes".into())
+            .await
+            .unwrap();
+        let device = fixture
+            .transport
+            .state
+            .lock()
+            .unwrap()
+            .last_review_device
+            .unwrap();
+        let identity = fixture.transport.identity();
+        let receipt = Receipt {
+            installation: identity.installation,
+            id: Uuid::new_v4(),
+            generation: Uuid::new_v4(),
+            action: offer.action,
+        };
+        let (entered_tx, entered_rx) = oneshot::channel();
+        let (response_tx, response_rx) = oneshot::channel();
+        fixture.transport.state.lock().unwrap().commit_hold = Some(Hold {
+            entered: Some(entered_tx),
+            response: Some(response_rx),
+        });
+        let coordinator = fixture.coordinator.clone();
+        let commit_task =
+            tokio::spawn(async move { coordinator.confirm_review(offer.action).await });
+        entered_rx.await.unwrap();
+        let pending = fixture
+            .coordinator
+            .begin_forget_with_revoke(offer.action)
+            .unwrap();
+        assert!(matches!(
+            pending,
+            ForgetProgress::Pending {
+                token: None,
+                local_purge_complete: false,
+                hub_revoke_complete: false
+            }
+        ));
+        assert!(matches!(
+            fixture.describe_via_store(offer.action),
+            ApprovalState::ForgetPendingCommit(_)
+        ));
+        {
+            let mut state = fixture.transport.state.lock().unwrap();
+            state.list_error = None;
+            state.list_reply = ListReply {
+                approvals: Vec::new(),
+            };
+        }
+        let revokes_before = fixture.transport.call_count("revoke");
+        // An absent list while the commit can still arrive is not proof;
+        // remain pending without inventing a receipt or completion.
+        let still_pending = fixture
+            .coordinator
+            .retry_forget_with_revoke(offer.action)
+            .await
+            .unwrap();
+        assert!(matches!(
+            still_pending,
+            ForgetProgress::Pending {
+                token: None,
+                local_purge_complete: false,
+                hub_revoke_complete: false
+            }
+        ));
+        assert!(matches!(
+            fixture.describe_via_store(offer.action),
+            ApprovalState::ForgetPendingCommit(_)
+        ));
+        assert_eq!(fixture.transport.call_count("revoke"), revokes_before);
+
+        // The late commit response carries a successful receipt. It is adopted
+        // into pending Forget, never remembered, and the commit caller is not
+        // told the approval was restored.
+        response_tx
+            .send(Ok(CommitReply { receipt }))
+            .expect("late commit response");
+        assert_eq!(
+            commit_task.await.unwrap(),
+            Ok(CommitOutcome::ForgottenPending {
+                action: offer.action
+            })
+        );
+        assert!(matches!(
+            fixture.describe_via_store(offer.action),
+            ApprovalState::ForgetPendingRevoke {
+                local_purge_complete: false,
+                hub_revoke_complete: false,
+                receipt: r,
+                ..
+            } if r == receipt
+        ));
+        {
+            let mut state = fixture.transport.state.lock().unwrap();
+            state.list_error = None;
+            state.revoke_error = None;
+            state.revoke_ok = true;
+            state.list_reply = list_reply_for_receipt(&identity, receipt, device, "notes", None);
+        }
+        let revoked = fixture
+            .coordinator
+            .retry_forget_with_revoke(offer.action)
+            .await
+            .unwrap();
+        let token = match revoked {
+            ForgetProgress::Pending {
+                token: Some(token),
+                local_purge_complete: false,
+                hub_revoke_complete: true,
+            } => token,
+            other => panic!("expected exact pending token after late commit, got {other:?}"),
+        };
+        let mut bridge = FakeBridgePurge::default();
+        let completion = bridge.fence_and_purge(&token).unwrap();
+        assert_eq!(
+            fixture
+                .coordinator
+                .acknowledge_forget_purge(offer.action, &token, &completion)
+                .unwrap(),
+            ForgetProgress::Forgotten
+        );
+        assert_eq!(
+            fixture.describe_via_store(offer.action),
+            ApprovalState::ForgottenRevoked
+        );
+    }
+
+    #[tokio::test]
+    async fn combined_forget_delayed_server_commit_absent_list_stays_pending_until_receipt_visible()
+    {
+        let mut fixture = Fixture::new();
+        let offer = fixture
+            .coordinator
+            .review_module("notes".into(), "Notes".into())
+            .await
+            .unwrap();
+        let device = fixture
+            .transport
+            .state
+            .lock()
+            .unwrap()
+            .last_review_device
+            .unwrap();
+        let identity = fixture.transport.identity();
+        fixture.transport.state.lock().unwrap().lose_commit_response = true;
+        assert_eq!(
+            fixture.coordinator.confirm_review(offer.action).await,
+            Ok(CommitOutcome::Uncertain {
+                action: offer.action
+            })
+        );
+        assert_eq!(fixture.transport.call_count("commit"), 1);
+        assert!(matches!(
+            fixture.describe_via_store(offer.action),
+            ApprovalState::UnconfirmedCommitAttempted(_)
+        ));
+
+        // Lost response and coordinator process restart: the server-side commit
+        // is still delayed/not yet visible, and local memory has no commit task.
+        fixture.restart();
+        let pending = fixture
+            .coordinator
+            .begin_forget_with_revoke(offer.action)
+            .unwrap();
+        assert_eq!(
+            pending,
+            ForgetProgress::Pending {
+                token: None,
+                local_purge_complete: false,
+                hub_revoke_complete: false,
+            }
+        );
+        assert!(pending.local_authority_retired());
+        assert!(pending.remote_status_unresolved());
+        assert!(matches!(
+            fixture.describe_via_store(offer.action),
+            ApprovalState::ForgetPendingCommit(_)
+        ));
+        assert!(
+            !fixture
+                .vault
+                .state
+                .lock()
+                .unwrap()
+                .entries
+                .contains_key(&offer.action)
+        );
+        {
+            let mut state = fixture.transport.state.lock().unwrap();
+            state.list_error = None;
+            state.list_reply = ListReply {
+                approvals: Vec::new(),
+            };
+        }
+        let revokes_before = fixture.transport.call_count("revoke");
+        let absent = fixture
+            .coordinator
+            .retry_forget_with_revoke(offer.action)
+            .await
+            .unwrap();
+        assert_eq!(absent, pending);
+        assert!(matches!(
+            fixture.describe_via_store(offer.action),
+            ApprovalState::ForgetPendingCommit(_)
+        ));
+        assert_eq!(fixture.transport.call_count("revoke"), revokes_before);
+
+        // Changed local identity stops before list/revoke and preserves the
+        // same durable pending state.
+        let lists_before = fixture.transport.call_count("list");
+        fixture.transport.set_identity(Ok(VerifiedLocalIdentity {
+            machine: identity.machine.clone(),
+            installation: Uuid::new_v4(),
+            profile_generation: identity.profile_generation,
+        }));
+        assert_eq!(
+            fixture
+                .coordinator
+                .retry_forget_with_revoke(offer.action)
+                .await,
+            Err(CoordinatorError::IdentityMismatch)
+        );
+        assert_eq!(fixture.transport.call_count("list"), lists_before);
+        assert!(matches!(
+            fixture.describe_via_store(offer.action),
+            ApprovalState::ForgetPendingCommit(_)
+        ));
+        fixture.transport.set_identity(Ok(identity.clone()));
+
+        // Only now does the delayed hub commit become visible. Reconciliation
+        // adopts its exact receipt, revokes once, and requires exact purge ack.
+        let receipt = fixture
+            .transport
+            .publish_delayed_commit(&identity, device, "notes");
+        let adopted = fixture
+            .coordinator
+            .retry_forget_with_revoke(offer.action)
+            .await
+            .unwrap();
+        let token = match adopted {
+            ForgetProgress::Pending {
+                token: Some(token),
+                local_purge_complete: false,
+                hub_revoke_complete: true,
+            } => token,
+            other => panic!("expected exact adopted pending token, got {other:?}"),
+        };
+        assert_eq!(token.action(), offer.action);
+        assert_eq!(token.scope().approval, receipt.id);
+        assert_eq!(token.scope().generation, receipt.generation);
+        assert_eq!(fixture.transport.call_count("revoke"), revokes_before + 1);
+        assert_eq!(fixture.transport.last_revoke_receipt().unwrap(), receipt);
+        let mut bridge = FakeBridgePurge::default();
+        let completion = bridge.fence_and_purge(&token).unwrap();
+        assert_eq!(
+            fixture
+                .coordinator
+                .acknowledge_forget_purge(offer.action, &token, &completion)
+                .unwrap(),
+            ForgetProgress::Forgotten
+        );
+        assert_eq!(
+            fixture.describe_via_store(offer.action),
+            ApprovalState::ForgottenRevoked
+        );
+        assert_eq!(fixture.transport.call_count("commit"), 1);
+    }
+
+    #[tokio::test]
+    async fn concurrent_combined_retries_are_single_flight_and_issue_one_revoke() {
+        let fixture = Fixture::new();
+        let (action, receipt) = fixture.remember("notes").await;
+        let device = fixture
+            .transport
+            .state
+            .lock()
+            .unwrap()
+            .last_review_device
+            .unwrap();
+        let token = match fixture
+            .coordinator
+            .begin_forget_with_revoke(action)
+            .unwrap()
+        {
+            ForgetProgress::Pending {
+                token: Some(token), ..
+            } => token,
+            other => panic!("expected exact pending token, got {other:?}"),
+        };
+        let mut bridge = FakeBridgePurge::default();
+        let completion = bridge.fence_and_purge(&token).unwrap();
+        fixture
+            .coordinator
+            .acknowledge_forget_purge(action, &token, &completion)
+            .unwrap();
+        let identity = fixture.transport.identity();
+        let (entered_tx, entered_rx) = oneshot::channel();
+        let (response_tx, response_rx) = oneshot::channel();
+        {
+            let mut state = fixture.transport.state.lock().unwrap();
+            state.list_error = None;
+            state.revoke_error = None;
+            state.revoke_ok = true;
+            state.list_reply = list_reply_for_receipt(&identity, receipt, device, "notes", None);
+            state.list_hold = Some(Hold {
+                entered: Some(entered_tx),
+                response: Some(response_rx),
+            });
+        }
+        let first = {
+            let coordinator = fixture.coordinator.clone();
+            tokio::spawn(async move { coordinator.retry_forget_with_revoke(action).await })
+        };
+        entered_rx.await.unwrap();
+        let list_count_at_hold = fixture.transport.call_count("list");
+        let second = {
+            let coordinator = fixture.coordinator.clone();
+            tokio::spawn(async move { coordinator.retry_forget_with_revoke(action).await })
+        };
+        tokio::time::sleep(Duration::from_millis(25)).await;
+        assert_eq!(fixture.transport.call_count("list"), list_count_at_hold);
+        assert!(
+            response_tx
+                .send(Ok(list_reply_for_receipt(
+                    &identity, receipt, device, "notes", None,
+                )))
+                .is_ok()
+        );
+        assert_eq!(first.await.unwrap(), Ok(ForgetProgress::Forgotten));
+        assert_eq!(second.await.unwrap(), Ok(ForgetProgress::Forgotten));
+        assert_eq!(fixture.transport.call_count("list"), list_count_at_hold);
+        assert_eq!(fixture.transport.call_count("revoke"), 1);
+    }
+
+    #[tokio::test]
+    async fn combined_forget_save_failure_retires_in_process_and_retries_after_restart_without_resurrection()
+     {
+        let mut fixture = Fixture::new();
+        let (action, _) = fixture.remember("notes").await;
+        fixture.persistence.0.lock().unwrap().fail_save = true;
+        assert!(matches!(
+            fixture.coordinator.begin_forget_with_revoke(action),
+            Err(CoordinatorError::Store(ApprovalError::StorageUnavailable))
+        ));
+        // The durable file still holds Remembered because save failed, the
+        // credential remains, but in-process authority is already retired.
+        assert!(matches!(
+            fixture.describe_via_store(action),
+            ApprovalState::Remembered { .. }
+        ));
+        assert!(
+            fixture
+                .vault
+                .state
+                .lock()
+                .unwrap()
+                .entries
+                .contains_key(&action)
+        );
+        assert!(matches!(
+            fixture
+                .coordinator
+                .request_renewal(action, WindowIntentId::new())
+                .await,
+            Err(CoordinatorError::Store(ApprovalError::Retired))
+        ));
+        assert_eq!(fixture.transport.call_count("list"), 0);
+        assert_eq!(fixture.transport.call_count("revoke"), 0);
+
+        // After restart the unchanged durable Remembered slot is retried only
+        // by explicit Forget again; clearing the save failure persists intent.
+        fixture.restart();
+        fixture.persistence.0.lock().unwrap().fail_save = false;
+        let token = match fixture
+            .coordinator
+            .begin_forget_with_revoke(action)
+            .unwrap()
+        {
+            ForgetProgress::Pending {
+                token: Some(token), ..
+            } => token,
+            other => panic!("expected exact pending token, got {other:?}"),
+        };
+        assert_eq!(token.action(), action);
+        assert!(matches!(
+            fixture.describe_via_store(action),
+            ApprovalState::ForgetPendingRevoke { .. }
+        ));
+        assert!(
+            !fixture
+                .vault
+                .state
+                .lock()
+                .unwrap()
+                .entries
+                .contains_key(&action)
+        );
+
+        // In-process retry after a failed earlier save also resumes cleanly.
+        let (other, _) = fixture.remember("other").await;
+        fixture.persistence.0.lock().unwrap().fail_save = true;
+        assert!(matches!(
+            fixture.coordinator.begin_forget_with_revoke(other),
+            Err(CoordinatorError::Store(ApprovalError::StorageUnavailable))
+        ));
+        fixture.persistence.0.lock().unwrap().fail_save = false;
+        assert!(matches!(
+            fixture.coordinator.begin_forget_with_revoke(other),
+            Ok(ForgetProgress::Pending { token: Some(_), .. })
+        ));
+    }
+
+    #[tokio::test]
+    async fn legacy_local_only_completion_is_distinguishable_and_old_pending_upgrades() {
+        let fixture = Fixture::new();
+        let (legacy_done, _) = fixture.remember("legacy-done").await;
+        let (legacy_pending, legacy_receipt) = fixture.remember("legacy-pending").await;
+        {
+            let mut state = fixture.coordinator.state.lock().unwrap();
+            let token = match state.store.begin_forget(legacy_done).unwrap() {
+                ForgetBegin::PurgePending(token) => token,
+                other => panic!("expected old local pending, got {other:?}"),
+            };
+            let mut bridge = FakeBridgePurge::default();
+            let completion = bridge.fence_and_purge(&token).unwrap();
+            state.store.finalize_forget(&token, &completion).unwrap();
+            let _ = state.store.begin_forget(legacy_pending).unwrap();
+        }
+        assert_eq!(
+            fixture.describe_via_store(legacy_done),
+            ApprovalState::ForgottenLocalOnly
+        );
+        let calls_before = fixture.transport.calls().len();
+        assert_eq!(
+            fixture
+                .coordinator
+                .retry_forget_with_revoke(legacy_done)
+                .await,
+            Err(CoordinatorError::Store(ApprovalError::ForgottenLocalOnly))
+        );
+        assert_eq!(fixture.transport.calls().len(), calls_before);
+
+        // Old pending tombstone retains hub metadata/receipt/scope, so explicit
+        // combined retry upgrades it conservatively and requires both halves.
+        let upgraded = fixture
+            .coordinator
+            .retry_forget_with_revoke(legacy_pending)
+            .await
+            .unwrap();
+        let token = match upgraded {
+            ForgetProgress::Pending {
+                token: Some(token),
+                local_purge_complete: false,
+                hub_revoke_complete: false,
+            } => token,
+            other => panic!("expected upgraded exact pending token, got {other:?}"),
+        };
+        assert!(matches!(
+            fixture.describe_via_store(legacy_pending),
+            ApprovalState::ForgetPendingRevoke {
+                local_purge_complete: false,
+                hub_revoke_complete: false,
+                receipt: r,
+                ..
+            } if r == legacy_receipt
+        ));
+        let device = fixture
+            .transport
+            .state
+            .lock()
+            .unwrap()
+            .last_review_device
+            .unwrap();
+        let identity = fixture.transport.identity();
+        {
+            let mut state = fixture.transport.state.lock().unwrap();
+            state.list_error = None;
+            state.revoke_error = None;
+            state.revoke_ok = true;
+            state.list_reply =
+                list_reply_for_receipt(&identity, legacy_receipt, device, "legacy-pending", None);
+        }
+        let mut bridge = FakeBridgePurge::default();
+        let completion = bridge.fence_and_purge(&token).unwrap();
+        assert!(matches!(
+            fixture
+                .coordinator
+                .acknowledge_forget_purge(legacy_pending, &token, &completion)
+                .unwrap(),
+            ForgetProgress::Pending {
+                local_purge_complete: true,
+                hub_revoke_complete: false,
+                ..
+            }
+        ));
+        assert_eq!(
+            fixture
+                .coordinator
+                .retry_forget_with_revoke(legacy_pending)
+                .await
+                .unwrap(),
+            ForgetProgress::Forgotten
+        );
+        assert_eq!(
+            fixture.describe_via_store(legacy_pending),
+            ApprovalState::ForgottenRevoked
+        );
+        assert_eq!(fixture.transport.call_count("revoke"), 1);
     }
 
     #[tokio::test]

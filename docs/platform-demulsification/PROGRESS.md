@@ -1433,3 +1433,119 @@ native Forget integration and optional tiny durability fence journal, full
 real-daemon multi-window/restart journey, Website pin integration after accepted
 Core commit, and UI/product controls. Process-retention/restart checkpoint
 behavior is shown; power-loss durability is not claimed.
+
+## 31 December 2026 — durable combined Forget orchestration prerequisite
+
+Owner decision D012 defines explicit user Forget as local draft/access removal
+plus revocation of the corresponding hub approval, with offline/Home-auth retry
+and no false completion; Close remains non-destructive. This batch implements
+only the native coordinator/foundation prerequisite, without UI, windows, native
+bridge or hub API changes.
+
+`scoped_approvals.rs` distinguishes durable known-never-sent review/cleanup
+records from ambiguous legacy storage:
+
+- Freshly prepared review pending is written as additive
+  `unconfirmed_never_sent`; only this record (plus `preparing` and explicit
+  `forget_pending_never_sent` cleanup tombstones) may take clean no-checkpoint
+  cancellation before any commit. `mark_commit_attempt` atomically transitions
+  it to durable `unconfirmed_commit_attempted` before any commit request.
+- Older plain `unconfirmed` storage from before the attempt marker, and older
+  unscoped `forget_pending { receipt: None }` which may derive from such a
+  record during an interrupted old local Forget, are conservatively exposed as
+  may-have-committed (`ApprovalState::UnconfirmedCommitAttempted` /
+  `ForgetPendingCommit`). They refuse private clean cancellation and cannot
+  authorize/mark commit without blind replay; explicit combined Forget retires
+  authority/deletes the credential and enters receipt-less pending.
+- `forget_pending_commit` (receipt-less may-have-committed combined Forget)
+  preserves exact action/hub/device/destination, retires local authority and
+  deletes the credential. It never finalizes on absent lists, elapsed time, or
+  empty in-memory tracking: a server-side commit can survive lost
+  response/process restart and become visible later. Every retry with an absent
+  list returns Pending (token None) with local authority retired and remote
+  status unresolved. A later retry that lists the exact action validates full
+  scope, adopts the exact receipt/purge scope, revokes once if needed, and waits
+  for the exact purge ack before `forgotten_revoked`. There is no
+  `ForgottenAbsent`/finalize-absence production API. If a commit never reached
+  the hub but cannot be proven never sent, it remains Pending until future
+  authoritative hub cancellation support; this limitation is deliberate and
+  no timer or local heuristic claims otherwise.
+- A late commit success or `record_commit_receipt` adopts the receipt into
+  receipt-less pending (`CommitOutcome::ForgottenPending`/`ForgetPendingRevoke`),
+  never resurrecting `Remembered`. `confirm_review` refuses replay after restart
+  at the durable attempted marker.
+- A durable `forget_pending_revoke` record keeps the immutable exact
+  `ServerRevokeIntent` (receipt, hub, device, purge scope) and local-purge/hub-
+  revoke flags. Final presentation is distinct:
+  `forgotten_local_only` and `forgotten_revoked`; old local-only pending
+  tombstones with retained metadata upgrade conservatively (same token/scope,
+  both halves required anew), and old finalized local-only records return
+  `ForgottenLocalOnly`/refuse combined completion rather than inventing a
+  missing hub identity.
+
+`begin_combined_forget` retires authority and writes the exact intent durably
+before best-effort credential deletion, then returns Pending with either an
+exact `ForgetToken` or `token: None` for receipt-less reconciliation.
+`ForgetProgress` documents/methods distinguish local authority already retired
+from remote status unresolved and exact checkpoint-purge completion.
+`acknowledge_combined_purge` accepts only a typed `PurgeCompletion` from the
+injected `CheckpointPurge` boundary (the old public constructor was removed;
+only a crate-private bridge constructor and clearly labelled test fakes remain).
+`confirm_hub_revoke` records only verified matching hub evidence. Forgotten is
+written only when both flags are durable and credential cleanup succeeds;
+either half may complete first and survive restart. Local purge and hub revoke
+do not block each other, and the store/coordinator locks are never held across
+network waits.
+
+`approval_coordinator.rs` adds `begin_forget_with_revoke` (no network),
+`acknowledge_forget_purge` (bridge receipt only) and per-action single-flight
+`retry_forget_with_revoke`. Retry uses fresh verified local identity/Home auth,
+reconciles the matching approvals-list receipt first (or matches exact action
+and validates full scope before adopting a receipt for a receipt-less intent),
+and calls the idempotent Core revoke endpoint once only when that exact matching
+entry is explicitly not yet revoked. Absent receipt-less lists stay Pending with
+no revocation attempt. Identity/installation changes stop before network and
+keep the pending record. Concurrent retries serialize so only one list/revoke
+workflow proceeds; a later caller observes final state. Missing
+list/network/401/403/uncertain revoke replies leave the pending record and
+return Pending; a lost revoke response is reconciled on the next explicit retry
+without replaying revoke. Stale renewal grants or commits cannot revive retired
+authority. Existing local-only `forget`, `begin_forget`, `finalize_forget`,
+`revoke_server` and reconciliation observation remain internal building blocks;
+observed already-revoked list entries complete without another revoke call. The
+JS scoped-host `control.conceal()` generic result is not used as purge
+completion; future native confirmation must bind exact scope and operation token
+and only then invoke the coordinator ack.
+
+Verification (logs under `/tmp/opencode/native-unified-forget*`):
+
+- Foundation `scoped_approvals::tests`: **28 passed**. Coverage includes exact
+  intent-before-delete ordering, credential-free metadata, restart with only
+  intent, local-first/hub-first/final completion and idempotent same-token
+  retries, commit-attempt marker persistence, late `record_commit_receipt`
+  repairing receipt-less pending state after reopen, rejection of old finalizer
+  bypass, legacy plain `unconfirmed`/unscoped `forget_pending` conservative
+  may-have-committed behavior versus fresh known-never-sent clean cancellation,
+  legacy pending conservative upgrade, old local-only presentation/error
+  distinction, and retained pending on keychain cleanup failure.
+- Coordinator `approval_coordinator::tests`: **24 passed, 1 ignored** (the
+  existing disposable-daemon journey requires explicit env fixtures). Coverage
+  includes no-network begin, stale renewal/commit non-resurrection, independent
+  approvals and Close/restart preservation, local purge then offline/missing
+  Home auth then retry, matching already-revoked list with no revoke call, lost
+  revoke response reconciled on restart without revoke replay, hub-first then
+  local purge with no second network call, identity/generation/installation
+  mismatch before network (including receipt-less pending identity change),
+  uncertain commit then Forget reconciling remembered/revoked hub states and
+  keeping absent lists durably Pending, actual delayed-server-commit ordering
+  fixture (lost response, restart, absent list pending, delayed visibility ->
+  exact receipt adoption/one revoke/exact purge completion), held commit plus
+  absent list waiting for late commit receipt, concurrent retries single-flight
+  with one revoke, persistence-save failure retired-in-process/retry-after-
+  restart, and legacy presentation distinctness/old pending upgrade.
+- `cargo fmt --all --check` and strict workspace Clippy
+  (`cargo clippy --workspace --all-targets -- -D warnings`) passed.
+- Full `cargo test --workspace` in `client`: **157 passed, 0 failed, 5 ignored**
+  (existing platform/soak/Tailscale ignored tests). No hub API, Kit, Website,
+  pin, UI or native bridge file changed. No commit/push/release/service work was
+  performed and no background processes remain.

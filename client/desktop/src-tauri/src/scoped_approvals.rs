@@ -129,15 +129,22 @@ pub struct PurgeCompletion {
 }
 
 impl PurgeCompletion {
-    /// Trusted native checkpoint purge result for `token`. Construct only
-    /// after the exact scope is durably fenced and purged.
-    pub fn completed(token: &ForgetToken) -> Self {
+    /// Native checkpoint bridge boundary. Only a real future bridge (or an
+    /// explicitly labelled test fake implementing `CheckpointPurge`) may turn
+    /// a verified durable fence+purge into this receipt; it is not a public
+    /// presentation constructor.
+    pub(crate) fn from_verified_bridge(token: &ForgetToken) -> Self {
         Self {
             action: token.action,
             local_generation: token.local_generation,
             device: token.device,
             scope: token.scope.clone(),
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn fake_bridge(token: &ForgetToken) -> Self {
+        Self::from_verified_bridge(token)
     }
 
     fn matches(&self, token: &ForgetToken) -> bool {
@@ -171,6 +178,18 @@ pub struct ApprovalMetadata {
     pub created_at_ms: u64,
 }
 
+/// Immutable exact server-revoke intent persisted before local authority or
+/// credential is removed. It survives local purge completion and restart so
+/// the matching hub approval can be retried or reconciled safely.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ServerRevokeIntent {
+    receipt: Receipt,
+    hub: HubIdentity,
+    device: Uuid,
+    scope: PurgeScope,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "phase", rename_all = "snake_case", deny_unknown_fields)]
 enum Record {
@@ -179,7 +198,28 @@ enum Record {
         local_generation: u64,
         metadata: ApprovalMetadata,
     },
+    /// Legacy unmarked review-pending record from older storage. A commit may
+    /// have been sent without leaving an attempt marker, so this record is
+    /// conservatively treated as may-have-committed and is never blindly
+    /// replayed or cancelled as provably never sent.
     Unconfirmed {
+        action: Uuid,
+        local_generation: u64,
+        metadata: ApprovalMetadata,
+    },
+    /// Fresh review-pending record durably created by this version before any
+    /// commit attempt can be marked. It is provably never sent until
+    /// `mark_commit_attempt` atomically transitions it, so clean local
+    /// cancellation/no-checkpoint Forget is safe only for this record.
+    UnconfirmedNeverSent {
+        action: Uuid,
+        local_generation: u64,
+        metadata: ApprovalMetadata,
+    },
+    /// Durable marker written before any commit request is sent. If the
+    /// process dies or the response is lost, a matching hub approval may
+    /// exist even though no receipt was received locally.
+    UnconfirmedCommitAttempted {
         action: Uuid,
         local_generation: u64,
         metadata: ApprovalMetadata,
@@ -197,12 +237,52 @@ enum Record {
         receipt: Option<Receipt>,
         purge_scope: Option<PurgeScope>,
     },
+    /// Explicit durable never-sent cleanup tombstone created by this version
+    /// after a prepare failure or known-never-sent clean cancellation. Older
+    /// unscoped `ForgetPending { None, None }` storage is ambiguous and is not
+    /// treated as this safe marker.
+    ForgetPendingNeverSent {
+        action: Uuid,
+        local_generation: u64,
+        metadata: ApprovalMetadata,
+    },
+    /// Combined Forget started from a may-have-committed intent whose receipt
+    /// is not yet known. Local authority is retired and the credential is
+    /// removed, but remote status stays unresolved: every absent list stays
+    /// durably pending until a later retry finds the exact action receipt,
+    /// adopts its exact scope, revokes, and completes the local purge half.
+    /// No timing or in-memory state can prove the hub never received commit.
+    ForgetPendingCommit {
+        action: Uuid,
+        local_generation: u64,
+        metadata: ApprovalMetadata,
+    },
+    /// Explicit combined Forget: immutable server-revoke intent is durable
+    /// before credential/authority removal. Local purge and hub revoke proceed
+    /// independently and both flags must be durable before finalization.
+    ForgetPendingRevoke {
+        action: Uuid,
+        local_generation: u64,
+        metadata: ApprovalMetadata,
+        intent: ServerRevokeIntent,
+        local_purge_complete: bool,
+        hub_revoke_complete: bool,
+    },
     Forgotten {
         action: Uuid,
         local_generation: u64,
         /// Retained exact token of a finalized scoped Forget so same-token
         /// retries are idempotent; `None` is the legacy no-checkpoint path.
         finalized: Option<ForgetToken>,
+    },
+    /// Finalized combined Forget whose matching hub approval was also verified
+    /// revoked (directly or through a matching list). Kept distinct from the
+    /// legacy local-only Forgotten record so upgrade/retry never misclassifies
+    /// an older local finalization as complete combined Forget.
+    ForgottenRevoked {
+        action: Uuid,
+        local_generation: u64,
+        finalized: ForgetToken,
     },
 }
 
@@ -211,9 +291,15 @@ impl Record {
         match self {
             Self::Preparing { action, .. }
             | Self::Unconfirmed { action, .. }
+            | Self::UnconfirmedNeverSent { action, .. }
+            | Self::UnconfirmedCommitAttempted { action, .. }
             | Self::Remembered { action, .. }
             | Self::ForgetPending { action, .. }
-            | Self::Forgotten { action, .. } => *action,
+            | Self::ForgetPendingNeverSent { action, .. }
+            | Self::ForgetPendingCommit { action, .. }
+            | Self::ForgetPendingRevoke { action, .. }
+            | Self::Forgotten { action, .. }
+            | Self::ForgottenRevoked { action, .. } => *action,
         }
     }
 
@@ -225,13 +311,31 @@ impl Record {
             | Self::Unconfirmed {
                 local_generation, ..
             }
+            | Self::UnconfirmedNeverSent {
+                local_generation, ..
+            }
+            | Self::UnconfirmedCommitAttempted {
+                local_generation, ..
+            }
             | Self::Remembered {
                 local_generation, ..
             }
             | Self::ForgetPending {
                 local_generation, ..
             }
+            | Self::ForgetPendingNeverSent {
+                local_generation, ..
+            }
+            | Self::ForgetPendingCommit {
+                local_generation, ..
+            }
+            | Self::ForgetPendingRevoke {
+                local_generation, ..
+            }
             | Self::Forgotten {
+                local_generation, ..
+            }
+            | Self::ForgottenRevoked {
                 local_generation, ..
             } => *local_generation,
         }
@@ -241,9 +345,14 @@ impl Record {
         match self {
             Self::Preparing { metadata, .. }
             | Self::Unconfirmed { metadata, .. }
+            | Self::UnconfirmedNeverSent { metadata, .. }
+            | Self::UnconfirmedCommitAttempted { metadata, .. }
             | Self::Remembered { metadata, .. }
-            | Self::ForgetPending { metadata, .. } => Some(metadata),
-            Self::Forgotten { .. } => None,
+            | Self::ForgetPending { metadata, .. }
+            | Self::ForgetPendingNeverSent { metadata, .. }
+            | Self::ForgetPendingCommit { metadata, .. }
+            | Self::ForgetPendingRevoke { metadata, .. } => Some(metadata),
+            Self::Forgotten { .. } | Self::ForgottenRevoked { .. } => None,
         }
     }
 
@@ -253,9 +362,12 @@ impl Record {
             return Err(ApprovalError::Invalid("invalid approval record"));
         }
         match self {
-            Self::Preparing { metadata, .. } | Self::Unconfirmed { metadata, .. } => {
-                metadata.validate()
-            }
+            Self::Preparing { metadata, .. }
+            | Self::Unconfirmed { metadata, .. }
+            | Self::UnconfirmedNeverSent { metadata, .. }
+            | Self::UnconfirmedCommitAttempted { metadata, .. }
+            | Self::ForgetPendingNeverSent { metadata, .. }
+            | Self::ForgetPendingCommit { metadata, .. } => metadata.validate(),
             Self::Remembered {
                 metadata, receipt, ..
             } => {
@@ -282,12 +394,38 @@ impl Record {
                     _ => Err(ApprovalError::Invalid("forget scope")),
                 }
             }
+            Self::ForgetPendingRevoke {
+                metadata,
+                intent,
+                local_purge_complete,
+                hub_revoke_complete,
+                ..
+            } => {
+                metadata.validate()?;
+                validate_receipt_for(&intent.receipt, action, &metadata.hub)?;
+                validate_hub(&intent.hub)?;
+                validate_purge_scope(&intent.scope)?;
+                if intent.hub != metadata.hub
+                    || intent.device != device
+                    || intent.scope.device != device
+                    || purge_scope_for(device, metadata, intent.receipt)? != intent.scope
+                {
+                    return Err(ApprovalError::Invalid("revoke intent"));
+                }
+                let _ = (local_purge_complete, hub_revoke_complete);
+                Ok(())
+            }
             Self::Forgotten {
                 finalized: None, ..
             } => Ok(()),
             Self::Forgotten {
                 local_generation,
                 finalized: Some(token),
+                ..
+            }
+            | Self::ForgottenRevoked {
+                local_generation,
+                finalized: token,
                 ..
             } => {
                 if token.action != action
@@ -318,13 +456,23 @@ impl Record {
                 receipt: Some(receipt),
                 ..
             } => Some((receipt.id, receipt.generation)),
+            Self::ForgetPendingRevoke { intent, .. } => {
+                Some((intent.receipt.id, intent.receipt.generation))
+            }
             Self::Forgotten {
                 finalized: Some(token),
                 ..
+            }
+            | Self::ForgottenRevoked {
+                finalized: token, ..
             } => Some((token.scope.approval, token.scope.generation)),
             Self::Preparing { .. }
             | Self::Unconfirmed { .. }
+            | Self::UnconfirmedNeverSent { .. }
+            | Self::UnconfirmedCommitAttempted { .. }
             | Self::ForgetPending { receipt: None, .. }
+            | Self::ForgetPendingNeverSent { .. }
+            | Self::ForgetPendingCommit { .. }
             | Self::Forgotten {
                 finalized: None, ..
             } => None,
@@ -335,7 +483,15 @@ impl Record {
         let action = self.action();
         let state = match self {
             Self::Preparing { metadata, .. } => ApprovalState::Preparing(metadata.clone()),
-            Self::Unconfirmed { metadata, .. } => ApprovalState::Unconfirmed(metadata.clone()),
+            Self::UnconfirmedNeverSent { metadata, .. } => {
+                ApprovalState::Unconfirmed(metadata.clone())
+            }
+            // Older unmarked plain `Unconfirmed` may have sent a commit without
+            // leaving a marker; expose it conservatively, not as safe-un sent.
+            Self::Unconfirmed { metadata, .. }
+            | Self::UnconfirmedCommitAttempted { metadata, .. } => {
+                ApprovalState::UnconfirmedCommitAttempted(metadata.clone())
+            }
             Self::Remembered {
                 metadata, receipt, ..
             } => ApprovalState::Remembered {
@@ -343,17 +499,49 @@ impl Record {
                 receipt: *receipt,
                 purge_scope: purge_scope_for(device, metadata, *receipt)?,
             },
+            Self::ForgetPendingNeverSent { metadata, .. } => ApprovalState::ForgetPending {
+                metadata: metadata.clone(),
+                receipt: None,
+                purge_scope: None,
+            },
             Self::ForgetPending {
                 metadata,
-                receipt,
-                purge_scope,
+                receipt: Some(receipt),
+                purge_scope: Some(scope),
                 ..
             } => ApprovalState::ForgetPending {
                 metadata: metadata.clone(),
-                receipt: *receipt,
-                purge_scope: purge_scope.clone(),
+                receipt: Some(*receipt),
+                purge_scope: Some(scope.clone()),
             },
-            Self::Forgotten { .. } => ApprovalState::Forgotten,
+            // Older unscoped ForgetPending storage may derive from an older
+            // unmarked Unconfirmed that had a commit in flight. Present it
+            // conservatively as may-have-committed, never as safe cleanup.
+            Self::ForgetPending {
+                metadata,
+                receipt: None,
+                purge_scope: None,
+                ..
+            }
+            | Self::ForgetPendingCommit { metadata, .. } => {
+                ApprovalState::ForgetPendingCommit(metadata.clone())
+            }
+            Self::ForgetPendingRevoke {
+                metadata,
+                intent,
+                local_purge_complete,
+                hub_revoke_complete,
+                ..
+            } => ApprovalState::ForgetPendingRevoke {
+                metadata: metadata.clone(),
+                receipt: intent.receipt,
+                purge_scope: intent.scope.clone(),
+                local_purge_complete: *local_purge_complete,
+                hub_revoke_complete: *hub_revoke_complete,
+            },
+            Self::ForgetPending { .. } => return Err(ApprovalError::StorageCorrupt),
+            Self::Forgotten { .. } => ApprovalState::ForgottenLocalOnly,
+            Self::ForgottenRevoked { .. } => ApprovalState::ForgottenRevoked,
         };
         Ok(ApprovalSummary { action, state })
     }
@@ -385,7 +573,10 @@ impl StoreData {
             }
             if matches!(
                 record,
-                Record::Unconfirmed { .. } | Record::Remembered { .. }
+                Record::Unconfirmed { .. }
+                    | Record::UnconfirmedNeverSent { .. }
+                    | Record::UnconfirmedCommitAttempted { .. }
+                    | Record::Remembered { .. }
             ) {
                 active += 1;
                 if active > MAX_ACTIVE_APPROVALS {
@@ -408,7 +599,13 @@ impl StoreData {
 #[serde(tag = "phase", rename_all = "snake_case", deny_unknown_fields)]
 pub enum ApprovalState {
     Preparing(ApprovalMetadata),
+    /// Fresh review-pending intent explicitly marked as never sent by this
+    /// version. Safe clean cancellation is allowed only for this state.
     Unconfirmed(ApprovalMetadata),
+    /// Commit request may have been sent (including older unmarked plain
+    /// `unconfirmed` storage). Survive restart and reconcile by exact action
+    /// rather than assuming no hub approval exists or replaying commit.
+    UnconfirmedCommitAttempted(ApprovalMetadata),
     Remembered {
         metadata: ApprovalMetadata,
         receipt: Receipt,
@@ -419,7 +616,25 @@ pub enum ApprovalState {
         receipt: Option<Receipt>,
         purge_scope: Option<PurgeScope>,
     },
-    Forgotten,
+    /// Combined Forget awaiting exact-action receipt reconciliation after a
+    /// may-have-committed intent. Local authority is retired and the
+    /// credential is removed, but remote approval status remains unresolved;
+    /// an absent list never proves completion.
+    ForgetPendingCommit(ApprovalMetadata),
+    /// Explicit combined Forget progress; both flags are durable and the
+    /// record stays visible/retryable until local purge and hub revoke finish.
+    ForgetPendingRevoke {
+        metadata: ApprovalMetadata,
+        receipt: Receipt,
+        purge_scope: PurgeScope,
+        local_purge_complete: bool,
+        hub_revoke_complete: bool,
+    },
+    /// Older internal local-only Forget with no verified combined hub
+    /// revocation. Distinct from D012 completion.
+    ForgottenLocalOnly,
+    /// D012 completion with local durable purge and verified hub revoke/list.
+    ForgottenRevoked,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -498,6 +713,80 @@ pub enum ForgetBegin {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ForgetOutcome {
     Forgotten,
+}
+
+/// Durable combined Forget progress returned to the native host/UI. Pending
+/// records remain stored with enough exact metadata to resume after restart.
+/// Every `Pending` result has already retired local authority and best-effort
+/// removed the local credential. A `None` token means the commit may have been
+/// sent and no exact receipt/scope is known yet: the local checkpoint purge
+/// cannot name a lease/token, and remote status is unresolved until a retry
+/// matches the exact action receipt. `local_purge_complete == false` therefore
+/// does not mean local authority is still live.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ForgetProgress {
+    Pending {
+        /// Present only once the exact hub receipt is known and its immutable
+        /// purge scope has been derived; `None` is receipt-less may-have-committed
+        /// reconciliation with authority already retired.
+        token: Option<ForgetToken>,
+        /// Whether the exact-token durable checkpoint purge was acknowledged.
+        local_purge_complete: bool,
+        /// Whether matching hub revocation (or observed already-revoked state)
+        /// was verified. False means remote status is unresolved/Pending.
+        hub_revoke_complete: bool,
+    },
+    Forgotten,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum CommitReceiptOutcome {
+    Remembered,
+    ForgetPending(ForgetProgress),
+}
+
+/// Non-secret exact target captured under the store lock before a network
+/// retry. The coordinator releases the lock and revalidates before commit.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ForgetRetryTarget {
+    pub token: Option<ForgetToken>,
+    pub metadata: ApprovalMetadata,
+    pub device: Uuid,
+    pub receipt: Option<Receipt>,
+    pub local_purge_complete: bool,
+    pub hub_revoke_complete: bool,
+}
+
+impl ForgetProgress {
+    pub fn token(&self) -> Option<&ForgetToken> {
+        match self {
+            Self::Pending { token, .. } => token.as_ref(),
+            Self::Forgotten => None,
+        }
+    }
+
+    pub fn pending(&self) -> bool {
+        matches!(self, Self::Pending { .. })
+    }
+
+    /// Every successful begin/retry/ack result has retired local authority,
+    /// including receipt-less may-have-committed pending Forget.
+    pub fn local_authority_retired(&self) -> bool {
+        matches!(self, Self::Pending { .. } | Self::Forgotten)
+    }
+
+    /// Remote hub status is resolved only after matched revocation evidence or
+    /// an explicitly safe known-never-sent completion. Receipt-less pending
+    /// always reports unresolved remote status.
+    pub fn remote_status_unresolved(&self) -> bool {
+        matches!(
+            self,
+            Self::Pending {
+                hub_revoke_complete: false,
+                ..
+            }
+        )
+    }
 }
 
 /// Credential-bearing material returned only to the trusted native transport
@@ -828,6 +1117,7 @@ pub enum ApprovalError {
     Invalid(&'static str),
     NotFound,
     Forgotten,
+    ForgottenLocalOnly,
     Changed,
     Stale,
     Retired,
@@ -846,6 +1136,9 @@ impl fmt::Display for ApprovalError {
             Self::Invalid(reason) => write!(f, "invalid approval input: {reason}"),
             Self::NotFound => f.write_str("approval was not found"),
             Self::Forgotten => f.write_str("approval was forgotten"),
+            Self::ForgottenLocalOnly => {
+                f.write_str("only a legacy local Forget exists; hub revocation was not verified")
+            }
             Self::Changed => f.write_str("approval identity or scope changed"),
             Self::Stale => f.write_str("approval changed while the operation was in progress"),
             Self::Retired => f.write_str("approval authority was retired; retry Forget"),
@@ -1046,7 +1339,12 @@ impl<P: ApprovalPersistence, V: CredentialVault> ScopedApprovals<P, V> {
         self.data
             .records
             .iter()
-            .filter(|record| !matches!(record, Record::Forgotten { .. }))
+            .filter(|record| {
+                !matches!(
+                    record,
+                    Record::Forgotten { .. } | Record::ForgottenRevoked { .. }
+                )
+            })
             .map(|record| record.summary(self.data.device))
             .collect()
     }
@@ -1081,7 +1379,10 @@ impl<P: ApprovalPersistence, V: CredentialVault> ScopedApprovals<P, V> {
             .filter(|record| {
                 matches!(
                     record,
-                    Record::Unconfirmed { .. } | Record::Remembered { .. }
+                    Record::Unconfirmed { .. }
+                        | Record::UnconfirmedNeverSent { .. }
+                        | Record::UnconfirmedCommitAttempted { .. }
+                        | Record::Remembered { .. }
                 )
             })
             .count();
@@ -1125,7 +1426,7 @@ impl<P: ApprovalPersistence, V: CredentialVault> ScopedApprovals<P, V> {
         }
         let index = self.index_of(action)?;
         let mut confirmed = self.data.clone();
-        confirmed.records[index] = Record::Unconfirmed {
+        confirmed.records[index] = Record::UnconfirmedNeverSent {
             action,
             local_generation: 2,
             metadata,
@@ -1168,21 +1469,19 @@ impl<P: ApprovalPersistence, V: CredentialVault> ScopedApprovals<P, V> {
                 metadata,
                 ..
             }
-            | Record::Unconfirmed {
+            | Record::UnconfirmedNeverSent {
                 local_generation,
                 metadata,
                 ..
             } => (local_generation, metadata),
-            Record::ForgetPending { receipt: None, .. } => return Ok(()),
+            Record::ForgetPendingNeverSent { .. } => return Ok(()),
             _ => return Ok(()),
         };
         let mut next = self.data.clone();
-        next.records[index] = Record::ForgetPending {
+        next.records[index] = Record::ForgetPendingNeverSent {
             action,
             local_generation: local_generation.saturating_add(1),
             metadata,
-            receipt: None,
-            purge_scope: None,
         };
         self.save_next(next)
     }
@@ -1219,7 +1518,7 @@ impl<P: ApprovalPersistence, V: CredentialVault> ScopedApprovals<P, V> {
         validate_destination(&review.destination)?;
         let record = self.find(operation.action)?.clone();
         self.check_operation(&record, operation)?;
-        let Record::Unconfirmed { metadata, .. } = &record else {
+        let Record::UnconfirmedNeverSent { metadata, .. } = &record else {
             return Err(ApprovalError::Changed);
         };
         if review.action != operation.action
@@ -1259,6 +1558,12 @@ impl<P: ApprovalPersistence, V: CredentialVault> ScopedApprovals<P, V> {
         match record {
             Record::Unconfirmed {
                 local_generation, ..
+            }
+            | Record::UnconfirmedNeverSent {
+                local_generation, ..
+            }
+            | Record::UnconfirmedCommitAttempted {
+                local_generation, ..
             } => {
                 if local_generation != operation.local_generation {
                     return Err(ApprovalError::Stale);
@@ -1282,9 +1587,12 @@ impl<P: ApprovalPersistence, V: CredentialVault> ScopedApprovals<P, V> {
                 }
             }
             Record::Preparing { .. } => Err(ApprovalError::NotConfirmed),
-            Record::ForgetPending { .. } | Record::Forgotten { .. } => {
-                Err(ApprovalError::Forgotten)
-            }
+            Record::ForgetPending { .. }
+            | Record::ForgetPendingNeverSent { .. }
+            | Record::ForgetPendingCommit { .. }
+            | Record::ForgetPendingRevoke { .. }
+            | Record::Forgotten { .. }
+            | Record::ForgottenRevoked { .. } => Err(ApprovalError::Forgotten),
         }
     }
 
@@ -1320,6 +1628,16 @@ impl<P: ApprovalPersistence, V: CredentialVault> ScopedApprovals<P, V> {
             return Err(ApprovalError::Changed);
         }
         if approval.revoked {
+            if matches!(
+                record,
+                Record::Unconfirmed { .. } | Record::UnconfirmedCommitAttempted { .. }
+            ) {
+                self.confirm_receipt(operation, approval.receipt)?;
+                let updated = self.operation(operation.action)?;
+                return Ok(ReconcileOutcome::Revoked(
+                    self.begin_forget(updated.action)?,
+                ));
+            }
             return Ok(ReconcileOutcome::Revoked(
                 self.begin_forget(operation.action)?,
             ));
@@ -1365,15 +1683,27 @@ impl<P: ApprovalPersistence, V: CredentialVault> ScopedApprovals<P, V> {
     /// credential-free tombstone (removing authority), then delete the
     /// keychain credential. Remembered approvals return a typed token and keep
     /// their exact receipt/purge scope until [`Self::finalize_forget`] receives
-    /// matching durable checkpoint completion. Legacy/unconfirmed intents
-    /// with no receipt/checkpoint scope take the explicit no-checkpoint branch.
+    /// matching durable checkpoint completion. Only durable known-never-sent
+    /// records (Preparing/fresh UnconfirmedNeverSent/ForgetPendingNeverSent)
+    /// take the explicit no-checkpoint branch; legacy unmarked Unconfirmed and
+    /// unscoped ForgetPending are conservatively rejected.
     pub fn begin_forget(&mut self, action: Uuid) -> Result<ForgetBegin, ApprovalError> {
         if action.is_nil() {
             return Err(ApprovalError::Invalid("action"));
         }
         let index = self.index_of(action)?;
         match self.data.records[index].clone() {
-            Record::Forgotten { .. } => Err(ApprovalError::Forgotten),
+            Record::Forgotten { .. } | Record::ForgottenRevoked { .. } => {
+                Err(ApprovalError::Forgotten)
+            }
+            // Legacy unmarked Unconfirmed and attempted commits are
+            // conservatively may-have-committed: no local clean cancellation.
+            Record::Unconfirmed { .. } | Record::UnconfirmedCommitAttempted { .. } => {
+                Err(ApprovalError::Changed)
+            }
+            Record::ForgetPendingCommit { .. } | Record::ForgetPendingRevoke { .. } => {
+                Err(ApprovalError::Forgotten)
+            }
             Record::ForgetPending {
                 metadata,
                 receipt,
@@ -1396,10 +1726,14 @@ impl<P: ApprovalPersistence, V: CredentialVault> ScopedApprovals<P, V> {
                         scope,
                     }))
                 }
-                (None, None) => self.finalize_legacy_no_checkpoint(index, action),
+                // Older unscoped ForgetPending may derive from an unmarked
+                // Unconfirmed; conservatively do not finalize locally.
+                (None, None) => Err(ApprovalError::Changed),
                 _ => Err(ApprovalError::StorageCorrupt),
             },
-            Record::Preparing { .. } | Record::Unconfirmed { .. } => {
+            Record::Preparing { .. }
+            | Record::UnconfirmedNeverSent { .. }
+            | Record::ForgetPendingNeverSent { .. } => {
                 self.finalize_legacy_no_checkpoint(index, action)
             }
             Record::Remembered {
@@ -1443,15 +1777,13 @@ impl<P: ApprovalPersistence, V: CredentialVault> ScopedApprovals<P, V> {
     ) -> Result<ForgetBegin, ApprovalError> {
         self.retired.insert(action);
         let record = self.data.records[index].clone();
-        if !matches!(record, Record::ForgetPending { receipt: None, .. }) {
+        if !matches!(record, Record::ForgetPendingNeverSent { .. }) {
             let metadata = record.metadata().cloned().ok_or(ApprovalError::NotFound)?;
             let mut next = self.data.clone();
-            next.records[index] = Record::ForgetPending {
+            next.records[index] = Record::ForgetPendingNeverSent {
                 action,
                 local_generation: record.local_generation().saturating_add(1),
                 metadata,
-                receipt: None,
-                purge_scope: None,
             };
             self.save_next(next)?;
         }
@@ -1470,6 +1802,471 @@ impl<P: ApprovalPersistence, V: CredentialVault> ScopedApprovals<P, V> {
         }
         self.retired.remove(&action);
         Ok(ForgetBegin::LegacyNoCheckpointFinalized)
+    }
+
+    /// Explicit user Forget phase 1: durably persist the exact immutable
+    /// receipt/hub/device/scope and pending hub-revoke intent before deleting
+    /// the credential or retiring authority. Returns exact-scope local purge
+    /// work; hub revoke is retried separately with fresh identity/Home auth.
+    pub fn begin_combined_forget(&mut self, action: Uuid) -> Result<ForgetProgress, ApprovalError> {
+        if action.is_nil() {
+            return Err(ApprovalError::Invalid("action"));
+        }
+        let index = self.index_of(action)?;
+        match self.data.records[index].clone() {
+            Record::Remembered {
+                metadata,
+                receipt,
+                local_generation,
+                ..
+            } => {
+                let scope = purge_scope_for(self.data.device, &metadata, receipt)?;
+                let intent = ServerRevokeIntent {
+                    receipt,
+                    hub: metadata.hub.clone(),
+                    device: self.data.device,
+                    scope,
+                };
+                // Retire local use before persistence so a failed save cannot
+                // leave authority usable in this process; the credential is
+                // deleted only after the durable intent commits.
+                self.retired.insert(action);
+                let mut next = self.data.clone();
+                next.records[index] = Record::ForgetPendingRevoke {
+                    action,
+                    local_generation: local_generation.saturating_add(1),
+                    metadata,
+                    intent,
+                    local_purge_complete: false,
+                    hub_revoke_complete: false,
+                };
+                self.save_next(next)?;
+                let _ = self.vault.delete(action);
+                self.combined_forget_progress(action)
+            }
+            Record::Unconfirmed {
+                metadata,
+                local_generation,
+                ..
+            }
+            | Record::UnconfirmedCommitAttempted {
+                metadata,
+                local_generation,
+                ..
+            }
+            | Record::ForgetPending {
+                metadata,
+                local_generation,
+                receipt: None,
+                purge_scope: None,
+                ..
+            } => {
+                self.retired.insert(action);
+                let mut next = self.data.clone();
+                next.records[index] = Record::ForgetPendingCommit {
+                    action,
+                    local_generation: local_generation.saturating_add(1),
+                    metadata,
+                };
+                self.save_next(next)?;
+                let _ = self.vault.delete(action);
+                self.combined_forget_progress(action)
+            }
+            Record::ForgetPendingCommit { .. } => {
+                self.retired.insert(action);
+                let _ = self.vault.delete(action);
+                self.combined_forget_progress(action)
+            }
+            Record::ForgetPendingRevoke { .. } => {
+                self.retired.insert(action);
+                let _ = self.vault.delete(action);
+                self.combined_forget_progress(action)
+            }
+            Record::ForgetPending {
+                metadata,
+                receipt: Some(receipt),
+                purge_scope: Some(scope),
+                local_generation,
+                ..
+            } => {
+                if purge_scope_for(self.data.device, &metadata, receipt)? != scope {
+                    return Err(ApprovalError::Invalid("forget scope"));
+                }
+                let intent = ServerRevokeIntent {
+                    receipt,
+                    hub: metadata.hub.clone(),
+                    device: self.data.device,
+                    scope,
+                };
+                self.retired.insert(action);
+                let mut next = self.data.clone();
+                // Upgrade an older local-only tombstone conservatively: the
+                // hub revoke is required and a local purge ack must be newly
+                // confirmed even if an older process believed it was done.
+                next.records[index] = Record::ForgetPendingRevoke {
+                    action,
+                    local_generation,
+                    metadata,
+                    intent,
+                    local_purge_complete: false,
+                    hub_revoke_complete: false,
+                };
+                self.save_next(next)?;
+                let _ = self.vault.delete(action);
+                self.combined_forget_progress(action)
+            }
+            Record::Preparing { .. }
+            | Record::UnconfirmedNeverSent { .. }
+            | Record::ForgetPendingNeverSent { .. } => match self.begin_forget(action)? {
+                ForgetBegin::LegacyNoCheckpointFinalized => Ok(ForgetProgress::Forgotten),
+                ForgetBegin::PurgePending(_) => Err(ApprovalError::Changed),
+            },
+            Record::ForgetPending { .. } => Err(ApprovalError::StorageCorrupt),
+            Record::ForgottenRevoked { .. } => Ok(ForgetProgress::Forgotten),
+            // An older local-only finalized record is not silently promoted
+            // to complete combined Forget: no hub-revoke proof exists and the
+            // old final record no longer retains the hub machine identity.
+            Record::Forgotten { .. } => Err(ApprovalError::ForgottenLocalOnly),
+        }
+    }
+
+    /// Return the exact non-secret retry target for a combined Forget pending
+    /// hub revocation. Old local-only pending tombstones are upgraded only via
+    /// `begin_combined_forget`, never silently classified complete here.
+    pub fn combined_forget_target(&self, action: Uuid) -> Result<ForgetRetryTarget, ApprovalError> {
+        if action.is_nil() {
+            return Err(ApprovalError::Invalid("action"));
+        }
+        let record = self.find(action)?;
+        match record {
+            Record::ForgetPendingCommit { metadata, .. } => Ok(ForgetRetryTarget {
+                token: None,
+                metadata: metadata.clone(),
+                device: self.data.device,
+                receipt: None,
+                local_purge_complete: false,
+                hub_revoke_complete: false,
+            }),
+            Record::ForgetPendingRevoke {
+                local_generation,
+                metadata,
+                intent,
+                local_purge_complete,
+                hub_revoke_complete,
+                ..
+            } => {
+                let token = ForgetToken {
+                    action,
+                    local_generation: *local_generation,
+                    device: self.data.device,
+                    scope: intent.scope.clone(),
+                };
+                Ok(ForgetRetryTarget {
+                    token: Some(token),
+                    metadata: metadata.clone(),
+                    device: self.data.device,
+                    receipt: Some(intent.receipt),
+                    local_purge_complete: *local_purge_complete,
+                    hub_revoke_complete: *hub_revoke_complete,
+                })
+            }
+            _ => Err(ApprovalError::Changed),
+        }
+    }
+
+    /// Acknowledge the native checkpoint bridge's verified durable purge
+    /// receipt. This changes only the local-purge half; Forgotten is recorded
+    /// only if the matching hub revocation was already verified as well.
+    pub fn acknowledge_combined_purge(
+        &mut self,
+        action: Uuid,
+        token: &ForgetToken,
+        completion: &PurgeCompletion,
+    ) -> Result<ForgetProgress, ApprovalError> {
+        if action.is_nil()
+            || token.action.is_nil()
+            || token.device.is_nil()
+            || token.local_generation == 0
+        {
+            return Err(ApprovalError::Invalid("forget token"));
+        }
+        validate_purge_scope(&token.scope)?;
+        let index = self.index_of(action)?;
+        match self.data.records[index].clone() {
+            Record::ForgetPendingRevoke {
+                metadata,
+                intent,
+                local_generation,
+                local_purge_complete,
+                hub_revoke_complete,
+                ..
+            } => {
+                if token.action != action
+                    || token.device != self.data.device
+                    || token.local_generation != local_generation
+                    || token.scope != intent.scope
+                    || intent.device != self.data.device
+                    || intent.hub != metadata.hub
+                    || purge_scope_for(self.data.device, &metadata, intent.receipt)? != intent.scope
+                {
+                    return Err(ApprovalError::Changed);
+                }
+                if !completion.matches(token) {
+                    return Err(ApprovalError::Changed);
+                }
+                if !local_purge_complete {
+                    let mut next = self.data.clone();
+                    next.records[index] = Record::ForgetPendingRevoke {
+                        action,
+                        local_generation,
+                        metadata,
+                        intent,
+                        local_purge_complete: true,
+                        hub_revoke_complete,
+                    };
+                    self.save_next(next)?;
+                }
+                self.combined_forget_progress(action)
+            }
+            Record::ForgottenRevoked { finalized, .. }
+                if finalized == *token && completion.matches(token) =>
+            {
+                Ok(ForgetProgress::Forgotten)
+            }
+            _ => Err(ApprovalError::Changed),
+        }
+    }
+
+    /// Record a verified matching hub revoke/already-revoked observation.
+    /// The caller must have verified the exact receipt through the hub API or
+    /// a matching approvals-list entry before calling this store boundary.
+    pub fn confirm_hub_revoke(
+        &mut self,
+        action: Uuid,
+        receipt: Receipt,
+    ) -> Result<ForgetProgress, ApprovalError> {
+        if action.is_nil() {
+            return Err(ApprovalError::Invalid("action"));
+        }
+        let index = self.index_of(action)?;
+        match self.data.records[index].clone() {
+            Record::ForgetPendingRevoke {
+                local_generation,
+                metadata,
+                intent,
+                local_purge_complete,
+                hub_revoke_complete,
+                ..
+            } => {
+                if receipt != intent.receipt
+                    || intent.hub != metadata.hub
+                    || intent.device != self.data.device
+                    || purge_scope_for(self.data.device, &metadata, receipt)? != intent.scope
+                {
+                    return Err(ApprovalError::Changed);
+                }
+                if !hub_revoke_complete {
+                    let mut next = self.data.clone();
+                    next.records[index] = Record::ForgetPendingRevoke {
+                        action,
+                        local_generation,
+                        metadata,
+                        intent,
+                        local_purge_complete,
+                        hub_revoke_complete: true,
+                    };
+                    self.save_next(next)?;
+                }
+                self.combined_forget_progress(action)
+            }
+            Record::ForgottenRevoked { finalized, .. }
+                if finalized.action == action
+                    && finalized.scope.approval == receipt.id
+                    && finalized.scope.generation == receipt.generation
+                    && finalized.scope.device == self.data.device
+                    && finalized.device == self.data.device =>
+            {
+                Ok(ForgetProgress::Forgotten)
+            }
+            _ => Err(ApprovalError::Changed),
+        }
+    }
+
+    fn combined_forget_progress(&mut self, action: Uuid) -> Result<ForgetProgress, ApprovalError> {
+        let index = self.index_of(action)?;
+        match self.data.records[index].clone() {
+            Record::ForgetPendingCommit { .. } => Ok(ForgetProgress::Pending {
+                token: None,
+                local_purge_complete: false,
+                hub_revoke_complete: false,
+            }),
+            Record::ForgetPendingRevoke {
+                local_generation,
+                intent,
+                local_purge_complete,
+                hub_revoke_complete,
+                ..
+            } => {
+                let token = ForgetToken {
+                    action,
+                    local_generation,
+                    device: self.data.device,
+                    scope: intent.scope,
+                };
+                if local_purge_complete && hub_revoke_complete {
+                    if self.vault.delete(action).is_err() {
+                        return Err(ApprovalError::CleanupPending);
+                    }
+                    let mut next = self.data.clone();
+                    next.records[index] = Record::ForgottenRevoked {
+                        action,
+                        local_generation: local_generation.saturating_add(1),
+                        finalized: token,
+                    };
+                    self.save_next(next)?;
+                    self.retired.remove(&action);
+                    Ok(ForgetProgress::Forgotten)
+                } else {
+                    Ok(ForgetProgress::Pending {
+                        token: Some(token),
+                        local_purge_complete,
+                        hub_revoke_complete,
+                    })
+                }
+            }
+            Record::ForgottenRevoked { .. } => Ok(ForgetProgress::Forgotten),
+            _ => Err(ApprovalError::Changed),
+        }
+    }
+
+    /// Write the durable commit-attempt marker before any commit request is
+    /// sent. The returned operation is the new fence for a possible receipt.
+    pub fn mark_commit_attempt(
+        &mut self,
+        action: Uuid,
+        operation: &Operation,
+    ) -> Result<Operation, ApprovalError> {
+        let index = self.index_of(action)?;
+        let record = self.data.records[index].clone();
+        self.check_operation(&record, operation)?;
+        let Record::UnconfirmedNeverSent {
+            local_generation,
+            metadata,
+            ..
+        } = record
+        else {
+            return Err(ApprovalError::Changed);
+        };
+        let next_generation = local_generation.saturating_add(1);
+        let mut next = self.data.clone();
+        next.records[index] = Record::UnconfirmedCommitAttempted {
+            action,
+            local_generation: next_generation,
+            metadata,
+        };
+        self.save_next(next)?;
+        Ok(Operation {
+            action,
+            local_generation: next_generation,
+        })
+    }
+
+    /// Remove a definitively failed (never-committed) attempt record after
+    /// credential cleanup. A concurrent combined Forget keeps its own pending
+    /// record instead; only the exact attempted marker is cleaned here.
+    pub fn cleanup_unconfirmed_attempt(
+        &mut self,
+        action: Uuid,
+        operation: &Operation,
+    ) -> Result<(), ApprovalError> {
+        let index = self.index_of(action)?;
+        let record = self.data.records[index].clone();
+        if !matches!(record, Record::UnconfirmedCommitAttempted { .. })
+            || record.action() != operation.action
+            || record.local_generation() != operation.local_generation
+        {
+            return Ok(());
+        }
+        if self.vault.delete(action).is_err() {
+            return Err(ApprovalError::CleanupPending);
+        }
+        let mut next = self.data.clone();
+        next.records.remove(index);
+        self.save_next(next)?;
+        self.retired.remove(&action);
+        Ok(())
+    }
+
+    /// Adopt a verified matching hub receipt into a receipt-less combined
+    /// Forget reconciled by exact action. The rollback-safe transition keeps
+    /// the same pending local generation and exact derived purge scope.
+    pub fn adopt_combined_receipt(
+        &mut self,
+        action: Uuid,
+        receipt: Receipt,
+    ) -> Result<ForgetProgress, ApprovalError> {
+        let index = self.index_of(action)?;
+        let record = self.data.records[index].clone();
+        let Record::ForgetPendingCommit {
+            local_generation,
+            metadata,
+            ..
+        } = record
+        else {
+            return Err(ApprovalError::Changed);
+        };
+        validate_receipt_for(&receipt, action, &metadata.hub)?;
+        let scope = purge_scope_for(self.data.device, &metadata, receipt)?;
+        let intent = ServerRevokeIntent {
+            receipt,
+            hub: metadata.hub.clone(),
+            device: self.data.device,
+            scope,
+        };
+        let mut next = self.data.clone();
+        next.records[index] = Record::ForgetPendingRevoke {
+            action,
+            local_generation,
+            metadata,
+            intent,
+            local_purge_complete: false,
+            hub_revoke_complete: false,
+        };
+        self.save_next(next)?;
+        self.combined_forget_progress(action)
+    }
+
+    /// Record the hub's commit receipt after the network call. If combined
+    /// Forget was started while the commit was in flight, adopt the receipt
+    /// into its pending intent instead of resurrecting remembered authority.
+    pub fn record_commit_receipt(
+        &mut self,
+        action: Uuid,
+        operation: &Operation,
+        receipt: Receipt,
+    ) -> Result<CommitReceiptOutcome, ApprovalError> {
+        validate_receipt_format(&receipt)?;
+        if operation.action() != action {
+            return Err(ApprovalError::Changed);
+        }
+        let index = self.index_of(action)?;
+        let record = self.data.records[index].clone();
+        let metadata = record.metadata().cloned().ok_or(ApprovalError::NotFound)?;
+        validate_receipt_for(&receipt, action, &metadata.hub)?;
+        match record {
+            Record::UnconfirmedCommitAttempted { .. } => {
+                self.confirm_receipt(operation, receipt)?;
+                Ok(CommitReceiptOutcome::Remembered)
+            }
+            Record::ForgetPendingCommit { .. } => {
+                let progress = self.adopt_combined_receipt(action, receipt)?;
+                Ok(CommitReceiptOutcome::ForgetPending(progress))
+            }
+            Record::ForgetPendingRevoke { intent, .. } if intent.receipt == receipt => Ok(
+                CommitReceiptOutcome::ForgetPending(self.combined_forget_progress(action)?),
+            ),
+            _ => Err(ApprovalError::Changed),
+        }
     }
 
     /// Explicit Forget phase 2: finalize a pending scoped Forget only after
@@ -1497,6 +2294,14 @@ impl<P: ApprovalPersistence, V: CredentialVault> ScopedApprovals<P, V> {
                     Err(ApprovalError::Stale)
                 }
             }
+            Record::ForgottenRevoked { finalized, .. } => {
+                if finalized == *token && completion.matches(token) {
+                    Ok(ForgetOutcome::Forgotten)
+                } else {
+                    Err(ApprovalError::Stale)
+                }
+            }
+            Record::ForgetPendingRevoke { .. } => Err(ApprovalError::Changed),
             Record::Forgotten {
                 finalized: None, ..
             } => Err(ApprovalError::Stale),
@@ -1559,7 +2364,12 @@ impl<P: ApprovalPersistence, V: CredentialVault> ScopedApprovals<P, V> {
     fn check_active(&self, record: &Record) -> Result<(), ApprovalError> {
         if matches!(
             record,
-            Record::ForgetPending { .. } | Record::Forgotten { .. }
+            Record::ForgetPending { .. }
+                | Record::ForgetPendingNeverSent { .. }
+                | Record::ForgetPendingCommit { .. }
+                | Record::ForgetPendingRevoke { .. }
+                | Record::Forgotten { .. }
+                | Record::ForgottenRevoked { .. }
         ) {
             return Err(ApprovalError::Forgotten);
         }
@@ -1712,7 +2522,7 @@ mod tests {
                 return Err(error);
             }
             self.purged.push(token.scope().clone());
-            Ok(PurgeCompletion::completed(token))
+            Ok(PurgeCompletion::fake_bridge(token))
         }
     }
 
@@ -1872,7 +2682,7 @@ mod tests {
     }
 
     #[test]
-    fn legacy_unconfirmed_forget_uses_explicit_no_checkpoint_branch() {
+    fn known_never_sent_unconfirmed_forget_uses_explicit_no_checkpoint_branch() {
         let mut fixture = Fixture::new();
         let hub = hub();
         let prepared = fixture
@@ -1906,13 +2716,141 @@ mod tests {
                 .unwrap()
                 .unwrap()
                 .state,
-            ApprovalState::Forgotten
+            ApprovalState::ForgottenLocalOnly
         );
         assert_eq!(fixture.store.list().unwrap().len(), 0);
         assert_eq!(
             fixture.store.begin_forget(prepared.action),
             Err(ApprovalError::Forgotten)
         );
+    }
+
+    #[test]
+    fn legacy_plain_unconfirmed_is_conservatively_may_have_committed() {
+        // Older storage could have sent a commit without recording an attempt.
+        // Plain phase "unconfirmed" must never be treated as provably never sent.
+        let device = Uuid::new_v4();
+        let hub = hub();
+        let action = Uuid::new_v4();
+        let metadata = ApprovalMetadata {
+            hub: hub.clone(),
+            destination: module("notes"),
+            label: "Notes".into(),
+            created_at_ms: 1,
+        };
+        let data = StoreData {
+            version: SCHEMA_VERSION,
+            device,
+            records: vec![Record::Unconfirmed {
+                action,
+                local_generation: 2,
+                metadata: metadata.clone(),
+            }],
+        };
+        let json = serde_json::to_value(&data).unwrap();
+        assert_eq!(json["records"][0]["phase"], "unconfirmed");
+        let persistence = FakePersistence::default();
+        persistence.0.borrow_mut().bytes = Some(serde_json::to_vec(&json).unwrap());
+        let mut store = ScopedApprovals::open_with(persistence, FakeVault::default()).unwrap();
+        assert_eq!(
+            store.describe(action).unwrap().unwrap().state,
+            ApprovalState::UnconfirmedCommitAttempted(metadata)
+        );
+        let operation = store.operation(action).unwrap();
+        let review = VerifiedReview {
+            review: Uuid::new_v4(),
+            action,
+            device,
+            machine: hub.machine.clone(),
+            destination: module("notes"),
+            expires_in_secs: 120,
+        };
+        assert_eq!(
+            store.authorize_commit(&operation, &review).map(|_| ()),
+            Err(ApprovalError::Changed)
+        );
+        assert_eq!(
+            store.mark_commit_attempt(action, &operation),
+            Err(ApprovalError::Changed)
+        );
+        // No safe clean cancellation/no-checkpoint finalization.
+        assert_eq!(store.begin_forget(action), Err(ApprovalError::Changed));
+        let pending = store.begin_combined_forget(action).unwrap();
+        assert_eq!(
+            pending,
+            ForgetProgress::Pending {
+                token: None,
+                local_purge_complete: false,
+                hub_revoke_complete: false,
+            }
+        );
+        assert!(pending.local_authority_retired());
+        assert!(pending.remote_status_unresolved());
+        assert!(matches!(
+            store.describe(action).unwrap().unwrap().state,
+            ApprovalState::ForgetPendingCommit(_)
+        ));
+        assert_eq!(store.begin_forget(action), Err(ApprovalError::Forgotten));
+
+        // Older unscoped ForgetPending may derive from an old unmarked
+        // Unconfirmed after a commit was sent; it is likewise conservative.
+        let legacy_pending_device = Uuid::new_v4();
+        let legacy_pending_action = Uuid::new_v4();
+        let legacy_pending = StoreData {
+            version: SCHEMA_VERSION,
+            device: legacy_pending_device,
+            records: vec![Record::ForgetPending {
+                action: legacy_pending_action,
+                local_generation: 3,
+                metadata: ApprovalMetadata {
+                    hub: hub.clone(),
+                    destination: module("notes"),
+                    label: "Old pending".into(),
+                    created_at_ms: 1,
+                },
+                receipt: None,
+                purge_scope: None,
+            }],
+        };
+        let pending_json = serde_json::to_value(&legacy_pending).unwrap();
+        assert_eq!(pending_json["records"][0]["phase"], "forget_pending");
+        let pending_persistence = FakePersistence::default();
+        pending_persistence.0.borrow_mut().bytes = Some(serde_json::to_vec(&pending_json).unwrap());
+        let mut pending_store =
+            ScopedApprovals::open_with(pending_persistence, FakeVault::default()).unwrap();
+        assert!(matches!(
+            pending_store
+                .describe(legacy_pending_action)
+                .unwrap()
+                .unwrap()
+                .state,
+            ApprovalState::ForgetPendingCommit(_)
+        ));
+        assert_eq!(
+            pending_store.begin_forget(legacy_pending_action),
+            Err(ApprovalError::Changed)
+        );
+        assert_eq!(
+            pending_store
+                .begin_combined_forget(legacy_pending_action)
+                .unwrap(),
+            ForgetProgress::Pending {
+                token: None,
+                local_purge_complete: false,
+                hub_revoke_complete: false,
+            }
+        );
+        assert!(matches!(
+            pending_store
+                .describe(legacy_pending_action)
+                .unwrap()
+                .unwrap()
+                .state,
+            ApprovalState::ForgetPendingCommit(_)
+        ));
+        pending_store
+            .begin_forget(legacy_pending_action)
+            .expect_err("pending may-have-committed state cannot legacy-finalize");
     }
 
     #[test]
@@ -2425,7 +3363,7 @@ mod tests {
                 .unwrap()
                 .unwrap()
                 .state,
-            ApprovalState::Forgotten
+            ApprovalState::ForgottenLocalOnly
         );
         assert!(fixture.store.describe(other_action).unwrap().is_some());
 
@@ -2452,7 +3390,7 @@ mod tests {
             other => panic!("expected forget pending with scope, got {other:?}"),
         }
         fixture.persistence.0.borrow_mut().fail_save = true;
-        let completion = PurgeCompletion::completed(&token);
+        let completion = PurgeCompletion::fake_bridge(&token);
         assert_eq!(
             fixture.store.finalize_forget(&token, &completion),
             Err(ApprovalError::StorageUnavailable)
@@ -2477,7 +3415,7 @@ mod tests {
         );
         assert_eq!(
             fixture.store.describe(third_action).unwrap().unwrap().state,
-            ApprovalState::Forgotten
+            ApprovalState::ForgottenLocalOnly
         );
         assert_eq!(
             fixture
@@ -2634,7 +3572,7 @@ mod tests {
         assert_eq!(
             fixture
                 .store
-                .finalize_forget(&stale, &PurgeCompletion::completed(&stale)),
+                .finalize_forget(&stale, &PurgeCompletion::fake_bridge(&stale)),
             Err(ApprovalError::Stale)
         );
         let wrong_device = ForgetToken {
@@ -2644,7 +3582,7 @@ mod tests {
         assert_eq!(
             fixture
                 .store
-                .finalize_forget(&wrong_device, &PurgeCompletion::completed(&wrong_device)),
+                .finalize_forget(&wrong_device, &PurgeCompletion::fake_bridge(&wrong_device)),
             Err(ApprovalError::Changed)
         );
         let wrong_scope = ForgetToken {
@@ -2657,7 +3595,7 @@ mod tests {
         assert_eq!(
             fixture
                 .store
-                .finalize_forget(&wrong_scope, &PurgeCompletion::completed(&wrong_scope)),
+                .finalize_forget(&wrong_scope, &PurgeCompletion::fake_bridge(&wrong_scope)),
             Err(ApprovalError::Changed)
         );
         let wrong_action = ForgetToken {
@@ -2667,13 +3605,13 @@ mod tests {
         assert_eq!(
             fixture
                 .store
-                .finalize_forget(&wrong_action, &PurgeCompletion::completed(&wrong_action)),
+                .finalize_forget(&wrong_action, &PurgeCompletion::fake_bridge(&wrong_action)),
             Err(ApprovalError::NotFound)
         );
         assert_eq!(
             fixture
                 .store
-                .finalize_forget(&token, &PurgeCompletion::completed(&stale)),
+                .finalize_forget(&token, &PurgeCompletion::fake_bridge(&stale)),
             Err(ApprovalError::Changed)
         );
         assert!(matches!(
@@ -2700,7 +3638,7 @@ mod tests {
         assert_eq!(
             fixture
                 .store
-                .finalize_forget(&token, &PurgeCompletion::completed(&stale)),
+                .finalize_forget(&token, &PurgeCompletion::fake_bridge(&stale)),
             Err(ApprovalError::Stale)
         );
         assert_eq!(
@@ -2709,7 +3647,7 @@ mod tests {
         );
         assert_eq!(
             fixture.store.describe(action).unwrap().unwrap().state,
-            ApprovalState::Forgotten
+            ApprovalState::ForgottenLocalOnly
         );
         assert_eq!(fixture.store.list().unwrap().len(), 1);
         fixture.reopen();
@@ -2802,7 +3740,7 @@ mod tests {
                 .unwrap()
                 .unwrap()
                 .state,
-            ApprovalState::Forgotten
+            ApprovalState::ForgottenLocalOnly
         );
         assert!(
             !fixture
@@ -2908,7 +3846,7 @@ mod tests {
                 .unwrap()
                 .unwrap()
                 .state,
-            ApprovalState::Forgotten
+            ApprovalState::ForgottenLocalOnly
         );
         assert!(
             !fixture
@@ -3206,7 +4144,7 @@ mod tests {
             .entries
             .insert(action, credential.clone());
         fixture.vault.0.borrow_mut().fail_delete = true;
-        let completion = PurgeCompletion::completed(&token);
+        let completion = PurgeCompletion::fake_bridge(&token);
         assert_eq!(
             fixture.store.finalize_forget(&token, &completion),
             Err(ApprovalError::CleanupPending)
@@ -3236,7 +4174,7 @@ mod tests {
         assert!(!fixture.vault.0.borrow().entries.contains_key(&action));
         assert_eq!(
             fixture.store.describe(action).unwrap().unwrap().state,
-            ApprovalState::Forgotten
+            ApprovalState::ForgottenLocalOnly
         );
         fixture.reopen();
         assert_eq!(
@@ -3579,7 +4517,7 @@ mod tests {
             reopened.authorize_renew(&operation).map(|_| ()),
             Err(ApprovalError::Forgotten)
         );
-        let completion = PurgeCompletion::completed(&token);
+        let completion = PurgeCompletion::fake_bridge(&token);
         assert_eq!(
             reopened.finalize_forget(&token, &completion),
             Ok(ForgetOutcome::Forgotten)
@@ -3589,7 +4527,7 @@ mod tests {
         let after = ScopedApprovals::open_with(FilePersistence::new(path), vault).unwrap();
         assert_eq!(
             after.describe(prepared.action).unwrap().unwrap().state,
-            ApprovalState::Forgotten
+            ApprovalState::ForgottenLocalOnly
         );
         assert_eq!(after.list().unwrap().len(), 0);
         let _ = std::fs::remove_dir_all(&root);
@@ -3658,5 +4596,499 @@ mod tests {
         let key = keyring_credential_key(action);
         assert_eq!(key, format!("scoped-approval-v1-{action}"));
         assert!(key.len() < 80);
+    }
+
+    #[test]
+    fn combined_forget_persists_revoke_intent_before_credential_and_waits_for_both_halves() {
+        let mut fixture = Fixture::new();
+        let (action, operation, receipt) = prepared_and_remembered(&mut fixture, "notes", "Notes");
+        let secret = fixture
+            .vault
+            .0
+            .borrow()
+            .entries
+            .get(&action)
+            .unwrap()
+            .expose()
+            .to_owned();
+        let progress = fixture.store.begin_combined_forget(action).unwrap();
+        let token = match progress {
+            ForgetProgress::Pending {
+                token: Some(token),
+                local_purge_complete,
+                hub_revoke_complete,
+            } => {
+                assert!(!local_purge_complete);
+                assert!(!hub_revoke_complete);
+                token
+            }
+            other => panic!("expected pending combined Forgot, got {other:?}"),
+        };
+        assert_eq!(token.action(), action);
+        assert_eq!(token.scope().approval, receipt.id);
+        assert_eq!(token.scope().generation, receipt.generation);
+        assert!(!fixture.vault.0.borrow().entries.contains_key(&action));
+        let raw = String::from_utf8(fixture.persistence.0.borrow().bytes.clone().unwrap()).unwrap();
+        assert!(!raw.contains(&secret));
+        assert!(raw.contains("\"phase\":\"forget_pending_revoke\""));
+        assert!(raw.contains(&receipt.id.to_string()));
+        assert!(raw.contains("\"machine\":\"studio\""));
+        assert!(raw.contains(&fixture.store.device().to_string()));
+        assert!(matches!(
+            fixture.store.describe(action).unwrap().unwrap().state,
+            ApprovalState::ForgetPendingRevoke {
+                local_purge_complete: false,
+                hub_revoke_complete: false,
+                ..
+            }
+        ));
+
+        let completion = PurgeCompletion::fake_bridge(&token);
+        // The old local-only finalizer cannot bypass the pending hub revoke and
+        // a late commit receipt cannot resurrect the retired approval.
+        assert_eq!(
+            fixture.store.finalize_forget(&token, &completion),
+            Err(ApprovalError::Changed)
+        );
+        assert_eq!(
+            fixture.store.confirm_receipt(&operation, receipt),
+            Err(ApprovalError::Forgotten)
+        );
+        let wrong_receipt = Receipt {
+            id: Uuid::new_v4(),
+            ..receipt
+        };
+        assert_eq!(
+            fixture.store.confirm_hub_revoke(action, wrong_receipt),
+            Err(ApprovalError::Changed)
+        );
+
+        // Restart while only the durable intent exists (credential already gone).
+        fixture.reopen();
+        assert!(matches!(
+            fixture.store.describe(action).unwrap().unwrap().state,
+            ApprovalState::ForgetPendingRevoke {
+                local_purge_complete: false,
+                hub_revoke_complete: false,
+                ..
+            }
+        ));
+        let target = fixture.store.combined_forget_target(action).unwrap();
+        assert_eq!(target.receipt, Some(receipt));
+        assert_eq!(target.metadata.hub.machine, "studio");
+        assert_eq!(target.metadata.hub.installation, receipt.installation);
+
+        let progress = fixture
+            .store
+            .acknowledge_combined_purge(action, &token, &completion)
+            .unwrap();
+        assert!(matches!(
+            progress,
+            ForgetProgress::Pending {
+                local_purge_complete: true,
+                hub_revoke_complete: false,
+                ..
+            }
+        ));
+        assert_eq!(
+            fixture.store.finalize_forget(&token, &completion),
+            Err(ApprovalError::Changed)
+        );
+        fixture.reopen();
+        assert!(matches!(
+            fixture.store.describe(action).unwrap().unwrap().state,
+            ApprovalState::ForgetPendingRevoke {
+                local_purge_complete: true,
+                hub_revoke_complete: false,
+                ..
+            }
+        ));
+        assert_eq!(
+            fixture.store.confirm_hub_revoke(action, receipt),
+            Ok(ForgetProgress::Forgotten)
+        );
+        assert_eq!(
+            fixture.store.describe(action).unwrap().unwrap().state,
+            ApprovalState::ForgottenRevoked
+        );
+        // Same-scope idempotent retry after restart does not misclassify old
+        // local-only records or reopen authority.
+        fixture.reopen();
+        assert_eq!(
+            fixture.store.begin_combined_forget(action),
+            Ok(ForgetProgress::Forgotten)
+        );
+        assert_eq!(
+            fixture
+                .store
+                .acknowledge_combined_purge(action, &token, &completion),
+            Ok(ForgetProgress::Forgotten)
+        );
+        assert_eq!(
+            fixture.store.confirm_hub_revoke(action, receipt),
+            Ok(ForgetProgress::Forgotten)
+        );
+        assert_eq!(
+            fixture.store.begin_forget(action),
+            Err(ApprovalError::Forgotten)
+        );
+    }
+
+    #[test]
+    fn combined_forget_hub_first_then_local_purge_survives_restart() {
+        let mut fixture = Fixture::new();
+        let (action, _, receipt) = prepared_and_remembered(&mut fixture, "notes", "Notes");
+        let token = match fixture.store.begin_combined_forget(action).unwrap() {
+            ForgetProgress::Pending {
+                token: Some(token), ..
+            } => token,
+            other => panic!("expected pending, got {other:?}"),
+        };
+        assert!(matches!(
+            fixture.store.confirm_hub_revoke(action, receipt),
+            Ok(ForgetProgress::Pending {
+                local_purge_complete: false,
+                hub_revoke_complete: true,
+                ..
+            })
+        ));
+        fixture.reopen();
+        let completion = PurgeCompletion::fake_bridge(&token);
+        assert_eq!(
+            fixture
+                .store
+                .acknowledge_combined_purge(action, &token, &completion),
+            Ok(ForgetProgress::Forgotten)
+        );
+        assert_eq!(
+            fixture.store.describe(action).unwrap().unwrap().state,
+            ApprovalState::ForgottenRevoked
+        );
+    }
+
+    #[test]
+    fn legacy_local_only_tombstones_remain_distinct_and_upgrade_conservatively() {
+        let mut fixture = Fixture::new();
+        let (old_pending, _, _) = prepared_and_remembered(&mut fixture, "old", "Old");
+        let old_token = match fixture.store.begin_forget(old_pending).unwrap() {
+            ForgetBegin::PurgePending(token) => token,
+            other => panic!("expected legacy local pending, got {other:?}"),
+        };
+        let (old_final, _, _) = prepared_and_remembered(&mut fixture, "final", "Final");
+        let old_final_token = match fixture.store.begin_forget(old_final).unwrap() {
+            ForgetBegin::PurgePending(token) => token,
+            other => panic!("expected legacy local pending, got {other:?}"),
+        };
+        assert_eq!(
+            fixture.store.finalize_forget(
+                &old_final_token,
+                &PurgeCompletion::fake_bridge(&old_final_token)
+            ),
+            Ok(ForgetOutcome::Forgotten)
+        );
+        fixture.reopen();
+        assert!(matches!(
+            fixture.store.describe(old_pending).unwrap().unwrap().state,
+            ApprovalState::ForgetPending {
+                receipt: Some(_),
+                purge_scope: Some(_),
+                ..
+            }
+        ));
+        assert_eq!(
+            fixture.store.combined_forget_target(old_pending),
+            Err(ApprovalError::Changed)
+        );
+        // Older local-only finalization is not silently treated as complete
+        // combined Forget with proven hub revocation.
+        assert_eq!(
+            fixture.store.begin_combined_forget(old_final),
+            Err(ApprovalError::ForgottenLocalOnly)
+        );
+        assert_eq!(
+            fixture.store.describe(old_final).unwrap().unwrap().state,
+            ApprovalState::ForgottenLocalOnly
+        );
+        // Explicit combined Forget upgrades the old pending tombstone with the
+        // same local generation, but conservatively requires both halves anew.
+        let upgraded = match fixture.store.begin_combined_forget(old_pending).unwrap() {
+            ForgetProgress::Pending {
+                token: Some(token),
+                local_purge_complete,
+                hub_revoke_complete,
+            } => {
+                assert!(!local_purge_complete);
+                assert!(!hub_revoke_complete);
+                assert_eq!(token, old_token);
+                token
+            }
+            other => panic!("expected upgraded pending, got {other:?}"),
+        };
+        assert!(matches!(
+            fixture.store.describe(old_pending).unwrap().unwrap().state,
+            ApprovalState::ForgetPendingRevoke {
+                local_purge_complete: false,
+                hub_revoke_complete: false,
+                ..
+            }
+        ));
+        assert_eq!(
+            fixture
+                .store
+                .finalize_forget(&upgraded, &PurgeCompletion::fake_bridge(&upgraded)),
+            Err(ApprovalError::Changed)
+        );
+    }
+
+    #[test]
+    fn combined_forget_retains_pending_if_initial_credential_delete_and_final_cleanup_fail() {
+        let mut fixture = Fixture::new();
+        let (action, operation, receipt) = prepared_and_remembered(&mut fixture, "notes", "Notes");
+        fixture.vault.0.borrow_mut().fail_delete = true;
+        let token = match fixture.store.begin_combined_forget(action).unwrap() {
+            ForgetProgress::Pending {
+                token: Some(token), ..
+            } => token,
+            other => panic!("expected pending, got {other:?}"),
+        };
+        assert!(fixture.vault.0.borrow().entries.contains_key(&action));
+        // Authority is gone despite the keychain cleanup failure.
+        assert!(matches!(
+            fixture.store.authorize_renew(&operation),
+            Err(ApprovalError::Forgotten)
+        ));
+        let completion = PurgeCompletion::fake_bridge(&token);
+        assert_eq!(
+            fixture
+                .store
+                .acknowledge_combined_purge(action, &token, &completion)
+                .unwrap(),
+            ForgetProgress::Pending {
+                token: Some(token.clone()),
+                local_purge_complete: true,
+                hub_revoke_complete: false
+            }
+        );
+        assert_eq!(
+            fixture.store.confirm_hub_revoke(action, receipt),
+            Err(ApprovalError::CleanupPending)
+        );
+        assert!(matches!(
+            fixture.store.describe(action).unwrap().unwrap().state,
+            ApprovalState::ForgetPendingRevoke {
+                local_purge_complete: true,
+                hub_revoke_complete: true,
+                ..
+            }
+        ));
+        fixture.vault.0.borrow_mut().fail_delete = false;
+        fixture.reopen();
+        assert_eq!(
+            fixture.store.begin_combined_forget(action),
+            Ok(ForgetProgress::Forgotten)
+        );
+        assert!(!fixture.vault.0.borrow().entries.contains_key(&action));
+        assert_eq!(
+            fixture.store.describe(action).unwrap().unwrap().state,
+            ApprovalState::ForgottenRevoked
+        );
+    }
+
+    #[test]
+    fn combined_forget_intent_save_commits_before_credential_delete() {
+        let events = Rc::new(RefCell::new(Vec::<&'static str>::new()));
+
+        #[derive(Clone)]
+        struct OrderedPersistence {
+            inner: FakePersistence,
+            events: Rc<RefCell<Vec<&'static str>>>,
+        }
+        impl ApprovalPersistence for OrderedPersistence {
+            fn load(&mut self) -> Result<Option<Vec<u8>>, PersistenceError> {
+                self.inner.load()
+            }
+            fn save(&mut self, bytes: &[u8]) -> Result<(), PersistenceError> {
+                self.events.borrow_mut().push("save");
+                self.inner.save(bytes)
+            }
+        }
+
+        #[derive(Clone)]
+        struct OrderedVault {
+            inner: FakeVault,
+            events: Rc<RefCell<Vec<&'static str>>>,
+        }
+        impl CredentialVault for OrderedVault {
+            fn store(
+                &mut self,
+                action: Uuid,
+                credential: &SecretCredential,
+            ) -> Result<(), VaultError> {
+                self.inner.store(action, credential)
+            }
+            fn load(&mut self, action: Uuid) -> Result<Option<SecretCredential>, VaultError> {
+                self.inner.load(action)
+            }
+            fn delete(&mut self, action: Uuid) -> Result<(), VaultError> {
+                self.events.borrow_mut().push("delete");
+                self.inner.delete(action)
+            }
+        }
+
+        let persistence = OrderedPersistence {
+            inner: FakePersistence::default(),
+            events: events.clone(),
+        };
+        let vault = OrderedVault {
+            inner: FakeVault::default(),
+            events: events.clone(),
+        };
+        let mut store = ScopedApprovals::open_with(persistence, vault).unwrap();
+        let hub = HubIdentity {
+            machine: "studio".into(),
+            installation: Uuid::new_v4(),
+        };
+        let prepared = store
+            .prepare(hub.clone(), module("notes"), "Notes".into())
+            .unwrap();
+        let operation = store.operation(prepared.action).unwrap();
+        let review = VerifiedReview {
+            review: Uuid::new_v4(),
+            action: prepared.action,
+            device: store.device(),
+            machine: hub.machine.clone(),
+            destination: module("notes"),
+            expires_in_secs: 120,
+        };
+        let _ = store.authorize_commit(&operation, &review).unwrap();
+        store
+            .confirm_receipt(&operation, receipt_for(&hub, prepared.action))
+            .unwrap();
+        events.borrow_mut().clear();
+        assert!(matches!(
+            store.begin_combined_forget(prepared.action),
+            Ok(ForgetProgress::Pending { .. })
+        ));
+        assert_eq!(*events.borrow(), vec!["save", "delete"]);
+    }
+
+    #[test]
+    fn commit_attempt_marker_survives_restart_and_receiptless_forget_requires_receipt_reconciliation()
+     {
+        fn attempted(fixture: &mut Fixture) -> (Uuid, Operation, Receipt) {
+            let hub = hub();
+            let prepared = fixture
+                .store
+                .prepare(hub.clone(), module("notes"), "Notes".into())
+                .unwrap();
+            let operation = fixture.store.operation(prepared.action).unwrap();
+            let review = VerifiedReview {
+                review: Uuid::new_v4(),
+                action: prepared.action,
+                device: fixture.store.device(),
+                machine: hub.machine.clone(),
+                destination: module("notes"),
+                expires_in_secs: 120,
+            };
+            let _ = fixture.store.authorize_commit(&operation, &review).unwrap();
+            let attempted = fixture
+                .store
+                .mark_commit_attempt(prepared.action, &operation)
+                .unwrap();
+            assert_ne!(attempted, operation);
+            (
+                prepared.action,
+                attempted,
+                receipt_for(&hub, prepared.action),
+            )
+        }
+
+        // Receipt eventually discovered by exact-action reconciliation.
+        let mut fixture = Fixture::new();
+        let (action, _operation, receipt) = attempted(&mut fixture);
+        assert!(matches!(
+            fixture.store.describe(action).unwrap().unwrap().state,
+            ApprovalState::UnconfirmedCommitAttempted(_)
+        ));
+        fixture.reopen();
+        assert!(matches!(
+            fixture.store.describe(action).unwrap().unwrap().state,
+            ApprovalState::UnconfirmedCommitAttempted(_)
+        ));
+        let pending = fixture.store.begin_combined_forget(action).unwrap();
+        assert!(matches!(
+            pending,
+            ForgetProgress::Pending {
+                token: None,
+                local_purge_complete: false,
+                hub_revoke_complete: false
+            }
+        ));
+        assert!(matches!(
+            fixture.store.describe(action).unwrap().unwrap().state,
+            ApprovalState::ForgetPendingCommit(_)
+        ));
+        assert!(fixture.store.retired.contains(&action));
+        assert!(fixture.vault.0.borrow().entries.is_empty());
+        // Old local-only finalizers cannot bypass receipt-less pending state.
+        assert_eq!(
+            fixture.store.begin_forget(action),
+            Err(ApprovalError::Forgotten)
+        );
+        fixture.reopen();
+        let adopted = fixture
+            .store
+            .adopt_combined_receipt(action, receipt)
+            .unwrap();
+        let token = match adopted {
+            ForgetProgress::Pending {
+                token: Some(token),
+                local_purge_complete: false,
+                hub_revoke_complete: false,
+            } => token,
+            other => panic!("expected adopted exact pending token, got {other:?}"),
+        };
+        assert_eq!(token.scope().approval, receipt.id);
+        assert_eq!(token.scope().generation, receipt.generation);
+        let completion = PurgeCompletion::fake_bridge(&token);
+        fixture
+            .store
+            .acknowledge_combined_purge(action, &token, &completion)
+            .unwrap();
+        assert_eq!(
+            fixture.store.confirm_hub_revoke(action, receipt),
+            Ok(ForgetProgress::Forgotten)
+        );
+        assert_eq!(
+            fixture.store.describe(action).unwrap().unwrap().state,
+            ApprovalState::ForgottenRevoked
+        );
+
+        // A late post-network commit receipt can repair a receipt-less pending
+        // Forget after restart and adopts the exact receipt/scope.
+        let mut fixture = Fixture::new();
+        let (action, operation, receipt) = attempted(&mut fixture);
+        let pending = fixture.store.begin_combined_forget(action).unwrap();
+        assert!(pending.local_authority_retired());
+        assert!(pending.remote_status_unresolved());
+        assert!(matches!(
+            fixture.store.describe(action).unwrap().unwrap().state,
+            ApprovalState::ForgetPendingCommit(_)
+        ));
+        fixture.reopen();
+        let outcome = fixture
+            .store
+            .record_commit_receipt(action, &operation, receipt)
+            .unwrap();
+        assert!(matches!(outcome, CommitReceiptOutcome::ForgetPending(_)));
+        assert!(matches!(
+            fixture.store.describe(action).unwrap().unwrap().state,
+            ApprovalState::ForgetPendingRevoke {
+                local_purge_complete: false,
+                hub_revoke_complete: false,
+                receipt: r,
+                ..
+            } if r == receipt
+        ));
     }
 }

@@ -168,6 +168,52 @@ later release automatically: a readiness review will precede publication.
 There is no need to ask about release timing again during development, and
 this batch remains unpushed pending parent review.
 
+## D012 — Forget clears local work and revokes the hub approval
+
+**Accepted by the owner, 31 December 2026.**
+
+Explicit user Forget of a remembered approval clears the affected local drafts
+and remembered access and revokes the corresponding hub approval. If the hub
+or native Home authentication is offline, the local concealment/retirement and
+pending server revoke remain visible and retryable; never report all done until
+both the local durable purge and the matching hub revocation are verified
+(directly or through a matching already-revoked list record). Closing a view is
+not Forget and preserves the approval and drafts. Ordinary lease expiry or an
+ambiguous 401/403 is not proof of revocation or Forget.
+
+Implications:
+
+- Persist the exact immutable receipt/hub/device/scope and pending server-revoke
+  intent before credential/authority removal; do not widen authority while
+  retrying.
+- Local purge and remote revoke proceed independently; one failing does not
+  prevent immediate local retire/conceal or the other cleanup half.
+- Retry uses fresh verified local identity and native Home auth; lost revoke
+  responses are reconciled through the matching list before any further revoke
+  mutation, respecting the endpoint's idempotency.
+- A commit request may have succeeded even when its response is lost, and a
+  server-side commit can survive response loss/process restart and become
+  visible later. The may-have-committed intent must be durable before sending
+  the commit, and combined Forget preserves exact action/hub/device/destination
+  reconciliation across restart without inventing a receipt. An absent list,
+  elapsed time or empty in-memory tracking never proves no hub approval exists;
+  receipt-less combined Forget stays visibly and durably Pending with local
+  authority retired and remote status unresolved. Later retries adopt an exact
+  receipt, revoke it, and complete the exact purge; no blind commit replay and
+  no timer-based or local-only proof of absence is allowed. If a commit never
+  reached the hub but cannot be proven never sent, the record remains Pending
+  until a future authoritative hub cancellation action is designed; an absent
+  list must not be reported as complete. Only an explicit durable known-never-
+  sent marker permits clean cancellation before commit; older unmarked plain
+  `Unconfirmed` storage is conservatively may-have-committed.
+- Older local-only pending tombstones remain pending/distinct and are upgraded
+  conservatively when retained hub metadata suffices; older local-only final
+  records are presented distinctly and never silently classified as completed
+  combined Forget. The existing internal local-only foundation/coordinator
+  methods remain building blocks, not the user Forget operation.
+- Native UI/window/bridge wiring remains a later bounded batch; no UI capability
+  or completion is claimed from the JS scoped-host generic concealed signal.
+
 ## Decisions still needed
 
 - Final supported mobile/PWA transport matrix, informed by physical-device
