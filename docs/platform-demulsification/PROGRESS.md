@@ -1549,3 +1549,61 @@ Verification (logs under `/tmp/opencode/native-unified-forget*`):
   (existing platform/soak/Tailscale ignored tests). No hub API, Kit, Website,
   pin, UI or native bridge file changed. No commit/push/release/service work was
   performed and no background processes remain.
+
+## 31 December 2026 — coordinator-hosted scoped redemption + read-only proof prerequisite
+
+This separate local batch follows accepted D012 commit
+`53b6c6f00969d1df726b1ff84e63eaf23b84a61e`; it changes only
+`approval_coordinator.rs` plus this progress record. No hub API, Kit, Website,
+pin, UI, native jar/listener/window bridge or release action is added.
+
+`ApprovalCoordinator::redeem_renewal_for_host(grant, window_intent)` is the
+crate-private production-transport seam for the future native scoped host:
+
+- It validates window intent, grant/lease deadlines, fresh local identity,
+  current operation/profile/Remembered metadata and derived purge scope, then
+  consumes the one-time grant immediately before a single cookie-free scoped
+  page redemption. The dedicated `page_client` has redirects/proxies disabled
+  and no cookie store; redemption sends only `X-Orqella`, exact
+  `X-Orqella-Page-Host` and the one-time code in `/` query. Only Core's exact
+  `303 See Other`, single `Location: /`, and single strictly shaped
+  `Set-Cookie: orqella_app_access=<32 lower hex>; Path=/; HttpOnly;
+  SameSite=Strict` are accepted. Missing/duplicate Location, malformed/multiple
+  cookies, unexpected redirects/statuses, uncertainty and proof mismatches fail
+  closed with the grant consumed and no replay.
+- The page cookie is captured native-only (`SealedPageCookie`); the returned
+  `SealedPageLease` candidate is crate-private, non-Clone, non-Serializable and
+  Debug-redacted. It binds exact page host/cookie, hub, device, destination,
+  receipt, derived purge scope, recovery owner/binding, session revision, window
+  intent, connection generation and lease expiry. No JS/renderer or activation
+  path can read it yet.
+- Read-only proof follows actual Core scoped handlers: `/__orqella/session`
+  revision, revision-bound `/api/v1/info`, local module inventory,
+  `/api/v1/views/recovery` owner+exact purge scope, then
+  `/api/v1/views/module/recovery` exact target/instance/grants+owner/binding+
+  exact scope, then a stable second session revision. Every proof request sends
+  only the sealed page cookie, exact page-host header and revision where
+  required (never Home bootstrap/session cookie or Authorization), with bounded
+  bodies. Authority is rechecked after every awaited stage; a final
+  `lease_expires_at` check runs after all proof awaits immediately before
+  returning a candidate. Forget/profile change/invalid proof discards the
+  cookie and keeps I/O blocked.
+- Parent independently ran 6 redemption tests on the reviewed revision. Latest
+  minor fixes added a deterministic injected-clock held-proof expiry test, a
+  table-driven fake-daemon rejection matrix for revision changes, info
+  machine/owner/binding/module-scope/scope/module-shape faults, and
+  missing/duplicate Location, and joined the aborted server task in the
+  uncertainty test.
+
+Verification (logs `/tmp/opencode/native-scoped-redemption*`):
+
+- Coordinator `approval_coordinator::tests`: **32 passed, 1 ignored**; 8 new
+  redemption/proof tests (including deterministic held-proof expiry and
+  joined-server uncertainty) pass. The ignored test is the env-gated disposable
+  real-daemon journey; run manually against a temporary daemon/module with no
+  user data or keychain: **1 passed**.
+- `cargo fmt --all --check` and strict workspace Clippy
+  (`cargo clippy --workspace --all-targets -- -D warnings`) passed.
+- Full `cargo test --workspace` in `client`: **165 passed, 0 failed, 5 ignored**
+  (existing platform/soak/Tailscale ignored tests). No push/release/paid
+  CI/subagent/service restart/user keychain mutation or leftover background job.

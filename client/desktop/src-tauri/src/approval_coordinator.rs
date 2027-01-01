@@ -23,7 +23,7 @@
 use super::scoped_approvals::{
     ApprovalError, ApprovalPersistence, ApprovalState, CommitReceiptOutcome, CredentialVault,
     Destination, FilePersistence, ForgetBegin, ForgetProgress, ForgetRetryTarget, ForgetToken,
-    HubIdentity, KeyringVault, Operation, PurgeCompletion, Receipt, ReconcileOutcome,
+    HubIdentity, KeyringVault, Operation, PurgeCompletion, PurgeScope, Receipt, ReconcileOutcome,
     ScopedApprovals, VerifiedApproval, VerifiedReview,
 };
 use serde::de::DeserializeOwned;
@@ -247,6 +247,7 @@ pub struct NativeRenewalGrant {
     title: String,
     code: String,
     deadline: Instant,
+    lease_expires_at: Instant,
 }
 
 impl NativeRenewalGrant {
@@ -288,6 +289,10 @@ impl NativeRenewalGrant {
 
     pub fn deadline(&self) -> Instant {
         self.deadline
+    }
+
+    pub fn lease_expires_at(&self) -> Instant {
+        self.lease_expires_at
     }
 
     pub fn remaining(&self) -> Duration {
@@ -360,6 +365,127 @@ impl fmt::Debug for NativeRedemptionRequest {
     }
 }
 
+/// Native-only sealed page cookie captured from the single scoped-page
+/// redemption response. It is never serializable, cloneable, logged or placed
+/// in Debug output. Future native jar code may read it only server-side.
+struct SealedPageCookie(String);
+
+struct ScopedPageRequestContext<'a> {
+    page_host: &'a str,
+    cookie: &'a SealedPageCookie,
+    revision: Option<&'a str>,
+}
+
+impl SealedPageCookie {
+    fn expose_pair(&self) -> &str {
+        &self.0
+    }
+}
+
+impl fmt::Debug for SealedPageCookie {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("[redacted]")
+    }
+}
+
+/// Opaque sealed candidate page lease returned only by
+/// `redeem_renewal_for_host`. It binds the native-only page cookie to exact
+/// hub/device/destination/receipt/purge scope, recovery owner/binding and the
+/// session revision verified by read-only proof. It is not the active lease
+/// and cannot be serialized or cloned into a renderer; future activation is a
+/// separate coordinator/native-jar CAS.
+pub(crate) struct SealedPageLease {
+    page_host: String,
+    cookie: SealedPageCookie,
+    hub: HubIdentity,
+    device: Uuid,
+    destination: Destination,
+    receipt: Receipt,
+    purge_scope: PurgeScope,
+    owner: String,
+    binding: String,
+    session_revision: String,
+    window_intent: WindowIntentId,
+    connection_generation: u64,
+    lease_expires_at: Instant,
+}
+
+impl SealedPageLease {
+    pub(crate) fn page_host(&self) -> &str {
+        &self.page_host
+    }
+
+    /// Only future native server-side jar/proxy code may read this sealed page
+    /// cookie pair. It must never be sent to JS, serialized or logged.
+    pub(crate) fn native_page_cookie(&self) -> &str {
+        self.cookie.expose_pair()
+    }
+
+    pub(crate) fn hub(&self) -> &HubIdentity {
+        &self.hub
+    }
+
+    pub(crate) fn device(&self) -> Uuid {
+        self.device
+    }
+
+    pub(crate) fn destination(&self) -> &Destination {
+        &self.destination
+    }
+
+    pub(crate) fn receipt(&self) -> Receipt {
+        self.receipt
+    }
+
+    pub(crate) fn purge_scope(&self) -> &PurgeScope {
+        &self.purge_scope
+    }
+
+    pub(crate) fn owner(&self) -> &str {
+        &self.owner
+    }
+
+    pub(crate) fn binding(&self) -> &str {
+        &self.binding
+    }
+
+    pub(crate) fn session_revision(&self) -> &str {
+        &self.session_revision
+    }
+
+    pub(crate) fn window_intent(&self) -> WindowIntentId {
+        self.window_intent
+    }
+
+    pub(crate) fn connection_generation(&self) -> u64 {
+        self.connection_generation
+    }
+
+    pub(crate) fn lease_expires_at(&self) -> Instant {
+        self.lease_expires_at
+    }
+}
+
+impl fmt::Debug for SealedPageLease {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SealedPageLease")
+            .field("page_host", &self.page_host)
+            .field("cookie", &"[redacted]")
+            .field("hub", &self.hub)
+            .field("device", &self.device)
+            .field("destination", &self.destination)
+            .field("receipt", &self.receipt)
+            .field("purge_scope", &self.purge_scope)
+            .field("owner", &self.owner)
+            .field("binding", &self.binding)
+            .field("session_revision", &self.session_revision)
+            .field("window_intent", &self.window_intent)
+            .field("connection_generation", &self.connection_generation)
+            .field("lease_expires_at", &self.lease_expires_at)
+            .finish()
+    }
+}
+
 impl fmt::Debug for NativeRenewalGrant {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("NativeRenewalGrant")
@@ -373,6 +499,7 @@ impl fmt::Debug for NativeRenewalGrant {
             .field("origin", &self.origin)
             .field("title", &self.title)
             .field("deadline", &self.deadline)
+            .field("lease_expires_at", &self.lease_expires_at)
             .field("code", &"[redacted]")
             .finish()
     }
@@ -543,6 +670,85 @@ struct ListedCardDto {
     target: ListedTargetDto,
     module: String,
     approval: String,
+}
+
+const MAX_SCOPED_PAGE_INFO_RESPONSE: usize = 64 * 1024;
+const MAX_SCOPED_PAGE_MODULES_RESPONSE: usize = 8 * 1024 * 1024;
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ScopedSessionDto {
+    privileged: bool,
+    dashboard: bool,
+    session_revision: Option<String>,
+    #[serde(default)]
+    reconnect_required: Option<bool>,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+struct ScopedInfoDto {
+    config: ScopedInfoConfigDto,
+    page: ScopedInfoPageDto,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ScopedInfoConfigDto {
+    machine_id: String,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ScopedInfoPageDto {
+    module: String,
+    node: String,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+struct ScopedModuleRowDto {
+    id: String,
+    enabled: bool,
+    has_page: bool,
+    instance_id: Option<Uuid>,
+    grant_ids: BTreeMap<String, Uuid>,
+    #[serde(default)]
+    remote_node: Option<String>,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ScopedOwnerRecoveryDto {
+    owner: String,
+    #[serde(rename = "purgeScope")]
+    purge_scope: PurgeScope,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ScopedModuleRecoveryDto {
+    owner: String,
+    binding: String,
+    #[serde(rename = "purgeScope")]
+    purge_scope: PurgeScope,
+}
+
+#[derive(Serialize)]
+struct ScopedRecoveryTargetDto {
+    node: &'static str,
+    machine: String,
+    module: String,
+}
+
+#[derive(Serialize)]
+struct ScopedRecoveryExpectedDto {
+    instance: Uuid,
+    grants: BTreeMap<String, Uuid>,
+}
+
+#[derive(Serialize)]
+struct ScopedRecoveryRequestDto {
+    target: ScopedRecoveryTargetDto,
+    expected: ScopedRecoveryExpectedDto,
 }
 
 /// Response DTOs exposed to the transport boundary; semantic validation stays
@@ -750,6 +956,7 @@ pub struct LocalDaemonTransport<C: LocalConnectionProbe> {
     bootstrap_token: Box<dyn Fn() -> Option<String> + Send + Sync>,
     home_client: reqwest::Client,
     renew_client: reqwest::Client,
+    page_client: reqwest::Client,
     home_session: Mutex<Option<HomeSessionState>>,
 }
 
@@ -761,12 +968,14 @@ impl<C: LocalConnectionProbe> LocalDaemonTransport<C> {
     ) -> Result<Self, CoordinatorError> {
         let home_client = build_local_client().map_err(|_| CoordinatorError::LocalUnavailable)?;
         let renew_client = build_local_client().map_err(|_| CoordinatorError::LocalUnavailable)?;
+        let page_client = build_local_client().map_err(|_| CoordinatorError::LocalUnavailable)?;
         Ok(Self {
             probe,
             base_url: Box::new(base_url),
             bootstrap_token: Box::new(bootstrap_token),
             home_client,
             renew_client,
+            page_client,
             home_session: Mutex::new(None),
         })
     }
@@ -991,6 +1200,220 @@ impl<C: LocalConnectionProbe> LocalDaemonTransport<C> {
         )
         .await
     }
+
+    async fn redeem_scoped_page(
+        &self,
+        identity: &VerifiedLocalIdentity,
+        page_host: &str,
+        code: &str,
+    ) -> Result<SealedPageCookie, LocalCallError> {
+        self.ensure_current(identity)?;
+        let url = format!("{}/?__orqella_access={}", self.base(), code);
+        let response = self
+            .page_client
+            .get(url)
+            .header("x-orqella", "1")
+            .header("x-orqella-page-host", page_host)
+            .send()
+            .await
+            .map_err(|_| LocalCallError::Uncertain)?;
+        let status = response.status();
+        if status != reqwest::StatusCode::SEE_OTHER {
+            if status.is_redirection() {
+                return Err(LocalCallError::RedirectBlocked);
+            }
+            return Err(match status {
+                reqwest::StatusCode::UNAUTHORIZED => LocalCallError::Unauthorized,
+                _ if status.is_success() => LocalCallError::InvalidResponse,
+                _ => LocalCallError::Status(status.as_u16()),
+            });
+        }
+        let mut locations = response.headers().get_all(reqwest::header::LOCATION).iter();
+        let Some(location) = locations.next() else {
+            return Err(LocalCallError::RedirectBlocked);
+        };
+        if locations.next().is_some() || location.to_str().ok() != Some("/") {
+            return Err(LocalCallError::RedirectBlocked);
+        }
+        let cookie = parse_scoped_page_cookie(response.headers())?;
+        let _ = bounded_body(response, MAX_SMALL_RESPONSE).await?;
+        Ok(cookie)
+    }
+
+    async fn scoped_page_json<T: DeserializeOwned>(
+        &self,
+        method: reqwest::Method,
+        path: &str,
+        context: ScopedPageRequestContext<'_>,
+        body: Option<Vec<u8>>,
+        max: usize,
+    ) -> Result<T, LocalCallError> {
+        let mut headers = vec![
+            ("x-orqella", "1".to_owned()),
+            ("x-orqella-page-host", context.page_host.to_owned()),
+            ("cookie", context.cookie.expose_pair().to_owned()),
+        ];
+        if let Some(revision) = context.revision {
+            headers.push(("x-orqella-session-revision", revision.to_owned()));
+        }
+        let bytes = execute_local(
+            &self.page_client,
+            method,
+            format!("{}{}", self.base(), path),
+            headers,
+            body,
+            max,
+        )
+        .await?;
+        parse_json(&bytes)
+    }
+
+    async fn scoped_page_session(
+        &self,
+        page_host: &str,
+        cookie: &SealedPageCookie,
+    ) -> Result<ScopedSessionDto, LocalCallError> {
+        self.scoped_page_json(
+            reqwest::Method::GET,
+            "/__orqella/session",
+            ScopedPageRequestContext {
+                page_host,
+                cookie,
+                revision: None,
+            },
+            None,
+            MAX_SMALL_RESPONSE,
+        )
+        .await
+    }
+
+    async fn scoped_page_info(
+        &self,
+        page_host: &str,
+        cookie: &SealedPageCookie,
+        revision: &str,
+    ) -> Result<ScopedInfoDto, LocalCallError> {
+        self.scoped_page_json(
+            reqwest::Method::GET,
+            "/api/v1/info",
+            ScopedPageRequestContext {
+                page_host,
+                cookie,
+                revision: Some(revision),
+            },
+            None,
+            MAX_SCOPED_PAGE_INFO_RESPONSE,
+        )
+        .await
+    }
+
+    async fn scoped_page_modules(
+        &self,
+        page_host: &str,
+        cookie: &SealedPageCookie,
+        revision: &str,
+    ) -> Result<Vec<ScopedModuleRowDto>, LocalCallError> {
+        self.scoped_page_json(
+            reqwest::Method::GET,
+            "/api/v1/nodes/local/modules",
+            ScopedPageRequestContext {
+                page_host,
+                cookie,
+                revision: Some(revision),
+            },
+            None,
+            MAX_SCOPED_PAGE_MODULES_RESPONSE,
+        )
+        .await
+    }
+
+    async fn scoped_page_recovery(
+        &self,
+        page_host: &str,
+        cookie: &SealedPageCookie,
+        revision: &str,
+    ) -> Result<ScopedOwnerRecoveryDto, LocalCallError> {
+        self.scoped_page_json(
+            reqwest::Method::GET,
+            "/api/v1/views/recovery",
+            ScopedPageRequestContext {
+                page_host,
+                cookie,
+                revision: Some(revision),
+            },
+            None,
+            MAX_SMALL_RESPONSE,
+        )
+        .await
+    }
+
+    async fn scoped_page_module_recovery(
+        &self,
+        page_host: &str,
+        cookie: &SealedPageCookie,
+        revision: &str,
+        request: &ScopedRecoveryRequestDto,
+    ) -> Result<ScopedModuleRecoveryDto, LocalCallError> {
+        let body = serialize_json(request)?;
+        self.scoped_page_json(
+            reqwest::Method::POST,
+            "/api/v1/views/module/recovery",
+            ScopedPageRequestContext {
+                page_host,
+                cookie,
+                revision: Some(revision),
+            },
+            Some(body),
+            MAX_SMALL_RESPONSE,
+        )
+        .await
+    }
+}
+
+fn parse_scoped_page_cookie(
+    headers: &reqwest::header::HeaderMap,
+) -> Result<SealedPageCookie, LocalCallError> {
+    let mut values = headers.get_all(reqwest::header::SET_COOKIE).iter();
+    let Some(value) = values.next() else {
+        return Err(LocalCallError::InvalidResponse);
+    };
+    if values.next().is_some() {
+        return Err(LocalCallError::InvalidResponse);
+    }
+    let value = value
+        .to_str()
+        .map_err(|_| LocalCallError::InvalidResponse)?;
+    if value.is_empty()
+        || value.len() > 512
+        || value
+            .bytes()
+            .any(|byte| byte.is_ascii_control() || byte == b',')
+    {
+        return Err(LocalCallError::InvalidResponse);
+    }
+    let mut parts = value.split(';');
+    let pair = parts.next().ok_or(LocalCallError::InvalidResponse)?.trim();
+    let token = pair
+        .strip_prefix("orqella_app_access=")
+        .ok_or(LocalCallError::InvalidResponse)?;
+    if !valid_hex_component(token, 32) {
+        return Err(LocalCallError::InvalidResponse);
+    }
+    let mut path = false;
+    let mut http_only = false;
+    let mut same_site = false;
+    for part in parts {
+        match part.trim() {
+            "Path=/" if !path => path = true,
+            "HttpOnly" if !http_only => http_only = true,
+            "SameSite=Strict" if !same_site => same_site = true,
+            _ => return Err(LocalCallError::InvalidResponse),
+        }
+    }
+    if !path || !http_only || !same_site {
+        return Err(LocalCallError::InvalidResponse);
+    }
+    Ok(SealedPageCookie(pair.to_owned()))
 }
 
 fn build_local_client() -> Result<reqwest::Client, ()> {
@@ -2003,6 +2426,7 @@ impl<P: ApprovalPersistence, V: CredentialVault, T: LocalHubTransport>
         };
         let (title, origin, code, expires_in_secs) = validate_renew_reply(&reply, &destination)?;
         let deadline = renew_started + Duration::from_secs(expires_in_secs);
+        let lease_expires_at = renew_started + Duration::from_secs(LEASE_EXPIRES_SECS);
         if self.now() >= deadline {
             return Err(CoordinatorError::GrantExpired);
         }
@@ -2038,6 +2462,7 @@ impl<P: ApprovalPersistence, V: CredentialVault, T: LocalHubTransport>
             title,
             code,
             deadline,
+            lease_expires_at,
         })
     }
 
@@ -2106,6 +2531,64 @@ impl<P: ApprovalPersistence, V: CredentialVault, T: LocalHubTransport>
             code: grant.code.clone(),
             deadline: grant.deadline,
         })
+    }
+
+    fn validate_redemption_authority_in_state(
+        &self,
+        state: &CoordinatorState<P, V>,
+        grant: &NativeRenewalGrant,
+        window_intent: WindowIntentId,
+        verified: &VerifiedLocalIdentity,
+        check_deadline: bool,
+    ) -> Result<PurgeScope, CoordinatorError> {
+        if window_intent != grant.window_intent {
+            return Err(CoordinatorError::GrantWindowMismatch);
+        }
+        if check_deadline && self.now() >= grant.deadline {
+            return Err(CoordinatorError::GrantExpired);
+        }
+        self.ensure_current(verified)?;
+        if grant.connection_generation != verified.profile_generation
+            || grant.hub.machine != verified.machine
+            || grant.hub.installation != verified.installation
+        {
+            return Err(CoordinatorError::ConnectionChanged);
+        }
+        state.store.validate_operation(&grant.operation)?;
+        let summary = state
+            .store
+            .describe(grant.action())?
+            .ok_or(CoordinatorError::NotFound)?;
+        match summary.state {
+            ApprovalState::Remembered {
+                metadata,
+                receipt,
+                purge_scope,
+            } if metadata.hub == grant.hub
+                && metadata.destination == grant.destination
+                && receipt == grant.receipt
+                && grant.device == state.store.device()
+                && purge_scope.version == 1
+                && purge_scope.installation == verified.installation
+                && purge_scope.device == grant.device
+                && purge_scope.approval == receipt.id
+                && purge_scope.generation == receipt.generation
+                && purge_scope.destination == grant.destination =>
+            {
+                Ok(purge_scope)
+            }
+            _ => Err(CoordinatorError::Changed),
+        }
+    }
+
+    fn revalidate_redemption_authority(
+        &self,
+        grant: &NativeRenewalGrant,
+        window_intent: WindowIntentId,
+        verified: &VerifiedLocalIdentity,
+    ) -> Result<PurgeScope, CoordinatorError> {
+        let state = self.lock_state();
+        self.validate_redemption_authority_in_state(&state, grant, window_intent, verified, false)
     }
 
     async fn fresh_identity(
@@ -2180,6 +2663,175 @@ impl
         let probe = DesktopLocalConnection::new(snapshot);
         let transport = LocalDaemonTransport::production(probe)?;
         Self::open_with(persistence, vault, transport)
+    }
+}
+
+impl<P: ApprovalPersistence, V: CredentialVault, C: LocalConnectionProbe>
+    ApprovalCoordinator<P, V, LocalDaemonTransport<C>>
+{
+    /// Coordinator-owned native-host redemption prerequisite. Consumes the
+    /// opaque renewal grant exactly once after fresh identity/current
+    /// operation/window/deadline checks, performs at most one cookie-free
+    /// scoped-page redemption, captures the page cookie native-only, and then
+    /// runs a read-only revision-bound session/info/module-recovery proof.
+    /// Authority is rechecked after every awaited stage. The returned sealed
+    /// lease is only a candidate; no activation or renderer exposure occurs.
+    pub(crate) async fn redeem_renewal_for_host(
+        &self,
+        grant: &NativeRenewalGrant,
+        window_intent: WindowIntentId,
+    ) -> Result<SealedPageLease, CoordinatorError> {
+        if window_intent != grant.window_intent {
+            return Err(CoordinatorError::GrantWindowMismatch);
+        }
+        if self.now() >= grant.deadline {
+            return Err(CoordinatorError::GrantExpired);
+        }
+        if self.now() >= grant.lease_expires_at {
+            return Err(CoordinatorError::GrantExpired);
+        }
+        let page_host = scoped_page_host(&grant.origin)
+            .ok_or(CoordinatorError::InvalidResponse)?
+            .to_owned();
+        {
+            let state = self.lock_state();
+            if state.consumed_grants.contains_key(&grant.id) {
+                return Err(CoordinatorError::GrantConsumed);
+            }
+        }
+        let (_snapshot, verified) = self.fresh_identity().await?;
+        {
+            let mut state = self.lock_state();
+            if state.consumed_grants.contains_key(&grant.id) {
+                return Err(CoordinatorError::GrantConsumed);
+            }
+            let _ = self.validate_redemption_authority_in_state(
+                &state,
+                grant,
+                window_intent,
+                &verified,
+                true,
+            )?;
+            if self.now() >= grant.lease_expires_at {
+                return Err(CoordinatorError::GrantExpired);
+            }
+            // Consume immediately before the one allowed redemption request.
+            // Every failure/uncertainty after this point leaves the grant
+            // consumed with no automatic replay.
+            state.consumed_grants.insert(grant.id, grant.deadline);
+        }
+
+        let cookie = match self
+            .transport
+            .redeem_scoped_page(&verified, &page_host, &grant.code)
+            .await
+        {
+            Ok(cookie) => cookie,
+            Err(error) => return Err(map_call_error(error)),
+        };
+        let _ = self.revalidate_redemption_authority(grant, window_intent, &verified)?;
+
+        let session = match self
+            .transport
+            .scoped_page_session(&page_host, &cookie)
+            .await
+        {
+            Ok(session) => session,
+            Err(error) => return Err(map_call_error(error)),
+        };
+        let _ = self.revalidate_redemption_authority(grant, window_intent, &verified)?;
+        let revision = validate_scoped_session(&session)?;
+
+        let info = match self
+            .transport
+            .scoped_page_info(&page_host, &cookie, &revision)
+            .await
+        {
+            Ok(info) => info,
+            Err(error) => return Err(map_call_error(error)),
+        };
+        let _ = self.revalidate_redemption_authority(grant, window_intent, &verified)?;
+        validate_scoped_info(&info, grant)?;
+
+        let modules = match self
+            .transport
+            .scoped_page_modules(&page_host, &cookie, &revision)
+            .await
+        {
+            Ok(modules) => modules,
+            Err(error) => return Err(map_call_error(error)),
+        };
+        let _ = self.revalidate_redemption_authority(grant, window_intent, &verified)?;
+        let (instance, grants) = validate_scoped_modules(&modules, grant)?;
+
+        let page_recovery = match self
+            .transport
+            .scoped_page_recovery(&page_host, &cookie, &revision)
+            .await
+        {
+            Ok(recovery) => recovery,
+            Err(error) => return Err(map_call_error(error)),
+        };
+        let mut expected_scope =
+            self.revalidate_redemption_authority(grant, window_intent, &verified)?;
+        validate_scoped_owner_recovery(&page_recovery, &expected_scope)?;
+        let owner = page_recovery.owner;
+
+        let Destination::Module { id: module_id } = &grant.destination;
+        let recovery_request = ScopedRecoveryRequestDto {
+            target: ScopedRecoveryTargetDto {
+                node: "local",
+                machine: grant.hub.machine.clone(),
+                module: module_id.clone(),
+            },
+            expected: ScopedRecoveryExpectedDto { instance, grants },
+        };
+        let module_recovery = match self
+            .transport
+            .scoped_page_module_recovery(&page_host, &cookie, &revision, &recovery_request)
+            .await
+        {
+            Ok(recovery) => recovery,
+            Err(error) => return Err(map_call_error(error)),
+        };
+        expected_scope = self.revalidate_redemption_authority(grant, window_intent, &verified)?;
+        validate_scoped_module_recovery(&module_recovery, &owner, &expected_scope)?;
+        let binding = module_recovery.binding;
+
+        let final_session = match self
+            .transport
+            .scoped_page_session(&page_host, &cookie)
+            .await
+        {
+            Ok(session) => session,
+            Err(error) => return Err(map_call_error(error)),
+        };
+        expected_scope = self.revalidate_redemption_authority(grant, window_intent, &verified)?;
+        let final_revision = validate_scoped_session(&final_session)?;
+        if final_revision != revision {
+            return Err(CoordinatorError::Changed);
+        }
+        // Final expiry guard after every proof await, immediately before the
+        // candidate can be handed to future activation code.
+        if self.now() >= grant.lease_expires_at {
+            return Err(CoordinatorError::GrantExpired);
+        }
+
+        Ok(SealedPageLease {
+            page_host,
+            cookie,
+            hub: grant.hub.clone(),
+            device: grant.device,
+            destination: grant.destination.clone(),
+            receipt: grant.receipt,
+            purge_scope: expected_scope,
+            owner,
+            binding,
+            session_revision: revision,
+            window_intent,
+            connection_generation: verified.profile_generation,
+            lease_expires_at: grant.lease_expires_at,
+        })
     }
 }
 
@@ -2259,14 +2911,101 @@ fn valid_hex_component(value: &str, length: usize) -> bool {
             .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
 }
 
+fn scoped_page_host(origin: &str) -> Option<&str> {
+    let host = origin.strip_prefix("http://")?;
+    let label = host.strip_suffix(".pages.orqella.invalid")?;
+    valid_hex_component(label, 48).then_some(host)
+}
+
 fn valid_grant_origin(origin: &str) -> bool {
-    let Some(host) = origin.strip_prefix("http://") else {
-        return false;
+    scoped_page_host(origin).is_some()
+}
+
+fn valid_digest(value: &str) -> bool {
+    valid_hex_component(value, 64)
+}
+
+fn validate_scoped_session(session: &ScopedSessionDto) -> Result<String, CoordinatorError> {
+    if !session.privileged || !session.dashboard || session.reconnect_required == Some(true) {
+        return Err(CoordinatorError::InvalidResponse);
+    }
+    session
+        .session_revision
+        .clone()
+        .filter(|revision| valid_session_revision(revision))
+        .ok_or(CoordinatorError::InvalidResponse)
+}
+
+fn validate_scoped_info(
+    info: &ScopedInfoDto,
+    grant: &NativeRenewalGrant,
+) -> Result<(), CoordinatorError> {
+    let Destination::Module { id } = &grant.destination;
+    if info.config.machine_id != grant.hub.machine
+        || info.page.node != "local"
+        || info.page.module != *id
+    {
+        return Err(CoordinatorError::Changed);
+    }
+    Ok(())
+}
+
+fn validate_scoped_modules(
+    modules: &[ScopedModuleRowDto],
+    grant: &NativeRenewalGrant,
+) -> Result<(Uuid, BTreeMap<String, Uuid>), CoordinatorError> {
+    let Destination::Module { id } = &grant.destination;
+    let mut matches = modules.iter().filter(|row| row.id == *id);
+    let Some(row) = matches.next() else {
+        return Err(CoordinatorError::Changed);
     };
-    let Some(label) = host.strip_suffix(".pages.orqella.invalid") else {
-        return false;
+    if matches.next().is_some()
+        || !row.enabled
+        || !row.has_page
+        || row
+            .remote_node
+            .as_deref()
+            .is_some_and(|node| node != "local")
+    {
+        return Err(CoordinatorError::Changed);
+    }
+    let Some(instance) = row.instance_id.filter(|instance| !instance.is_nil()) else {
+        return Err(CoordinatorError::Changed);
     };
-    valid_hex_component(label, 48)
+    if row.grant_ids.values().any(Uuid::is_nil) {
+        return Err(CoordinatorError::InvalidResponse);
+    }
+    Ok((instance, row.grant_ids.clone()))
+}
+
+fn validate_scoped_owner_recovery(
+    recovery: &ScopedOwnerRecoveryDto,
+    expected_scope: &PurgeScope,
+) -> Result<(), CoordinatorError> {
+    if !valid_digest(&recovery.owner) {
+        return Err(CoordinatorError::InvalidResponse);
+    }
+    if recovery.purge_scope != *expected_scope {
+        return Err(CoordinatorError::Changed);
+    }
+    Ok(())
+}
+
+fn validate_scoped_module_recovery(
+    recovery: &ScopedModuleRecoveryDto,
+    expected_owner: &str,
+    expected_scope: &PurgeScope,
+) -> Result<(), CoordinatorError> {
+    if !valid_digest(&recovery.owner)
+        || recovery.owner != expected_owner
+        || !valid_digest(&recovery.binding)
+    {
+        return Err(CoordinatorError::InvalidResponse);
+    }
+    if recovery.purge_scope != *expected_scope {
+        return Err(CoordinatorError::Changed);
+    }
+    Ok(())
 }
 
 fn validate_review_reply(
@@ -2465,7 +3204,7 @@ mod tests {
         SecretCredential, VaultError,
     };
     use axum::extract::State;
-    use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
+    use axum::http::{HeaderMap, HeaderValue, StatusCode, Uri, header};
     use axum::response::{IntoResponse, Response};
     use axum::routing::{get, post};
     use axum::{Json, Router};
@@ -4124,12 +4863,48 @@ mod tests {
         cookie: Option<String>,
         bootstrap: Option<String>,
         revision: Option<String>,
+        page_host: Option<String>,
     }
 
     struct ListHold {
         cookie: String,
         entered: Option<oneshot::Sender<()>>,
         release: Option<oneshot::Receiver<()>>,
+    }
+
+    struct Gate {
+        entered: Option<oneshot::Sender<()>>,
+        release: Option<oneshot::Receiver<()>>,
+    }
+
+    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+    enum RedemptionFault {
+        #[default]
+        None,
+        MissingCookie,
+        MalformedCookie,
+        MultipleCookie,
+        BadLocation,
+        MissingLocation,
+        MultipleLocation,
+        Redirect302,
+    }
+
+    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+    enum ScopedProofFault {
+        #[default]
+        None,
+        WrongScope,
+        WrongModuleScope,
+        RevisionChanges,
+        MalformedOwner,
+        OwnerMismatch,
+        MalformedBinding,
+        InfoMachineMismatch,
+        ModuleMissing,
+        ModuleDisabled,
+        ModuleEmptyInstance,
+        ModuleDuplicate,
     }
 
     struct ServerState {
@@ -4146,6 +4921,19 @@ mod tests {
         oversized_list: bool,
         redirect_hit: usize,
         hold_list: Option<ListHold>,
+        page_host: String,
+        page_cookie: String,
+        page_revision: String,
+        page_owner: String,
+        page_binding: String,
+        page_instance: Uuid,
+        page_grants: BTreeMap<String, Uuid>,
+        renew_code: String,
+        redemption_fault: RedemptionFault,
+        redemption_gate: Option<Gate>,
+        info_gate: Option<Gate>,
+        scoped_proof_fault: ScopedProofFault,
+        scoped_session_calls: usize,
     }
 
     fn new_server_state(installation: Uuid) -> ServerState {
@@ -4163,10 +4951,30 @@ mod tests {
             oversized_list: false,
             redirect_hit: 0,
             hold_list: None,
+            page_host: format!("{}.pages.orqella.invalid", "a".repeat(48)),
+            page_cookie: "c".repeat(32),
+            page_revision: "d".repeat(64),
+            page_owner: "e".repeat(64),
+            page_binding: "f".repeat(64),
+            page_instance: Uuid::new_v4(),
+            page_grants: BTreeMap::from([("storage".to_owned(), Uuid::new_v4())]),
+            renew_code: "b".repeat(32),
+            redemption_fault: RedemptionFault::None,
+            redemption_gate: None,
+            info_gate: None,
+            scoped_proof_fault: ScopedProofFault::None,
+            scoped_session_calls: 0,
         }
     }
 
-    fn server_headers(headers: &HeaderMap) -> (Option<String>, Option<String>, Option<String>) {
+    fn server_headers(
+        headers: &HeaderMap,
+    ) -> (
+        Option<String>,
+        Option<String>,
+        Option<String>,
+        Option<String>,
+    ) {
         (
             headers
                 .get("cookie")
@@ -4180,17 +4988,72 @@ mod tests {
                 .get("x-orqella-session-revision")
                 .and_then(|value| value.to_str().ok())
                 .map(str::to_owned),
+            headers
+                .get("x-orqella-page-host")
+                .and_then(|value| value.to_str().ok())
+                .map(str::to_owned),
         )
     }
 
     fn record_server_call(state: &Arc<StdMutex<ServerState>>, path: &str, headers: &HeaderMap) {
-        let (cookie, bootstrap, revision) = server_headers(headers);
+        let (cookie, bootstrap, revision, page_host) = server_headers(headers);
         state.lock().unwrap().calls.push(ServerCall {
             path: path.to_owned(),
             cookie,
             bootstrap,
             revision,
+            page_host,
         });
+    }
+
+    fn scoped_headers_valid(
+        state: &ServerState,
+        headers: &HeaderMap,
+        require_revision: bool,
+    ) -> bool {
+        let expected_cookie = format!("orqella_app_access={}", state.page_cookie);
+        headers.get("x-orqella").and_then(|v| v.to_str().ok()) == Some("1")
+            && headers
+                .get("x-orqella-page-host")
+                .and_then(|v| v.to_str().ok())
+                == Some(state.page_host.as_str())
+            && headers.get("cookie").and_then(|v| v.to_str().ok()) == Some(expected_cookie.as_str())
+            && !headers.contains_key("x-orqella-bootstrap")
+            && !headers.contains_key("authorization")
+            && (!require_revision
+                || headers
+                    .get("x-orqella-session-revision")
+                    .and_then(|v| v.to_str().ok())
+                    == Some(state.page_revision.as_str()))
+    }
+
+    fn scoped_module_id(state: &ServerState) -> String {
+        state
+            .approvals
+            .last()
+            .and_then(|approval| approval["scope"]["resource"]["id"].as_str())
+            .unwrap_or("notes")
+            .to_owned()
+    }
+
+    fn scoped_purge_scope(state: &ServerState) -> serde_json::Value {
+        let approval = state.approvals.last().expect("approval");
+        let receipt: Receipt =
+            serde_json::from_value(approval["receipt"].clone()).expect("receipt");
+        let device = approval["scope"]["owner"]["device"]
+            .as_str()
+            .expect("device");
+        let module = approval["scope"]["resource"]["id"]
+            .as_str()
+            .expect("module");
+        serde_json::json!({
+            "version": 1,
+            "installation": receipt.installation,
+            "approval": receipt.id,
+            "generation": receipt.generation,
+            "device": device,
+            "destination": {"kind": "module", "id": module}
+        })
     }
 
     fn json_response(value: serde_json::Value, cookie: Option<&str>) -> Response {
@@ -4274,7 +5137,30 @@ mod tests {
         headers: HeaderMap,
     ) -> Response {
         record_server_call(&state, "/__orqella/session", &headers);
-        let current = state.lock().unwrap();
+        let mut current = state.lock().unwrap();
+        if headers.contains_key("x-orqella-page-host") {
+            if !scoped_headers_valid(&current, &headers, false) {
+                return StatusCode::FORBIDDEN.into_response();
+            }
+            current.scoped_session_calls += 1;
+            let revision = if matches!(
+                current.scoped_proof_fault,
+                ScopedProofFault::RevisionChanges
+            ) && current.scoped_session_calls > 1
+            {
+                "8".repeat(64)
+            } else {
+                current.page_revision.clone()
+            };
+            drop(current);
+            return json_response(
+                serde_json::json!({
+                    "privileged": true, "dashboard": true,
+                    "session_revision": revision
+                }),
+                None,
+            );
+        }
         if headers.get("cookie").and_then(|value| value.to_str().ok())
             != Some(current.active_cookie.as_str())
         {
@@ -4286,6 +5172,248 @@ mod tests {
             serde_json::json!({
                 "authenticated": true, "privileged": true, "dashboard": true,
                 "session_revision": revision, "tailnet": false, "reconnect_required": false
+            }),
+            None,
+        )
+    }
+
+    async fn scoped_redemption_handler(
+        State(state): State<Arc<StdMutex<ServerState>>>,
+        headers: HeaderMap,
+        uri: Uri,
+    ) -> Response {
+        record_server_call(&state, "/__orqella/redeem", &headers);
+        let gate = {
+            let mut current = state.lock().unwrap();
+            let expected_query = format!("__orqella_access={}", current.renew_code);
+            if headers.contains_key("cookie")
+                || headers.contains_key("x-orqella-bootstrap")
+                || headers.contains_key("authorization")
+                || headers.get("x-orqella").and_then(|v| v.to_str().ok()) != Some("1")
+                || headers
+                    .get("x-orqella-page-host")
+                    .and_then(|v| v.to_str().ok())
+                    != Some(current.page_host.as_str())
+                || uri.query() != Some(expected_query.as_str())
+            {
+                return StatusCode::FORBIDDEN.into_response();
+            }
+            current.redemption_gate.take()
+        };
+        if let Some(gate) = gate {
+            if let Some(entered) = gate.entered {
+                let _ = entered.send(());
+            }
+            if let Some(release) = gate.release {
+                let _ = release.await;
+            }
+        }
+        let (fault, valid_cookie) = {
+            let current = state.lock().unwrap();
+            (
+                current.redemption_fault,
+                format!(
+                    "orqella_app_access={}; Path=/; HttpOnly; SameSite=Strict",
+                    current.page_cookie
+                ),
+            )
+        };
+        let (status, locations, cookies) = match fault {
+            RedemptionFault::None => (StatusCode::SEE_OTHER, vec!["/"], vec![valid_cookie]),
+            RedemptionFault::MissingCookie => (StatusCode::SEE_OTHER, vec!["/"], vec![]),
+            RedemptionFault::MalformedCookie => (
+                StatusCode::SEE_OTHER,
+                vec!["/"],
+                vec!["orqella_app_access=not-a-token; Path=/; HttpOnly; SameSite=Strict".into()],
+            ),
+            RedemptionFault::MultipleCookie => (
+                StatusCode::SEE_OTHER,
+                vec!["/"],
+                vec![
+                    valid_cookie,
+                    format!(
+                        "orqella_app_access={}; Path=/; HttpOnly; SameSite=Strict",
+                        "9".repeat(32)
+                    ),
+                ],
+            ),
+            RedemptionFault::BadLocation => {
+                (StatusCode::SEE_OTHER, vec!["/other"], vec![valid_cookie])
+            }
+            RedemptionFault::MissingLocation => (StatusCode::SEE_OTHER, vec![], vec![valid_cookie]),
+            RedemptionFault::MultipleLocation => (
+                StatusCode::SEE_OTHER,
+                vec!["/", "/other"],
+                vec![valid_cookie],
+            ),
+            RedemptionFault::Redirect302 => (StatusCode::FOUND, vec!["/"], vec![valid_cookie]),
+        };
+        let mut response = status.into_response();
+        for location in locations {
+            response
+                .headers_mut()
+                .append(header::LOCATION, HeaderValue::from_static(location));
+        }
+        for cookie in cookies {
+            response
+                .headers_mut()
+                .append(header::SET_COOKIE, HeaderValue::from_str(&cookie).unwrap());
+        }
+        response
+    }
+
+    async fn scoped_info_handler(
+        State(state): State<Arc<StdMutex<ServerState>>>,
+        headers: HeaderMap,
+    ) -> Response {
+        record_server_call(&state, "/api/v1/info", &headers);
+        let gate = {
+            let mut current = state.lock().unwrap();
+            if !scoped_headers_valid(&current, &headers, true) {
+                return StatusCode::FORBIDDEN.into_response();
+            }
+            current.info_gate.take()
+        };
+        if let Some(gate) = gate {
+            if let Some(entered) = gate.entered {
+                let _ = entered.send(());
+            }
+            if let Some(release) = gate.release {
+                let _ = release.await;
+            }
+        }
+        let current = state.lock().unwrap();
+        let module = scoped_module_id(&current);
+        let machine = if matches!(
+            current.scoped_proof_fault,
+            ScopedProofFault::InfoMachineMismatch
+        ) {
+            "other"
+        } else {
+            "studio"
+        };
+        drop(current);
+        json_response(
+            serde_json::json!({
+                "api": {"current": "v1"},
+                "sdk_protocol": 1,
+                "broker_protocol": 1,
+                "platform": {"features": []},
+                "config": {"machine_id": machine},
+                "page": {"module": module, "node": "local"},
+                "theme": {"id": "nocturne", "color_scheme": "dark", "stamp": "fixture"}
+            }),
+            None,
+        )
+    }
+
+    async fn scoped_modules_handler(
+        State(state): State<Arc<StdMutex<ServerState>>>,
+        headers: HeaderMap,
+    ) -> Response {
+        record_server_call(&state, "/api/v1/nodes/local/modules", &headers);
+        let current = state.lock().unwrap();
+        if !scoped_headers_valid(&current, &headers, true) {
+            return StatusCode::FORBIDDEN.into_response();
+        }
+        let module = scoped_module_id(&current);
+        let instance = current.page_instance;
+        let grants = current.page_grants.clone();
+        let fault = current.scoped_proof_fault;
+        let mut row = serde_json::json!({
+            "id": module,
+            "name": "Notes",
+            "version": "1.0.0",
+            "enabled": true,
+            "has_page": true,
+            "instance_id": instance,
+            "grant_ids": grants,
+            "permission_revision": "0".repeat(64)
+        });
+        let modules = match fault {
+            ScopedProofFault::ModuleMissing => serde_json::json!([]),
+            ScopedProofFault::ModuleDisabled => {
+                row["enabled"] = serde_json::json!(false);
+                serde_json::json!([row])
+            }
+            ScopedProofFault::ModuleEmptyInstance => {
+                row["instance_id"] = serde_json::Value::Null;
+                serde_json::json!([row])
+            }
+            ScopedProofFault::ModuleDuplicate => serde_json::json!([row.clone(), row]),
+            _ => serde_json::json!([row]),
+        };
+        drop(current);
+        json_response(modules, None)
+    }
+
+    async fn scoped_owner_recovery_handler(
+        State(state): State<Arc<StdMutex<ServerState>>>,
+        headers: HeaderMap,
+    ) -> Response {
+        record_server_call(&state, "/api/v1/views/recovery", &headers);
+        let current = state.lock().unwrap();
+        if !scoped_headers_valid(&current, &headers, true) {
+            return StatusCode::FORBIDDEN.into_response();
+        }
+        let owner = if matches!(current.scoped_proof_fault, ScopedProofFault::MalformedOwner) {
+            "not-a-digest".to_owned()
+        } else {
+            current.page_owner.clone()
+        };
+        let mut scope = scoped_purge_scope(&current);
+        if matches!(current.scoped_proof_fault, ScopedProofFault::WrongScope) {
+            scope["generation"] = serde_json::json!(Uuid::new_v4());
+        }
+        drop(current);
+        json_response(
+            serde_json::json!({"owner": owner, "purgeScope": scope}),
+            None,
+        )
+    }
+
+    async fn scoped_module_recovery_handler(
+        State(state): State<Arc<StdMutex<ServerState>>>,
+        headers: HeaderMap,
+        Json(body): Json<serde_json::Value>,
+    ) -> Response {
+        record_server_call(&state, "/api/v1/views/module/recovery", &headers);
+        let current = state.lock().unwrap();
+        if !scoped_headers_valid(&current, &headers, true) {
+            return StatusCode::FORBIDDEN.into_response();
+        }
+        let module = scoped_module_id(&current);
+        let expected = serde_json::json!({
+            "target": {"node": "local", "machine": "studio", "module": module},
+            "expected": {"instance": current.page_instance, "grants": current.page_grants}
+        });
+        if body != expected {
+            return StatusCode::CONFLICT.into_response();
+        }
+        let owner = if matches!(current.scoped_proof_fault, ScopedProofFault::OwnerMismatch) {
+            "1".repeat(64)
+        } else {
+            current.page_owner.clone()
+        };
+        let binding = if matches!(
+            current.scoped_proof_fault,
+            ScopedProofFault::MalformedBinding
+        ) {
+            "not-a-binding".to_owned()
+        } else {
+            current.page_binding.clone()
+        };
+        let mut scope = scoped_purge_scope(&current);
+        if matches!(
+            current.scoped_proof_fault,
+            ScopedProofFault::WrongModuleScope
+        ) {
+            scope["generation"] = serde_json::json!(Uuid::new_v4());
+        }
+        drop(current);
+        json_response(
+            serde_json::json!({
+                "owner": owner, "binding": binding, "purgeScope": scope
             }),
             None,
         )
@@ -4434,13 +5562,17 @@ mod tests {
     ) -> Response {
         record_server_call(&state, "/__orqella/approvals/v1/renew", &headers);
         let _ = body;
+        let (page_host, code) = {
+            let current = state.lock().unwrap();
+            (current.page_host.clone(), current.renew_code.clone())
+        };
         json_response(
             serde_json::json!({
                 "title": "Notes",
                 "expires_in_secs": 30,
                 "lease_expires_in_secs": 300,
-                "origin": format!("http://{}.pages.orqella.invalid", "a".repeat(48)),
-                "code": "b".repeat(32)
+                "origin": format!("http://{page_host}"),
+                "code": code
             }),
             None,
         )
@@ -4460,8 +5592,16 @@ mod tests {
     ) {
         let server_state = Arc::new(StdMutex::new(new_server_state(installation)));
         let app = Router::new()
+            .route("/", get(scoped_redemption_handler))
             .route("/__orqella/bootstrap", post(bootstrap_handler))
             .route("/__orqella/session", get(session_handler))
+            .route("/api/v1/info", get(scoped_info_handler))
+            .route("/api/v1/nodes/local/modules", get(scoped_modules_handler))
+            .route("/api/v1/views/recovery", get(scoped_owner_recovery_handler))
+            .route(
+                "/api/v1/views/module/recovery",
+                post(scoped_module_recovery_handler),
+            )
             .route("/api/v1/views/approvals/review", post(review_handler))
             .route("/api/v1/views/approvals/commit", post(commit_handler))
             .route("/api/v1/views/approvals", get(list_handler))
@@ -4475,6 +5615,666 @@ mod tests {
             let _ = axum::serve(listener, app).await;
         });
         (server_state, format!("http://{address}"), handle)
+    }
+
+    struct ProductionRedemptionFixture {
+        server_state: Arc<StdMutex<ServerState>>,
+        coordinator:
+            Arc<ApprovalCoordinator<FakePersistence, FakeVault, LocalDaemonTransport<StaticProbe>>>,
+        action: Uuid,
+        intent: WindowIntentId,
+        grant: NativeRenewalGrant,
+        snapshot: Arc<StdMutex<LocalConnectionSnapshot>>,
+        handle: tokio::task::JoinHandle<()>,
+    }
+
+    async fn production_redemption_fixture() -> ProductionRedemptionFixture {
+        production_redemption_fixture_with_clock(Arc::new(StdMutex::new(Instant::now()))).await
+    }
+
+    async fn production_redemption_fixture_with_clock(
+        clock: Arc<StdMutex<Instant>>,
+    ) -> ProductionRedemptionFixture {
+        let installation = Uuid::new_v4();
+        let identity = VerifiedLocalIdentity {
+            machine: "studio".into(),
+            installation,
+            profile_generation: 1,
+        };
+        let (server_state, base, handle) = start_test_server(installation).await;
+        let snapshot = Arc::new(StdMutex::new(test_snapshot(1)));
+        let probe = StaticProbe {
+            snapshot: snapshot.clone(),
+            identity: identity.clone(),
+        };
+        let base_for_transport = base.clone();
+        let transport = LocalDaemonTransport::new(
+            probe,
+            move || base_for_transport.clone(),
+            || Some("bootstrap-token".into()),
+        )
+        .unwrap();
+        let events = Arc::new(StdMutex::new(Vec::new()));
+        let vault = FakeVault::new(events);
+        let clock_handle = clock.clone();
+        let coordinator = Arc::new(
+            ApprovalCoordinator::open_with_clock(
+                FakePersistence::new(),
+                vault,
+                transport,
+                move || *clock_handle.lock().unwrap(),
+            )
+            .unwrap(),
+        );
+        let offer = coordinator
+            .review_module("notes".into(), "Notes".into())
+            .await
+            .unwrap();
+        assert_eq!(
+            coordinator.confirm_review(offer.action).await.unwrap(),
+            CommitOutcome::Remembered {
+                action: offer.action
+            }
+        );
+        let intent = WindowIntentId::new();
+        let grant = coordinator
+            .request_renewal(offer.action, intent)
+            .await
+            .unwrap();
+        ProductionRedemptionFixture {
+            server_state,
+            coordinator,
+            action: offer.action,
+            intent,
+            grant,
+            snapshot,
+            handle,
+        }
+    }
+
+    fn scoped_proof_call<'a>(calls: &'a [ServerCall], path: &str) -> Vec<&'a ServerCall> {
+        calls
+            .iter()
+            .filter(|call| call.path == path && call.page_host.is_some())
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn host_redemption_returns_sealed_candidate_with_exact_proof_and_no_home_cookie() {
+        let fixture = production_redemption_fixture().await;
+        let calls_before = fixture.server_state.lock().unwrap().calls.len();
+
+        // Wrong window does not consume the grant or issue any HTTP request.
+        assert_eq!(
+            fixture
+                .coordinator
+                .redeem_renewal_for_host(&fixture.grant, WindowIntentId::new())
+                .await
+                .map(|_| ()),
+            Err(CoordinatorError::GrantWindowMismatch)
+        );
+        assert_eq!(
+            fixture.server_state.lock().unwrap().calls.len(),
+            calls_before
+        );
+
+        let candidate = fixture
+            .coordinator
+            .redeem_renewal_for_host(&fixture.grant, fixture.intent)
+            .await
+            .unwrap();
+        let expected_page_cookie = {
+            let state = fixture.server_state.lock().unwrap();
+            let expected_scope: PurgeScope =
+                serde_json::from_value(scoped_purge_scope(&state)).unwrap();
+            assert_eq!(candidate.page_host(), state.page_host);
+            assert_eq!(candidate.hub(), fixture.grant.hub());
+            assert_eq!(candidate.device(), fixture.grant.device());
+            assert_eq!(candidate.destination(), fixture.grant.destination());
+            assert_eq!(candidate.receipt(), fixture.grant.receipt);
+            assert_eq!(candidate.purge_scope(), &expected_scope);
+            assert_eq!(candidate.owner(), state.page_owner);
+            assert_eq!(candidate.binding(), state.page_binding);
+            assert_eq!(candidate.session_revision(), state.page_revision);
+            assert_eq!(candidate.window_intent(), fixture.intent);
+            assert_eq!(
+                candidate.connection_generation(),
+                fixture.grant.connection_generation()
+            );
+            assert_eq!(
+                candidate.lease_expires_at(),
+                fixture.grant.lease_expires_at()
+            );
+            assert!(candidate.lease_expires_at() > Instant::now());
+            let expected_cookie = format!("orqella_app_access={}", state.page_cookie);
+            assert_eq!(candidate.native_page_cookie(), expected_cookie);
+            let debug = format!("{candidate:?}");
+            assert!(!debug.contains(&state.page_cookie));
+            assert!(!debug.contains("orqella_app_access"));
+            expected_cookie
+        };
+        let (page_host, page_revision, calls) = {
+            let state = fixture.server_state.lock().unwrap();
+            (
+                state.page_host.clone(),
+                state.page_revision.clone(),
+                state.calls[calls_before..].to_vec(),
+            )
+        };
+        let redemption: Vec<_> = calls
+            .iter()
+            .filter(|call| call.path == "/__orqella/redeem")
+            .collect();
+        assert_eq!(redemption.len(), 1);
+        assert_eq!(redemption[0].cookie, None);
+        assert_eq!(redemption[0].bootstrap, None);
+        assert_eq!(redemption[0].page_host.as_deref(), Some(page_host.as_str()));
+        // Every awaited proof request is cookie-free relative to Home: only the
+        // sealed page cookie may appear, and no bootstrap credential is sent.
+        assert!(calls.iter().all(|call| {
+            call.bootstrap.is_none()
+                && call
+                    .cookie
+                    .as_deref()
+                    .is_none_or(|cookie| cookie == expected_page_cookie)
+        }));
+        let sessions = scoped_proof_call(&calls, "/__orqella/session");
+        assert_eq!(sessions.len(), 2);
+        assert!(sessions.iter().all(|call| {
+            call.cookie.as_deref() == Some(expected_page_cookie.as_str())
+                && call.revision.is_none()
+                && call.page_host.as_deref() == Some(page_host.as_str())
+        }));
+        for path in [
+            "/api/v1/info",
+            "/api/v1/nodes/local/modules",
+            "/api/v1/views/recovery",
+            "/api/v1/views/module/recovery",
+        ] {
+            let entries = scoped_proof_call(&calls, path);
+            assert_eq!(entries.len(), 1, "missing/duplicate {path}");
+            assert!(
+                entries.iter().all(|call| {
+                    call.cookie.as_deref() == Some(expected_page_cookie.as_str())
+                        && call.revision.as_deref() == Some(page_revision.as_str())
+                        && call.page_host.as_deref() == Some(page_host.as_str())
+                }),
+                "wrong scoped headers on {path}"
+            );
+        }
+        assert!(calls.iter().all(|call| call.path != "/__orqella/bootstrap"));
+
+        // Consumed grant cannot replay another redemption or proof workflow.
+        let calls_after = fixture.server_state.lock().unwrap().calls.len();
+        assert_eq!(
+            fixture
+                .coordinator
+                .redeem_renewal_for_host(&fixture.grant, fixture.intent)
+                .await
+                .map(|_| ()),
+            Err(CoordinatorError::GrantConsumed)
+        );
+        assert_eq!(
+            fixture.server_state.lock().unwrap().calls.len(),
+            calls_after
+        );
+        fixture.handle.abort();
+    }
+
+    #[tokio::test]
+    async fn host_redemption_rejects_expired_and_already_consumed_grants_without_network() {
+        let mut fixture = production_redemption_fixture().await;
+        fixture.grant.deadline = Instant::now() - Duration::from_secs(1);
+        let calls_before = fixture.server_state.lock().unwrap().calls.len();
+        assert_eq!(
+            fixture
+                .coordinator
+                .redeem_renewal_for_host(&fixture.grant, fixture.intent)
+                .await
+                .map(|_| ()),
+            Err(CoordinatorError::GrantExpired)
+        );
+        assert_eq!(
+            fixture.server_state.lock().unwrap().calls.len(),
+            calls_before
+        );
+        fixture.handle.abort();
+
+        let fixture = production_redemption_fixture().await;
+        let calls_before = fixture.server_state.lock().unwrap().calls.len();
+        let _request = fixture
+            .coordinator
+            .consume_renewal_grant(&fixture.grant, fixture.intent)
+            .await
+            .unwrap();
+        assert_eq!(
+            fixture.server_state.lock().unwrap().calls.len(),
+            calls_before
+        );
+        assert_eq!(
+            fixture
+                .coordinator
+                .redeem_renewal_for_host(&fixture.grant, fixture.intent)
+                .await
+                .map(|_| ()),
+            Err(CoordinatorError::GrantConsumed)
+        );
+        assert_eq!(
+            fixture.server_state.lock().unwrap().calls.len(),
+            calls_before
+        );
+        fixture.handle.abort();
+    }
+
+    #[tokio::test]
+    async fn host_redemption_uncertain_network_failure_consumes_grant_without_replay() {
+        let fixture = production_redemption_fixture().await;
+        // Stop the disposable fake daemon and join the cancelled task so the
+        // listener is deterministically closed before the request.
+        fixture.handle.abort();
+        assert!(fixture.handle.await.unwrap_err().is_cancelled());
+        assert_eq!(
+            fixture
+                .coordinator
+                .redeem_renewal_for_host(&fixture.grant, fixture.intent)
+                .await
+                .map(|_| ()),
+            Err(CoordinatorError::LocalUnavailable)
+        );
+        // The consumed grant cannot replay redemption once connectivity returns.
+        assert_eq!(
+            fixture
+                .coordinator
+                .redeem_renewal_for_host(&fixture.grant, fixture.intent)
+                .await
+                .map(|_| ()),
+            Err(CoordinatorError::GrantConsumed)
+        );
+        assert!(
+            fixture
+                .coordinator
+                .state
+                .lock()
+                .unwrap()
+                .consumed_grants
+                .contains_key(&fixture.grant.id)
+        );
+    }
+
+    #[tokio::test]
+    async fn host_redemption_rejects_cookie_and_redirect_faults_without_proof_or_replay() {
+        for (fault, expected) in [
+            (
+                RedemptionFault::MissingCookie,
+                CoordinatorError::InvalidResponse,
+            ),
+            (
+                RedemptionFault::MalformedCookie,
+                CoordinatorError::InvalidResponse,
+            ),
+            (
+                RedemptionFault::MultipleCookie,
+                CoordinatorError::InvalidResponse,
+            ),
+            (
+                RedemptionFault::BadLocation,
+                CoordinatorError::RedirectBlocked,
+            ),
+            (
+                RedemptionFault::MissingLocation,
+                CoordinatorError::RedirectBlocked,
+            ),
+            (
+                RedemptionFault::MultipleLocation,
+                CoordinatorError::RedirectBlocked,
+            ),
+            (
+                RedemptionFault::Redirect302,
+                CoordinatorError::RedirectBlocked,
+            ),
+        ] {
+            let fixture = production_redemption_fixture().await;
+            fixture.server_state.lock().unwrap().redemption_fault = fault;
+            let calls_before = fixture.server_state.lock().unwrap().calls.len();
+            assert_eq!(
+                fixture
+                    .coordinator
+                    .redeem_renewal_for_host(&fixture.grant, fixture.intent)
+                    .await
+                    .map(|_| ()),
+                Err(expected),
+                "fault {fault:?}"
+            );
+            let calls = fixture.server_state.lock().unwrap().calls.clone();
+            let new_calls = &calls[calls_before..];
+            assert_eq!(
+                new_calls
+                    .iter()
+                    .filter(|call| call.path == "/__orqella/redeem")
+                    .count(),
+                1,
+                "fault {fault:?}"
+            );
+            assert!(new_calls.iter().all(|call| !matches!(
+                call.path.as_str(),
+                "/__orqella/session"
+                    | "/api/v1/info"
+                    | "/api/v1/nodes/local/modules"
+                    | "/api/v1/views/recovery"
+                    | "/api/v1/views/module/recovery"
+            )));
+            let calls_after = calls.len();
+            // The failed/uncertain redemption consumed the grant; no replay.
+            assert_eq!(
+                fixture
+                    .coordinator
+                    .redeem_renewal_for_host(&fixture.grant, fixture.intent)
+                    .await
+                    .map(|_| ()),
+                Err(CoordinatorError::GrantConsumed)
+            );
+            assert_eq!(
+                fixture.server_state.lock().unwrap().calls.len(),
+                calls_after
+            );
+            fixture.handle.abort();
+        }
+    }
+
+    #[tokio::test]
+    async fn host_redemption_rejects_unexpected_proof_scope_without_candidate() {
+        let fixture = production_redemption_fixture().await;
+        fixture.server_state.lock().unwrap().scoped_proof_fault = ScopedProofFault::WrongScope;
+        let calls_before = fixture.server_state.lock().unwrap().calls.len();
+        assert_eq!(
+            fixture
+                .coordinator
+                .redeem_renewal_for_host(&fixture.grant, fixture.intent)
+                .await
+                .map(|_| ()),
+            Err(CoordinatorError::Changed)
+        );
+        let calls = fixture.server_state.lock().unwrap().calls.clone();
+        let new_calls = &calls[calls_before..];
+        assert_eq!(
+            new_calls
+                .iter()
+                .filter(|call| call.path == "/__orqella/redeem")
+                .count(),
+            1
+        );
+        assert_eq!(
+            scoped_proof_call(new_calls, "/api/v1/views/recovery").len(),
+            1
+        );
+        assert!(scoped_proof_call(new_calls, "/api/v1/views/module/recovery").is_empty());
+        let calls_after = calls.len();
+        assert_eq!(
+            fixture
+                .coordinator
+                .redeem_renewal_for_host(&fixture.grant, fixture.intent)
+                .await
+                .map(|_| ()),
+            Err(CoordinatorError::GrantConsumed)
+        );
+        assert_eq!(
+            fixture.server_state.lock().unwrap().calls.len(),
+            calls_after
+        );
+        fixture.handle.abort();
+    }
+
+    #[tokio::test]
+    async fn host_redemption_rejects_proof_revision_owner_binding_scope_and_module_shape_faults() {
+        for (fault, expected) in [
+            (ScopedProofFault::RevisionChanges, CoordinatorError::Changed),
+            (
+                ScopedProofFault::InfoMachineMismatch,
+                CoordinatorError::Changed,
+            ),
+            (
+                ScopedProofFault::MalformedOwner,
+                CoordinatorError::InvalidResponse,
+            ),
+            (
+                ScopedProofFault::OwnerMismatch,
+                CoordinatorError::InvalidResponse,
+            ),
+            (
+                ScopedProofFault::MalformedBinding,
+                CoordinatorError::InvalidResponse,
+            ),
+            (
+                ScopedProofFault::WrongModuleScope,
+                CoordinatorError::Changed,
+            ),
+            (ScopedProofFault::ModuleMissing, CoordinatorError::Changed),
+            (ScopedProofFault::ModuleDisabled, CoordinatorError::Changed),
+            (
+                ScopedProofFault::ModuleEmptyInstance,
+                CoordinatorError::Changed,
+            ),
+            (ScopedProofFault::ModuleDuplicate, CoordinatorError::Changed),
+        ] {
+            let fixture = production_redemption_fixture().await;
+            fixture.server_state.lock().unwrap().scoped_proof_fault = fault;
+            let calls_before = fixture.server_state.lock().unwrap().calls.len();
+            assert_eq!(
+                fixture
+                    .coordinator
+                    .redeem_renewal_for_host(&fixture.grant, fixture.intent)
+                    .await
+                    .map(|_| ()),
+                Err(expected),
+                "fault {fault:?}"
+            );
+            let calls = fixture.server_state.lock().unwrap().calls.clone();
+            let new_calls = &calls[calls_before..];
+            assert_eq!(
+                new_calls
+                    .iter()
+                    .filter(|call| call.path == "/__orqella/redeem")
+                    .count(),
+                1,
+                "fault {fault:?}"
+            );
+            assert!(
+                new_calls.iter().all(|call| call.bootstrap.is_none()),
+                "fault {fault:?}"
+            );
+            let calls_after = calls.len();
+            assert_eq!(
+                fixture
+                    .coordinator
+                    .redeem_renewal_for_host(&fixture.grant, fixture.intent)
+                    .await
+                    .map(|_| ()),
+                Err(CoordinatorError::GrantConsumed),
+                "fault {fault:?} must not replay"
+            );
+            assert_eq!(
+                fixture.server_state.lock().unwrap().calls.len(),
+                calls_after,
+                "fault {fault:?} sent extra HTTP"
+            );
+            fixture.handle.abort();
+            let _ = fixture.handle.await;
+        }
+    }
+
+    #[tokio::test]
+    async fn held_proof_clock_expiry_after_awaits_returns_no_candidate() {
+        let clock = Arc::new(StdMutex::new(Instant::now()));
+        let fixture = production_redemption_fixture_with_clock(clock.clone()).await;
+        let (entered_tx, entered_rx) = oneshot::channel();
+        let (release_tx, release_rx) = oneshot::channel();
+        fixture.server_state.lock().unwrap().info_gate = Some(Gate {
+            entered: Some(entered_tx),
+            release: Some(release_rx),
+        });
+        let calls_before = fixture.server_state.lock().unwrap().calls.len();
+        let grant = Arc::new(fixture.grant);
+        let expires_at = grant.lease_expires_at;
+        let coordinator = fixture.coordinator.clone();
+        let intent = fixture.intent;
+        let task =
+            tokio::spawn(async move { coordinator.redeem_renewal_for_host(&grant, intent).await });
+        entered_rx.await.unwrap();
+        *clock.lock().unwrap() = expires_at + Duration::from_secs(1);
+        let _ = release_tx.send(());
+        assert_eq!(
+            task.await.unwrap().map(|_| ()),
+            Err(CoordinatorError::GrantExpired)
+        );
+        let calls = fixture.server_state.lock().unwrap().calls.clone();
+        let new_calls = &calls[calls_before..];
+        assert_eq!(
+            new_calls
+                .iter()
+                .filter(|call| call.path == "/__orqella/redeem")
+                .count(),
+            1
+        );
+        assert_eq!(scoped_proof_call(new_calls, "/__orqella/session").len(), 2);
+        assert_eq!(
+            scoped_proof_call(new_calls, "/api/v1/views/module/recovery").len(),
+            1
+        );
+        fixture.handle.abort();
+        let _ = fixture.handle.await;
+    }
+
+    #[tokio::test]
+    async fn held_host_redemption_is_discarded_after_forget_profile_change_or_proof_forget() {
+        // Held redemption response then Forget.
+        let fixture = production_redemption_fixture().await;
+        let (entered_tx, entered_rx) = oneshot::channel();
+        let (release_tx, release_rx) = oneshot::channel();
+        fixture.server_state.lock().unwrap().redemption_gate = Some(Gate {
+            entered: Some(entered_tx),
+            release: Some(release_rx),
+        });
+        let calls_before = fixture.server_state.lock().unwrap().calls.len();
+        let grant = Arc::new(fixture.grant);
+        let coordinator = fixture.coordinator.clone();
+        let intent = fixture.intent;
+        let task =
+            tokio::spawn(async move { coordinator.redeem_renewal_for_host(&grant, intent).await });
+        entered_rx.await.unwrap();
+        fixture
+            .coordinator
+            .begin_forget_with_revoke(fixture.action)
+            .unwrap();
+        let _ = release_tx.send(());
+        assert!(matches!(
+            task.await.unwrap().map(|_| ()),
+            Err(CoordinatorError::Store(
+                ApprovalError::Forgotten | ApprovalError::Retired
+            ))
+        ));
+        {
+            let state = fixture.server_state.lock().unwrap();
+            let new_calls = &state.calls[calls_before..];
+            assert_eq!(
+                new_calls
+                    .iter()
+                    .filter(|call| call.path == "/__orqella/redeem")
+                    .count(),
+                1
+            );
+            assert!(scoped_proof_call(new_calls, "/__orqella/session").is_empty());
+            assert!(
+                new_calls
+                    .iter()
+                    .all(|call| !call.path.starts_with("/api/v1/"))
+            );
+        }
+        fixture.handle.abort();
+
+        // Held redemption response then profile generation change.
+        let fixture = production_redemption_fixture().await;
+        let (entered_tx, entered_rx) = oneshot::channel();
+        let (release_tx, release_rx) = oneshot::channel();
+        fixture.server_state.lock().unwrap().redemption_gate = Some(Gate {
+            entered: Some(entered_tx),
+            release: Some(release_rx),
+        });
+        let calls_before = fixture.server_state.lock().unwrap().calls.len();
+        let grant = Arc::new(fixture.grant);
+        let coordinator = fixture.coordinator.clone();
+        let intent = fixture.intent;
+        let task =
+            tokio::spawn(async move { coordinator.redeem_renewal_for_host(&grant, intent).await });
+        entered_rx.await.unwrap();
+        *fixture.snapshot.lock().unwrap() = test_snapshot(2);
+        let _ = release_tx.send(());
+        assert_eq!(
+            task.await.unwrap().map(|_| ()),
+            Err(CoordinatorError::ConnectionChanged)
+        );
+        {
+            let state = fixture.server_state.lock().unwrap();
+            let new_calls = &state.calls[calls_before..];
+            assert_eq!(
+                new_calls
+                    .iter()
+                    .filter(|call| call.path == "/__orqella/redeem")
+                    .count(),
+                1
+            );
+            assert!(scoped_proof_call(new_calls, "/__orqella/session").is_empty());
+            assert!(
+                new_calls
+                    .iter()
+                    .all(|call| !call.path.starts_with("/api/v1/"))
+            );
+        }
+        fixture.handle.abort();
+
+        // Held proof stage (info) then Forget: authority is rechecked after
+        // every awaited stage, so no later proof request or candidate occurs.
+        let fixture = production_redemption_fixture().await;
+        let (entered_tx, entered_rx) = oneshot::channel();
+        let (release_tx, release_rx) = oneshot::channel();
+        fixture.server_state.lock().unwrap().info_gate = Some(Gate {
+            entered: Some(entered_tx),
+            release: Some(release_rx),
+        });
+        let calls_before = fixture.server_state.lock().unwrap().calls.len();
+        let grant = Arc::new(fixture.grant);
+        let coordinator = fixture.coordinator.clone();
+        let intent = fixture.intent;
+        let task =
+            tokio::spawn(async move { coordinator.redeem_renewal_for_host(&grant, intent).await });
+        entered_rx.await.unwrap();
+        fixture
+            .coordinator
+            .begin_forget_with_revoke(fixture.action)
+            .unwrap();
+        let _ = release_tx.send(());
+        assert!(matches!(
+            task.await.unwrap().map(|_| ()),
+            Err(CoordinatorError::Store(
+                ApprovalError::Forgotten | ApprovalError::Retired
+            ))
+        ));
+        {
+            let state = fixture.server_state.lock().unwrap();
+            let new_calls = &state.calls[calls_before..];
+            assert_eq!(
+                new_calls
+                    .iter()
+                    .filter(|call| call.path == "/__orqella/redeem")
+                    .count(),
+                1
+            );
+            assert_eq!(scoped_proof_call(new_calls, "/__orqella/session").len(), 1);
+            assert_eq!(scoped_proof_call(new_calls, "/api/v1/info").len(), 1);
+            assert!(scoped_proof_call(new_calls, "/api/v1/nodes/local/modules").is_empty());
+            assert!(scoped_proof_call(new_calls, "/api/v1/views/recovery").is_empty());
+            assert!(scoped_proof_call(new_calls, "/api/v1/views/module/recovery").is_empty());
+        }
+        fixture.handle.abort();
     }
 
     #[tokio::test]
@@ -5738,7 +7538,10 @@ mod tests {
             kind: ConnectionKind::Local,
             machine: Some(identity.machine.clone()),
         }));
-        let probe = StaticProbe { snapshot, identity };
+        let probe = StaticProbe {
+            snapshot,
+            identity: identity.clone(),
+        };
         let fixed_base = base.clone();
         let fixed_bootstrap = bootstrap.clone();
         let transport = LocalDaemonTransport::new(
@@ -5781,6 +7584,43 @@ mod tests {
         assert_eq!(
             coordinator
                 .consume_renewal_grant(&grant, intent)
+                .await
+                .map(|_| ()),
+            Err(CoordinatorError::GrantConsumed)
+        );
+        // Coordinator-owned host redemption against the real disposable daemon:
+        // one cookie-free redemption, exact candidate proof, no replay.
+        let host_intent = WindowIntentId::new();
+        let host_grant = coordinator
+            .request_renewal(offer.action, host_intent)
+            .await
+            .unwrap();
+        let lease = coordinator
+            .redeem_renewal_for_host(&host_grant, host_intent)
+            .await
+            .unwrap();
+        assert_eq!(lease.hub(), host_grant.hub());
+        assert_eq!(lease.device(), host_grant.device());
+        assert_eq!(lease.destination(), host_grant.destination());
+        assert_eq!(lease.receipt(), host_grant.receipt);
+        assert_eq!(lease.window_intent(), host_intent);
+        assert_eq!(lease.connection_generation(), identity.profile_generation);
+        assert_eq!(lease.purge_scope().installation, identity.installation);
+        assert_eq!(lease.purge_scope().device, host_grant.device());
+        assert_eq!(lease.purge_scope().destination, *host_grant.destination());
+        assert!(valid_digest(lease.owner()));
+        assert!(valid_digest(lease.binding()));
+        assert!(valid_session_revision(lease.session_revision()));
+        assert!(
+            lease
+                .native_page_cookie()
+                .starts_with("orqella_app_access=")
+        );
+        let debug = format!("{lease:?}");
+        assert!(!debug.contains("orqella_app_access"));
+        assert_eq!(
+            coordinator
+                .redeem_renewal_for_host(&host_grant, host_intent)
                 .await
                 .map(|_| ()),
             Err(CoordinatorError::GrantConsumed)
@@ -6436,6 +8276,7 @@ mod tests {
                     cookie: called.cookie.clone(),
                     bootstrap: called.bootstrap.clone(),
                     revision: called.revision.clone(),
+                    page_host: called.page_host.clone(),
                 })
                 .collect()
         };
