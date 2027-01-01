@@ -594,6 +594,87 @@ impl StoreData {
     }
 }
 
+/// Read-only startup preflight for durable combined-Forget work.
+///
+/// Reads an existing metadata file with the same symlink/size/schema checks
+/// as `FilePersistence::load`, without creating the file/directory/lock,
+/// changing permissions, mutating records or touching the keychain. Returns
+/// `true` only for combined Forget records that lifecycle startup cleanup can
+/// drive; a missing file is a clean no-op.
+pub(crate) fn preflight_pending_forgets(directory: &Path) -> Result<bool, ApprovalError> {
+    let path = directory.join(FILE_NAME);
+    let metadata = match std::fs::symlink_metadata(&path) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(_) => return Err(ApprovalError::StorageUnavailable),
+    };
+    if !metadata.is_file() || metadata.len() > MAX_BYTES as u64 {
+        return Err(ApprovalError::StorageCorrupt);
+    }
+    let bytes = std::fs::read(&path).map_err(|_| ApprovalError::StorageUnavailable)?;
+    if bytes.len() > MAX_BYTES {
+        return Err(ApprovalError::StorageCorrupt);
+    }
+    let data: StoreData =
+        serde_json::from_slice(&bytes).map_err(|_| ApprovalError::StorageCorrupt)?;
+    data.validate().map_err(|_| ApprovalError::StorageCorrupt)?;
+    Ok(data.records.iter().any(|record| {
+        matches!(
+            record,
+            Record::ForgetPendingCommit { .. } | Record::ForgetPendingRevoke { .. }
+        )
+    }))
+}
+
+#[cfg(test)]
+pub(crate) fn write_pending_forget_fixture_for_test(directory: &Path) -> Uuid {
+    let action = Uuid::new_v4();
+    let device = Uuid::new_v4();
+    let installation = Uuid::new_v4();
+    let metadata = ApprovalMetadata {
+        hub: HubIdentity {
+            machine: "studio".into(),
+            installation,
+        },
+        destination: Destination::Module { id: "notes".into() },
+        label: "Notes".into(),
+        created_at_ms: 1,
+    };
+    let receipt = Receipt {
+        installation,
+        id: Uuid::new_v4(),
+        generation: Uuid::new_v4(),
+        action,
+    };
+    let scope = purge_scope_for(device, &metadata, receipt).unwrap();
+    let record = Record::ForgetPendingRevoke {
+        action,
+        local_generation: 2,
+        metadata: metadata.clone(),
+        intent: ServerRevokeIntent {
+            receipt,
+            hub: metadata.hub,
+            device,
+            scope,
+        },
+        local_purge_complete: false,
+        hub_revoke_complete: false,
+    };
+    let data = StoreData {
+        version: SCHEMA_VERSION,
+        device,
+        records: vec![record],
+    };
+    data.validate().unwrap();
+    crate::create_private_dir(directory).unwrap();
+    std::fs::write(
+        directory.join(FILE_NAME),
+        serde_json::to_vec_pretty(&data).unwrap(),
+    )
+    .unwrap();
+    action
+}
+
 /// Non-secret presentation state exposed to a future native UI.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "phase", rename_all = "snake_case", deny_unknown_fields)]

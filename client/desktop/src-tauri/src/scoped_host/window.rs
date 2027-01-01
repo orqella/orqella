@@ -414,6 +414,22 @@ mod platform {
             self.window.close();
         }
 
+        pub(crate) fn present(&self) -> bool {
+            fn presentable(phase: WindowPhase) -> bool {
+                !matches!(
+                    phase,
+                    WindowPhase::Changed | WindowPhase::Concealed | WindowPhase::Disposed
+                )
+            }
+            if self.is_closed() || !presentable(self.record.phase()) {
+                return false;
+            }
+            self.window.deiconify();
+            self.window.show();
+            self.window.present();
+            !self.is_closed() && presentable(self.record.phase())
+        }
+
         pub(crate) fn is_closed(&self) -> bool {
             self.closed.get()
         }
@@ -690,6 +706,9 @@ impl ScopedHostWindow {
     }
 
     pub(crate) fn close(&self) {}
+    pub(crate) fn present(&self) -> bool {
+        false
+    }
     pub(crate) fn is_closed(&self) -> bool {
         true
     }

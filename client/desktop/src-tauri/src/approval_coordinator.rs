@@ -21,10 +21,10 @@
 #![allow(dead_code)]
 
 use super::scoped_approvals::{
-    ApprovalError, ApprovalPersistence, ApprovalState, CommitReceiptOutcome, CredentialVault,
-    Destination, FilePersistence, ForgetBegin, ForgetProgress, ForgetRetryTarget, ForgetToken,
-    HubIdentity, KeyringVault, Operation, PurgeCompletion, PurgeScope, Receipt, ReconcileOutcome,
-    ScopedApprovals, VerifiedApproval, VerifiedReview,
+    ApprovalError, ApprovalPersistence, ApprovalState, ApprovalSummary, CommitReceiptOutcome,
+    CredentialVault, Destination, FilePersistence, ForgetBegin, ForgetProgress, ForgetRetryTarget,
+    ForgetToken, HubIdentity, KeyringVault, Operation, PurgeCompletion, PurgeScope, Receipt,
+    ReconcileOutcome, ScopedApprovals, VerifiedApproval, VerifiedReview,
 };
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
@@ -1621,6 +1621,23 @@ async fn fetch_local_identity(
     parse_json(&body)
 }
 
+/// Real verified local-daemon identity probe used by the runtime-owned local
+/// health monitor. It performs the same bounded identity GET and validation as
+/// the coordinator without reading or writing the OS keychain.
+pub(crate) async fn verify_local_daemon_identity(
+    base: &str,
+    bootstrap: &str,
+) -> Result<(String, uuid::Uuid), CoordinatorError> {
+    let client = build_local_client().map_err(|_| CoordinatorError::LocalUnavailable)?;
+    let reply = fetch_local_identity(&client, base, bootstrap)
+        .await
+        .map_err(map_identity_call_error)?;
+    if reply.machine.trim().is_empty() || reply.installation.is_nil() {
+        return Err(CoordinatorError::InvalidResponse);
+    }
+    Ok((reply.machine, reply.installation))
+}
+
 impl<C: LocalConnectionProbe> LocalHubTransport for LocalDaemonTransport<C> {
     fn snapshot(&self) -> LocalConnectionSnapshot {
         self.probe.snapshot()
@@ -1845,6 +1862,24 @@ impl<P: ApprovalPersistence, V: CredentialVault, T: LocalHubTransport>
     /// non-secret profile generation/machine/connection kind.
     pub(crate) fn native_connection_snapshot(&self) -> LocalConnectionSnapshot {
         self.transport.snapshot()
+    }
+
+    /// Non-secret local remembered-approval summaries for the native manager.
+    /// Uses only the in-memory durable store; no keychain read or network.
+    pub(crate) fn approval_summaries(&self) -> Result<Vec<ApprovalSummary>, CoordinatorError> {
+        let state = self.lock_state();
+        Ok(state.store.list()?)
+    }
+
+    pub(crate) fn approval_summary(
+        &self,
+        action: Uuid,
+    ) -> Result<Option<ApprovalSummary>, CoordinatorError> {
+        if action.is_nil() {
+            return Err(CoordinatorError::InvalidInput("action"));
+        }
+        let state = self.lock_state();
+        Ok(state.store.describe(action)?)
     }
 
     fn lock_state(&self) -> std::sync::MutexGuard<'_, CoordinatorState<P, V>> {
@@ -3433,6 +3468,9 @@ pub(crate) mod tests {
     #[derive(Default)]
     struct VaultState {
         entries: BTreeMap<Uuid, SecretCredential>,
+        fail_load: bool,
+        fail_store: bool,
+        fail_delete: bool,
         loads: usize,
         stores: usize,
         deletes: usize,
@@ -3445,7 +3483,7 @@ pub(crate) mod tests {
     }
 
     impl FakeVault {
-        fn new(events: Arc<StdMutex<Vec<String>>>) -> Self {
+        pub(crate) fn new(events: Arc<StdMutex<Vec<String>>>) -> Self {
             Self {
                 state: Arc::new(StdMutex::new(VaultState::default())),
                 events,
@@ -3459,6 +3497,18 @@ pub(crate) mod tests {
         fn stores(&self) -> usize {
             self.state.lock().unwrap().stores
         }
+
+        pub(crate) fn set_fail_load(&self, fail: bool) {
+            self.state.lock().unwrap().fail_load = fail;
+        }
+
+        pub(crate) fn set_fail_store(&self, fail: bool) {
+            self.state.lock().unwrap().fail_store = fail;
+        }
+
+        pub(crate) fn set_fail_delete(&self, fail: bool) {
+            self.state.lock().unwrap().fail_delete = fail;
+        }
     }
 
     impl CredentialVault for FakeVault {
@@ -3466,6 +3516,9 @@ pub(crate) mod tests {
             self.events.lock().unwrap().push("vault-store".into());
             let mut state = self.state.lock().unwrap();
             state.stores += 1;
+            if state.fail_store {
+                return Err(VaultError::Unavailable);
+            }
             state.entries.insert(action, credential.clone());
             Ok(())
         }
@@ -3474,6 +3527,9 @@ pub(crate) mod tests {
             self.events.lock().unwrap().push("vault-load".into());
             let mut state = self.state.lock().unwrap();
             state.loads += 1;
+            if state.fail_load {
+                return Err(VaultError::Unavailable);
+            }
             Ok(state.entries.get(&action).cloned())
         }
 
@@ -3481,6 +3537,9 @@ pub(crate) mod tests {
             self.events.lock().unwrap().push("vault-delete".into());
             let mut state = self.state.lock().unwrap();
             state.deletes += 1;
+            if state.fail_delete {
+                return Err(VaultError::Unavailable);
+            }
             state.entries.remove(&action);
             Ok(())
         }
@@ -5943,6 +6002,7 @@ pub(crate) mod tests {
         coordinator:
             Arc<ApprovalCoordinator<FakePersistence, FakeVault, LocalDaemonTransport<StaticProbe>>>,
         snapshot: Arc<StdMutex<LocalConnectionSnapshot>>,
+        vault: FakeVault,
         server_state: Arc<StdMutex<ServerState>>,
         base: String,
         handle: StdMutex<Option<tokio::task::JoinHandle<()>>>,
@@ -5972,11 +6032,13 @@ pub(crate) mod tests {
             let events = Arc::new(StdMutex::new(Vec::new()));
             let vault = FakeVault::new(events);
             let coordinator = Arc::new(
-                ApprovalCoordinator::open_with(FakePersistence::new(), vault, transport).unwrap(),
+                ApprovalCoordinator::open_with(FakePersistence::new(), vault.clone(), transport)
+                    .unwrap(),
             );
             Self {
                 coordinator,
                 snapshot,
+                vault,
                 server_state,
                 base,
                 handle: StdMutex::new(Some(handle)),
@@ -5996,6 +6058,22 @@ pub(crate) mod tests {
 
         pub(crate) fn set_snapshot(&self, snapshot: LocalConnectionSnapshot) {
             *self.snapshot.lock().unwrap() = snapshot;
+        }
+
+        pub(crate) fn snapshot(&self) -> LocalConnectionSnapshot {
+            self.snapshot.lock().unwrap().clone()
+        }
+
+        pub(crate) fn set_vault_fail_load(&self, fail: bool) {
+            self.vault.set_fail_load(fail);
+        }
+
+        pub(crate) fn set_vault_fail_store(&self, fail: bool) {
+            self.vault.set_fail_store(fail);
+        }
+
+        pub(crate) fn set_vault_fail_delete(&self, fail: bool) {
+            self.vault.set_fail_delete(fail);
         }
 
         pub(crate) fn set_policy_deny(&self, deny: bool) {

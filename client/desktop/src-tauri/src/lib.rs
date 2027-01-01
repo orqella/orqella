@@ -7,6 +7,15 @@ mod scoped_approvals;
 mod scoped_host;
 mod shortcuts;
 
+use crate::approval_coordinator::ConnectionKind;
+use crate::scoped_host::lifecycle::LifecycleHooks;
+use crate::scoped_host::owner::ScopedHostOwner;
+use crate::scoped_host::profile_port::{WEBKIT_PROFILE_DIR_NAME, prepare_profile_port};
+use crate::scoped_host::runtime::{
+    LocalHealthProbe, ProductionScopedHostRuntime, ScopedConnectionCell, ScopedHostRuntime,
+    ScopedHostRuntimeError, ScopedHostSlot, preflight_pending_forgets, production_hidden_purge,
+    production_native_window_host,
+};
 use anyhow::{Context, Result};
 use orqella_desktop_gateway::{
     AppOriginConfig, FullscreenSetter, Gateway, GatewayConfig, OriginStore, SessionHealth,
@@ -37,6 +46,7 @@ use tracing_subscriber::prelude::*;
 
 const SHELL_PORT: u16 = 19477;
 const LOCAL_HUB: &str = "http://127.0.0.1:9477";
+const LOCAL_HEALTH_INTERVAL: Duration = Duration::from_secs(3);
 const KEYCHAIN_SERVICE: &str = "io.orqella.desktop";
 
 const RELOAD_SHORTCUT_SCRIPT: &str = r#"
@@ -506,8 +516,17 @@ enum StartupLink {
 #[derive(Default)]
 struct AppState {
     /// Native app windows keep the connection owner alive after Home closes.
-    #[cfg(target_os = "linux")]
-    app_windows: AtomicUsize,
+    /// Shared with lifecycle hooks without an AppState reference cycle.
+    app_windows: Arc<AtomicUsize>,
+    /// Synchronous scoped owner connection snapshot; updated only at real
+    /// verified connection/profile transitions.
+    scoped_connection: Arc<ScopedConnectionCell>,
+    /// Single-flight lazy scoped runtime slot. Clean startup leaves this
+    /// uninitialized (no owner/store/listener/WebKit/keychain work).
+    scoped_host: ScopedHostSlot<Arc<ProductionScopedHostRuntime>>,
+    /// Verified local machine/installation expected by the runtime-owned local
+    /// health monitor; cleared on explicit disconnects/profile transitions.
+    scoped_local_identity: std::sync::Mutex<Option<(String, uuid::Uuid)>>,
     /// Serialize gateway replacement and origin allocation, not network probes.
     switch: Mutex<()>,
     gateway: Mutex<Option<Gateway>>,
@@ -582,11 +601,70 @@ impl AppState {
 
     fn new() -> Self {
         Self {
+            app_windows: Arc::new(AtomicUsize::new(0)),
+            scoped_connection: Arc::new(ScopedConnectionCell::new()),
+            scoped_host: ScopedHostSlot::new(),
             mode: Mutex::new("starting".into()),
             profile: Mutex::new(Profile::default()),
             zoom_index: AtomicUsize::new(DEFAULT_ZOOM_INDEX),
             settings_zoom: AtomicUsize::new(DEFAULT_ZOOM_INDEX),
             ..Self::default()
+        }
+    }
+
+    async fn scoped_profile_changed(&self) -> u64 {
+        let generation = self.scoped_connection.bump_profile_generation();
+        *self
+            .scoped_local_identity
+            .lock()
+            .expect("scoped local identity") = None;
+        self.scoped_connection
+            .publish_unavailable(ConnectionKind::Disconnected, None);
+        if let Some(runtime) = self.scoped_host.ready().await {
+            runtime.stop_local_health_monitor();
+            runtime.profile_changed(generation);
+            runtime.connection_changed();
+        }
+        generation
+    }
+
+    async fn scoped_publish_local(&self, machine: String, installation: Option<uuid::Uuid>) {
+        let runtime = self.scoped_host.ready().await;
+        if let Some(runtime) = &runtime {
+            runtime.stop_local_health_monitor();
+        }
+        self.scoped_connection.publish_local(machine.clone());
+        *self
+            .scoped_local_identity
+            .lock()
+            .expect("scoped local identity") =
+            installation.map(|installation| (machine.clone(), installation));
+        if let Some(runtime) = runtime {
+            runtime.sync_connection_fence();
+            if let Some(installation) = installation {
+                runtime.start_local_health_monitor(
+                    machine,
+                    installation,
+                    Arc::new(DesktopLocalHealthProbe),
+                    LOCAL_HEALTH_INTERVAL,
+                );
+            }
+            runtime.schedule_connection_retry();
+        }
+    }
+
+    async fn scoped_publish_unavailable(&self, kind: ConnectionKind, machine: Option<String>) {
+        let runtime = self.scoped_host.ready().await;
+        if let Some(runtime) = &runtime {
+            runtime.stop_local_health_monitor();
+        }
+        *self
+            .scoped_local_identity
+            .lock()
+            .expect("scoped local identity") = None;
+        self.scoped_connection.publish_unavailable(kind, machine);
+        if let Some(runtime) = runtime {
+            runtime.connection_changed();
         }
     }
 }
@@ -1090,11 +1168,21 @@ pub fn run() {
                     return;
                 }
                 match load_profile(&handle) {
-                    Ok(profile) => *state.profile.lock().await = profile,
+                    Ok(profile) => {
+                        *state.profile.lock().await = profile;
+                        state.scoped_profile_changed().await;
+                        if let Err(error) = preflight_scoped_runtime(&handle, &state).await {
+                            tracing::warn!(
+                                code = error.code(),
+                                "scoped hosted-module startup preflight failed closed"
+                            );
+                        }
+                    }
                     Err(error) => {
                         tracing::error!(%error, "could not load private desktop origins");
                         state.profile.lock().await.unavailable = true;
                         *state.mode.lock().await = "disconnected".into();
+                        let _ = state.scoped_profile_changed().await;
                         show_settings(&handle);
                         return;
                     }
@@ -1319,6 +1407,168 @@ fn acquire_native_window(state: &AppState) {
 #[cfg(target_os = "linux")]
 fn release_native_window(state: &AppState) {
     state.app_windows.fetch_sub(1, Ordering::SeqCst);
+}
+
+pub(crate) struct DesktopLocalHealthProbe;
+
+impl LocalHealthProbe for DesktopLocalHealthProbe {
+    fn verify<'a>(
+        &'a self,
+    ) -> crate::scoped_host::bridge::BackendFuture<'a, Result<(String, uuid::Uuid), String>> {
+        Box::pin(async move {
+            let token = local_bootstrap_token()
+                .ok_or_else(|| "local bootstrap token is unavailable".to_owned())?;
+            let base = local_hub();
+            let hub = probe_hub_with_bootstrap(&base, &token)
+                .await
+                .map_err(|error| format!("{error:#}"))?;
+            if !hub
+                .platform
+                .features
+                .iter()
+                .any(|feature| feature == "views.approvals.local.v1")
+            {
+                return Err("local hub does not support remembered approvals".to_owned());
+            }
+            let (machine, installation) =
+                crate::approval_coordinator::verify_local_daemon_identity(&base, &token)
+                    .await
+                    .map_err(|error| error.to_string())?;
+            if machine.trim().is_empty() || machine != hub.config.machine_id {
+                return Err("local hub identity does not match".to_owned());
+            }
+            Ok((machine, installation))
+        })
+    }
+}
+
+async fn initialize_scoped_host(
+    app: &tauri::AppHandle,
+    state: &Arc<AppState>,
+) -> Result<Arc<ProductionScopedHostRuntime>, ScopedHostRuntimeError> {
+    let config_dir = app
+        .path()
+        .app_config_dir()
+        .map_err(|_| ScopedHostRuntimeError::ProfilePortUnavailable)?;
+    let webkit_dir = app
+        .path()
+        .app_local_data_dir()
+        .map_err(|_| ScopedHostRuntimeError::ProfilePortUnavailable)?
+        .join(WEBKIT_PROFILE_DIR_NAME);
+    let profile_path = config_dir.join("profile.json");
+    create_private_dir(&config_dir).map_err(|_| ScopedHostRuntimeError::ProfilePortUnavailable)?;
+    let guard = {
+        let mut profile = state.profile.lock().await;
+        profile
+            .require_loaded()
+            .map_err(|_| ScopedHostRuntimeError::ProfilePortUnavailable)?;
+        prepare_profile_port(&mut profile, &profile_path, &webkit_dir)
+            .map_err(|_| ScopedHostRuntimeError::ProfilePortUnavailable)?
+    };
+    let connection = state.scoped_connection.clone();
+    let owner = ScopedHostOwner::open_local(&config_dir, move || connection.snapshot()).map_err(
+        |error| match error {
+            crate::scoped_host::owner::ScopedHostOwnerInitError::Coordinator(error) => {
+                crate::scoped_host::runtime::map_coordinator_error(error)
+            }
+            crate::scoped_host::owner::ScopedHostOwnerInitError::Http(_) => {
+                ScopedHostRuntimeError::ListenerUnavailable
+            }
+        },
+    )?;
+    let owner = Arc::new(owner);
+    let window_host = production_native_window_host(app);
+    let windows = state.app_windows.clone();
+    let hooks = LifecycleHooks::new(
+        {
+            let windows = windows.clone();
+            move || {
+                windows.fetch_add(1, Ordering::SeqCst);
+            }
+        },
+        move || {
+            windows.fetch_sub(1, Ordering::SeqCst);
+        },
+    );
+    let runtime = ScopedHostRuntime::start(
+        owner,
+        guard,
+        webkit_dir,
+        state.scoped_connection.clone(),
+        hooks,
+        production_hidden_purge(app),
+        window_host,
+    )
+    .await?;
+    let runtime = Arc::new(runtime);
+    let snapshot = state.scoped_connection.snapshot();
+    let mut identity = state
+        .scoped_local_identity
+        .lock()
+        .expect("scoped local identity")
+        .clone();
+    if identity.is_none()
+        && snapshot.kind == ConnectionKind::Local
+        && let Some(machine) = snapshot.machine.clone()
+        && let Ok((verified_machine, installation)) = DesktopLocalHealthProbe.verify().await
+        && verified_machine == machine
+    {
+        *state
+            .scoped_local_identity
+            .lock()
+            .expect("scoped local identity") = Some((machine.clone(), installation));
+        identity = Some((machine, installation));
+    }
+    if let Some((machine, installation)) = identity
+        && snapshot.kind == ConnectionKind::Local
+        && snapshot.machine.as_deref() == Some(machine.as_str())
+    {
+        runtime.start_local_health_monitor(
+            machine,
+            installation,
+            Arc::new(DesktopLocalHealthProbe),
+            LOCAL_HEALTH_INTERVAL,
+        );
+    }
+    Ok(runtime)
+}
+
+#[allow(dead_code)]
+async fn ensure_scoped_host(
+    app: &tauri::AppHandle,
+    state: &Arc<AppState>,
+) -> Result<Arc<ProductionScopedHostRuntime>, ScopedHostRuntimeError> {
+    let init_app = app.clone();
+    let init_state = state.clone();
+    state
+        .scoped_host
+        .ensure(move || async move { initialize_scoped_host(&init_app, &init_state).await })
+        .await
+}
+
+/// Startup lazy preflight. Clean profiles leave the runtime uninitialized;
+/// genuine pending combined Forget initializes once under the same slot lock
+/// and runs lifecycle hidden-purge/ack/hub reconciliation before any command.
+async fn preflight_scoped_runtime(
+    app: &tauri::AppHandle,
+    state: &Arc<AppState>,
+) -> Result<bool, ScopedHostRuntimeError> {
+    let app_preflight = app.clone();
+    let app_init = app.clone();
+    let state_init = state.clone();
+    state
+        .scoped_host
+        .preflight_or_leave_lazy(
+            move || {
+                let config_dir = app_preflight
+                    .path()
+                    .app_config_dir()
+                    .map_err(|_| ScopedHostRuntimeError::ProfilePortUnavailable)?;
+                preflight_pending_forgets(&config_dir)
+            },
+            move || async move { initialize_scoped_host(&app_init, &state_init).await },
+        )
+        .await
 }
 
 #[cfg(target_os = "linux")]
@@ -2514,6 +2764,9 @@ async fn connect_local(
         let session = state.select(false);
         let _switch = state.switch.lock().await;
         ensure_session_current(&state, session).map_err(|error| error.to_string())?;
+        state
+            .scoped_publish_unavailable(ConnectionKind::Disconnected, None)
+            .await;
         retire_live_page(&app, &state)?;
         stop_gateway(&state).await;
         session
@@ -2889,6 +3142,9 @@ async fn leave_selection(
     let session = state.select(stay_in_settings);
     let _switch = state.switch.lock().await;
     ensure_session_current(state, session).map_err(|e| e.to_string())?;
+    state
+        .scoped_publish_unavailable(ConnectionKind::Disconnected, None)
+        .await;
     retire_live_page(app, state)?;
     stop_gateway(state).await;
     *state.local_machine.lock().await = None;
@@ -3199,6 +3455,21 @@ async fn connect_local_inner(
     ensure_session_current(&state, session)?;
     tracing::info!("connect_local_inner: starting local session");
     let (hub, proof) = probe_local_hub().await?;
+    let installation = match crate::approval_coordinator::verify_local_daemon_identity(
+        &local_hub(),
+        &proof,
+    )
+    .await
+    {
+        Ok((machine, installation)) if machine == hub.config.machine_id => Some(installation),
+        Ok(_) => anyhow::bail!(
+            "The local service identity changed. Check the installation before disconnecting and selecting it again."
+        ),
+        // A clean or mismatched approval store can legitimately make the
+        // optional identity read unavailable before the runtime is active;
+        // explicit local-machine mismatch checks still apply below.
+        Err(_) => None,
+    };
     let _switch = state.switch.lock().await;
     ensure_session_current(&state, session)?;
     if let Some(expected) = state.local_machine.lock().await.as_ref()
@@ -3211,6 +3482,9 @@ async fn connect_local_inner(
     start_gateway(app, &state, "local", "127.0.0.1", 9477, None, &hub).await?;
     if ensure_session_current(&state, session).is_err() {
         stop_gateway(&state).await;
+        state
+            .scoped_publish_unavailable(ConnectionKind::Disconnected, None)
+            .await;
         anyhow::bail!("connection attempt was cancelled");
     }
     *state.mode.lock().await = "local".into();
@@ -3223,9 +3497,15 @@ async fn connect_local_inner(
             tracing::warn!(%error, "could not save local profile");
         }
     }
+    state
+        .scoped_publish_local(hub.config.machine_id.clone(), installation)
+        .await;
     if let Err(error) = navigate_gateway(app, &state, "", session, Some(&proof)).await {
         stop_gateway(&state).await;
         *state.mode.lock().await = "disconnected".into();
+        state
+            .scoped_publish_unavailable(ConnectionKind::Disconnected, None)
+            .await;
         return Err(error);
     }
     Ok(StatusPayload {
@@ -3305,6 +3585,9 @@ async fn connect_saved_hub(
     .await?;
     if ensure_session_current(state, session).is_err() {
         stop_gateway(state).await;
+        state
+            .scoped_publish_unavailable(ConnectionKind::Disconnected, None)
+            .await;
         anyhow::bail!("connection attempt was cancelled");
     }
     *state.mode.lock().await = "tailnet".into();
@@ -3321,9 +3604,18 @@ async fn connect_saved_hub(
             }
         }
     }
+    state
+        .scoped_publish_unavailable(
+            ConnectionKind::UnsupportedRemote,
+            Some(hub_info.config.machine_id.clone()),
+        )
+        .await;
     if let Err(error) = navigate_gateway(app, state, "", session, None).await {
         stop_gateway(state).await;
         *state.mode.lock().await = "disconnected".into();
+        state
+            .scoped_publish_unavailable(ConnectionKind::Disconnected, None)
+            .await;
         return Err(error);
     }
     {
@@ -3912,6 +4204,9 @@ async fn retry_selected(
     }
     let _switch = state.switch.lock().await;
     if ensure_session_current(state, session).is_ok() {
+        state
+            .scoped_publish_unavailable(ConnectionKind::Disconnected, None)
+            .await;
         stop_gateway(state).await;
         *state.mode.lock().await = "disconnected".into();
         stop_auto_connect(app, state).await;
@@ -4008,11 +4303,17 @@ fn begin_health_monitor(app: tauri::AppHandle, state: Arc<AppState>, target: Str
                 if ensure_session_current(&state, session).is_err() {
                     return;
                 }
+                state
+                    .scoped_publish_unavailable(ConnectionKind::UnsupportedRemote, None)
+                    .await;
                 stop_gateway(&state).await;
                 // Never turn a publisher sign-out into a silent login when
                 // the connection goes away with the challenge still open.
                 if watch.requires_confirmation().await {
                     *state.mode.lock().await = "signed_out".into();
+                    state
+                        .scoped_publish_unavailable(ConnectionKind::Disconnected, None)
+                        .await;
                     stop_auto_connect(&app, &state).await;
                     show_settings_for(&app, &state);
                     return;
@@ -5363,6 +5664,57 @@ mod tests {
         assert_eq!(download_filename(&unicode), "résumé.pdf");
         let slash = url::Url::parse("http://127.0.0.1:19477/one%2Ftwo.txt").unwrap();
         assert_eq!(download_filename(&slash), "one_two.txt");
+    }
+
+    #[tokio::test]
+    async fn scoped_connection_snapshot_is_monotonic_and_runtime_stays_lazy() {
+        let state = AppState::new();
+        assert!(!state.scoped_host.is_initialized().await);
+        let initial = state.scoped_connection.snapshot();
+        assert_eq!(initial.profile_generation, 1);
+        assert_eq!(initial.connection_epoch, 0);
+        assert_eq!(initial.kind, ConnectionKind::Disconnected);
+        assert_eq!(initial.machine, None);
+
+        assert_eq!(state.scoped_profile_changed().await, 2);
+        let loaded = state.scoped_connection.snapshot();
+        assert_eq!(loaded.profile_generation, 2);
+        assert_eq!(loaded.connection_epoch, 1);
+        assert_eq!(loaded.kind, ConnectionKind::Disconnected);
+
+        state
+            .scoped_publish_local("studio".into(), Some(uuid::Uuid::new_v4()))
+            .await;
+        let local = state.scoped_connection.snapshot();
+        assert_eq!(local.connection_epoch, 2);
+        assert_eq!(local.kind, ConnectionKind::Local);
+        assert_eq!(local.machine.as_deref(), Some("studio"));
+
+        state
+            .scoped_publish_unavailable(ConnectionKind::Disconnected, None)
+            .await;
+        let disconnected = state.scoped_connection.snapshot();
+        assert_eq!(disconnected.connection_epoch, 3);
+        assert_eq!(disconnected.kind, ConnectionKind::Disconnected);
+        assert_eq!(disconnected.machine, None);
+
+        state
+            .scoped_publish_unavailable(ConnectionKind::UnsupportedRemote, Some("remote".into()))
+            .await;
+        let remote = state.scoped_connection.snapshot();
+        assert_eq!(remote.connection_epoch, 4);
+        assert_eq!(remote.kind, ConnectionKind::UnsupportedRemote);
+        assert_eq!(remote.machine.as_deref(), Some("remote"));
+
+        state
+            .scoped_publish_local("studio".into(), Some(uuid::Uuid::new_v4()))
+            .await;
+        let reconnected = state.scoped_connection.snapshot();
+        assert_eq!(reconnected.connection_epoch, 5);
+        assert_eq!(reconnected.profile_generation, 2);
+        assert_eq!(reconnected.kind, ConnectionKind::Local);
+        assert_eq!(reconnected.machine.as_deref(), Some("studio"));
+        assert!(!state.scoped_host.is_initialized().await);
     }
 
     #[cfg(target_os = "linux")]

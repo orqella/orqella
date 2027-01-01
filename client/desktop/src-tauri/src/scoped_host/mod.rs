@@ -1,10 +1,10 @@
 //! Native scoped host stack: lease registry, dispatch/material resolver,
 //! combined owner and HTTP/SSE/WebSocket transports, dedicated loopback
-//! listener, pinned trusted assets, and Linux GTK/wry WebKit window bridge
-//! (with an explicit compile-gated unavailable stub elsewhere). Production
-//! AppState startup/UI, Home/gateway lifetime integration, candidate
-//! renewal/adopt orchestration and exact-scope conceal completion remain
-//! outside this slice.
+//! listener, pinned trusted assets, lifecycle orchestration, Lazy AppState
+//! runtime/native-window host manager and Linux GTK/wry WebKit window bridge
+//! (with an explicit compile-gated unavailable stub elsewhere). Public
+//! Dashboard/gateway launch UI, broad capability advertisement and production
+//! AppState UI surfaces remain outside this slice.
 #![allow(dead_code)]
 
 pub(crate) mod assets;
@@ -15,6 +15,7 @@ pub(crate) mod lifecycle;
 pub(crate) mod listener;
 pub(crate) mod owner;
 pub(crate) mod profile_port;
+pub(crate) mod runtime;
 pub(crate) mod socket;
 pub(crate) mod transport;
 pub(crate) mod window;

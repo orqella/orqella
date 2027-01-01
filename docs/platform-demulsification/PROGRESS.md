@@ -2181,3 +2181,131 @@ Explicit remaining gaps / non-claims:
 - Non-Linux window/hidden purge stubs remain unavailable source stubs, not
   cross-compiled implementations; resolver startup check remains a
   desktop-process check, not a WebKit network-process pin/proxy bypass.
+
+## 1 January 2027 — AppState lazy scoped runtime manager (uncommitted)
+
+This Core/Desktop prerequisite batch follows accepted lifecycle commit
+`bbc190f` and is intentionally left uncommitted for parent review. It implements
+the AppState/runtime/window-host seam from
+`/tmp/opencode/native-launch-ui-plan.md` without public Dashboard/gateway
+launch UI, capability advertisement, Kit/Website/pin changes or automatic
+native window reopen on startup (D013).
+
+Implementation:
+
+- `scoped_host/runtime.rs` (new): `ScopedConnectionCell` (monotonic
+  `profile_generation`/`connection_epoch` synchronous snapshot),
+  single-flight lazy `ScopedHostSlot` with read-only preflight or leave-lazy,
+  typed `ScopedHostRuntime<P,V,C,H>` manager owning one private owner,
+  lifecycle, listener/profile lock, WebKit profile and native window host; and
+  `NativeWindowHost` trait plus production GTK-main-thread `GtkNativeWindowHost`
+  map/focus/close/close-all ownership and GTK-main-thread
+  `ProductionHiddenPurgeExecutor`. Manager methods cover list/status/review/
+  confirm/reconcile/cancel/open/duplicate/forget/retry-forget plus internal
+  renew/reopen/close/poll/shutdown. Internal origin maps to a single private
+  profile-lock/owner/listener instance; manager errors include precise
+  `VaultUnavailable`, `CleanupPending`, pending-Forget state, storage corrupt/
+  unavailable, review changed/expired, uncertain commit and remote unavailable.
+- `scoped_host/lifecycle.rs`: narrow owner-event apply seam, intent-aware
+  live-window lookup for exact action/module, `action_for_window`, atomic
+  `focus_target_state` (startup/fenced action, action/module/scope, phase,
+  record pointer, action epoch and distinct Changed/Concealed/Disposed window
+  fence epoch), `on_window_closed` hook called
+  once when lifecycle removes/closes a slot, explicit single-action
+  `retry_forget`, and stale queued-owner-event filtering in polling so a
+  background poll cannot overwrite a newer Validating/Committing phase with an
+  older queued suspend while genuine current-generation fences still apply.
+- `scoped_host/window.rs`: `ScopedHostWindow::present()` deiconify/raise/present
+  with pre/post rejection of Changed/Concealed/Disposed records and explicit
+  non-Linux false stub.
+- `scoped_host/owner.rs`, `approval_coordinator.rs`: non-secret in-memory
+  approval summary/list accessors for the manager (no keychain/network),
+  bounded verified `verify_local_daemon_identity` probe for the local health
+  monitor, plus test fake-vault failure controls; D012 logic unchanged.
+- `scoped_approvals.rs`: read-only `preflight_pending_forgets` validating an
+  existing metadata file with the same symlink/size/schema rules without
+  creating files/directories/locks, changing permissions, mutating records or
+  reading the keychain; test fixture helper for pending combined Forget.
+- `desktop/src-tauri/src/lib.rs`: `AppState` owns `ScopedConnectionCell` and
+  lazy `ScopedHostSlot<Arc<ProductionScopedHostRuntime>>`; startup load/profile
+  error advances profile generation and publishes disconnected, verified local
+  connect publishes Local after probe/gateway/mode commit, leave/reconnect/
+  switch/disconnect/remote/Tailnet success/failure/health-loss paths publish
+  monotonic Disconnected/UnsupportedRemote and synchronously call owner fence
+  (`connection_changed`/`profile_changed`) before continued authority; no
+  WebView URL inference. Local-only daemon loss/restart while runtime is active
+  is monitored by a runtime-owned bounded verified identity probe with a weak
+  runtime reference; probe token compare and connection publish are atomic
+  under the connection cell's short lock, and explicit profile/disconnect/
+  remote/new-local/stop transitions invalidate the token in that same
+  transaction. Loss/identity mismatch publishes monotonic Disconnected and
+  fences Changed, same-identity recovery publishes a fresh Local epoch without
+  retargeting old windows; stale proof results cannot overwrite explicit
+  transitions or schedule callbacks. Recovery retry is a tracked single-flight
+  task with weak runtime capture; shutdown invalidates/stops/awaits monitor and
+  retry tasks without holding cell/GTK/network locks before releasing listener/
+  profile ownership, preventing late publication or purge ack. Startup
+  preflight runs after profile
+  load under the same slot lock: clean profiles leave the runtime
+  uninitialized and create no store/listener/WebKit/keychain work; genuine
+  pending combined Forget initializes once and runs lifecycle hidden-purge/ack/
+  hub reconciliation before mount. Production runtime wiring uses shared
+  `Arc<AtomicUsize>` Home lifetime hooks without an AppState cycle, actual GTK
+  window host and hidden purge executor; compile-wired on the default target
+  (not feature-only). Focus revalidates lifecycle action epoch, distinct
+  Changed/Concealed/Disposed window fence epoch, record pointer and remembered
+  binding before and after GTK present, allowing benign Attaching->Open and
+  valid renewal phase progress during presentation; Reopen shares the
+  per-action runtime lock and `opening_hosts` prevents focus/open from closing
+  a fresh in-flight Attaching slot.
+- `scoped_host/webkit_tests.rs`: real production Rust/WebKit harness now starts
+  and drives the new manager using the actual production `GtkNativeWindowHost`
+  and `ProductionHiddenPurgeExecutor` through an injectable main-thread
+  dispatcher seam (production variant remains `AppHandle::run_on_main_thread`)
+  for ordinary focus-before-grant, duplicate/new-intent siblings, open/renew/
+  reopen, expiry/profile polling, Forget/offline pending status, startup
+  hidden-purge cleanup, Home lifetime hooks and a third real daemon-restart
+  phase (old transport fenced, fresh same-identity reconnect, explicit fresh
+  reopen) while preserving real daemon/module/IndexedDB/restart assertions.
+
+Verification:
+
+- `cargo fmt --all -- --check`, strict default Clippy
+  (`cargo clippy --workspace --all-targets -- -D warnings`) and strict
+  harness-feature Clippy
+  (`cargo clippy -p orqella-desktop --all-targets --features scoped-webkit-harness -- -D warnings`)
+  passed; default `cargo build -p orqella-desktop` passed.
+- `cargo test --workspace`: **300 passed, 0 failed, 8 ignored**
+  (`orqella-desktop` lib 241 + 4 ignored, gateway 48 + 1, transport 11 + 1,
+  plus two existing ignored desktop integration tests). `scoped_host::runtime::`
+  **19 passed** including benign held-present attach/renewal, terminal
+  conceal/dispose, atomic held health-publication vs explicit switches,
+  shutdown-during-recovery-retry resource/late-work checks, simultaneous
+  reopen/open, stale Attaching, local health loss/recovery and production
+  dispatcher error/drop tests; `scoped_host::` **133 passed, 0 failed, 2
+  ignored**; lifecycle **27 passed** including stale-poll regression; full
+  scoped-host evidence is in `/tmp/opencode/native-scoped-runtime-result.md`.
+- Real production manager WebKit harness (`tests/native-scoped-bridge.sh`):
+  **phase main 1 passed; phase restart 1 passed; phase daemon-restart 1 passed**
+  (3/3) using the production GTK host/executor path and actual GTK/WebKit
+  windows; restart manager startup cleanup finalized both pending actions with
+  real hidden purge host, and daemon-restart phase verified old window fence +
+  fresh explicit reopen without identity retarget.
+- Existing isolated Desktop D009/Sway journey (`tests/desktop-wayland.sh`)
+  passed against the newly built desktop executable, preserving forwarded-app
+  focus/draft/reload/Home-lifetime behavior and local identity-mismatch
+  reconnect error.
+
+Explicit remaining gaps / next step:
+
+- No public Dashboard remembered-module UI or gateway `/__orqella/native/
+  remembered-modules` endpoint/adapter capability yet; the typed manager API
+  is ready for that next bounded UI integration step. Forwarded-app
+  `openApp`/`focusApp`/`app-view` semantics and D009/D010 Dashboard behavior
+  are untouched.
+- No signed Kit/Website/pin changes; D011 release authorization remains absent.
+- Remote/Tailnet connections return `UnsupportedRemote` for remembered local
+  module operations; multi-hub local-daemon ownership while Home is on a
+  different hub remains future work.
+- Keychain behavior uses the existing fail-closed `KeyringVault`; tests inject
+  fake vault/connection/window host and no user keychain/daemon data is touched.

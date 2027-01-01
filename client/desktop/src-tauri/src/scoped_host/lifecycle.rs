@@ -124,6 +124,7 @@ impl From<ListenerError> for LifecycleError {
 pub(crate) struct LifecycleHooks {
     pub(crate) on_window_acquired: Arc<dyn Fn() + Send + Sync + 'static>,
     pub(crate) on_window_released: Arc<dyn Fn() + Send + Sync + 'static>,
+    pub(crate) on_window_closed: Arc<dyn Fn(WindowIntentId) + Send + Sync + 'static>,
 }
 
 impl Default for LifecycleHooks {
@@ -131,6 +132,7 @@ impl Default for LifecycleHooks {
         Self {
             on_window_acquired: Arc::new(|| {}),
             on_window_released: Arc::new(|| {}),
+            on_window_closed: Arc::new(|_| {}),
         }
     }
 }
@@ -143,7 +145,16 @@ impl LifecycleHooks {
         Self {
             on_window_acquired: Arc::new(on_window_acquired),
             on_window_released: Arc::new(on_window_released),
+            on_window_closed: Arc::new(|_| {}),
         }
+    }
+
+    pub(crate) fn with_window_closed(
+        mut self,
+        on_window_closed: impl Fn(WindowIntentId) + Send + Sync + 'static,
+    ) -> Self {
+        self.on_window_closed = Arc::new(on_window_closed);
+        self
     }
 }
 
@@ -181,6 +192,29 @@ pub(crate) struct OpenedWindow {
     pub(crate) purge_scope: PurgeScope,
 }
 
+#[derive(Clone)]
+pub(crate) struct LiveWindowInfo {
+    pub(crate) intent: WindowIntentId,
+    pub(crate) action: Uuid,
+    pub(crate) module_id: String,
+    pub(crate) phase: WindowPhase,
+    pub(crate) purge_scope: PurgeScope,
+}
+
+#[derive(Clone)]
+pub(crate) struct FocusTarget {
+    pub(crate) record: Arc<WindowRecord>,
+    pub(crate) action_epoch: u64,
+    pub(crate) window_epoch: u64,
+}
+
+pub(crate) enum FocusTargetState {
+    Presentable(FocusTarget),
+    Changed,
+    Fenced,
+    Gone,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct RenewalOutcome {
     pub(crate) state: WindowState,
@@ -216,6 +250,11 @@ struct LifecycleWindow {
     action: Uuid,
     purge_scope: PurgeScope,
     delivery: DeliveryState,
+    /// Fence/window-lifecycle epoch, distinct from the record's benign phase
+    /// transition counter. Incremented when a window enters Changed,
+    /// Concealed, or Disposed; normal Attaching/Open/renewal phase progress
+    /// leaves it unchanged.
+    window_epoch: u64,
 }
 
 struct LifecycleState {
@@ -264,8 +303,17 @@ impl LifecycleState {
     ) {
         let key = intent.as_uuid();
         if let Some(entry) = self.windows.get_mut(&key) {
+            let previous = entry.record.phase();
             entry.record.set_phase(target);
             let actual = entry.record.phase();
+            if actual != previous
+                && matches!(
+                    actual,
+                    WindowPhase::Changed | WindowPhase::Concealed | WindowPhase::Disposed
+                )
+            {
+                entry.window_epoch = entry.window_epoch.saturating_add(1);
+            }
             if actual == target {
                 self.enqueue(key, actual);
             }
@@ -494,6 +542,81 @@ impl ScopedHostLifecycle {
             .lock()
             .map(|state| state.windows.len())
             .unwrap_or(0)
+    }
+
+    pub(crate) fn live_windows_for_action(
+        &self,
+        action: Uuid,
+        module_id: &str,
+    ) -> Vec<LiveWindowInfo> {
+        let state = self.coord.lock().expect("lifecycle state");
+        state
+            .windows
+            .iter()
+            .filter_map(|(key, entry)| {
+                if entry.action != action || entry.record.descriptor.module_id != module_id {
+                    return None;
+                }
+                let phase = entry.record.phase();
+                (phase != WindowPhase::Disposed).then(|| LiveWindowInfo {
+                    intent: WindowIntentId::from_uuid(*key),
+                    action: entry.action,
+                    module_id: entry.record.descriptor.module_id.clone(),
+                    phase,
+                    purge_scope: entry.purge_scope.clone(),
+                })
+            })
+            .collect()
+    }
+
+    pub(crate) fn apply_external_owner_events(&self, events: &[ScopedHostOwnerEvent]) {
+        self.apply_sync_owner_events(events);
+    }
+    pub(crate) fn action_for_window(&self, intent: WindowIntentId) -> Option<Uuid> {
+        self.coord.lock().ok().and_then(|state| {
+            state
+                .windows
+                .get(&intent.as_uuid())
+                .map(|entry| entry.action)
+        })
+    }
+
+    /// Lifecycle-generation/authority-aware focus preflight and post-present
+    /// revalidation. The check is atomic under the lifecycle coordination
+    /// lock; callers must still re-run it after awaiting native presentation.
+    pub(crate) fn focus_target_state(
+        &self,
+        intent: WindowIntentId,
+        action: Uuid,
+        module_id: &str,
+        expected_scope: &PurgeScope,
+    ) -> FocusTargetState {
+        let state = self.coord.lock().expect("lifecycle state");
+        if !state.startup_ready || state.fenced_actions.contains(&action) {
+            return FocusTargetState::Fenced;
+        }
+        let Some(entry) = state.windows.get(&intent.as_uuid()) else {
+            return FocusTargetState::Gone;
+        };
+        if entry.action != action
+            || entry.record.descriptor.module_id != module_id
+            || entry.purge_scope != *expected_scope
+        {
+            return FocusTargetState::Changed;
+        }
+        match entry.record.phase() {
+            WindowPhase::Changed => FocusTargetState::Changed,
+            WindowPhase::Concealed | WindowPhase::Disposed => FocusTargetState::Gone,
+            WindowPhase::Attaching
+            | WindowPhase::Open
+            | WindowPhase::Paused
+            | WindowPhase::Validating
+            | WindowPhase::Committing => FocusTargetState::Presentable(FocusTarget {
+                record: entry.record.clone(),
+                action_epoch: *state.action_epochs.get(&action).unwrap_or(&0),
+                window_epoch: entry.window_epoch,
+            }),
+        }
     }
 
     pub(crate) fn startup_ready(&self) -> bool {
@@ -921,11 +1044,26 @@ impl ScopedHostLifecycle {
                 .map(|key| WindowIntentId::from_uuid(*key))
                 .collect()
         };
+        let mut generations = HashMap::new();
         for intent in intents {
-            let _ = self.backend.window_snapshot(intent);
+            if let Ok(snapshot) = self.backend.window_snapshot(intent) {
+                generations.insert(intent, snapshot.operation_generation);
+            }
         }
         events.extend(self.backend.drain_window_events());
         for event in events {
+            // A background poll can drain an old queued transition (for
+            // example a renewal suspend) after lifecycle has already moved
+            // the record to Validating/Committing. Ignore events older than
+            // the owner's current operation generation so stale polls cannot
+            // overwrite a newer phase; real fence events carry the current
+            // bumped generation and still apply.
+            if generations
+                .get(&event.window_intent)
+                .is_some_and(|generation| event.operation_generation < *generation)
+            {
+                continue;
+            }
             self.apply_sync_window_event(&event);
         }
         let expired: Vec<(WindowIntentId, Arc<WindowRecord>)> = {
@@ -1107,6 +1245,7 @@ impl ScopedHostLifecycle {
                     action,
                     purge_scope: scope.clone(),
                     delivery: DeliveryState::default(),
+                    window_epoch: 0,
                 },
             );
             (self.hooks.on_window_acquired)();
@@ -1862,6 +2001,7 @@ impl ScopedHostLifecycle {
             old_record.dispose();
             self.listener_state.windows.unregister(&old_record);
             (self.hooks.on_window_released)();
+            (self.hooks.on_window_closed)(old_intent);
         }
         self.coord
             .lock()
@@ -2198,6 +2338,37 @@ impl ScopedHostLifecycle {
         Ok(outcomes)
     }
 
+    /// Explicit single-action retry for the next UI flow. Uses the same
+    /// durable D012 pending target/fence/hidden-purge/ack/hub path as
+    /// connection/startup retry; never fabricates completion or retries a
+    /// non-pending action blindly.
+    pub(crate) async fn retry_forget(
+        &self,
+        action: Uuid,
+    ) -> Result<ForgetLifecycleOutcome, LifecycleError> {
+        if action.is_nil() {
+            return Err(LifecycleError::InvalidState("nil action"));
+        }
+        let lock = self.forget_lock(action);
+        let _guard = lock.lock().await;
+        let target = self.backend.pending_forget_target(action)?;
+        if target.action != action {
+            return Err(LifecycleError::InvalidState("forget target mismatch"));
+        }
+        let events: Vec<ScopedHostOwnerEvent> = self
+            .backend
+            .fence_pending_forget(action, target.token.as_ref().map(ForgetToken::scope))
+            .into_iter()
+            .map(ScopedHostOwnerEvent::Window)
+            .collect();
+        self.fence_action_sync(action, &events);
+        let outcome = self
+            .resolve_forget_progress(action, progress_from_target(&target), None)
+            .await;
+        let _ = self.flush_all_window_deliveries().await;
+        Ok(outcome)
+    }
+
     /// Retry durable pending hub halves when connection becomes usable again;
     /// local purge/ack is idempotent and never repeated after durable
     /// completion. Receipt-less reconciliation completing adopts token in pass.
@@ -2242,6 +2413,7 @@ impl ScopedHostLifecycle {
             .remove(&intent.as_uuid());
         if removed.is_some() {
             (self.hooks.on_window_released)();
+            (self.hooks.on_window_closed)(intent);
         }
     }
 
@@ -2262,6 +2434,7 @@ impl ScopedHostLifecycle {
             .remove(&intent.as_uuid());
         if removed.is_some() {
             (self.hooks.on_window_released)();
+            (self.hooks.on_window_closed)(intent);
         }
         Ok(())
     }
@@ -4151,6 +4324,21 @@ mod tests {
         assert_eq!(outcome.state, WindowState::Active);
         assert_eq!(record.phase(), WindowPhase::Open);
         assert!(ui.try_recv().is_err());
+        rig.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn poll_ignores_stale_queued_suspend_after_newer_candidate_generation() {
+        let rig = Rig::new().await;
+        let action = rig.fixture.remember("notes").await;
+        let intent = WindowIntentId::new();
+        let (record, _ui) = rig.open(action, intent).await;
+        let _stale_suspend = rig.owner.suspend_window(intent).unwrap();
+        let lease = rig.fixture.lease_for(action, intent).await;
+        let _attempt = rig.owner.prepare_candidate(intent, lease).await.unwrap();
+        record.set_phase(WindowPhase::Validating);
+        rig.lifecycle.poll_owner_events().await.unwrap();
+        assert_eq!(record.phase(), WindowPhase::Validating);
         rig.shutdown().await;
     }
 }

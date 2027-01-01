@@ -45,8 +45,8 @@ use crate::approval_coordinator::{
     NativeLeaseAuthority, NativeRenewalGrant, SealedPageLease, WindowIntentId,
 };
 use crate::scoped_approvals::{
-    ApprovalPersistence, CredentialVault, FilePersistence, ForgetBegin, ForgetProgress,
-    ForgetRetryTarget, ForgetToken, KeyringVault, PurgeCompletion, PurgeScope,
+    ApprovalPersistence, ApprovalSummary, CredentialVault, FilePersistence, ForgetBegin,
+    ForgetProgress, ForgetRetryTarget, ForgetToken, KeyringVault, PurgeCompletion, PurgeScope,
 };
 use std::path::Path;
 use std::sync::{Arc, Mutex};
@@ -505,6 +505,19 @@ where
         let progress = result?;
         self.append_forget_progress(action, &progress, &mut events);
         Ok(ScopedHostForgetOutcome { progress, events })
+    }
+
+    /// Non-secret local persisted approval summaries (including pending
+    /// combined Forget and legacy local-only states) without keychain/network.
+    pub(crate) fn approval_summaries(&self) -> Result<Vec<ApprovalSummary>, CoordinatorError> {
+        self.coordinator.approval_summaries()
+    }
+
+    pub(crate) fn approval_summary(
+        &self,
+        action: Uuid,
+    ) -> Result<Option<ApprovalSummary>, CoordinatorError> {
+        self.coordinator.approval_summary(action)
     }
 
     /// Exact durable pending Forget target read without network or

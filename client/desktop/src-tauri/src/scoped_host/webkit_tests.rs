@@ -7,26 +7,32 @@
 
 use super::assets::{TRUSTED_CSP, TRUSTED_SCRIPT_CSP, work_csp};
 use super::bridge::{
-    BackendFuture, ControlResult, NATIVE_WORLD_NAME, ScopedHostBackend, WindowPhase, WindowRecord,
+    ControlResult, NATIVE_WORLD_NAME, ScopedHostBackend, WindowPhase, WindowRecord,
 };
 use super::lease::WindowState;
-use super::lifecycle::{CommitTestGate, HiddenPurgeExecutor, LifecycleHooks, ScopedHostLifecycle};
-use super::listener::{ListenerState, ScopedHostListener};
+use super::lifecycle::{CommitTestGate, HiddenPurgeExecutor, LifecycleHooks};
+use super::listener::ListenerState;
 use super::owner::ScopedHostOwner;
 use super::profile_port::{ProfilePortError, WEBKIT_PROFILE_DIR_NAME, prepare_profile_port};
-use super::window::{
-    CloseHook, PurgeHostWindow, ReopenHook, ScopedHostWindow, evaluate_script,
-    evaluate_script_in_world,
+use super::runtime::{
+    GtkNativeWindowHost, MainThreadDispatcher, ProductionHiddenPurgeExecutor,
+    ProductionNativeWindowHost, RememberedConfirmPhase, RememberedForgetPhase,
+    RememberedOpenRequest, RememberedOpenState, ScopedConnectionCell, ScopedHostRuntime,
+    gtk_test_window_handle,
 };
+use super::window::{ScopedHostWindow, evaluate_script, evaluate_script_in_world};
 use crate::Profile;
 use crate::approval_coordinator::tests::{
     FakeVault, PersistentExternalRealDaemonFixture, StaticProbe,
 };
-use crate::approval_coordinator::{LocalDaemonTransport, WindowIntentId};
-use crate::scoped_approvals::{FilePersistence, ForgetProgress, PurgeScope};
+use crate::approval_coordinator::{LocalConnectionProbe, LocalDaemonTransport, WindowIntentId};
+use crate::scoped_approvals::{
+    ApprovalPersistence, CredentialVault, FilePersistence, ForgetProgress,
+};
 use serde_json::{Value, json};
 use std::net::{Ipv4Addr, TcpListener as StdTcpListener};
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 use std::sync::mpsc::TryRecvError;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
@@ -38,83 +44,50 @@ type OwnerCoordinator = crate::approval_coordinator::ApprovalCoordinator<
     LocalDaemonTransport<StaticProbe>,
 >;
 type FixtureOwner = ScopedHostOwner<FilePersistence, FakeVault, StaticProbe>;
+type HarnessRuntime =
+    ScopedHostRuntime<FilePersistence, FakeVault, StaticProbe, ProductionNativeWindowHost>;
 
-struct PurgeJob {
-    scope: PurgeScope,
-    trusted_origin: String,
-    webkit_dir: PathBuf,
-    reply: tokio::sync::oneshot::Sender<Result<PurgeScope, String>>,
-}
-
-type PurgeChannel = (
-    Mutex<std::sync::mpsc::Sender<PurgeJob>>,
-    Mutex<std::sync::mpsc::Receiver<PurgeJob>>,
+type MainThreadJob = Box<dyn FnOnce() + Send + 'static>;
+type MainThreadChannel = (
+    Mutex<std::sync::mpsc::Sender<MainThreadJob>>,
+    Mutex<std::sync::mpsc::Receiver<MainThreadJob>>,
 );
 
-static PURGE_CHANNEL: OnceLock<PurgeChannel> = OnceLock::new();
+static MAIN_THREAD_CHANNEL: OnceLock<MainThreadChannel> = OnceLock::new();
 
-fn purge_channel() -> &'static PurgeChannel {
-    PURGE_CHANNEL.get_or_init(|| {
+fn main_thread_channel() -> &'static MainThreadChannel {
+    MAIN_THREAD_CHANNEL.get_or_init(|| {
         let (tx, rx) = std::sync::mpsc::channel();
         (Mutex::new(tx), Mutex::new(rx))
     })
 }
 
-/// Harness executor that dispatches hidden purge work to the GTK main thread.
-/// `PurgeHostWindow` still runs the real pinned page + Core recovery-store.
-struct HarnessPurgeExecutor;
-
-impl HiddenPurgeExecutor for HarnessPurgeExecutor {
-    fn purge_scope<'a>(
-        &'a self,
-        scope: PurgeScope,
-        trusted_origin: &'a str,
-        webkit_dir: &'a Path,
-    ) -> BackendFuture<'a, Result<PurgeScope, String>> {
-        let (tx, rx) = tokio::sync::oneshot::channel();
-        let job = PurgeJob {
-            scope,
-            trusted_origin: trusted_origin.to_owned(),
-            webkit_dir: webkit_dir.to_path_buf(),
-            reply: tx,
-        };
-        let sent = purge_channel()
+fn test_main_thread_dispatcher() -> MainThreadDispatcher {
+    MainThreadDispatcher::custom(|job| {
+        main_thread_channel()
             .0
             .lock()
-            .map(|sender| sender.send(job).is_ok())
-            .unwrap_or(false);
-        Box::pin(async move {
-            if !sent {
-                return Err("hidden purge queue unavailable".into());
-            }
-            rx.await
-                .map_err(|_| "hidden purge executor dropped".to_owned())?
-        })
-    }
+            .map_err(|_| "main-thread test queue unavailable".to_owned())?
+            .send(job)
+            .map_err(|_| "main-thread test queue closed".to_owned())
+    })
 }
 
-fn drain_purge_jobs() {
+fn drain_main_thread_jobs() {
     loop {
         let job = {
-            let guard = purge_channel().1.lock().expect("purge receiver");
+            let guard = main_thread_channel().1.lock().expect("main job receiver");
             guard.try_recv()
         };
         let Ok(job) = job else {
             break;
         };
-        let result = (|| -> Result<PurgeScope, String> {
-            let host = PurgeHostWindow::build(&job.trusted_origin, &job.webkit_dir)
-                .map_err(|error| error.to_string())?;
-            let result = host.purge_scope(&job.scope);
-            host.close();
-            result.map(|()| job.scope.clone())
-        })();
-        let _ = job.reply.send(result);
+        job();
     }
 }
 
 fn pump_main_context_once() {
-    drain_purge_jobs();
+    drain_main_thread_jobs();
     let context = gtk::glib::MainContext::default();
     while context.pending() {
         context.iteration(false);
@@ -204,7 +177,7 @@ fn wait_observer(window: &ScopedHostWindow, timeout: Duration) -> Value {
     let deadline = Instant::now() + timeout;
     let mut last = String::from("null");
     loop {
-        drain_purge_jobs();
+        drain_main_thread_jobs();
         if let Ok(raw) = evaluate_script(
             window,
             "JSON.stringify(window.__bridgeTestObserver || null)",
@@ -380,65 +353,58 @@ fn report_for_work<'a>(observer: &'a Value, record: &WindowRecord, port: u16) ->
     &entry["data"]
 }
 
-fn build_window(
-    lifecycle: &Arc<ScopedHostLifecycle>,
-    opened: &super::lifecycle::OpenedWindow,
-    webkit_dir: &Path,
-    observer: String,
-) -> ScopedHostWindow {
-    let record = opened.record.clone();
-    let close_lifecycle = lifecycle.clone();
-    let hook: CloseHook = Arc::new(move || {
-        close_lifecycle.handle_window_closed(&record);
-    });
-    let reopen_lifecycle = lifecycle.clone();
-    let reopen_intent = opened.intent;
-    let reopen: ReopenHook = Arc::new(move || {
-        reopen_lifecycle.note_reopen_request(reopen_intent);
-    });
-    match ScopedHostWindow::build(
-        opened.record.clone(),
-        lifecycle.trusted_origin().to_owned(),
-        webkit_dir.to_path_buf(),
-        hook,
-        Some(observer),
-        Some(reopen),
-    ) {
-        Ok(window) => window,
-        Err(error) => {
-            lifecycle.handle_window_closed(&opened.record);
-            panic!("could not build GTK scoped window: {error}");
-        }
-    }
-}
-
 struct MountedWindow {
     intent: WindowIntentId,
     record: Arc<WindowRecord>,
-    window: ScopedHostWindow,
+    window: Rc<ScopedHostWindow>,
     observer: Value,
     report: Value,
 }
 
-fn mount_window(
+fn mount_window<P, V, C>(
     runtime: &tokio::runtime::Runtime,
-    lifecycle: &Arc<ScopedHostLifecycle>,
+    manager: &Arc<ScopedHostRuntime<P, V, C, ProductionNativeWindowHost>>,
     action: Uuid,
-    webkit_dir: &Path,
-    observer: String,
-) -> MountedWindow {
-    let intent = WindowIntentId::new();
-    let opened = runtime
-        .block_on(lifecycle.open_initial(action, intent))
-        .expect("open initial scoped window");
-    let record = opened.record.clone();
-    let window = build_window(lifecycle, &opened, webkit_dir, observer);
+    module: &str,
+    duplicate: bool,
+) -> MountedWindow
+where
+    P: ApprovalPersistence + Send + Sync + 'static,
+    V: CredentialVault + Send + Sync + 'static,
+    C: LocalConnectionProbe + 'static,
+{
+    let opened = run_pumped(
+        runtime,
+        {
+            let manager = manager.clone();
+            let module = module.to_owned();
+            async move {
+                manager
+                    .open(RememberedOpenRequest {
+                        action: Some(action),
+                        module,
+                        duplicate,
+                    })
+                    .await
+            }
+        },
+        Duration::from_secs(45),
+    )
+    .expect("open manager pump")
+    .expect("open managed scoped window");
+    assert_eq!(opened.state, RememberedOpenState::Opened);
+    let intent = opened.intent;
+    let record = manager
+        .lifecycle()
+        .window_record(intent)
+        .expect("opened record");
+    let window = gtk_test_window_handle(intent).expect("managed GTK window handle");
     let observer = wait_observer(&window, Duration::from_secs(45));
     assert!(record.is_attached(), "adapter attach was not acknowledged");
     assert_eq!(record.phase(), WindowPhase::Open);
     assert_eq!(record.attach_state().unwrap()["phase"], "authorized");
-    assert_window_mounted(&window, &record, lifecycle.port());
-    let report = report_for_work(&observer, &record, lifecycle.port()).clone();
+    assert_window_mounted(&window, &record, manager.port());
+    let report = report_for_work(&observer, &record, manager.port()).clone();
     assert_module_report(&report);
     MountedWindow {
         intent,
@@ -661,7 +627,7 @@ fn run_main_phase() {
         std::env::var("ORQELLA_BRIDGE_TEST_EXPECT_FILE").expect("ORQELLA_BRIDGE_TEST_EXPECT_FILE"),
     );
     let module = std::env::var("ORQELLA_TEST_MODULE").unwrap_or_else(|_| "sample".into());
-    let _machine = std::env::var("ORQELLA_TEST_MACHINE").expect("ORQELLA_TEST_MACHINE");
+    let machine = std::env::var("ORQELLA_TEST_MACHINE").expect("ORQELLA_TEST_MACHINE");
     let profile_path = profile_dir.join("profile.json");
     let webkit_dir = profile_dir.join(WEBKIT_PROFILE_DIR_NAME);
     std::fs::create_dir_all(&profile_dir).unwrap();
@@ -696,17 +662,6 @@ fn run_main_phase() {
         .expect("allocate/persist fresh scoped host port");
     let persisted_port = profile.scoped_host_port.expect("persisted scoped port");
     assert_eq!(guard.port(), persisted_port);
-    let windows = super::bridge::WindowTable::new();
-    let listener = runtime
-        .block_on(ScopedHostListener::start(
-            guard,
-            backend.clone(),
-            windows.clone(),
-        ))
-        .unwrap();
-    let port = listener.port();
-    assert_eq!(port, persisted_port);
-    let trusted_origin = listener.trusted_origin().to_owned();
     let home_state = Arc::new(crate::AppState::new());
     let acquire_state = home_state.clone();
     let release_state = home_state.clone();
@@ -714,24 +669,46 @@ fn run_main_phase() {
         move || crate::acquire_native_window(&acquire_state),
         move || crate::release_native_window(&release_state),
     );
-    let lifecycle = Arc::new(ScopedHostLifecycle::new(
-        listener,
-        backend.clone(),
-        hooks,
-        Arc::new(HarnessPurgeExecutor),
-    ));
-    assert!(!lifecycle.startup_ready());
-    let initial_cleanup = run_pumped(
-        &runtime,
-        {
-            let lifecycle = lifecycle.clone();
-            async move { lifecycle.reconcile_pending_forgets_on_startup().await }
-        },
-        Duration::from_secs(20),
-    )
-    .expect("initial startup cleanup pump")
-    .expect("initial startup cleanup");
-    assert!(initial_cleanup.is_empty());
+    let connection = Arc::new(ScopedConnectionCell::new());
+    let _snapshot = connection.publish_local(machine.clone());
+    let start_webkit = webkit_dir.clone();
+    let manager = Arc::new(
+        run_pumped(
+            &runtime,
+            {
+                let owner = owner.clone();
+                let connection = connection.clone();
+                let dispatcher = test_main_thread_dispatcher();
+                let hidden: Arc<dyn HiddenPurgeExecutor> = Arc::new(
+                    ProductionHiddenPurgeExecutor::with_dispatcher(dispatcher.clone()),
+                );
+                let host = Arc::new(GtkNativeWindowHost::for_test(
+                    dispatcher,
+                    Some(Arc::new(|origin: &str| observer_script(origin))),
+                ));
+                async move {
+                    HarnessRuntime::start(
+                        owner,
+                        guard,
+                        start_webkit,
+                        connection,
+                        hooks,
+                        hidden,
+                        host,
+                    )
+                    .await
+                }
+            },
+            Duration::from_secs(30),
+        )
+        .expect("initial manager start pump")
+        .expect("initial scoped manager start"),
+    );
+    let lifecycle = manager.lifecycle();
+    let port = manager.port();
+    assert_eq!(port, persisted_port);
+    let trusted_origin = manager.trusted_origin().to_owned();
+    assert!(manager.startup_cleanup_outcomes().is_empty());
     assert!(lifecycle.startup_ready());
     println!("BRIDGE_TRUSTED_ORIGIN={trusted_origin}");
     let client = runtime.block_on(async {
@@ -742,19 +719,12 @@ fn run_main_phase() {
             .build()
             .unwrap()
     });
-    let observer = observer_script(&trusted_origin);
 
     // Initial mount uses the full-proof redeemed lease + pre-activation, then
     // real adapter attach. Two siblings share action/scope; unrelated action
     // survives Forget.
     let action_a = runtime.block_on(fixture.remember(&module));
-    let window_a1 = mount_window(
-        &runtime,
-        &lifecycle,
-        action_a,
-        &webkit_dir,
-        observer.clone(),
-    );
+    let window_a1 = mount_window(&runtime, &manager, action_a, &module, false);
     let initial_revision = owner
         .window_snapshot(window_a1.intent)
         .unwrap()
@@ -781,13 +751,38 @@ fn run_main_phase() {
     let a1_root = a1_row["root"].as_str().unwrap().to_owned();
     assert_eq!(a1_row["state"]["draft"], "renew-draft");
 
-    let window_a2 = mount_window(
+    let focused = run_pumped(
         &runtime,
-        &lifecycle,
-        action_a,
-        &webkit_dir,
-        observer.clone(),
+        {
+            let manager = manager.clone();
+            let module = module.clone();
+            async move {
+                manager
+                    .open(RememberedOpenRequest {
+                        action: Some(action_a),
+                        module,
+                        duplicate: false,
+                    })
+                    .await
+            }
+        },
+        Duration::from_secs(15),
+    )
+    .expect("ordinary focus pump")
+    .expect("ordinary focus");
+    assert_eq!(focused.state, RememberedOpenState::Focused);
+    assert_eq!(focused.intent, window_a1.intent);
+    assert_eq!(lifecycle.window_count(), 1);
+    assert_eq!(
+        owner
+            .window_snapshot(window_a1.intent)
+            .unwrap()
+            .active
+            .unwrap()
+            .lease_generation,
+        initial_generation
     );
+    let window_a2 = mount_window(&runtime, &manager, action_a, &module, true);
     assert_ne!(window_a1.record.token, window_a2.record.token);
     assert_ne!(window_a1.record.work_token, window_a2.record.work_token);
     assert_ne!(window_a1.report["marker"], window_a2.report["marker"]);
@@ -886,8 +881,8 @@ fn run_main_phase() {
     let commit_gate = Arc::new(CommitTestGate::new());
     lifecycle.set_commit_test_gate(Some(commit_gate.clone()));
     let renew_task = runtime.spawn({
-        let lifecycle = lifecycle.clone();
-        async move { lifecycle.renew(window_a1.intent).await }
+        let manager = manager.clone();
+        async move { manager.renew(window_a1.intent).await }
     });
     run_pumped(
         &runtime,
@@ -1040,13 +1035,7 @@ fn run_main_phase() {
     // requires an explicit fresh Reopen intent/token/root. Old checkpoint rows
     // survive old-slot close.
     let action_c = runtime.block_on(fixture.remember(&module));
-    let window_c = mount_window(
-        &runtime,
-        &lifecycle,
-        action_c,
-        &webkit_dir,
-        observer.clone(),
-    );
+    let window_c = mount_window(&runtime, &manager, action_c, &module, false);
     let c_info = module_command(&window_c.window, "set-draft", Some("changed-draft"));
     let c_marker = c_info["marker"].as_str().unwrap().to_owned();
     let c_boot = c_info["bootId"].as_str().unwrap().to_owned();
@@ -1118,20 +1107,25 @@ fn run_main_phase() {
     let re_opened = run_pumped(
         &runtime,
         {
-            let lifecycle = lifecycle.clone();
+            let manager = manager.clone();
             let intent = window_c.intent;
-            async move { lifecycle.reopen(intent).await }
+            async move { manager.reopen(intent).await }
         },
         Duration::from_secs(45),
     )
     .expect("reopen pump")
     .expect("reopen lifecycle");
-    assert_ne!(re_opened.intent, window_c.intent);
-    assert_ne!(re_opened.record.token, window_c.record.token);
+    assert_eq!(re_opened.state, RememberedOpenState::Opened);
+    let reopen_intent = re_opened.intent;
+    assert_ne!(reopen_intent, window_c.intent);
+    let reopen_record = lifecycle
+        .window_record(reopen_intent)
+        .expect("reopened record");
+    assert_ne!(reopen_record.token, window_c.record.token);
     // Same immutable approval scope is re-derived by the fresh lease, but
     // the intent/token/work origin/DOM root must be new.
     assert_eq!(
-        re_opened.record.descriptor.purge_scope,
+        reopen_record.descriptor.purge_scope,
         window_c.record.descriptor.purge_scope
     );
     assert_eq!(old_c_record.phase(), WindowPhase::Disposed);
@@ -1139,11 +1133,11 @@ fn run_main_phase() {
         owner.window_snapshot(window_c.intent).unwrap().state,
         WindowState::Closed
     );
-    let reopen_window = build_window(&lifecycle, &re_opened, &webkit_dir, observer.clone());
+    let reopen_window = gtk_test_window_handle(reopen_intent).expect("reopened GTK window handle");
     let reopen_observer = wait_observer(&reopen_window, Duration::from_secs(45));
-    assert!(re_opened.record.is_attached());
-    assert_window_mounted(&reopen_window, &re_opened.record, port);
-    assert_module_report(report_for_work(&reopen_observer, &re_opened.record, port));
+    assert!(reopen_record.is_attached());
+    assert_window_mounted(&reopen_window, &reopen_record, port);
+    assert_module_report(report_for_work(&reopen_observer, &reopen_record, port));
     let reopen_info = module_command(&reopen_window, "info", None);
     assert_ne!(reopen_info["bootId"], c_boot);
     let rows_after_reopen = read_idb(&reopen_window);
@@ -1159,13 +1153,7 @@ fn run_main_phase() {
 
     // Lease expiry retains copyable draft; explicit renewal later adopts.
     let action_e = runtime.block_on(fixture.remember(&module));
-    let window_e = mount_window(
-        &runtime,
-        &lifecycle,
-        action_e,
-        &webkit_dir,
-        observer.clone(),
-    );
+    let window_e = mount_window(&runtime, &manager, action_e, &module, false);
     let e_info = module_command(&window_e.window, "set-draft", Some("expiry-draft"));
     let e_marker = e_info["marker"].as_str().unwrap().to_owned();
     let e_boot = e_info["bootId"].as_str().unwrap().to_owned();
@@ -1173,8 +1161,8 @@ fn run_main_phase() {
     run_pumped(
         &runtime,
         {
-            let lifecycle = lifecycle.clone();
-            async move { lifecycle.poll_owner_events().await }
+            let manager = manager.clone();
+            async move { manager.poll_owner_events().await }
         },
         Duration::from_secs(20),
     )
@@ -1223,8 +1211,8 @@ fn run_main_phase() {
     let e_renewed = run_pumped(
         &runtime,
         {
-            let lifecycle = lifecycle.clone();
-            async move { lifecycle.renew(window_e.intent).await }
+            let manager = manager.clone();
+            async move { manager.renew(window_e.intent).await }
         },
         Duration::from_secs(45),
     )
@@ -1237,13 +1225,7 @@ fn run_main_phase() {
 
     // Unrelated approval/window survives same-scope Forget.
     let action_u = runtime.block_on(fixture.remember(&module));
-    let window_u = mount_window(
-        &runtime,
-        &lifecycle,
-        action_u,
-        &webkit_dir,
-        observer.clone(),
-    );
+    let window_u = mount_window(&runtime, &manager, action_u, &module, false);
     let u_info = module_command(&window_u.window, "set-draft", Some("unrelated-survives"));
     let u_marker = u_info["marker"].as_str().unwrap().to_owned();
     let u_boot = u_info["bootId"].as_str().unwrap().to_owned();
@@ -1258,13 +1240,7 @@ fn run_main_phase() {
     // Crash-before-local-ack action is created while hub is still online; its
     // Forget begins later without conceal/ack so restart must use hidden purge.
     let action_b = runtime.block_on(fixture.remember(&module));
-    let window_b = mount_window(
-        &runtime,
-        &lifecycle,
-        action_b,
-        &webkit_dir,
-        observer.clone(),
-    );
+    let window_b = mount_window(&runtime, &manager, action_b, &module, false);
     let b_info = module_command(&window_b.window, "set-draft", Some("crash-before-ack"));
     let b_marker = b_info["marker"].as_str().unwrap().to_owned();
     let b_rows = read_idb(&window_b.window);
@@ -1282,24 +1258,32 @@ fn run_main_phase() {
     let forget_a = run_pumped(
         &runtime,
         {
-            let lifecycle = lifecycle.clone();
-            async move { lifecycle.forget_and_revoke(action_a).await }
+            let manager = manager.clone();
+            async move { manager.forget(action_a).await }
         },
         Duration::from_secs(60),
     )
     .expect("forget pump")
     .expect("forget lifecycle");
-    assert_eq!(forget_a.cleared_live, 2, "{forget_a:?}");
-    assert!(!forget_a.hidden_purge_used);
-    assert_eq!(forget_a.error, None);
-    match &forget_a.progress {
-        ForgetProgress::Pending {
-            token: Some(_),
-            local_purge_complete: true,
-            hub_revoke_complete: false,
-        } => {}
-        other => panic!("unexpected Forget progress: {other:?}"),
-    }
+    assert_eq!(forget_a.phase, RememberedForgetPhase::Pending);
+    assert!(forget_a.local_purge_complete, "{forget_a:?}");
+    assert!(!forget_a.hub_revoke_complete, "{forget_a:?}");
+    let after_forget = run_pumped(
+        &runtime,
+        {
+            let manager = manager.clone();
+            async move { manager.list().await }
+        },
+        Duration::from_secs(20),
+    )
+    .expect("forget list pump")
+    .expect("forget list");
+    let a_summary = after_forget
+        .iter()
+        .find(|summary| summary.action == action_a)
+        .expect("pending Forget summary");
+    assert!(a_summary.local_purge_complete);
+    assert!(!a_summary.hub_revoke_complete);
     assert_eq!(window_a1.record.phase(), WindowPhase::Concealed);
     assert_eq!(window_a2.record.phase(), WindowPhase::Concealed);
     let a1_hidden = summary(&window_a1.window, &window_a1.record);
@@ -1390,8 +1374,8 @@ fn run_main_phase() {
     run_pumped(
         &runtime,
         {
-            let lifecycle = lifecycle.clone();
-            async move { lifecycle.poll_owner_events().await }
+            let manager = manager.clone();
+            async move { manager.poll_owner_events().await }
         },
         Duration::from_secs(25),
     )
@@ -1399,7 +1383,7 @@ fn run_main_phase() {
     .expect("profile change lifecycle");
     assert_eq!(window_u.record.phase(), WindowPhase::Changed);
     assert_eq!(window_e.record.phase(), WindowPhase::Changed);
-    assert_eq!(re_opened.record.phase(), WindowPhase::Changed);
+    assert_eq!(reopen_record.phase(), WindowPhase::Changed);
     let changed_u = summary(&window_u.window, &window_u.record);
     assert!(
         changed_u["status"]
@@ -1420,7 +1404,7 @@ fn run_main_phase() {
     close_mounted(&runtime, window_u);
     reopen_window.close();
     assert!(pump_until(Duration::from_secs(15), || {
-        re_opened.record.phase() == WindowPhase::Disposed
+        reopen_record.phase() == WindowPhase::Disposed
     }));
     drop(reopen_window);
     window_e.window.close();
@@ -1434,7 +1418,15 @@ fn run_main_phase() {
     check_collision_preserves_data(port);
     fixture.set_offline(false);
     pump_until(Duration::from_millis(800), || false);
-    runtime.block_on(lifecycle.shutdown());
+    run_pumped(
+        &runtime,
+        {
+            let manager = manager.clone();
+            async move { manager.shutdown().await }
+        },
+        Duration::from_secs(30),
+    )
+    .expect("manager shutdown pump");
     assert!(
         std::fs::read_dir(&webkit_dir).unwrap().next().is_some(),
         "persistent WebKit profile should contain data"
@@ -1467,6 +1459,7 @@ fn run_restart_phase() {
         std::env::var("ORQELLA_BRIDGE_TEST_EXPECT_FILE").expect("ORQELLA_BRIDGE_TEST_EXPECT_FILE"),
     );
     let module = std::env::var("ORQELLA_TEST_MODULE").unwrap_or_else(|_| "sample".into());
+    let machine = std::env::var("ORQELLA_TEST_MACHINE").expect("ORQELLA_TEST_MACHINE");
     let profile_path = profile_dir.join("profile.json");
     let webkit_dir = profile_dir.join(WEBKIT_PROFILE_DIR_NAME);
     let before_profile = std::fs::read(&profile_path).expect("profile.json from main phase");
@@ -1495,7 +1488,6 @@ fn run_restart_phase() {
         })
         .unwrap(),
     );
-    let backend: Arc<dyn ScopedHostBackend> = owner.clone();
     let guard = prepare_profile_port(&mut profile, &profile_path, &webkit_dir)
         .expect("reopen persisted scoped host port");
     assert_eq!(guard.port(), persisted_port);
@@ -1505,17 +1497,6 @@ fn run_restart_phase() {
         before_profile,
         "reopen must not rewrite persisted metadata"
     );
-    let windows = super::bridge::WindowTable::new();
-    let listener = runtime
-        .block_on(ScopedHostListener::start(
-            guard,
-            backend.clone(),
-            windows.clone(),
-        ))
-        .unwrap();
-    let port = listener.port();
-    assert_eq!(port, persisted_port);
-    let trusted_origin = listener.trusted_origin().to_owned();
     let home_state = Arc::new(crate::AppState::new());
     let acquire_state = home_state.clone();
     let release_state = home_state.clone();
@@ -1523,32 +1504,54 @@ fn run_restart_phase() {
         move || crate::acquire_native_window(&acquire_state),
         move || crate::release_native_window(&release_state),
     );
-    let lifecycle = Arc::new(ScopedHostLifecycle::new(
-        listener,
-        backend.clone(),
-        hooks,
-        Arc::new(HarnessPurgeExecutor),
-    ));
-    let observer = observer_script(&trusted_origin);
-    assert!(!lifecycle.startup_ready());
+    let connection = Arc::new(ScopedConnectionCell::new());
+    let _snapshot = connection.publish_local(machine.clone());
+    let start_webkit = webkit_dir.clone();
+    let manager = Arc::new(
+        run_pumped(
+            &runtime,
+            {
+                let owner = owner.clone();
+                let connection = connection.clone();
+                let dispatcher = test_main_thread_dispatcher();
+                let hidden: Arc<dyn HiddenPurgeExecutor> = Arc::new(
+                    ProductionHiddenPurgeExecutor::with_dispatcher(dispatcher.clone()),
+                );
+                let host = Arc::new(GtkNativeWindowHost::for_test(
+                    dispatcher,
+                    Some(Arc::new(|origin: &str| observer_script(origin))),
+                ));
+                async move {
+                    HarnessRuntime::start(
+                        owner,
+                        guard,
+                        start_webkit,
+                        connection,
+                        hooks,
+                        hidden,
+                        host,
+                    )
+                    .await
+                }
+            },
+            Duration::from_secs(90),
+        )
+        .expect("startup cleanup pump")
+        .expect("startup cleanup manager"),
+    );
+    let lifecycle = manager.lifecycle();
+    let port = manager.port();
+    assert_eq!(port, persisted_port);
+    let trusted_origin = manager.trusted_origin().to_owned();
 
-    // Startup cleanup must fence pending actions before accepting windows,
-    // purge action_b via the hidden trusted purge host (local flag false),
-    // ack exactly once, and retry/finalize both pending hub revokes online.
-    let cleanup = run_pumped(
-        &runtime,
-        {
-            let lifecycle = lifecycle.clone();
-            async move { lifecycle.reconcile_pending_forgets_on_startup().await }
-        },
-        Duration::from_secs(90),
-    )
-    .expect("startup cleanup pump")
-    .expect("startup cleanup lifecycle");
+    // Manager startup cleanup must fence pending actions before accepting
+    // windows, purge action_b via the hidden trusted purge host (local flag
+    // false), ack exactly once, and retry/finalize pending hub revokes online.
+    let cleanup = manager.startup_cleanup_outcomes();
     assert_eq!(cleanup.len(), 2, "{cleanup:?}");
     assert!(lifecycle.startup_ready());
     let mut hidden_used = 0usize;
-    for outcome in &cleanup {
+    for outcome in cleanup {
         assert_eq!(outcome.progress, ForgetProgress::Forgotten, "{outcome:?}");
         if outcome.hidden_purge_used {
             hidden_used += 1;
@@ -1566,8 +1569,8 @@ fn run_restart_phase() {
     let repeat = run_pumped(
         &runtime,
         {
-            let lifecycle = lifecycle.clone();
-            async move { lifecycle.reconcile_pending_forgets_on_startup().await }
+            let manager = manager.clone();
+            async move { manager.reconcile_pending_forgets_on_startup().await }
         },
         Duration::from_secs(20),
     )
@@ -1583,7 +1586,7 @@ fn run_restart_phase() {
     // Unrelated row survives; both purged scopes are gone; hidden purge host
     // never incremented the accepted-window/Home lifetime count.
     let action_fresh = runtime.block_on(fixture.remember(&module));
-    let fresh = mount_window(&runtime, &lifecycle, action_fresh, &webkit_dir, observer);
+    let fresh = mount_window(&runtime, &manager, action_fresh, &module, false);
     assert!(crate::native_windows_keep_launcher_alive(&home_state));
     let rows = read_idb(&fresh.window);
     let survive = expected["survive"].as_array().unwrap();
@@ -1611,9 +1614,357 @@ fn run_restart_phase() {
     );
     close_mounted(&runtime, fresh);
     assert!(!crate::native_windows_keep_launcher_alive(&home_state));
-    runtime.block_on(lifecycle.shutdown());
+    run_pumped(
+        &runtime,
+        {
+            let manager = manager.clone();
+            async move { manager.shutdown().await }
+        },
+        Duration::from_secs(30),
+    )
+    .expect("manager shutdown pump");
     let _ = clock_now;
     let _ = trusted_origin;
+}
+
+struct RestartDaemonGuard(Option<std::process::Child>);
+
+impl Drop for RestartDaemonGuard {
+    fn drop(&mut self) {
+        if let Some(mut child) = self.0.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+}
+
+#[test]
+#[ignore = "requires disposable Sway/WebKit and restarted real Core daemon fixture from tests/native-scoped-bridge.sh"]
+fn production_manager_local_daemon_restart_real_webkit() {
+    use crate::approval_coordinator::{ConnectionKind, DesktopLocalConnection};
+    use crate::scoped_approvals::FILE_NAME;
+
+    let base = std::env::var("ORQELLA_TEST_DAEMON_URL").expect("ORQELLA_TEST_DAEMON_URL");
+    let token =
+        std::env::var("ORQELLA_TEST_BOOTSTRAP_TOKEN").expect("ORQELLA_TEST_BOOTSTRAP_TOKEN");
+    let machine = std::env::var("ORQELLA_TEST_MACHINE").expect("ORQELLA_TEST_MACHINE");
+    let daemon_pid = std::env::var("ORQELLA_TEST_DAEMON_PID").expect("ORQELLA_TEST_DAEMON_PID");
+    assert_eq!(
+        std::env::var("ORQELLA_LOCAL_HUB").as_deref(),
+        Ok(base.as_str())
+    );
+    assert_eq!(std::env::var("ORQELLA_HOME").as_deref(), Ok("/tmp/hub"));
+    let module = std::env::var("ORQELLA_TEST_MODULE").unwrap_or_else(|_| "sample".into());
+
+    if !gtk::is_initialized() {
+        gtk::init().expect("GTK init");
+    }
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let root = std::env::temp_dir().join(format!(
+        "orqella-daemon-restart-{}",
+        Uuid::new_v4().simple()
+    ));
+    let profile_dir = root.join("profile");
+    let config_dir = root.join("config");
+    let profile_path = profile_dir.join("profile.json");
+    let webkit_dir = profile_dir.join(WEBKIT_PROFILE_DIR_NAME);
+    std::fs::create_dir_all(&config_dir).unwrap();
+    std::fs::create_dir_all(&profile_dir).unwrap();
+
+    let connection = Arc::new(ScopedConnectionCell::new());
+    let _initial_snapshot = connection.publish_local(machine.clone());
+    let probe_cell = connection.clone();
+    let probe = DesktopLocalConnection::new(move || probe_cell.snapshot());
+    let base_for_transport = base.clone();
+    let token_for_transport = token.clone();
+    let transport = LocalDaemonTransport::new(
+        probe,
+        move || base_for_transport.clone(),
+        move || Some(token_for_transport.clone()),
+    )
+    .unwrap();
+    let vault_events = Arc::new(Mutex::new(Vec::new()));
+    let coordinator = Arc::new(
+        crate::approval_coordinator::ApprovalCoordinator::open_with(
+            FilePersistence::new(config_dir.join(FILE_NAME)),
+            FakeVault::new(vault_events),
+            transport,
+        )
+        .unwrap(),
+    );
+    let owner = Arc::new(
+        ScopedHostOwner::<FilePersistence, FakeVault, DesktopLocalConnection>::new_with_new_registry(
+            coordinator,
+        )
+        .unwrap(),
+    );
+    let mut profile = Profile::default();
+    let guard = prepare_profile_port(&mut profile, &profile_path, &webkit_dir)
+        .expect("allocate daemon-restart scoped port");
+    let home_state = Arc::new(crate::AppState::new());
+    let acquire_state = home_state.clone();
+    let release_state = home_state.clone();
+    let hooks = LifecycleHooks::new(
+        move || crate::acquire_native_window(&acquire_state),
+        move || crate::release_native_window(&release_state),
+    );
+    let dispatcher = test_main_thread_dispatcher();
+    let hidden: Arc<dyn HiddenPurgeExecutor> = Arc::new(
+        ProductionHiddenPurgeExecutor::with_dispatcher(dispatcher.clone()),
+    );
+    let host = Arc::new(GtkNativeWindowHost::for_test(
+        dispatcher,
+        Some(Arc::new(|origin: &str| observer_script(origin))),
+    ));
+    let start_webkit = webkit_dir.clone();
+    let manager = Arc::new(
+        run_pumped(
+            &runtime,
+            {
+                let connection = connection.clone();
+                async move {
+                    ScopedHostRuntime::start(
+                        owner,
+                        guard,
+                        start_webkit,
+                        connection,
+                        hooks,
+                        hidden,
+                        host,
+                    )
+                    .await
+                }
+            },
+            Duration::from_secs(30),
+        )
+        .expect("daemon-restart manager start pump")
+        .expect("daemon-restart manager start"),
+    );
+    assert!(manager.startup_cleanup_outcomes().is_empty());
+
+    let review = run_pumped(
+        &runtime,
+        {
+            let manager = manager.clone();
+            let module = module.clone();
+            async move { manager.review(module, Some("Sample".into())).await }
+        },
+        Duration::from_secs(30),
+    )
+    .expect("review pump")
+    .expect("manager review");
+    let action = review.action;
+    let confirmed = run_pumped(
+        &runtime,
+        {
+            let manager = manager.clone();
+            async move { manager.confirm(action).await }
+        },
+        Duration::from_secs(30),
+    )
+    .expect("confirm pump")
+    .expect("manager confirm");
+    assert_eq!(confirmed.phase, RememberedConfirmPhase::Remembered);
+
+    let old = mount_window(&runtime, &manager, action, &module, false);
+    let old_record = old.record.clone();
+    let old_window = old.window.clone();
+    assert_eq!(old_record.phase(), WindowPhase::Open);
+    assert!(crate::native_windows_keep_launcher_alive(&home_state));
+
+    let (verified_machine, installation) = runtime
+        .block_on(crate::approval_coordinator::verify_local_daemon_identity(
+            &base, &token,
+        ))
+        .expect("verified daemon identity");
+    assert_eq!(verified_machine, machine);
+    runtime.block_on(async {
+        manager.start_local_health_monitor(
+            machine.clone(),
+            installation,
+            Arc::new(crate::DesktopLocalHealthProbe),
+            Duration::from_millis(100),
+        );
+    });
+    run_pumped(
+        &runtime,
+        async {
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        },
+        Duration::from_secs(2),
+    )
+    .expect("initial local health poll pump");
+    let healthy_before = connection.snapshot();
+    assert_eq!(healthy_before.kind, ConnectionKind::Local);
+
+    // Stop the disposable daemon while Home/local Desktop remains active.
+    let kill_status = std::process::Command::new("kill")
+        .args(["-TERM", &daemon_pid])
+        .status()
+        .expect("kill disposable daemon");
+    assert!(kill_status.success());
+    let lost = run_pumped(
+        &runtime,
+        {
+            let connection = connection.clone();
+            async move {
+                let deadline = Instant::now() + Duration::from_secs(15);
+                loop {
+                    let snapshot = connection.snapshot();
+                    if snapshot.kind == ConnectionKind::Disconnected {
+                        return snapshot;
+                    }
+                    assert!(
+                        Instant::now() < deadline,
+                        "local health monitor did not publish daemon loss"
+                    );
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+            }
+        },
+        Duration::from_secs(20),
+    )
+    .expect("daemon loss pump");
+    assert!(lost.connection_epoch > healthy_before.connection_epoch);
+    assert_eq!(
+        manager.owner().window_snapshot(old.intent).unwrap().state,
+        WindowState::Changed
+    );
+    assert_eq!(old_record.phase(), WindowPhase::Changed);
+    assert_eq!(
+        gtk_test_window_handle(old.intent).as_ref().map(|_| ()),
+        Some(())
+    );
+    assert!(crate::native_windows_keep_launcher_alive(&home_state));
+    assert_eq!(
+        runtime.block_on(manager.open(RememberedOpenRequest {
+            action: Some(action),
+            module: module.clone(),
+            duplicate: false,
+        })),
+        Err(super::runtime::ScopedHostRuntimeError::Unavailable)
+    );
+
+    // Restart the disposable daemon with the same ORQELLA_HOME/identity.
+    let daemon_log = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(root.join("daemon-restart.log"))
+        .unwrap();
+    let child = std::process::Command::new("/orqella")
+        .arg("serve")
+        .env("HOME", "/tmp/user")
+        .env("ORQELLA_HOME", "/tmp/hub")
+        .env("LANG", "C.UTF-8")
+        .stdin(std::process::Stdio::null())
+        .stdout(daemon_log.try_clone().unwrap())
+        .stderr(daemon_log)
+        .spawn()
+        .expect("restart disposable daemon");
+    let _daemon_guard = RestartDaemonGuard(Some(child));
+    let recovered = run_pumped(
+        &runtime,
+        {
+            let connection = connection.clone();
+            async move {
+                let deadline = Instant::now() + Duration::from_secs(25);
+                loop {
+                    let snapshot = connection.snapshot();
+                    if snapshot.kind == ConnectionKind::Local
+                        && snapshot.connection_epoch > lost.connection_epoch
+                    {
+                        return snapshot;
+                    }
+                    assert!(
+                        Instant::now() < deadline,
+                        "local health monitor did not verify restarted daemon"
+                    );
+                    tokio::time::sleep(Duration::from_millis(75)).await;
+                }
+            }
+        },
+        Duration::from_secs(30),
+    )
+    .expect("daemon recovery pump");
+    assert_eq!(recovered.machine.as_deref(), Some(machine.as_str()));
+    assert!(recovered.connection_epoch > lost.connection_epoch);
+    // The old changed window is not retargeted to the fresh daemon session.
+    assert_eq!(old_record.phase(), WindowPhase::Changed);
+    assert_eq!(
+        runtime.block_on(manager.open(RememberedOpenRequest {
+            action: Some(action),
+            module: module.clone(),
+            duplicate: false,
+        })),
+        Err(super::runtime::ScopedHostRuntimeError::ReviewChanged)
+    );
+
+    // Fresh explicit Reopen uses the recovered verified identity and creates a
+    // new intent/token/window while old authority stays closed.
+    let reopened = run_pumped(
+        &runtime,
+        {
+            let manager = manager.clone();
+            let old_intent = old.intent;
+            async move { manager.reopen(old_intent).await }
+        },
+        Duration::from_secs(45),
+    )
+    .expect("restart reopen pump")
+    .expect("restart reopen");
+    assert_eq!(reopened.state, RememberedOpenState::Opened);
+    assert_ne!(reopened.intent, old.intent);
+    let fresh_record = manager
+        .lifecycle()
+        .window_record(reopened.intent)
+        .expect("fresh reopened record");
+    assert_ne!(fresh_record.token, old_record.token);
+    assert_eq!(
+        fresh_record.descriptor.purge_scope,
+        old_record.descriptor.purge_scope
+    );
+    let fresh_window = gtk_test_window_handle(reopened.intent).expect("fresh reopened window");
+    let fresh_observer = wait_observer(&fresh_window, Duration::from_secs(45));
+    assert!(fresh_record.is_attached());
+    assert_eq!(fresh_record.phase(), WindowPhase::Open);
+    assert_window_mounted(&fresh_window, &fresh_record, manager.port());
+    assert_module_report(report_for_work(
+        &fresh_observer,
+        &fresh_record,
+        manager.port(),
+    ));
+    assert_eq!(old_record.phase(), WindowPhase::Disposed);
+    assert_eq!(
+        gtk_test_window_handle(old.intent).as_ref().map(|_| ()),
+        None
+    );
+    assert_eq!(manager.lifecycle().window_count(), 1);
+    assert_eq!(
+        manager.owner().window_snapshot(old.intent).unwrap().state,
+        WindowState::Closed
+    );
+
+    fresh_window.close();
+    assert!(pump_until(Duration::from_secs(15), || {
+        fresh_record.phase() == WindowPhase::Disposed
+    }));
+    drop(fresh_window);
+    assert_eq!(manager.lifecycle().window_count(), 0);
+    assert!(!crate::native_windows_keep_launcher_alive(&home_state));
+    drop(old_window);
+    run_pumped(
+        &runtime,
+        {
+            let manager = manager.clone();
+            async move { manager.shutdown().await }
+        },
+        Duration::from_secs(30),
+    )
+    .expect("daemon-restart manager shutdown pump");
+    let _ = std::fs::remove_dir_all(&root);
 }
 
 #[test]

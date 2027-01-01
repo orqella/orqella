@@ -61,6 +61,7 @@ cleanup() {
   status=$?
   if [[ -n ${daemon_pid:-} ]]; then kill "$daemon_pid" 2>/dev/null || true; wait "$daemon_pid" 2>/dev/null || true; fi
   pkill -f '/tmp/module/backend.cjs' 2>/dev/null || true
+  pkill -f '/orqella serve' 2>/dev/null || true
   kill "$sway" 2>/dev/null || true
   wait "$sway" 2>/dev/null || true
   exit "$status"
@@ -297,4 +298,10 @@ env "${common_env[@]}" ORQELLA_BRIDGE_TEST_PHASE=main \
 env "${common_env[@]}" ORQELLA_BRIDGE_TEST_PHASE=restart \
   /native-bridge-test scoped_host::webkit_tests::production_scoped_bridge_real_webkit \
   --ignored --nocapture --test-threads=1 2>&1 | tee /test-artifacts/phase-restart.log
+env "${common_env[@]}" ORQELLA_HOME=/tmp/hub \
+  ORQELLA_LOCAL_HUB=http://127.0.0.1:31940 \
+  ORQELLA_TEST_DAEMON_PID="$daemon_pid" \
+  ORQELLA_BRIDGE_TEST_PHASE=daemon-restart \
+  /native-bridge-test scoped_host::webkit_tests::production_manager_local_daemon_restart_real_webkit \
+  --ignored --nocapture --test-threads=1 2>&1 | tee /test-artifacts/phase-daemon-restart.log
 INSIDE
