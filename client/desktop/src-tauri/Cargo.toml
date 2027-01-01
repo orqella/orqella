@@ -16,8 +16,12 @@ base64 = "0.22"
 serde_json.workspace = true
 tauri-build = { version = "2.8.0", features = [] }
 
+[features]
+scoped-webkit-harness = []
+
 [dependencies]
 anyhow.workspace = true
+axum = { workspace = true, features = ["ws"] }
 futures-util.workspace = true
 hostname = "0.4"
 if-addrs = "0.13"
@@ -46,14 +50,13 @@ url.workspace = true
 uuid = { version = "1", features = ["v4"] }
 
 [dev-dependencies]
-axum = { workspace = true, features = ["ws"] }
 tokio = { workspace = true, features = ["test-util"] }
 tauri = { version = "2.13.0", features = ["test"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 gtk = "0.19"
 sha2 = "0.10"
-webkit2gtk = "3"
+webkit2gtk = { version = "3", features = ["v2_40"] }
 wry = { version = "0.58.2", default-features = false, features = ["os-webview"] }
 
 [target.'cfg(target_os = "windows")'.dependencies]

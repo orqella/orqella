@@ -1295,11 +1295,7 @@ fn create_main_window(app: &tauri::AppHandle) -> Result<()> {
     window.on_window_event(move |event| {
         #[cfg(target_os = "linux")]
         if let tauri::WindowEvent::CloseRequested { api, .. } = event
-            && handle
-                .state::<Arc<AppState>>()
-                .app_windows
-                .load(Ordering::SeqCst)
-                > 0
+            && native_windows_keep_launcher_alive(handle.state::<Arc<AppState>>().as_ref())
         {
             api.prevent_close();
             if let Some(home) = handle.get_webview_window("main") {
@@ -1316,12 +1312,23 @@ fn create_main_window(app: &tauri::AppHandle) -> Result<()> {
 }
 
 #[cfg(target_os = "linux")]
+fn acquire_native_window(state: &AppState) {
+    state.app_windows.fetch_add(1, Ordering::SeqCst);
+}
+
+#[cfg(target_os = "linux")]
+fn release_native_window(state: &AppState) {
+    state.app_windows.fetch_sub(1, Ordering::SeqCst);
+}
+
+#[cfg(target_os = "linux")]
+fn native_windows_keep_launcher_alive(state: &AppState) -> bool {
+    state.app_windows.load(Ordering::SeqCst) > 0
+}
+
+#[cfg(target_os = "linux")]
 fn retire_hidden_launcher(app: &tauri::AppHandle) {
-    if app
-        .state::<Arc<AppState>>()
-        .app_windows
-        .load(Ordering::SeqCst)
-        == 0
+    if !native_windows_keep_launcher_alive(app.state::<Arc<AppState>>().as_ref())
         && app.get_webview_window("settings").is_none()
         && let Some(home) = app.get_webview_window("main")
         && home.is_visible().is_ok_and(|visible| !visible)
@@ -2007,6 +2014,10 @@ struct Profile {
     /// Hub profile -> node|mount|canonical host -> permanent dynamic slot.
     #[serde(default)]
     peer_app_origins: BTreeMap<String, BTreeMap<String, AppOriginLease>>,
+    /// Dedicated native scoped-host listener port. Stable port preserves the
+    /// trusted origin's WebKit IndexedDB recovery store across restarts.
+    #[serde(default)]
+    scoped_host_port: Option<u16>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -2193,6 +2204,7 @@ impl Default for Profile {
             hubs: Vec::new(),
             app_origins: BTreeMap::new(),
             peer_app_origins: BTreeMap::new(),
+            scoped_host_port: None,
         }
     }
 }
@@ -2319,6 +2331,7 @@ impl Profile {
             .chain(1024..preferred)
             .filter(|port| {
                 !self.retired_ports.contains(port)
+                    && self.scoped_host_port != Some(*port)
                     && !self
                         .shell_ports
                         .iter()
@@ -5350,5 +5363,19 @@ mod tests {
         assert_eq!(download_filename(&unicode), "résumé.pdf");
         let slash = url::Url::parse("http://127.0.0.1:19477/one%2Ftwo.txt").unwrap();
         assert_eq!(download_filename(&slash), "one_two.txt");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn native_scoped_windows_keep_the_launcher_alive_until_released() {
+        let state = AppState::new();
+        assert!(!native_windows_keep_launcher_alive(&state));
+        acquire_native_window(&state);
+        assert!(native_windows_keep_launcher_alive(&state));
+        acquire_native_window(&state);
+        release_native_window(&state);
+        assert!(native_windows_keep_launcher_alive(&state));
+        release_native_window(&state);
+        assert!(!native_windows_keep_launcher_alive(&state));
     }
 }

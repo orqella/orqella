@@ -255,9 +255,7 @@ impl Launch {
         window.set_title(&self.title);
         window.add(&panel);
         let destroyed = window.connect_destroy(move |_| finish());
-        app.state::<Arc<AppState>>()
-            .app_windows
-            .fetch_add(1, Ordering::SeqCst);
+        acquire_native_window(app.state::<Arc<AppState>>().as_ref());
         window.show_all();
         window.present();
         view.grab_focus();
@@ -294,9 +292,7 @@ impl Launch {
             drop(web);
             drop(view);
             drop(context);
-            app.state::<Arc<AppState>>()
-                .app_windows
-                .fetch_sub(1, Ordering::SeqCst);
+            release_native_window(app.state::<Arc<AppState>>().as_ref());
             retire_hidden_launcher(&app);
         });
         Ok(())

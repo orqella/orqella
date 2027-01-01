@@ -1,14 +1,25 @@
-//! Native scoped lease ownership/state foundation. This module owns only the
-//! per-window candidate/active lease registry and short transition fences; it
-//! does not implement a UI, listener, HTTP/socket proxy, WebKit bridge or a
-//! parallel checkpoint/CAS state machine.
+//! Native scoped host stack: lease registry, dispatch/material resolver,
+//! combined owner and HTTP/SSE/WebSocket transports, dedicated loopback
+//! listener, pinned trusted assets, and Linux GTK/wry WebKit window bridge
+//! (with an explicit compile-gated unavailable stub elsewhere). Production
+//! AppState startup/UI, Home/gateway lifetime integration, candidate
+//! renewal/adopt orchestration and exact-scope conceal completion remain
+//! outside this slice.
 #![allow(dead_code)]
 
+pub(crate) mod assets;
+pub(crate) mod bridge;
 pub(crate) mod dispatch;
 mod lease;
+pub(crate) mod listener;
 pub(crate) mod owner;
+pub(crate) mod profile_port;
 pub(crate) mod socket;
 pub(crate) mod transport;
+pub(crate) mod window;
+
+#[cfg(all(test, target_os = "linux", feature = "scoped-webkit-harness"))]
+mod webkit_tests;
 
 use crate::approval_coordinator::{
     CoordinatorError, NativeLeaseAuthority, NativeRevokeTarget, SealedPageLease, WindowIntentId,

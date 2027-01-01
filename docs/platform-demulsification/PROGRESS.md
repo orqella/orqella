@@ -1894,3 +1894,106 @@ native loopback listener/proxy, WebKit host/attach/adopt/conceal bridge, JS
 document bridge consuming `open_socket`/`ScopedSocket`, UI/GTK and production
 `AppState` wiring are still not implemented, and D012 exact-scope checkpoint
 purge completion remains pending-only emission with no native purge ack bridge.
+
+
+## 1 January 2027 — native scoped trusted-origin / WebKit bridge slice
+
+This local batch builds on accepted `ce61a69` and adds the bounded native
+scoped listener, pinned trusted/work asset closure, WebKit GTK/wry bridge,
+per-window profile port metadata/locking and real production harness. It is
+committed locally without push, release, service restart, paid CI or user data/
+keychain mutation.
+
+Implementation:
+
+- `scoped_host/listener.rs`: fixed persisted dual-stack loopback listener for
+  the exact trusted host and per-window work hosts; pinned trusted static/work
+  bootstrap closures; narrow host/module capability allowlists; Origin-checked
+  WebSocket capability proxy with bounded frames/backpressure; sealed owner
+  material only, no browser Cookie/Authorization forwarding, cookies/Clear-
+  Site-Data stripped. A central `with_trusted_framing` wrapper applies
+  `X-Frame-Options: DENY` and CSP `frame-ancestors 'none'` to every trusted-host
+  response (assets, capability responses, errors, empty/204, OPTIONS/405).
+  Work bootstrap uses per-window `work_csp(trusted_origin)` with
+  `frame-ancestors` set to exactly the owning trusted origin and persisted port
+  (no wildcard/loopback aliases), while retaining module runtime source
+  directives. Pure tests cover all trusted status classes/OPTIONS/error/header
+  exactness and per-window work CSP; the real harness also asserts live error
+  and OPTIONS framing headers.
+- `scoped_host/window.rs`: Linux GTK/wry window uses shared persistent
+  WebContext; main-world adapter is top-frame-only document-start injection.
+  Native handler and delivery shim live in isolated content world
+  `orqella-scoped-native-v1`; a single
+  `install_native_world_bridge` helper couples top-frame-only shim injection
+  with world-scoped handler registration/connection. Native delivery targets
+  the isolated world only; frame-aware `connect_decide_policy`
+  (`is_main_frame_main_resource`) separates trusted main-frame resources from
+  trusted/work subresources; new windows denied; trusted-top LoadEvent backstop.
+  Same-window MessagePort handshake is explicitly documented as observable by
+  other scripts in the trusted top main world and not secret there; the
+  boundary is the pinned trusted top script closure versus module/work
+  subframes, and no untrusted top-page scripts are supported. Explicit
+  `#[cfg(not(target_os = "linux"))]` unavailable stub is present but was only
+  source-inspected, not cross-compiled/tested on non-Linux.
+- `scoped_host/profile_port.rs`: additive private `Profile.scoped_host_port`
+  excluded from gateway ports; exclusive process + OS file lock sidecar opened
+  before WebKit data inspection/port allocation/binding/persistence; strict
+  all-answer IPv4+IPv6 loopback resolver validation with mixed-answer tests;
+  missing metadata with existing WebKit data and occupied-port/persist failures
+  fail closed without mutation. The resolver check is a desktop-process startup
+  check only, not a WebKit network-process address pin and not a proxy bypass.
+- `scoped_host/bridge.rs`, `assets.rs`: pinned SHA-256 asset manifest with
+  closed trusted/work asset sets; frozen main-world adapter with token in
+  closure; isolated-world handler/deliver separation; strict control/result
+  validation including exact-scope conceal failure on legacy generic result;
+  navigation/response policy tests.
+- `scoped_host/webkit_tests.rs` and `tests/native-scoped-bridge.sh`: real
+  disposable Sway/WebKitGTK harness against a temporary Core daemon and
+  backend-granted Node sidecar. Positive productionWebKit main mount, module
+  fetch/WebSocket/checkpoint save, duplicate window isolation/shared trusted
+  IndexedDB, control suspend/close, profile collision/lock/missing-metadata
+  fail-closed, and separate-process restart IndexedDB recovery all pass. No
+  exploit/attack-sequence reproduction tests were added. The harness asserts
+  isolated-world handler/deliver presence and main-world/module-realm absence,
+  exact trusted header/CSP/XFO configuration (including error/OPTIONS paths),
+  and exact per-window work CSP.
+
+Verification:
+
+- `cargo fmt --all --check`, strict default workspace Clippy
+  (`cargo clippy --workspace --all-targets -- -D warnings`) and strict
+  harness-feature Clippy
+  (`cargo clippy -p orqella-desktop --all-targets --features scoped-webkit-harness -- -D warnings`)
+  passed; `git diff --check` passed.
+- `cargo test -p orqella-desktop --lib scoped_host::`: **82 passed, 0 failed,
+  2 ignored** (existing env-gated disposable socket journey and the
+  helper-process test invoked by the cross-process lock test).
+- Full client workspace `cargo test --workspace`: **248 passed, 0 failed,
+  7 ignored** (`orqella-desktop` 189 + 4 ignored; gateway 48 + 1; transport 11
+  + 1; two existing integration test ignores).
+- Local real productionWebKit harness: **2/2 phases passed** (phase main 1
+  passed; phase restart 1 passed); logs under
+  `/tmp/opencode/native-bridge-finalize-harness.log` and
+  `/tmp/opencode/native-scoped-bridge-artifacts/`. Parent independently ran the
+  latest productionWebKit main+restart, both passed
+  (`/tmp/opencode/native-scoped-bridge-parent-isolation.log`).
+- No test server, daemon, sidecar, Sway or WebKit test process remains.
+
+Explicit remaining lifecycle / production gaps (not claimed complete):
+
+- No production Desktop `AppState`/startup path instantiates the scoped owner,
+  listener or window manager, and no public launch command/menu/deep-link/UI
+  exists. Standalone harness windows are not yet integrated with Home/gateway
+  `Views` lifetime end-to-end; the shared acquire/release predicate is only
+  unit-tested.
+- No candidate renewal/adopt orchestrator (`suspend → candidate proof →
+  control.adopt → activate_candidate/reject_candidate`); listener capability
+  routes use the active descriptor revision only.
+- Exact-scope conceal/purge completion is not implemented against the accepted
+  Core Surface Host contract; the bridge fails closed on legacy generic conceal
+  results and emits pending-only semantics, with no D012 native purge ack
+  bridge.
+- `open_local` production owner construction/keychain flow is not exercised by
+  the real harness (test owner seam with fake persistence/vault); module
+  capability HTTP is GET page/shared-asset only; non-Linux support is an
+  unavailable source stub, not a cross-compiled implementation.
