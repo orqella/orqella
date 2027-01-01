@@ -1,11 +1,10 @@
 //! Native-only HTTP/SSE transport for verified local scoped hub requests.
 //!
-//! This intentionally has no listener, browser/JS adapter or WebSocket proxy.
+//! This intentionally has no listener, browser/JS adapter or JSON/SSE proxy.
 //! Every request is built from a fixed loopback coordinator target and a
 //! generation-bound DispatchPermit; no caller URL or browser credential is
-//! accepted. WebSocket transport is explicitly pending for a later batch: this
-//! module exposes no WebSocket endpoint and does not silently fall back to an
-//! unpermitted socket.
+//! accepted. Native scoped WebSocket execution lives in `scoped_host::socket`
+//! and reuses the same fixed target and owner connection fence.
 //!
 //! Request headers are copied only inside the one ephemeral request builder
 //! callback (`with_native_headers`/`with_material`) and are never logged,
@@ -48,23 +47,25 @@ pub(super) trait ConnectionFence: Send + Sync {
     fn subscribe_epoch(&self) -> watch::Receiver<u64>;
 }
 
-fn sync_connection(fence: Option<&Arc<dyn ConnectionFence>>) {
+pub(super) fn sync_connection(fence: Option<&Arc<dyn ConnectionFence>>) {
     if let Some(fence) = fence {
         let _ = fence.sync_epoch();
     }
 }
 
-fn subscribe_connection(fence: Option<&Arc<dyn ConnectionFence>>) -> Option<watch::Receiver<u64>> {
+pub(super) fn subscribe_connection(
+    fence: Option<&Arc<dyn ConnectionFence>>,
+) -> Option<watch::Receiver<u64>> {
     fence.map(|fence| fence.subscribe_epoch())
 }
 
-fn mark_connection_seen(receiver: &mut Option<watch::Receiver<u64>>) {
+pub(super) fn mark_connection_seen(receiver: &mut Option<watch::Receiver<u64>>) {
     if let Some(receiver) = receiver.as_mut() {
         let _ = receiver.borrow_and_update();
     }
 }
 
-async fn wait_connection_change(receiver: &mut Option<watch::Receiver<u64>>) {
+pub(super) async fn wait_connection_change(receiver: &mut Option<watch::Receiver<u64>>) {
     match receiver.as_mut() {
         Some(receiver) => {
             let _ = receiver.changed().await;
@@ -107,6 +108,15 @@ impl VerifiedLocalHubTarget {
 
     pub(crate) fn origin(&self) -> &str {
         &self.origin
+    }
+
+    pub(super) fn websocket_origin(&self) -> String {
+        format!(
+            "ws://{}",
+            self.origin
+                .strip_prefix("http://")
+                .expect("validated loopback HTTP origin")
+        )
     }
 
     fn url_for(&self, path_and_query: &str) -> Result<String, ScopedHttpError> {
@@ -322,7 +332,7 @@ fn capture_response_head(
     })
 }
 
-fn valid_module_id(id: &str) -> bool {
+pub(super) fn valid_module_id(id: &str) -> bool {
     !id.is_empty()
         && id.len() <= 96
         && id != "local"
@@ -335,7 +345,7 @@ fn valid_module_id(id: &str) -> bool {
         })
 }
 
-fn valid_relative_module_path(path: &str) -> bool {
+pub(super) fn valid_relative_module_path(path: &str) -> bool {
     if path.len() > 2048
         || path.starts_with('/')
         || path.contains(['\\', '?', '#'])

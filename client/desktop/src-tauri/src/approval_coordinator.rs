@@ -5981,10 +5981,6 @@ pub(crate) mod tests {
             (entered_rx, release_tx)
         }
 
-        pub(crate) fn base(&self) -> String {
-            self.base.clone()
-        }
-
         pub(crate) fn server_calls(&self) -> Vec<ServerCall> {
             self.server_state.lock().unwrap().calls.clone()
         }
@@ -6035,6 +6031,91 @@ pub(crate) mod tests {
             lease: &'a SealedPageLease,
         ) -> CoordFuture<'a, Result<(), CoordinatorError>> {
             self.coordinator.validate_native_lease(lease)
+        }
+    }
+
+    /// Crate-test-only authority fixture wired to an externally managed
+    /// disposable real Core daemon (no fake page daemon and no keychain use).
+    /// Used by the ignored real backend WebSocket integration journey.
+    pub(crate) struct ExternalRealDaemonFixture {
+        coordinator:
+            Arc<ApprovalCoordinator<FakePersistence, FakeVault, LocalDaemonTransport<StaticProbe>>>,
+    }
+
+    impl ExternalRealDaemonFixture {
+        pub(crate) async fn from_env() -> Self {
+            let base = std::env::var("ORQELLA_TEST_DAEMON_URL").unwrap();
+            let bootstrap = std::env::var("ORQELLA_TEST_BOOTSTRAP_TOKEN").unwrap();
+            let machine = std::env::var("ORQELLA_TEST_MACHINE").unwrap();
+            let client = build_local_client().unwrap();
+            let identity_reply = fetch_local_identity(&client, &base, &bootstrap)
+                .await
+                .unwrap();
+            assert_eq!(identity_reply.machine, machine);
+            let identity = VerifiedLocalIdentity {
+                machine: machine.clone(),
+                installation: identity_reply.installation,
+                profile_generation: 1,
+            };
+            let snapshot = Arc::new(StdMutex::new(LocalConnectionSnapshot {
+                profile_generation: 1,
+                connection_epoch: 1,
+                kind: ConnectionKind::Local,
+                machine: Some(machine),
+            }));
+            let probe = StaticProbe { snapshot, identity };
+            let fixed_base = base.clone();
+            let fixed_bootstrap = bootstrap.clone();
+            let transport = LocalDaemonTransport::new(
+                probe,
+                move || fixed_base.clone(),
+                move || Some(fixed_bootstrap.clone()),
+            )
+            .unwrap();
+            let events = Arc::new(StdMutex::new(Vec::new()));
+            let vault = FakeVault::new(events);
+            let coordinator = Arc::new(
+                ApprovalCoordinator::open_with(FakePersistence::new(), vault, transport).unwrap(),
+            );
+            Self { coordinator }
+        }
+
+        pub(crate) fn coordinator(
+            &self,
+        ) -> Arc<ApprovalCoordinator<FakePersistence, FakeVault, LocalDaemonTransport<StaticProbe>>>
+        {
+            self.coordinator.clone()
+        }
+
+        pub(crate) async fn remember(&self, module: &str) -> Uuid {
+            let offer = self
+                .coordinator
+                .review_module(module.into(), "Real Socket Echo".into())
+                .await
+                .unwrap();
+            assert_eq!(
+                self.coordinator.confirm_review(offer.action).await.unwrap(),
+                CommitOutcome::Remembered {
+                    action: offer.action
+                }
+            );
+            offer.action
+        }
+
+        pub(crate) async fn lease_for(
+            &self,
+            action: Uuid,
+            intent: WindowIntentId,
+        ) -> SealedPageLease {
+            let grant = self
+                .coordinator
+                .request_renewal(action, intent)
+                .await
+                .unwrap();
+            self.coordinator
+                .redeem_renewal_for_host(&grant, intent)
+                .await
+                .unwrap()
         }
     }
 

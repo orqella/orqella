@@ -7,6 +7,7 @@
 pub(crate) mod dispatch;
 mod lease;
 pub(crate) mod owner;
+pub(crate) mod socket;
 pub(crate) mod transport;
 
 use crate::approval_coordinator::{

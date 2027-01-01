@@ -34,6 +34,7 @@ use super::lease::{
     HostCasConfirmation, LeaseAuthorization, LeaseUse, ScopedHostError, WindowBinding, WindowEvent,
     WindowSnapshot, WindowState,
 };
+use super::socket::{ScopedSocket, ScopedSocketError, ScopedSocketFacade, ScopedSocketRequest};
 use super::transport::{
     ConnectionFence, ScopedHttpError, ScopedHttpExchange, ScopedHttpRequest, ScopedHttpTransport,
     ScopedResponseHead, VerifiedLocalHubTarget,
@@ -308,6 +309,7 @@ where
     coordinator: Arc<ApprovalCoordinator<P, V, LocalDaemonTransport<C>>>,
     registry: Arc<ScopedHostRegistry>,
     transport: ScopedHttpTransport,
+    sockets: ScopedSocketFacade,
     connection: Arc<OwnerConnection<P, V, C>>,
 }
 
@@ -334,17 +336,19 @@ where
         registry: Arc<ScopedHostRegistry>,
         transport: ScopedHttpTransport,
     ) -> Self {
+        let sockets = ScopedSocketFacade::new(transport.target().clone());
         let connection = Arc::new(OwnerConnection::new(coordinator.clone(), registry.clone()));
         Self {
             coordinator,
             registry,
             transport,
+            sockets,
             connection,
         }
     }
 
     #[cfg(test)]
-    fn new_with_transport(
+    pub(super) fn new_with_transport(
         coordinator: Arc<ApprovalCoordinator<P, V, LocalDaemonTransport<C>>>,
         registry: Arc<ScopedHostRegistry>,
         transport: ScopedHttpTransport,
@@ -802,6 +806,19 @@ where
             .await
     }
 
+    pub(crate) async fn open_socket(
+        &self,
+        permit: DispatchPermit,
+        request: ScopedSocketRequest,
+    ) -> Result<ScopedSocket, ScopedSocketError> {
+        let _ = self.sync_connection_fence();
+        if !self.connection.is_usable() {
+            return Err(ScopedSocketError::Cancelled(DispatchCancelled::Fenced));
+        }
+        let fence: Arc<dyn ConnectionFence> = self.connection.clone();
+        self.sockets.open(permit, request, fence).await
+    }
+
     pub(crate) fn head(
         &self,
         exchange: &mut ScopedHttpExchange,
@@ -832,6 +849,13 @@ where
             body.extend_from_slice(&chunk);
         }
         Ok((head, body))
+    }
+
+    pub(crate) fn suspend_window(
+        &self,
+        window_intent: WindowIntentId,
+    ) -> Result<WindowEvent, ScopedHostError> {
+        self.registry.suspend_window(window_intent)
     }
 
     /// Close only the target window slot. Stored work and approval state are

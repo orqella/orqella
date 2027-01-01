@@ -1813,3 +1813,84 @@ Verification (logs `/tmp/opencode/native-scoped-transport-final-*`):
 Explicit next-integration boundary remains: native loopback listener/proxy,
 WebKit host/attach/adopt/conceal bridge, WebSocket, exact-scope checkpoint purge
 completion, production AppState wiring, and UI/GTK.
+
+## 1 January 2027 — native scoped WebSocket facade
+
+This local batch follows accepted HTTP/SSE owner `eecc46a` and changes only
+`client/desktop/src-tauri/src/scoped_host/socket.rs` (new), narrow wiring in
+`client/desktop/src-tauri/src/scoped_host/{owner,mod,transport}.rs`, a
+`cfg(test)` real-daemon authority fixture in `approval_coordinator.rs`,
+existing workspace dependency wiring in
+`client/desktop/src-tauri/Cargo.toml`/`client/Cargo.lock`, and this progress
+record. No loopback listener, WebView/JS bridge, UI/GTK, public Hub/Kit/Website
+API, product/authority change, release, push, service restart or user
+data/keychain change is added.
+
+`scoped_host/socket.rs` adds an internal `ScopedSocket` facade consumed directly
+by the future native bridge (`owner.open_socket`); it spawns no background task
+and owns no unbounded channel or queue. Only `DispatchClass::ActiveModule`
+permits can open `/m/{module}/ws/{relative}?...` routes with a required private
+`__orqella_ws` token matching the permit's sealed destination module; other
+`__orqella*` query parameters are rejected, request Debug redacts token/query
+material, and no secret getter exists. The fixed target comes from the
+coordinator-derived loopback `ScopedHttpTransport` target (strict `http://` to
+`ws://`), handshake headers are constructed only inside the sealed
+`DispatchPermit`/`NativeLeaseMaterial` callback (page host, sealed page cookie,
+exact session revision and `X-Orqella: 1`; Authorization/proxy-auth/Origin/
+bootstrap/admin and arbitrary/Home cookie headers are excluded), and redirects,
+proxy fallback, retry, reconnect and replay are absent.
+
+Handshake, semaphore admission, every send, raw frame read, control flush,
+explicit close and best-effort protocol-error/protocol-size Close select the
+permit cancellation watch plus shared owner connection watch/epoch with pre/post
+`check_alive`/fence revalidation. Cancellation/error/expiry/Forget drops the
+upstream stream, `DispatchPermit` and concurrency slot promptly even when the
+closed `ScopedSocket` handle is retained; normal Ping/Pong/Close and bounded
+close peer-wait are supported; late handshake completion is discarded. Bounds:
+64 concurrent sockets, 32 protocols/4 KiB combined protocol bytes, 2 KiB query,
+256-byte token, 4 KiB path, 16 KiB tungstenite read/write buffers, 64 MiB+64 KiB
+write-buffer cap, and 32 MiB message/frame caps matching the app broker budget
+(`docs/shell/WIRE.md`, `shell-kit/broker.js`). Message and frame bounds are
+equal, so this client's effective unfragmented cap is 32 MiB; Core's intermediate
+tungstenite upgrade/proxy hop retains its 64 MiB message / 16 MiB frame defaults,
+so end-to-end unfragmented frames through Core remain limited to 16 MiB (larger
+payloads must be fragmented). Outbound text/binary over 32 MiB, control payloads
+over 125 bytes and close reasons over 123 bytes are rejected.
+
+Review fixes in this slice release the concurrency slot on close/error/abort
+without waiting for handle drop, align frame/message limits with the broker
+budget and document the effective cap, and make the best-effort oversized/
+protocol-error Close cancellation-aware under a bounded deadline.
+
+Real disposable Core module WebSocket coverage: an env-gated (`#[ignore]`)
+crate test spins no fake page daemon; an externally managed fresh temporary Core
+daemon with an isolated module fixture grants `backend` to a minimal loopback
+echo sidecar, then exercises real page-scoped inventory `ws_token` issuance,
+sealed native handshake through Core's `/m/{module}/ws/...` route, protocol
+selection, text/binary echo, paused-clock idle lease expiry cancellation,
+explicit Forget terminal cancellation and no replay. The sidecar logged exactly
+two upgrades (`/ws/echo?probe=1` and `/ws/echo`, token stripped) with no
+retry/reconnect. The temporary daemon/sidecar/data were stopped and removed; no
+user data or keychain was touched. Context7 remained unavailable (`Unauthorized`);
+tokio-tungstenite 0.28, tungstenite 0.28 and axum 0.8 APIs were inspected from
+local crate sources, with docs not checked through Context7.
+
+Verification (logs `/tmp/opencode/native-scoped-socket-*`):
+
+- `scoped_host::socket::tests`: **12 passed, 0 failed, 1 ignored** (loopback
+  functional tests plus retained-closed-handle slot recovery and 1 MiB
+  unfragmented echo above the old 256 KiB cap).
+- Full `scoped_host::` suite: **55 passed, 0 failed, 1 ignored**.
+- Full `cargo test --workspace` in `client`: **220 passed, 0 failed, 6 ignored**.
+- Env-gated real disposable Core backend WebSocket journey: **1 passed** (run
+  explicitly with `--ignored`; counted as the ignored test above).
+- `cargo fmt --all --check`, strict workspace Clippy
+  (`cargo clippy --workspace --all-targets -- -D warnings`) and
+  `git diff --check` passed. No push/release/paid CI/subagent/service restart
+  or leftover background process.
+
+Explicit production bridge gap: WebSocket remains an internal facade only. The
+native loopback listener/proxy, WebKit host/attach/adopt/conceal bridge, JS
+document bridge consuming `open_socket`/`ScopedSocket`, UI/GTK and production
+`AppState` wiring are still not implemented, and D012 exact-scope checkpoint
+purge completion remains pending-only emission with no native purge ack bridge.
