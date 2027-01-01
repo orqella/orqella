@@ -486,6 +486,17 @@ impl fmt::Debug for SealedPageLease {
     }
 }
 
+/// Native-only authority validation seam for the future scoped-host lease
+/// registry. The registry may revalidate a sealed lease before candidate/
+/// active transitions and again at request dispatch/stream lifetime without
+/// reading credentials or duplicating coordinator store logic.
+pub(crate) trait NativeLeaseAuthority: Send + Sync {
+    fn validate_native_lease<'a>(
+        &'a self,
+        lease: &'a SealedPageLease,
+    ) -> CoordFuture<'a, Result<(), CoordinatorError>>;
+}
+
 impl fmt::Debug for NativeRenewalGrant {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("NativeRenewalGrant")
@@ -2591,6 +2602,59 @@ impl<P: ApprovalPersistence, V: CredentialVault, T: LocalHubTransport>
         self.validate_redemption_authority_in_state(&state, grant, window_intent, verified, false)
     }
 
+    /// Narrow crate-private authority check for a sealed native lease. Fresh
+    /// identity/profile/installation validation precedes an exact current
+    /// Remembered operation/metadata/receipt/purge-scope/device check. The store
+    /// lock is held only after the awaited identity probe and never over
+    /// network I/O.
+    pub(crate) async fn validate_native_lease_authority(
+        &self,
+        lease: &SealedPageLease,
+    ) -> Result<(), CoordinatorError> {
+        if self.now() >= lease.lease_expires_at {
+            return Err(CoordinatorError::GrantExpired);
+        }
+        let (_snapshot, verified) = self.fresh_identity().await?;
+        if verified.profile_generation != lease.connection_generation
+            || verified.machine != lease.hub.machine
+            || verified.installation != lease.hub.installation
+        {
+            return Err(CoordinatorError::ConnectionChanged);
+        }
+        if self.now() >= lease.lease_expires_at {
+            return Err(CoordinatorError::GrantExpired);
+        }
+        let state = self.lock_state();
+        self.ensure_current(&verified)?;
+        let operation = state.store.operation(lease.receipt.action)?;
+        state.store.validate_operation(&operation)?;
+        let summary = state
+            .store
+            .describe(lease.receipt.action)?
+            .ok_or(CoordinatorError::NotFound)?;
+        match summary.state {
+            ApprovalState::Remembered {
+                metadata,
+                receipt,
+                purge_scope,
+            } if metadata.hub == lease.hub
+                && metadata.destination == lease.destination
+                && receipt == lease.receipt
+                && lease.device == state.store.device()
+                && purge_scope == lease.purge_scope
+                && purge_scope.version == 1
+                && purge_scope.installation == verified.installation
+                && purge_scope.device == lease.device
+                && purge_scope.approval == receipt.id
+                && purge_scope.generation == receipt.generation
+                && purge_scope.destination == lease.destination =>
+            {
+                Ok(())
+            }
+            _ => Err(CoordinatorError::Changed),
+        }
+    }
+
     async fn fresh_identity(
         &self,
     ) -> Result<(LocalConnectionSnapshot, VerifiedLocalIdentity), CoordinatorError> {
@@ -2832,6 +2896,20 @@ impl<P: ApprovalPersistence, V: CredentialVault, C: LocalConnectionProbe>
             connection_generation: verified.profile_generation,
             lease_expires_at: grant.lease_expires_at,
         })
+    }
+}
+
+impl<P, V, T> NativeLeaseAuthority for ApprovalCoordinator<P, V, T>
+where
+    P: ApprovalPersistence + Send + Sync,
+    V: CredentialVault + Send + Sync,
+    T: LocalHubTransport,
+{
+    fn validate_native_lease<'a>(
+        &'a self,
+        lease: &'a SealedPageLease,
+    ) -> CoordFuture<'a, Result<(), CoordinatorError>> {
+        Box::pin(async move { self.validate_native_lease_authority(lease).await })
     }
 }
 
@@ -3197,7 +3275,7 @@ fn commit_failure_is_definite(error: &LocalCallError) -> bool {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::scoped_approvals::{
         ApprovalPersistence, CheckpointPurge, CredentialVault, PersistenceError, PurgeError,
@@ -4934,6 +5012,7 @@ mod tests {
         info_gate: Option<Gate>,
         scoped_proof_fault: ScopedProofFault,
         scoped_session_calls: usize,
+        renew_receipt: Option<Receipt>,
     }
 
     fn new_server_state(installation: Uuid) -> ServerState {
@@ -4964,6 +5043,7 @@ mod tests {
             info_gate: None,
             scoped_proof_fault: ScopedProofFault::None,
             scoped_session_calls: 0,
+            renew_receipt: None,
         }
     }
 
@@ -5027,17 +5107,27 @@ mod tests {
                     == Some(state.page_revision.as_str()))
     }
 
-    fn scoped_module_id(state: &ServerState) -> String {
+    fn scoped_approval(state: &ServerState) -> Option<&serde_json::Value> {
         state
-            .approvals
-            .last()
+            .renew_receipt
+            .and_then(|receipt| {
+                state.approvals.iter().find(|approval| {
+                    serde_json::from_value::<Receipt>(approval["receipt"].clone()).ok()
+                        == Some(receipt)
+                })
+            })
+            .or_else(|| state.approvals.last())
+    }
+
+    fn scoped_module_id(state: &ServerState) -> String {
+        scoped_approval(state)
             .and_then(|approval| approval["scope"]["resource"]["id"].as_str())
             .unwrap_or("notes")
             .to_owned()
     }
 
     fn scoped_purge_scope(state: &ServerState) -> serde_json::Value {
-        let approval = state.approvals.last().expect("approval");
+        let approval = scoped_approval(state).expect("approval");
         let receipt: Receipt =
             serde_json::from_value(approval["receipt"].clone()).expect("receipt");
         let device = approval["scope"]["owner"]["device"]
@@ -5561,9 +5651,11 @@ mod tests {
         Json(body): Json<serde_json::Value>,
     ) -> Response {
         record_server_call(&state, "/__orqella/approvals/v1/renew", &headers);
-        let _ = body;
         let (page_host, code) = {
-            let current = state.lock().unwrap();
+            let mut current = state.lock().unwrap();
+            if let Ok(receipt) = serde_json::from_value::<Receipt>(body["receipt"].clone()) {
+                current.renew_receipt = Some(receipt);
+            }
             (current.page_host.clone(), current.renew_code.clone())
         };
         json_response(
@@ -5689,6 +5781,102 @@ mod tests {
             grant,
             snapshot,
             handle,
+        }
+    }
+
+    /// Crate-test-only authority fixture: a real production coordinator wired
+    /// to the isolated fake scoped-page daemon. It yields real sealed proof
+    /// leases for scoped_host tests without making a public lease constructor.
+    pub(crate) struct HostLeaseAuthorityFixture {
+        coordinator:
+            Arc<ApprovalCoordinator<FakePersistence, FakeVault, LocalDaemonTransport<StaticProbe>>>,
+        snapshot: Arc<StdMutex<LocalConnectionSnapshot>>,
+        handle: StdMutex<Option<tokio::task::JoinHandle<()>>>,
+    }
+
+    impl HostLeaseAuthorityFixture {
+        pub(crate) async fn new() -> Self {
+            let installation = Uuid::new_v4();
+            let identity = VerifiedLocalIdentity {
+                machine: "studio".into(),
+                installation,
+                profile_generation: 1,
+            };
+            let (_server_state, base, handle) = start_test_server(installation).await;
+            let snapshot = Arc::new(StdMutex::new(test_snapshot(1)));
+            let probe = StaticProbe {
+                snapshot: snapshot.clone(),
+                identity,
+            };
+            let base_for_transport = base.clone();
+            let transport = LocalDaemonTransport::new(
+                probe,
+                move || base_for_transport.clone(),
+                || Some("bootstrap-token".into()),
+            )
+            .unwrap();
+            let events = Arc::new(StdMutex::new(Vec::new()));
+            let vault = FakeVault::new(events);
+            let coordinator = Arc::new(
+                ApprovalCoordinator::open_with(FakePersistence::new(), vault, transport).unwrap(),
+            );
+            Self {
+                coordinator,
+                snapshot,
+                handle: StdMutex::new(Some(handle)),
+            }
+        }
+
+        pub(crate) fn set_profile_generation(&self, generation: u64) {
+            *self.snapshot.lock().unwrap() = test_snapshot(generation);
+        }
+
+        pub(crate) async fn remember(&self, module: &str) -> Uuid {
+            let offer = self
+                .coordinator
+                .review_module(module.into(), "Notes".into())
+                .await
+                .unwrap();
+            assert_eq!(
+                self.coordinator.confirm_review(offer.action).await.unwrap(),
+                CommitOutcome::Remembered {
+                    action: offer.action
+                }
+            );
+            offer.action
+        }
+
+        pub(crate) async fn lease_for(
+            &self,
+            action: Uuid,
+            intent: WindowIntentId,
+        ) -> SealedPageLease {
+            let grant = self
+                .coordinator
+                .request_renewal(action, intent)
+                .await
+                .unwrap();
+            self.coordinator
+                .redeem_renewal_for_host(&grant, intent)
+                .await
+                .unwrap()
+        }
+
+        pub(crate) async fn stop(&self) {
+            let handle = self.handle.lock().unwrap().take();
+            if let Some(handle) = handle {
+                handle.abort();
+                let _ = handle.await;
+            }
+        }
+    }
+
+    impl NativeLeaseAuthority for HostLeaseAuthorityFixture {
+        fn validate_native_lease<'a>(
+            &'a self,
+            lease: &'a SealedPageLease,
+        ) -> CoordFuture<'a, Result<(), CoordinatorError>> {
+            self.coordinator.validate_native_lease(lease)
         }
     }
 

@@ -1607,3 +1607,72 @@ Verification (logs `/tmp/opencode/native-scoped-redemption*`):
 - Full `cargo test --workspace` in `client`: **165 passed, 0 failed, 5 ignored**
   (existing platform/soak/Tailscale ignored tests). No push/release/paid
   CI/subagent/service restart/user keychain mutation or leftover background job.
+
+## 31 December 2026 — native scoped lease ownership registry foundation
+
+This separate local batch follows accepted redemption commit
+`9c7e7ed343b90816205b1e6da37aed5733ca9caf` (D012 remains
+`53b6c6f00969d1df726b1ff84e63eaf23b84a61e`) and changes only
+`client/desktop/src-tauri/src/scoped_host/{mod.rs,lease.rs}`, narrow
+`approval_coordinator.rs` accessors, `lib.rs` private module wiring and this
+progress record. No listener, HTTP/socket proxy, WebKit bridge, UI, public API,
+Kit/Website/pin, release or product change is added.
+
+`scoped_host` owns a per-window native lease registry keyed by unique
+`WindowIntentId`, with immutable exact action/hub/device/destination/profile
+binding, claimed approval receipt/purge-scope/owner/binding identity, at most
+one active plus one candidate sealed `SealedPageLease`, monotonic operation and
+lease generations, explicit `New`/`Active`/`Paused`/`Changed`/`Concealed`/
+`Closed` states and deterministic events with copyable-DOM retention semantics.
+The cookie-bearing lease stays native-only/non-serialized/Debug-redacted;
+snapshots, attempts, events and request authorization handles expose only
+non-secret metadata.
+
+Transitions hold the registry mutex only for short state changes; async
+coordinator authority validation occurs after release and commits only against
+the captured generation. Initial activation is separate from renewal activation
+and requires host-ready + full sealed-proof candidate + exact CAS confirmation
+(window/attempt/revision/scope/outcome); rejection drops the candidate while
+retaining copyable DOM events. Authorizations bind window + operation/lease
+generation + role/use and are revalidated at dispatch/stream lifetime; candidate
+Host validation is allowed, Module I/O only on active leases.
+
+Review fixes included:
+
+- Exact binding/approval identity is claimed before awaited authority checks;
+  `fence_forget_scope` records a per-scope fence and synchronously fences
+  in-flight/active/pending same-scope windows even before first proof
+  completes. Late resolved completions cannot install candidates.
+- Immutable binding/approval validation now precedes any forgotten-scope
+  mutation: a wrong retired-scope lease reusing an existing unrelated window
+  intent rejects without changing state/generation/events, while genuinely
+  matching retired scopes remain denied/fenced (`ScopeForgotten`).
+- Active expiry during a valid pending renewal candidate keeps the candidate
+  attempt usable and allows renewal activation to replace the expired active
+  slot without a stranded phase; snapshots/host-ready apply expiry
+  consistently.
+- `approval_coordinator.rs` adds only the crate-private
+  `NativeLeaseAuthority::validate_native_lease` seam checking fresh
+  identity/profile/installation, lease expiry, current Remembered operation/
+  retired fence and exact metadata/destination/receipt/scope/device, plus a
+  cfg(test) isolated fake-daemon fixture yielding real sealed proof leases.
+
+Verification (logs `/tmp/opencode/native-scoped-lease*`):
+
+- `scoped_host::tests`: **10 passed** (actual sealed-proof leases from the
+  existing isolated fake-daemon fixture; controlled wrappers only gate/delegate
+  real coordinator validation). Parent independently ran **9 tests** on the
+  previous reviewed revision.
+- `cargo fmt --all --check` and strict workspace Clippy
+  (`cargo clippy --workspace --all-targets -- -D warnings`) passed.
+- Full `cargo test --workspace` in `client`: **175 passed, 0 failed, 5 ignored**
+  (existing platform/soak/Tailscale ignored tests). No push/release/paid
+  CI/subagent/service restart/user data/keychain mutation or leftover
+  background job.
+
+Explicit next-integration boundary (not claimed): no server-side lease material
+resolver for the cookie/page-host, no atomic dispatch gate or barrier-aware
+stream/WebSocket cancellation between validation and actual I/O, and no
+listener/proxy/window bridge/UI/exact-scope conceal completion. The next batch
+must add those; this registry only coordinates future JS Kit CAS and does not
+replace Core recovery/checkpoint/CAS.

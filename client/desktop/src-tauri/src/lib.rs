@@ -4,6 +4,7 @@ use gtk::prelude::*;
 mod app_view;
 mod approval_coordinator;
 mod scoped_approvals;
+mod scoped_host;
 mod shortcuts;
 
 use anyhow::{Context, Result};
