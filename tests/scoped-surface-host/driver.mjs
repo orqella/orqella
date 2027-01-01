@@ -166,6 +166,12 @@ if (!only || only === "expired") await run("expired", "expired");
 if (!only || only === "denied") await run("denied", "denied");
 if (!only || only === "transient") await run("transient-probes", "transient-probes", { timeout: 45000 });
 if (!only || only === "changed") await run("changed", "changed");
+if (!only || only === "split") {
+  await run("split-adopt", "split-adopt");
+  await run("split-races", "split-races", { timeout: 45000 });
+}
+if (!only || only === "conceal-scope") await run("conceal-scope", "conceal-scope");
+if (!only || only === "mark-changed") await run("mark-changed", "mark-changed");
 if (!only || only === "conceal-retry") await run("conceal-retry", "conceal-retry", { timeout: 45000 });
 if (!only || only === "forget") await run("forget", "forget");
 if (!only || only === "revoke") await run("revoke", "revoke");
@@ -175,6 +181,65 @@ if (!only || only === "restart") {
 }
 if (!only || only === "duplicate") await run("duplicate", "duplicate", { ids: ["a", "b"], profile: "duplicate", timeout: 35000 });
 
+function expect(condition, label, detail) {
+  if (!condition) {
+    console.error(`scoped-surface-host check failed: ${label}`, JSON.stringify(detail || null));
+    process.exitCode = 1;
+  }
+}
+if (summary["split-adopt"]?.result?.[0]) {
+  const r = summary["split-adopt"].result[0];
+  expect(r.verify?.ok === true && r.verify?.state === "candidate_verified" &&
+    r.verify?.revision === "2".repeat(64) && r.verify?.attemptGeneration === 7,
+    "split verify exact", r);
+  expect(r.midControl?.paused === true && r.midControl?.changed === false &&
+    r.midControl?.phase !== "authorized", "split verify stays paused", r);
+  expect(r.midInfo?.marker === r.before?.marker && r.midInfo?.draft === "split-draft" &&
+    r.moduleDuringVerify === 0, "split verify retains DOM without module I/O", r);
+  expect(r.mismatch?.ok === false && r.mismatch?.state === "paused" &&
+    r.mismatch?.attemptGeneration === 6 && r.afterMismatch?.paused === true &&
+    r.afterMismatch?.changed === false && r.afterMismatch?.phase !== "authorized",
+    "split commit rejects wrong attempt generation without mutating", r);
+  expect(r.commit?.ok === true && r.commit?.state === "authorized" &&
+    r.commit?.revision === "2".repeat(64) && r.commit?.attemptGeneration === 7 &&
+    r.after?.marker === r.before?.marker &&
+    r.after?.draft === "split-draft" && r.iframeCount === 1 && r.bootMessages === 1,
+    "split commit retains single DOM", r);
+}
+if (summary["split-races"]?.result?.[0]) {
+  const r = summary["split-races"].result[0];
+  expect(r.verify?.ok === true && r.verify?.attemptGeneration === 9 &&
+    r.suspend?.ok === true && r.commit?.ok === false &&
+    r.commit?.state === "paused" && r.commit?.attemptGeneration === 9 &&
+    r.suspendedControl?.paused === true &&
+    r.after?.marker === r.before?.marker && r.after?.draft === "split-race-draft" &&
+    r.moduleDuringCommit === 0 && r.iframeCount === 1 && r.bootMessages === 1,
+    "split suspend during commit cancels resume and retains DOM", r);
+}
+if (summary["conceal-scope"]?.result?.[0]) {
+  const r = summary["conceal-scope"].result[0];
+  expect(r.wrong?.ok === false && r.wrong?.retryable === false && r.wrongIframe === 1 &&
+    r.wrongRows?.includes("scope-exact-draft") && r.wrongRows?.includes("sibling-survives"),
+    "wrong conceal scope rejected before hide", r);
+  expect(r.right?.ok === true && r.right?.state === "concealed" &&
+    r.right?.purgeState === "cleared" &&
+    r.right?.purgeScope?.approval === "22222222-2222-4222-8222-222222222222" &&
+    r.right?.purgeScope?.destination?.id === "sample",
+    "exact conceal clears", r);
+  expect(Array.isArray(r.finalRows) && r.finalRows.length === 1 &&
+    r.finalRows[0] === "sibling-survives" && r.iframeCount === 0,
+    "exact conceal preserves sibling row", r);
+}
+if (summary["mark-changed"]?.result?.[0]) {
+  const r = summary["mark-changed"].result[0];
+  expect(r.first?.ok === true && r.first?.state === "changed" &&
+    r.firstState?.changed === true && r.firstState?.paused === true &&
+    r.statusText?.includes("access changed") && r.retryHidden === false &&
+    r.afterInfo?.marker === r.before?.marker && r.afterInfo?.draft === "mark-changed-draft" &&
+    r.second?.ok === true && r.changedAdopt?.ok === false && r.changedAdopt?.changed === true &&
+    r.rowsAfter?.includes("mark-changed-draft") && r.iframeCount === 1 && r.bootMessages === 1,
+    "markChanged retains copyable DOM and blocks adopt", r);
+}
 const files = {};
 for (const name of await readdir(profiles)) {
   const walk = async dir => {

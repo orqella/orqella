@@ -52,7 +52,7 @@ export LIBGL_ALWAYS_SOFTWARE=1
 export WEBKIT_DISABLE_DMABUF_RENDERER=1
 export WEBKIT_DMABUF_RENDERER_FORCE_SHM=1
 export LD_LIBRARY_PATH=/usr/lib:/usr/lib/x86_64-linux-gnu
-mkdir -m700 -p "$XDG_RUNTIME_DIR" /tmp/user /tmp/hub/config /tmp/module /tmp/profile
+mkdir -m700 -p "$XDG_RUNTIME_DIR" /tmp/user /tmp/hub/config /tmp/module /tmp/profile /tmp/config
 printf 'output * mode 1440x960\nxwayland disable\ndefault_border none\n' >/tmp/sway.conf
 WLR_BACKENDS=headless WLR_RENDERER=pixman WLR_LIBINPUT_NO_DEVICES=1 sway -c /tmp/sway.conf >/test-artifacts/sway.log 2>&1 &
 sway=$!
@@ -173,16 +173,39 @@ BACKEND
 cat >/tmp/module/index.html <<'HTML'
 <!doctype html><html><head><meta charset="utf-8"><title>Bridge Sample</title></head>
 <body><p id="module-marker">Bridge fixture module</p>
+<textarea id="draft" aria-label="Draft">initial</textarea>
 <script>
 (async () => {
   const report = (data) => parent.postMessage({ type: "orqella:bridge-test", ...data }, "*");
   try {
     await new Promise(resolve => window.orqella.ready(resolve));
+    const draftElement = document.querySelector("#draft");
+    const bootId = crypto.randomUUID();
     let restored = null;
     const checkpoints = await window.orqella.viewState({
       schema: "bridge-fixture.v1",
       version: 1,
       restore(state) { restored = state; return true; },
+    });
+    window.addEventListener("message", async (event) => {
+      if (event.source !== parent) return;
+      const data = event.data;
+      if (!data || data.type !== "orqella:bridge-test-command") return;
+      const reply = (payload) => parent.postMessage({
+        type: "orqella:bridge-test-command-result", id: data.id,
+        marker: location.hash, bootId, draft: draftElement.value, ...payload,
+      }, "*");
+      try {
+        if (data.action === "info") return reply({ ok: true });
+        if (data.action === "set-draft") {
+          draftElement.value = typeof data.value === "string" ? data.value : "";
+          await checkpoints.save({ marker: location.hash, draft: draftElement.value, bootId });
+          return reply({ ok: true });
+        }
+        reply({ ok: false, error: "unknown command" });
+      } catch (error) {
+        reply({ ok: false, error: String(error) });
+      }
     });
     let adapterVisible = false, deliverVisible = false;
     try { void parent.__orqellaScopedHostV1; adapterVisible = true; } catch (_) {}
@@ -209,11 +232,12 @@ cat >/tmp/module/index.html <<'HTML'
     } catch (error) { errors.push("socket:" + String(error)); }
     const marker = location.hash;
     await checkpoints.save({
-      marker, fetchStatus, fetchText, wsOpen, wsEcho,
+      marker, draft: draftElement.value, bootId, fetchStatus, fetchText, wsOpen, wsEcho,
       restored: restored ? restored.marker || null : null,
     });
     report({
-      kind: "report", marker, fetchStatus, fetchText, wsOpen, wsEcho, wsClosed,
+      kind: "report", marker, bootId, draft: draftElement.value,
+      fetchStatus, fetchText, wsOpen, wsEcho, wsClosed,
       adapterVisible, deliverVisible, nativeHandlerVisible, nativeDeliverVisible,
       restored: restored ? restored.marker || null : null,
       saved: true, errors,
@@ -261,6 +285,7 @@ common_env=(
   ORQELLA_TEST_MODULE=sample
   ORQELLA_TEST_MACHINE=bridge-hub
   ORQELLA_BRIDGE_TEST_PROFILE_DIR=/tmp/profile
+  ORQELLA_BRIDGE_TEST_CONFIG_DIR=/tmp/config
   ORQELLA_BRIDGE_TEST_EXPECT_FILE=/tmp/expected-rows.json
   XDG_RUNTIME_DIR=/tmp/run GDK_BACKEND=wayland
   LIBGL_ALWAYS_SOFTWARE=1 WEBKIT_DISABLE_DMABUF_RENDERER=1 WEBKIT_DMABUF_RENDERER_FORCE_SHM=1

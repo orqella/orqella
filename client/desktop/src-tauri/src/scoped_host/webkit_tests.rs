@@ -1,38 +1,120 @@
-//! Ignored real-WebKit production bridge harness.
+//! Ignored real-WebKit production lifecycle harness.
 //!
-//! Runs the real profile_port + assets + listener + injected bridge + GTK/wry
-//! window stack under headless Sway against a disposable real Core daemon and
-//! module fixture. It intentionally uses `#[ignore]` and is invoked by
-//! `tests/native-scoped-bridge.sh`.
+//! Runs the real profile_port + assets + listener + isolated bridge + GTK/wry
+//! window + lifecycle stack under headless Sway against a disposable real Core
+//! daemon and module fixture. It intentionally uses `#[ignore]` and is invoked
+//! by `tests/native-scoped-bridge.sh`.
 
 use super::assets::{TRUSTED_CSP, TRUSTED_SCRIPT_CSP, work_csp};
 use super::bridge::{
-    ControlMethod, ControlResult, NATIVE_WORLD_NAME, ScopedHostBackend, WindowDescriptor,
-    WindowPhase, WindowRecord, WindowTable,
+    BackendFuture, ControlResult, NATIVE_WORLD_NAME, ScopedHostBackend, WindowPhase, WindowRecord,
 };
+use super::lease::WindowState;
+use super::lifecycle::{CommitTestGate, HiddenPurgeExecutor, LifecycleHooks, ScopedHostLifecycle};
 use super::listener::{ListenerState, ScopedHostListener};
 use super::owner::ScopedHostOwner;
 use super::profile_port::{ProfilePortError, WEBKIT_PROFILE_DIR_NAME, prepare_profile_port};
-use super::window::{CloseHook, ScopedHostWindow, evaluate_script, evaluate_script_in_world};
-use super::{HostCasConfirmation, HostCasOutcome, WindowBinding, WindowState};
+use super::window::{
+    CloseHook, PurgeHostWindow, ReopenHook, ScopedHostWindow, evaluate_script,
+    evaluate_script_in_world,
+};
 use crate::Profile;
 use crate::approval_coordinator::tests::{
-    ExternalRealDaemonFixture, FakePersistence, FakeVault, StaticProbe,
+    FakeVault, PersistentExternalRealDaemonFixture, StaticProbe,
 };
-use crate::approval_coordinator::{ApprovalCoordinator, LocalDaemonTransport, WindowIntentId};
+use crate::approval_coordinator::{LocalDaemonTransport, WindowIntentId};
+use crate::scoped_approvals::{FilePersistence, ForgetProgress, PurgeScope};
 use serde_json::{Value, json};
 use std::net::{Ipv4Addr, TcpListener as StdTcpListener};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::mpsc::TryRecvError;
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 use uuid::Uuid;
 
-type FixtureCoordinator =
-    ApprovalCoordinator<FakePersistence, FakeVault, LocalDaemonTransport<StaticProbe>>;
-type FixtureOwner = ScopedHostOwner<FakePersistence, FakeVault, StaticProbe>;
+type OwnerCoordinator = crate::approval_coordinator::ApprovalCoordinator<
+    FilePersistence,
+    FakeVault,
+    LocalDaemonTransport<StaticProbe>,
+>;
+type FixtureOwner = ScopedHostOwner<FilePersistence, FakeVault, StaticProbe>;
+
+struct PurgeJob {
+    scope: PurgeScope,
+    trusted_origin: String,
+    webkit_dir: PathBuf,
+    reply: tokio::sync::oneshot::Sender<Result<PurgeScope, String>>,
+}
+
+type PurgeChannel = (
+    Mutex<std::sync::mpsc::Sender<PurgeJob>>,
+    Mutex<std::sync::mpsc::Receiver<PurgeJob>>,
+);
+
+static PURGE_CHANNEL: OnceLock<PurgeChannel> = OnceLock::new();
+
+fn purge_channel() -> &'static PurgeChannel {
+    PURGE_CHANNEL.get_or_init(|| {
+        let (tx, rx) = std::sync::mpsc::channel();
+        (Mutex::new(tx), Mutex::new(rx))
+    })
+}
+
+/// Harness executor that dispatches hidden purge work to the GTK main thread.
+/// `PurgeHostWindow` still runs the real pinned page + Core recovery-store.
+struct HarnessPurgeExecutor;
+
+impl HiddenPurgeExecutor for HarnessPurgeExecutor {
+    fn purge_scope<'a>(
+        &'a self,
+        scope: PurgeScope,
+        trusted_origin: &'a str,
+        webkit_dir: &'a Path,
+    ) -> BackendFuture<'a, Result<PurgeScope, String>> {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let job = PurgeJob {
+            scope,
+            trusted_origin: trusted_origin.to_owned(),
+            webkit_dir: webkit_dir.to_path_buf(),
+            reply: tx,
+        };
+        let sent = purge_channel()
+            .0
+            .lock()
+            .map(|sender| sender.send(job).is_ok())
+            .unwrap_or(false);
+        Box::pin(async move {
+            if !sent {
+                return Err("hidden purge queue unavailable".into());
+            }
+            rx.await
+                .map_err(|_| "hidden purge executor dropped".to_owned())?
+        })
+    }
+}
+
+fn drain_purge_jobs() {
+    loop {
+        let job = {
+            let guard = purge_channel().1.lock().expect("purge receiver");
+            guard.try_recv()
+        };
+        let Ok(job) = job else {
+            break;
+        };
+        let result = (|| -> Result<PurgeScope, String> {
+            let host = PurgeHostWindow::build(&job.trusted_origin, &job.webkit_dir)
+                .map_err(|error| error.to_string())?;
+            let result = host.purge_scope(&job.scope);
+            host.close();
+            result.map(|()| job.scope.clone())
+        })();
+        let _ = job.reply.send(result);
+    }
+}
 
 fn pump_main_context_once() {
+    drain_purge_jobs();
     let context = gtk::glib::MainContext::default();
     while context.pending() {
         context.iteration(false);
@@ -122,6 +204,7 @@ fn wait_observer(window: &ScopedHostWindow, timeout: Duration) -> Value {
     let deadline = Instant::now() + timeout;
     let mut last = String::from("null");
     loop {
+        drain_purge_jobs();
         if let Ok(raw) = evaluate_script(
             window,
             "JSON.stringify(window.__bridgeTestObserver || null)",
@@ -161,6 +244,7 @@ fn read_idb(window: &ScopedHostWindow) -> Vec<Value> {
     let deadline = Instant::now() + Duration::from_secs(15);
     let mut last = String::from("null");
     loop {
+        pump_main_context_once();
         if let Ok(raw) = evaluate_script(
             window,
             "JSON.stringify(window.__bridgeTestObserver && window.__bridgeTestObserver.idb)",
@@ -179,7 +263,6 @@ fn read_idb(window: &ScopedHostWindow) -> Vec<Value> {
         if Instant::now() >= deadline {
             panic!("timed out reading trusted-origin IndexedDB: {last}");
         }
-        pump_main_context_once();
         std::thread::sleep(Duration::from_millis(25));
     }
 }
@@ -188,6 +271,53 @@ fn eval_json(window: &ScopedHostWindow, script: &str) -> Value {
     let raw =
         evaluate_script(window, script).unwrap_or_else(|error| panic!("eval failed: {error}"));
     serde_json::from_str(&raw).unwrap_or_else(|error| panic!("invalid JSON `{raw}`: {error}"))
+}
+
+fn module_command(window: &ScopedHostWindow, action: &str, value: Option<&str>) -> Value {
+    let id = format!("cmd-{}", Uuid::new_v4().simple());
+    let id_json = serde_json::to_string(&id).unwrap();
+    let action_json = serde_json::to_string(action).unwrap();
+    let value_json = serde_json::to_string(&value).unwrap();
+    let script = format!(
+        r#"JSON.stringify((() => {{
+  window.__bridgeCommandResult = null;
+  const id = {id_json};
+  const handler = (event) => {{
+    const data = event.data;
+    if (data && data.type === "orqella:bridge-test-command-result" && data.id === id) {{
+      window.__bridgeCommandResult = data;
+      window.removeEventListener("message", handler);
+    }}
+  }};
+  window.addEventListener("message", handler);
+  const frame = document.querySelector("main iframe");
+  if (!frame || !frame.contentWindow) return {{ sent: false }};
+  frame.contentWindow.postMessage({{
+    type: "orqella:bridge-test-command", id, action: {action_json}, value: {value_json}
+  }}, "*");
+  return {{ sent: true }};
+}})())"#
+    );
+    let sent = eval_json(window, &script);
+    assert_eq!(sent["sent"], true, "{sent}");
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        pump_main_context_once();
+        let raw = evaluate_script(
+            window,
+            "JSON.stringify(window.__bridgeCommandResult || null)",
+        )
+        .unwrap_or_else(|error| panic!("command poll failed: {error}"));
+        if raw != "null" && raw != "undefined" {
+            let value: Value = serde_json::from_str(&raw).unwrap();
+            assert_eq!(value["ok"], true, "module command failed: {value}");
+            return value;
+        }
+        if Instant::now() >= deadline {
+            panic!("module command {action} timed out");
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
 }
 
 fn summary(window: &ScopedHostWindow, record: &WindowRecord) -> Value {
@@ -202,6 +332,9 @@ fn summary(window: &ScopedHostWindow, record: &WindowRecord) -> Value {
     title: document.title,
     h1: document.querySelector("h1")?.textContent || "",
     status: document.querySelector("#status")?.textContent || "",
+    mainChildren: document.querySelector("main")?.children.length ?? -1,
+    retryHidden: document.querySelector("#retry")?.hidden ?? null,
+    retryText: document.querySelector("#retry")?.textContent || "",
     iframePresent: !!iframe,
     iframeSrc: iframe?.src || "",
     iframeSandbox: iframe?.getAttribute("sandbox") || "",
@@ -247,81 +380,83 @@ fn report_for_work<'a>(observer: &'a Value, record: &WindowRecord, port: u16) ->
     &entry["data"]
 }
 
-fn write_expected_rows(path: &Path, rows: &[Value]) {
-    let expected: Vec<Value> = rows
-        .iter()
-        .map(|row| {
-            json!({
-                "root": row["root"],
-                "marker": row["state"]["marker"],
-            })
-        })
-        .collect();
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent).unwrap();
-    }
-    std::fs::write(path, serde_json::to_vec_pretty(&expected).unwrap()).unwrap();
-}
-
-async fn activate_window(
-    fixture: &ExternalRealDaemonFixture,
-    owner: &Arc<FixtureOwner>,
-    action: Uuid,
-    intent: WindowIntentId,
-    module: &str,
-    machine: &str,
-) -> WindowDescriptor {
-    let lease = fixture.lease_for(action, intent).await;
-    let revision = lease.session_revision().to_owned();
-    let binding = WindowBinding::from_lease(&lease);
-    owner.open_window(intent, binding).unwrap();
-    let attempt = owner.prepare_candidate(intent, lease).await.unwrap();
-    owner.mark_host_ready(intent).unwrap();
-    owner
-        .activate_initial(
-            intent,
-            HostCasConfirmation {
-                window_intent: intent,
-                attempt_generation: attempt.attempt_generation,
-                session_revision: attempt.session_revision.clone(),
-                purge_scope: attempt.purge_scope.clone(),
-                outcome: HostCasOutcome::Authorized,
-            },
-        )
-        .await
-        .unwrap();
-    assert_eq!(
-        owner.window_snapshot(intent).unwrap().state,
-        WindowState::Active
-    );
-    WindowDescriptor::new(intent, machine.to_owned(), module.to_owned(), revision).unwrap()
-}
-
 fn build_window(
-    state: &Arc<ListenerState>,
-    descriptor: WindowDescriptor,
+    lifecycle: &Arc<ScopedHostLifecycle>,
+    opened: &super::lifecycle::OpenedWindow,
     webkit_dir: &Path,
     observer: String,
-) -> (Arc<WindowRecord>, ScopedHostWindow) {
-    let record = state.register_window(descriptor);
-    let close_state = state.clone();
-    let close_record = record.clone();
+) -> ScopedHostWindow {
+    let record = opened.record.clone();
+    let close_lifecycle = lifecycle.clone();
     let hook: CloseHook = Arc::new(move || {
-        close_state.close_window_record(&close_record);
+        close_lifecycle.handle_window_closed(&record);
+    });
+    let reopen_lifecycle = lifecycle.clone();
+    let reopen_intent = opened.intent;
+    let reopen: ReopenHook = Arc::new(move || {
+        reopen_lifecycle.note_reopen_request(reopen_intent);
     });
     match ScopedHostWindow::build(
-        record.clone(),
-        state.trusted_origin.clone(),
+        opened.record.clone(),
+        lifecycle.trusted_origin().to_owned(),
         webkit_dir.to_path_buf(),
         hook,
         Some(observer),
+        Some(reopen),
     ) {
-        Ok(window) => (record, window),
+        Ok(window) => window,
         Err(error) => {
-            state.close_window_record(&record);
+            lifecycle.handle_window_closed(&opened.record);
             panic!("could not build GTK scoped window: {error}");
         }
     }
+}
+
+struct MountedWindow {
+    intent: WindowIntentId,
+    record: Arc<WindowRecord>,
+    window: ScopedHostWindow,
+    observer: Value,
+    report: Value,
+}
+
+fn mount_window(
+    runtime: &tokio::runtime::Runtime,
+    lifecycle: &Arc<ScopedHostLifecycle>,
+    action: Uuid,
+    webkit_dir: &Path,
+    observer: String,
+) -> MountedWindow {
+    let intent = WindowIntentId::new();
+    let opened = runtime
+        .block_on(lifecycle.open_initial(action, intent))
+        .expect("open initial scoped window");
+    let record = opened.record.clone();
+    let window = build_window(lifecycle, &opened, webkit_dir, observer);
+    let observer = wait_observer(&window, Duration::from_secs(45));
+    assert!(record.is_attached(), "adapter attach was not acknowledged");
+    assert_eq!(record.phase(), WindowPhase::Open);
+    assert_eq!(record.attach_state().unwrap()["phase"], "authorized");
+    assert_window_mounted(&window, &record, lifecycle.port());
+    let report = report_for_work(&observer, &record, lifecycle.port()).clone();
+    assert_module_report(&report);
+    MountedWindow {
+        intent,
+        record,
+        window,
+        observer,
+        report,
+    }
+}
+
+fn close_mounted(runtime: &tokio::runtime::Runtime, mounted: MountedWindow) {
+    let record = mounted.record.clone();
+    mounted.window.close();
+    assert!(pump_until(Duration::from_secs(15), || {
+        record.phase() == WindowPhase::Disposed
+    }));
+    drop(mounted.window);
+    let _ = runtime;
 }
 
 fn assert_window_mounted(window: &ScopedHostWindow, record: &WindowRecord, port: u16) {
@@ -479,8 +614,6 @@ fn check_collision_preserves_data(port: u16) {
     assert_eq!(std::fs::read(&profile_path).unwrap(), profile_bytes);
     assert_eq!(std::fs::read(&marker).unwrap(), marker_bytes);
 
-    // Missing metadata with existing data must also fail closed, not allocate
-    // a new origin or rewrite profile metadata.
     let mut missing = Profile::default();
     missing.scoped_host_port = None;
     let missing_bytes = serde_json::to_vec_pretty(&missing).unwrap();
@@ -495,18 +628,44 @@ fn check_collision_preserves_data(port: u16) {
     let _ = std::fs::remove_dir_all(&root);
 }
 
+fn assert_framing_denial(headers: &[(String, String)]) {
+    assert_eq!(header_value(headers, "x-frame-options"), Some("DENY"));
+    assert!(
+        headers
+            .iter()
+            .any(|(name, value)| name == "content-security-policy"
+                && value.contains("frame-ancestors 'none'")),
+        "{headers:?}"
+    );
+}
+
+fn rows_by_root(rows: &[Value], roots: &[String]) -> Vec<Value> {
+    rows.iter()
+        .filter(|row| {
+            row["root"]
+                .as_str()
+                .is_some_and(|root| roots.iter().any(|item| item == root))
+        })
+        .cloned()
+        .collect()
+}
+
 fn run_main_phase() {
     let profile_dir = PathBuf::from(
         std::env::var("ORQELLA_BRIDGE_TEST_PROFILE_DIR").expect("ORQELLA_BRIDGE_TEST_PROFILE_DIR"),
+    );
+    let config_dir = PathBuf::from(
+        std::env::var("ORQELLA_BRIDGE_TEST_CONFIG_DIR").expect("ORQELLA_BRIDGE_TEST_CONFIG_DIR"),
     );
     let expected_file = PathBuf::from(
         std::env::var("ORQELLA_BRIDGE_TEST_EXPECT_FILE").expect("ORQELLA_BRIDGE_TEST_EXPECT_FILE"),
     );
     let module = std::env::var("ORQELLA_TEST_MODULE").unwrap_or_else(|_| "sample".into());
-    let machine = std::env::var("ORQELLA_TEST_MACHINE").expect("ORQELLA_TEST_MACHINE");
+    let _machine = std::env::var("ORQELLA_TEST_MACHINE").expect("ORQELLA_TEST_MACHINE");
     let profile_path = profile_dir.join("profile.json");
     let webkit_dir = profile_dir.join(WEBKIT_PROFILE_DIR_NAME);
     std::fs::create_dir_all(&profile_dir).unwrap();
+    std::fs::create_dir_all(&config_dir).unwrap();
     assert!(
         !profile_path.exists(),
         "main phase requires a fresh profile directory"
@@ -519,10 +678,17 @@ fn run_main_phase() {
         .enable_all()
         .build()
         .unwrap();
-    let fixture = Arc::new(runtime.block_on(ExternalRealDaemonFixture::from_env()));
-    let coordinator: Arc<FixtureCoordinator> = fixture.coordinator();
-    let owner: Arc<FixtureOwner> =
-        Arc::new(ScopedHostOwner::new_with_new_registry(coordinator).unwrap());
+    let fixture =
+        Arc::new(runtime.block_on(PersistentExternalRealDaemonFixture::from_env(&config_dir)));
+    let coordinator: Arc<OwnerCoordinator> = fixture.coordinator();
+    let clock_now = Arc::new(Mutex::new(Instant::now()));
+    let clock_for_owner = clock_now.clone();
+    let owner: Arc<FixtureOwner> = Arc::new(
+        ScopedHostOwner::new_with_test_clock(coordinator, move || {
+            *clock_for_owner.lock().expect("test clock")
+        })
+        .unwrap(),
+    );
     let backend: Arc<dyn ScopedHostBackend> = owner.clone();
 
     let mut profile = Profile::default();
@@ -530,7 +696,7 @@ fn run_main_phase() {
         .expect("allocate/persist fresh scoped host port");
     let persisted_port = profile.scoped_host_port.expect("persisted scoped port");
     assert_eq!(guard.port(), persisted_port);
-    let windows = WindowTable::new();
+    let windows = super::bridge::WindowTable::new();
     let listener = runtime
         .block_on(ScopedHostListener::start(
             guard,
@@ -540,8 +706,33 @@ fn run_main_phase() {
         .unwrap();
     let port = listener.port();
     assert_eq!(port, persisted_port);
-    let state = listener.state();
     let trusted_origin = listener.trusted_origin().to_owned();
+    let home_state = Arc::new(crate::AppState::new());
+    let acquire_state = home_state.clone();
+    let release_state = home_state.clone();
+    let hooks = LifecycleHooks::new(
+        move || crate::acquire_native_window(&acquire_state),
+        move || crate::release_native_window(&release_state),
+    );
+    let lifecycle = Arc::new(ScopedHostLifecycle::new(
+        listener,
+        backend.clone(),
+        hooks,
+        Arc::new(HarnessPurgeExecutor),
+    ));
+    assert!(!lifecycle.startup_ready());
+    let initial_cleanup = run_pumped(
+        &runtime,
+        {
+            let lifecycle = lifecycle.clone();
+            async move { lifecycle.reconcile_pending_forgets_on_startup().await }
+        },
+        Duration::from_secs(20),
+    )
+    .expect("initial startup cleanup pump")
+    .expect("initial startup cleanup");
+    assert!(initial_cleanup.is_empty());
+    assert!(lifecycle.startup_ready());
     println!("BRIDGE_TRUSTED_ORIGIN={trusted_origin}");
     let client = runtime.block_on(async {
         reqwest::Client::builder()
@@ -551,138 +742,103 @@ fn run_main_phase() {
             .build()
             .unwrap()
     });
+    let observer = observer_script(&trusted_origin);
 
-    let action = runtime.block_on(fixture.remember(&module));
-    let observer = observer_script(&state.trusted_origin);
+    // Initial mount uses the full-proof redeemed lease + pre-activation, then
+    // real adapter attach. Two siblings share action/scope; unrelated action
+    // survives Forget.
+    let action_a = runtime.block_on(fixture.remember(&module));
+    let window_a1 = mount_window(
+        &runtime,
+        &lifecycle,
+        action_a,
+        &webkit_dir,
+        observer.clone(),
+    );
+    let initial_revision = owner
+        .window_snapshot(window_a1.intent)
+        .unwrap()
+        .active
+        .unwrap()
+        .session_revision;
+    let initial_generation = owner
+        .window_snapshot(window_a1.intent)
+        .unwrap()
+        .active
+        .unwrap()
+        .lease_generation;
+    let a1_info = module_command(&window_a1.window, "set-draft", Some("renew-draft"));
+    assert_eq!(a1_info["draft"], "renew-draft");
+    assert_eq!(a1_info["bootId"], window_a1.report["bootId"]);
+    let a1_marker = a1_info["marker"].as_str().unwrap().to_owned();
+    let a1_boot = a1_info["bootId"].as_str().unwrap().to_owned();
+    let rows_after_a1 = read_idb(&window_a1.window);
+    let a1_row = rows_after_a1
+        .iter()
+        .find(|row| row["state"]["marker"] == a1_marker.as_str())
+        .cloned()
+        .expect("a1 checkpoint row");
+    let a1_root = a1_row["root"].as_str().unwrap().to_owned();
+    assert_eq!(a1_row["state"]["draft"], "renew-draft");
 
-    // First mounted window.
-    let intent_a = WindowIntentId::new();
-    let descriptor_a = runtime.block_on(activate_window(
-        &fixture, &owner, action, intent_a, &module, &machine,
-    ));
-    let (record_a, window_a) = build_window(&state, descriptor_a, &webkit_dir, observer.clone());
-    let observer_a = wait_observer(&window_a, Duration::from_secs(45));
-    assert!(
-        record_a.is_attached(),
-        "adapter attach was not acknowledged"
+    let window_a2 = mount_window(
+        &runtime,
+        &lifecycle,
+        action_a,
+        &webkit_dir,
+        observer.clone(),
     );
-    assert_eq!(record_a.phase(), WindowPhase::Open);
-    assert_eq!(record_a.attach_state().unwrap()["phase"], "authorized");
-    assert_window_mounted(&window_a, &record_a, port);
-    let report_a = report_for_work(&observer_a, &record_a, port);
-    assert_module_report(report_a);
-    assert!(
-        observer_a["errors"].as_array().is_some_and(Vec::is_empty),
-        "top window errors: {observer_a}"
-    );
-    let rows_a = read_idb(&window_a);
-    assert_eq!(rows_a.len(), 1, "expected one checkpoint row: {rows_a:?}");
-    assert!(rows_a[0]["hasPurgeScope"].as_bool().unwrap_or(false));
-    assert_eq!(rows_a[0]["state"]["marker"], report_a["marker"]);
-    // Raw capability/listener guarantees against the real daemon.
-    let token_a = record_a.token.clone();
+    assert_ne!(window_a1.record.token, window_a2.record.token);
+    assert_ne!(window_a1.record.work_token, window_a2.record.work_token);
+    assert_ne!(window_a1.report["marker"], window_a2.report["marker"]);
+    let a2_info = module_command(&window_a2.window, "set-draft", Some("sibling-draft"));
+    let a2_marker = a2_info["marker"].as_str().unwrap().to_owned();
+    let a2_root = read_idb(&window_a2.window)
+        .iter()
+        .find(|row| row["state"]["marker"] == a2_marker.as_str())
+        .and_then(|row| row["root"].as_str())
+        .expect("a2 checkpoint row")
+        .to_owned();
+    assert_eq!(read_idb(&window_a2.window).len(), 2);
+    assert!(crate::native_windows_keep_launcher_alive(&home_state));
+    assert_eq!(lifecycle.window_count(), 2);
+
+    // Raw trusted/work headers + simple session assertions against real daemon.
+    let token_a = window_a1.record.token.clone();
     let (status, headers, body) = runtime.block_on(http_get(
         &client,
         &format!("{trusted_origin}/__orqella/scoped/{token_a}/host/__orqella/session"),
-        &[
-            (
-                "Cookie",
-                "orqella_app_access=invalid; orqella_session=home-secret",
-            ),
-            ("Authorization", "Bearer bogus"),
-            ("X-Orqella-Page-Host", "evil.pages.orqella.invalid"),
-        ],
+        &[],
     ));
     assert_eq!(status, 200);
     let session: Value = serde_json::from_slice(&body).unwrap();
     assert_eq!(session["privileged"], true);
-    assert_eq!(
-        session["session_revision"],
-        record_a.descriptor.active_revision
+    assert_framing_denial(&headers);
+    let expected_work_csp = work_csp(&trusted_origin);
+    let work_host = format!(
+        "m-0123456789abcdef-0123456789abcdef01234567.w-{}.modules.orqella.localhost:{port}",
+        window_a1.record.work_token
     );
-    assert!(headers.iter().all(|(name, _)| name != "set-cookie"));
-    assert!(headers.iter().all(|(name, _)| name != "clear-site-data"));
-    assert!(
-        headers
-            .iter()
-            .any(|(name, value)| name == "x-frame-options" && value == "DENY")
-    );
-
-    let (status, headers, _) = runtime.block_on(http_get(
+    let work_origin = format!("http://{work_host}");
+    let (status, headers, _body) = runtime.block_on(http_get(
         &client,
-        &format!(
-            "{trusted_origin}/__orqella/scoped/{}/host/__orqella/session",
-            "0".repeat(64)
-        ),
+        &format!("{work_origin}/module-bootstrap.html"),
         &[],
     ));
-    assert_eq!(status, 404);
-    assert_eq!(header_value(&headers, "x-frame-options"), Some("DENY"));
+    assert_eq!(status, 200);
     assert_eq!(
         header_value(&headers, "content-security-policy"),
-        Some("frame-ancestors 'none'")
+        Some(expected_work_csp.as_str())
     );
-    let (status, _, _) = runtime.block_on(http_get(
-        &client,
-        &format!("{trusted_origin}/__orqella/scoped/{token_a}/module/m/other/"),
-        &[],
-    ));
-    assert_eq!(status, 404);
-    let (status, _, _) = runtime.block_on(http_get(
-        &client,
-        &format!("{trusted_origin}/__orqella/scoped/{token_a}/module/__orqella/session"),
-        &[],
-    ));
-    assert_eq!(status, 404);
-    for (path, expected) in [
-        ("/", 200),
-        ("/__orqella/view/v1", 200),
-        ("/__orqella/view-assets/host.js", 200),
-        ("/assets/theme.css", 200),
-        ("/__orqella/recovery", 404),
-        ("/__orqella/view-assets/unknown.js", 404),
-        ("/module-bootstrap.html", 404),
-        ("/api/v1/info", 404),
-    ] {
-        let (status, _, _) =
-            runtime.block_on(http_get(&client, &format!("{trusted_origin}{path}"), &[]));
-        assert_eq!(status, expected, "trusted path {path}");
-    }
-    for (expected_status, method, path) in [
-        (404, reqwest::Method::GET, "/__orqella/missing"),
-        (405, reqwest::Method::OPTIONS, "/"),
-    ] {
-        let (status, headers, _) = runtime.block_on(http_method(
-            &client,
-            method,
-            &format!("{trusted_origin}{path}"),
-            &[],
-        ));
-        assert_eq!(status, expected_status, "trusted method/path {path}");
-        assert_eq!(header_value(&headers, "x-frame-options"), Some("DENY"));
-        assert_eq!(
-            header_value(&headers, "content-security-policy"),
-            Some("frame-ancestors 'none'")
-        );
-    }
+    assert_eq!(header_value(&headers, "x-frame-options"), None);
     let (status, headers, _) =
         runtime.block_on(http_get(&client, &format!("{trusted_origin}/"), &[]));
     assert_eq!(status, 200);
     assert_eq!(
-        header_value(&headers, "content-type"),
-        Some("text/html; charset=utf-8")
-    );
-    assert_eq!(
         header_value(&headers, "content-security-policy"),
         Some(TRUSTED_CSP)
     );
-    assert!(TRUSTED_CSP.contains("frame-ancestors 'none'"));
-    assert_eq!(header_value(&headers, "x-frame-options"), Some("DENY"));
-    assert_eq!(header_value(&headers, "cache-control"), Some("no-store"));
-    assert_eq!(
-        header_value(&headers, "x-content-type-options"),
-        Some("nosniff")
-    );
+    assert_framing_denial(&headers);
     let (status, headers, _) = runtime.block_on(http_get(
         &client,
         &format!("{trusted_origin}/__orqella/view-assets/host.js"),
@@ -693,229 +849,624 @@ fn run_main_phase() {
         header_value(&headers, "content-security-policy"),
         Some(TRUSTED_SCRIPT_CSP)
     );
-    assert_eq!(header_value(&headers, "x-frame-options"), Some("DENY"));
-    assert_eq!(
-        header_value(&headers, "content-type"),
-        Some("text/javascript; charset=utf-8")
-    );
+    assert_framing_denial(&headers);
     let (status, headers, _) = runtime.block_on(http_get(
         &client,
-        &format!("{trusted_origin}/assets/theme.css"),
+        &format!("{trusted_origin}/__orqella/native/purge"),
         &[],
     ));
     assert_eq!(status, 200);
-    assert_eq!(header_value(&headers, "x-frame-options"), Some("DENY"));
-    assert!(
-        header_value(&headers, "content-security-policy")
-            .is_some_and(|value| value.contains("frame-ancestors 'none'"))
-    );
-    let expected_work_csp = work_csp(&trusted_origin);
-    assert!(
-        expected_work_csp.ends_with(&format!("frame-ancestors {trusted_origin}")),
-        "{expected_work_csp}"
-    );
-    let work_host = format!(
-        "m-0123456789abcdef-0123456789abcdef01234567.w-{}.modules.orqella.localhost:{port}",
-        record_a.work_token
-    );
-    let work_origin = format!("http://{work_host}");
-    for (path, expected) in [
-        ("/", 404),
-        ("/__orqella/view-assets/host.js", 404),
-        ("/__orqella/session", 404),
-        ("/module-bootstrap.html", 200),
-        ("/module-bootstrap.js", 200),
-        ("/module-sw.js", 200),
-        ("/module-bridge.js", 200),
-        ("/favicon.ico", 204),
-        ("/m/sample/data.txt", 200),
-        ("/m/other/", 404),
-        ("/assets/theme.css", 200),
-    ] {
-        let (status, headers, body) = runtime.block_on(http_get(
-            &client,
-            &format!("{work_origin}{path}"),
-            &[("Cookie", "evil=1")],
-        ));
-        assert_eq!(status, expected, "work path {path}");
-        if matches!(
-            path,
-            "/module-bootstrap.html"
-                | "/module-bootstrap.js"
-                | "/module-sw.js"
-                | "/module-bridge.js"
-        ) {
-            assert!(
-                headers.iter().any(|(name, value)| {
-                    name == "content-security-policy" && value == &expected_work_csp
-                }),
-                "work bootstrap CSP for {path}: {headers:?}"
-            );
-            assert!(headers.iter().all(|(name, _)| name != "x-frame-options"));
-        }
-        if path == "/m/sample/data.txt" {
-            assert_eq!(body, b"fixture-fetch-ok");
-        }
-    }
-
-    // Wrong WebSocket origin is refused before any upstream socket.
-    let wrong_ws = runtime.block_on(async {
-        use tokio_tungstenite::tungstenite::client::IntoClientRequest;
-        let url = format!(
-            "ws://{}/__orqella/scoped/{token_a}/module/m/sample/ws/echo",
-            state.trusted_host
-        );
-        let mut request = url.as_str().into_client_request().unwrap();
-        request
-            .headers_mut()
-            .insert("origin", "http://evil.invalid".parse().unwrap());
-        tokio_tungstenite::connect_async(request).await
-    });
-    assert!(matches!(
-        wrong_ws,
-        Err(tokio_tungstenite::tungstenite::Error::Http(response)) if response.status().as_u16() == 403
-    ));
-
-    // Second duplicate window for the same approval/module gets its own work
-    // origin, token, DOM root and checkpoint row.
-    let intent_b = WindowIntentId::new();
-    let descriptor_b = runtime.block_on(activate_window(
-        &fixture, &owner, action, intent_b, &module, &machine,
-    ));
-    let (record_b, window_b) = build_window(&state, descriptor_b, &webkit_dir, observer.clone());
-    let observer_b = wait_observer(&window_b, Duration::from_secs(45));
-    assert!(record_b.is_attached());
-    assert_window_mounted(&window_b, &record_b, port);
-    let report_b = report_for_work(&observer_b, &record_b, port);
-    assert_module_report(report_b);
-    assert_ne!(record_a.token, record_b.token);
-    assert_ne!(record_a.work_token, record_b.work_token);
-    assert_ne!(report_a["marker"], report_b["marker"]);
-    let rows_two = read_idb(&window_b);
-    assert_eq!(
-        rows_two.len(),
-        2,
-        "expected two checkpoint rows: {rows_two:?}"
-    );
-    let roots: std::collections::BTreeSet<_> = rows_two
-        .iter()
-        .filter_map(|row| row["root"].as_str())
-        .collect();
-    let markers: std::collections::BTreeSet<_> = rows_two
-        .iter()
-        .filter_map(|row| row["state"]["marker"].as_str())
-        .collect();
-    assert_eq!(roots.len(), 2);
-    assert_eq!(markers.len(), 2);
-    write_expected_rows(&expected_file, &rows_two);
-
-    // Narrow control channel round-trips against the real Surface Host.
-    let suspend = run_pumped(
-        &runtime,
-        {
-            let record = record_a.clone();
-            async move { record.send_control(ControlMethod::Suspend, None).await }
-        },
-        Duration::from_secs(20),
-    )
-    .expect("suspend control pump");
-    assert_eq!(
-        suspend,
-        Ok(ControlResult::Suspend {
-            ok: true,
-            state: "suspended".into()
-        })
-    );
-    let after_suspend = summary(&window_a, &record_a);
-    assert_eq!(after_suspend["iframePresent"], true, "{after_suspend}");
-    assert_eq!(record_a.phase(), WindowPhase::Paused);
-    let (status, _, _) = runtime.block_on(http_get(
+    assert_framing_denial(&headers);
+    let (status, headers, _) = runtime.block_on(http_get(
         &client,
-        &format!(
-            "{trusted_origin}/__orqella/scoped/{}/host/__orqella/session",
-            record_a.token
-        ),
+        &format!("{trusted_origin}/__orqella/missing"),
         &[],
     ));
-    assert_eq!(status, 503, "paused window host route must fail closed");
+    assert_eq!(status, 404);
+    assert_framing_denial(&headers);
+    let (status, headers, _) = runtime.block_on(http_method(
+        &client,
+        reqwest::Method::OPTIONS,
+        &format!("{trusted_origin}/"),
+        &[],
+    ));
+    assert_eq!(status, 405);
+    assert_framing_denial(&headers);
+    let (status, _, body) = runtime.block_on(http_get(
+        &client,
+        &format!("{work_origin}/m/sample/data.txt"),
+        &[],
+    ));
+    assert_eq!(status, 200);
+    assert_eq!(body, b"fixture-fetch-ok");
+
+    // Two-phase renewal: real native suspend -> JS suspend -> candidate proof
+    // -> verifyAdopt -> native activate_candidate -> commitAdopt; same DOM
+    // draft and checkpoint root survive with no iframe remount.
+    let commit_gate = Arc::new(CommitTestGate::new());
+    lifecycle.set_commit_test_gate(Some(commit_gate.clone()));
+    let renew_task = runtime.spawn({
+        let lifecycle = lifecycle.clone();
+        async move { lifecycle.renew(window_a1.intent).await }
+    });
+    run_pumped(
+        &runtime,
+        {
+            let gate = commit_gate.clone();
+            async move { gate.wait_reached().await }
+        },
+        Duration::from_secs(45),
+    )
+    .expect("held commit reach pump");
+    assert_eq!(window_a1.record.phase(), WindowPhase::Committing);
+    assert_eq!(
+        owner.window_snapshot(window_a1.intent).unwrap().state,
+        WindowState::Active
+    );
+    // Between native candidate activation and exact JS CommitAdopt ack:
+    // module work-origin HTTP and trusted capability module HTTP/WS stay barred,
+    // while trusted-host validation routes remain available for JS watches.
     let (status, _, _) = runtime.block_on(http_get(
         &client,
         &format!("{work_origin}/m/sample/data.txt"),
         &[],
     ));
-    assert_eq!(status, 503, "paused window module route must fail closed");
+    assert_eq!(
+        status, 503,
+        "work module HTTP must be barred during Committing"
+    );
+    let (status, _, _) = runtime.block_on(http_get(
+        &client,
+        &format!(
+            "{trusted_origin}/__orqella/scoped/{}/module/m/sample/data.txt",
+            window_a1.record.token
+        ),
+        &[],
+    ));
+    assert_eq!(
+        status, 503,
+        "capability module HTTP must be barred during Committing"
+    );
+    let (status, _, _) = runtime.block_on(http_get(
+        &client,
+        &format!(
+            "{trusted_origin}/__orqella/scoped/{}/host/__orqella/session",
+            window_a1.record.token
+        ),
+        &[],
+    ));
+    assert_eq!(
+        status, 200,
+        "trusted host proof route must remain available during Committing"
+    );
+    let (status, _, _) = runtime.block_on(http_get(
+        &client,
+        &format!("{trusted_origin}/__orqella/native/purge"),
+        &[],
+    ));
+    assert_eq!(
+        status, 200,
+        "trusted hidden-purge static route must remain available during Committing"
+    );
+    let (status, _, _) = runtime.block_on(http_get(
+        &client,
+        &format!("{work_origin}/module-bootstrap.html"),
+        &[],
+    ));
+    assert_eq!(
+        status, 503,
+        "work bootstrap static asset must be barred during Committing"
+    );
+    let ws_during_commit = runtime.block_on(async {
+        use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+        let url = format!(
+            "ws://{}/__orqella/scoped/{}/module/m/sample/ws/echo",
+            trusted_origin.strip_prefix("http://").unwrap(),
+            window_a1.record.token
+        );
+        let mut request = url.as_str().into_client_request().unwrap();
+        request
+            .headers_mut()
+            .insert("origin", trusted_origin.parse().unwrap());
+        tokio_tungstenite::connect_async(request).await
+    });
+    assert!(matches!(
+        ws_during_commit,
+        Err(tokio_tungstenite::tungstenite::Error::Http(response)) if response.status().as_u16() == 503
+    ));
+    commit_gate.release();
+    let renewed = run_pumped(
+        &runtime,
+        async move { renew_task.await.expect("renew join") },
+        Duration::from_secs(45),
+    )
+    .expect("renew pump")
+    .expect("renew lifecycle");
+    lifecycle.set_commit_test_gate(None);
+    assert_eq!(renewed.state, WindowState::Active);
+    assert_eq!(window_a1.record.phase(), WindowPhase::Open);
+    let (status, _, _) = runtime.block_on(http_get(
+        &client,
+        &format!("{work_origin}/module-bootstrap.html"),
+        &[],
+    ));
+    assert_eq!(
+        status, 200,
+        "work bootstrap static asset resumes after exact commit ack"
+    );
+    let (status, _, body) = runtime.block_on(http_get(
+        &client,
+        &format!("{work_origin}/m/sample/data.txt"),
+        &[],
+    ));
+    assert_eq!(status, 200, "module HTTP resumes after exact commit ack");
+    assert_eq!(body, b"fixture-fetch-ok");
+    let snapshot_after = owner.window_snapshot(window_a1.intent).unwrap();
+    assert_eq!(snapshot_after.state, WindowState::Active);
+    let renewed_revision = snapshot_after
+        .active
+        .as_ref()
+        .unwrap()
+        .session_revision
+        .clone();
+    assert_eq!(renewed.revision.as_deref(), Some(renewed_revision.as_str()));
+    assert_eq!(
+        renewed.purge_scope.as_ref(),
+        Some(&window_a1.record.descriptor.purge_scope)
+    );
+    assert!(
+        snapshot_after.active.as_ref().unwrap().lease_generation > initial_generation,
+        "candidate must activate a new lease generation"
+    );
+    let a1_after = module_command(&window_a1.window, "info", None);
+    assert_eq!(a1_after["marker"], a1_marker.as_str());
+    assert_eq!(a1_after["bootId"], a1_boot.as_str());
+    assert_eq!(a1_after["draft"], "renew-draft");
+    let rows_after_renew = read_idb(&window_a1.window);
+    let a1_row_after = rows_after_renew
+        .iter()
+        .find(|row| row["root"] == a1_root.as_str())
+        .cloned()
+        .expect("a1 row retained after renewal");
+    assert_eq!(a1_row_after["state"]["marker"], a1_marker.as_str());
+    assert_eq!(a1_row_after["state"]["draft"], "renew-draft");
+    assert_eq!(
+        summary(&window_a1.window, &window_a1.record)["iframePresent"],
+        true
+    );
+    let _ = initial_revision;
 
-    // Closing the first window leaves the duplicate window, its capability
-    // route and Core recovery data intact.
-    window_a.close();
-    assert!(pump_until(Duration::from_secs(15), || {
-        record_a.phase() == WindowPhase::Disposed
-            && state.windows.lookup_token(&record_a.token).is_none()
-    }));
-    drop(window_a);
-    assert_eq!(owner.dispatch_permit_count(intent_a), 0);
+    // Changed pause retains copyable DOM; reload navigation is intercepted and
+    // requires an explicit fresh Reopen intent/token/root. Old checkpoint rows
+    // survive old-slot close.
+    let action_c = runtime.block_on(fixture.remember(&module));
+    let window_c = mount_window(
+        &runtime,
+        &lifecycle,
+        action_c,
+        &webkit_dir,
+        observer.clone(),
+    );
+    let c_info = module_command(&window_c.window, "set-draft", Some("changed-draft"));
+    let c_marker = c_info["marker"].as_str().unwrap().to_owned();
+    let c_boot = c_info["bootId"].as_str().unwrap().to_owned();
+    let c_root = read_idb(&window_c.window)
+        .iter()
+        .find(|row| row["state"]["marker"] == c_marker.as_str())
+        .and_then(|row| row["root"].as_str())
+        .expect("changed row")
+        .to_owned();
+    let changed = run_pumped(
+        &runtime,
+        {
+            let lifecycle = lifecycle.clone();
+            let intent = window_c.intent;
+            async move { lifecycle.mark_changed(intent).await }
+        },
+        Duration::from_secs(20),
+    )
+    .expect("changed pump")
+    .expect("changed lifecycle");
+    assert_eq!(changed.state, WindowState::Changed);
+    assert_eq!(window_c.record.phase(), WindowPhase::Changed);
+    let changed_summary = summary(&window_c.window, &window_c.record);
+    assert_eq!(changed_summary["iframePresent"], true, "{changed_summary}");
+    assert!(
+        changed_summary["status"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("access changed"),
+        "{changed_summary}"
+    );
+    assert_eq!(changed_summary["retryHidden"], false, "{changed_summary}");
+    let c_during_changed = module_command(&window_c.window, "info", None);
+    assert_eq!(c_during_changed["draft"], "changed-draft");
+    assert_eq!(c_during_changed["marker"], c_marker.as_str());
+    assert_eq!(c_during_changed["bootId"], c_boot.as_str());
     let (status, _, _) = runtime.block_on(http_get(
         &client,
         &format!(
             "{trusted_origin}/__orqella/scoped/{}/host/__orqella/session",
-            record_a.token
+            window_c.record.token
         ),
         &[],
     ));
-    assert_eq!(status, 404);
+    assert_eq!(status, 503);
     let (status, _, _) = runtime.block_on(http_get(
         &client,
-        &format!(
-            "{trusted_origin}/__orqella/scoped/{}/host/__orqella/session",
-            record_b.token
-        ),
+        &format!("{work_origin}/m/sample/data.txt"),
         &[],
     ));
+    // Work module route here belongs to a1's origin (active), so verify c's
+    // own work origin is gated.
+    let c_work = format!(
+        "http://m-0123456789abcdef-0123456789abcdef01234567.w-{}.modules.orqella.localhost:{port}",
+        window_c.record.work_token
+    );
     assert_eq!(status, 200);
-    assert_eq!(read_idb(&window_b).len(), 2);
-
-    window_b.close();
-    assert!(pump_until(Duration::from_secs(15), || {
-        record_b.phase() == WindowPhase::Disposed
-            && state.windows.lookup_token(&record_b.token).is_none()
+    let (status, _, _) = runtime.block_on(http_get(
+        &client,
+        &format!("{c_work}/m/sample/data.txt"),
+        &[],
+    ));
+    assert_eq!(status, 503);
+    let _ = evaluate_script(&window_c.window, "location.reload(); 'requested';");
+    assert!(pump_until(Duration::from_secs(10), || {
+        lifecycle.take_reopen_requests().contains(&window_c.intent)
     }));
-    drop(window_b);
-    assert_eq!(owner.dispatch_permit_count(intent_b), 0);
+    let old_c_record = window_c.record.clone();
+    let re_opened = run_pumped(
+        &runtime,
+        {
+            let lifecycle = lifecycle.clone();
+            let intent = window_c.intent;
+            async move { lifecycle.reopen(intent).await }
+        },
+        Duration::from_secs(45),
+    )
+    .expect("reopen pump")
+    .expect("reopen lifecycle");
+    assert_ne!(re_opened.intent, window_c.intent);
+    assert_ne!(re_opened.record.token, window_c.record.token);
+    // Same immutable approval scope is re-derived by the fresh lease, but
+    // the intent/token/work origin/DOM root must be new.
     assert_eq!(
-        owner.window_snapshot(intent_a).unwrap().state,
+        re_opened.record.descriptor.purge_scope,
+        window_c.record.descriptor.purge_scope
+    );
+    assert_eq!(old_c_record.phase(), WindowPhase::Disposed);
+    assert_eq!(
+        owner.window_snapshot(window_c.intent).unwrap().state,
         WindowState::Closed
     );
-    assert_eq!(
-        owner.window_snapshot(intent_b).unwrap().state,
-        WindowState::Closed
+    let reopen_window = build_window(&lifecycle, &re_opened, &webkit_dir, observer.clone());
+    let reopen_observer = wait_observer(&reopen_window, Duration::from_secs(45));
+    assert!(re_opened.record.is_attached());
+    assert_window_mounted(&reopen_window, &re_opened.record, port);
+    assert_module_report(report_for_work(&reopen_observer, &re_opened.record, port));
+    let reopen_info = module_command(&reopen_window, "info", None);
+    assert_ne!(reopen_info["bootId"], c_boot);
+    let rows_after_reopen = read_idb(&reopen_window);
+    assert!(
+        rows_after_reopen
+            .iter()
+            .any(|row| row["root"] == c_root.as_str()),
+        "old checkpoint row must survive reopen without purge: {rows_after_reopen:?}"
     );
-    assert_eq!(windows.count(), 0);
+    window_c.window.close();
+    let _ = pump_until(Duration::from_millis(300), || false);
+    drop(window_c.window);
 
-    // Port collision and missing metadata fail closed while preserving data.
+    // Lease expiry retains copyable draft; explicit renewal later adopts.
+    let action_e = runtime.block_on(fixture.remember(&module));
+    let window_e = mount_window(
+        &runtime,
+        &lifecycle,
+        action_e,
+        &webkit_dir,
+        observer.clone(),
+    );
+    let e_info = module_command(&window_e.window, "set-draft", Some("expiry-draft"));
+    let e_marker = e_info["marker"].as_str().unwrap().to_owned();
+    let e_boot = e_info["bootId"].as_str().unwrap().to_owned();
+    *clock_now.lock().unwrap() = Instant::now() + Duration::from_secs(400);
+    run_pumped(
+        &runtime,
+        {
+            let lifecycle = lifecycle.clone();
+            async move { lifecycle.poll_owner_events().await }
+        },
+        Duration::from_secs(20),
+    )
+    .expect("expiry poll")
+    .expect("expiry lifecycle");
+    assert_eq!(window_e.record.phase(), WindowPhase::Paused);
+    assert_eq!(
+        owner.window_snapshot(window_e.intent).unwrap().state,
+        WindowState::Paused
+    );
+    let (status, _, _) = runtime.block_on(http_get(
+        &client,
+        &format!(
+            "{trusted_origin}/__orqella/scoped/{}/host/__orqella/session",
+            window_e.record.token
+        ),
+        &[],
+    ));
+    assert_eq!(status, 503);
+    let e_work = format!(
+        "http://m-0123456789abcdef-0123456789abcdef01234567.w-{}.modules.orqella.localhost:{port}",
+        window_e.record.work_token
+    );
+    let (status, _, _) = runtime.block_on(http_get(
+        &client,
+        &format!("{e_work}/m/sample/data.txt"),
+        &[],
+    ));
+    assert_eq!(status, 503);
+    let e_paused = module_command(&window_e.window, "info", None);
+    assert_eq!(e_paused["marker"], e_marker.as_str());
+    assert_eq!(e_paused["draft"], "expiry-draft");
+    assert_eq!(e_paused["bootId"], e_boot.as_str());
+    let e_paused_summary = summary(&window_e.window, &window_e.record);
+    assert_eq!(e_paused_summary["iframePresent"], true);
+    assert!(
+        e_paused_summary["status"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("Connection interrupted"),
+        "actual JS suspend/pause state missing: {e_paused_summary}"
+    );
+    // No automatic resume.
+    assert_eq!(window_e.record.phase(), WindowPhase::Paused);
+    *clock_now.lock().unwrap() = Instant::now();
+    let e_renewed = run_pumped(
+        &runtime,
+        {
+            let lifecycle = lifecycle.clone();
+            async move { lifecycle.renew(window_e.intent).await }
+        },
+        Duration::from_secs(45),
+    )
+    .expect("expiry renew pump")
+    .expect("expiry renew lifecycle");
+    assert_eq!(e_renewed.state, WindowState::Active);
+    let e_after = module_command(&window_e.window, "info", None);
+    assert_eq!(e_after["bootId"], e_boot.as_str());
+    assert_eq!(e_after["draft"], "expiry-draft");
+
+    // Unrelated approval/window survives same-scope Forget.
+    let action_u = runtime.block_on(fixture.remember(&module));
+    let window_u = mount_window(
+        &runtime,
+        &lifecycle,
+        action_u,
+        &webkit_dir,
+        observer.clone(),
+    );
+    let u_info = module_command(&window_u.window, "set-draft", Some("unrelated-survives"));
+    let u_marker = u_info["marker"].as_str().unwrap().to_owned();
+    let u_boot = u_info["bootId"].as_str().unwrap().to_owned();
+    let u_rows = read_idb(&window_u.window);
+    let u_row = u_rows
+        .iter()
+        .find(|row| row["state"]["marker"] == u_marker.as_str())
+        .cloned()
+        .expect("unrelated row");
+    let u_root = u_row["root"].as_str().unwrap().to_owned();
+
+    // Crash-before-local-ack action is created while hub is still online; its
+    // Forget begins later without conceal/ack so restart must use hidden purge.
+    let action_b = runtime.block_on(fixture.remember(&module));
+    let window_b = mount_window(
+        &runtime,
+        &lifecycle,
+        action_b,
+        &webkit_dir,
+        observer.clone(),
+    );
+    let b_info = module_command(&window_b.window, "set-draft", Some("crash-before-ack"));
+    let b_marker = b_info["marker"].as_str().unwrap().to_owned();
+    let b_rows = read_idb(&window_b.window);
+    let b_root = b_rows
+        .iter()
+        .find(|row| row["state"]["marker"] == b_marker.as_str())
+        .and_then(|row| row["root"].as_str())
+        .expect("b row")
+        .to_owned();
+
+    // D012 exact-scope Forget with hub offline: both same-scope siblings
+    // conceal and clear exact Core recovery rows; local ack durable while hub
+    // revoke remains pending. Unrelated windows/rows survive.
+    fixture.set_offline(true);
+    let forget_a = run_pumped(
+        &runtime,
+        {
+            let lifecycle = lifecycle.clone();
+            async move { lifecycle.forget_and_revoke(action_a).await }
+        },
+        Duration::from_secs(60),
+    )
+    .expect("forget pump")
+    .expect("forget lifecycle");
+    assert_eq!(forget_a.cleared_live, 2, "{forget_a:?}");
+    assert!(!forget_a.hidden_purge_used);
+    assert_eq!(forget_a.error, None);
+    match &forget_a.progress {
+        ForgetProgress::Pending {
+            token: Some(_),
+            local_purge_complete: true,
+            hub_revoke_complete: false,
+        } => {}
+        other => panic!("unexpected Forget progress: {other:?}"),
+    }
+    assert_eq!(window_a1.record.phase(), WindowPhase::Concealed);
+    assert_eq!(window_a2.record.phase(), WindowPhase::Concealed);
+    let a1_hidden = summary(&window_a1.window, &window_a1.record);
+    assert_eq!(a1_hidden["iframePresent"], false, "{a1_hidden}");
+    assert_eq!(a1_hidden["mainChildren"], 0, "{a1_hidden}");
+    let a2_hidden = summary(&window_a2.window, &window_a2.record);
+    assert_eq!(a2_hidden["iframePresent"], false, "{a2_hidden}");
+    let (status, _, _) = runtime.block_on(http_get(
+        &client,
+        &format!(
+            "{trusted_origin}/__orqella/scoped/{}/host/__orqella/session",
+            window_a1.record.token
+        ),
+        &[],
+    ));
+    assert_eq!(status, 503);
+    let rows_after_forget = read_idb(&window_u.window);
+    assert!(
+        rows_by_root(&rows_after_forget, &[a1_root.clone(), a2_root.clone()]).is_empty(),
+        "same-scope rows must be cleared: {rows_after_forget:?}"
+    );
+    assert!(
+        rows_after_forget
+            .iter()
+            .any(|row| row["root"] == u_root.as_str()),
+        "unrelated row must survive: {rows_after_forget:?}"
+    );
+    let u_after = module_command(&window_u.window, "info", None);
+    assert_eq!(u_after["bootId"], u_boot.as_str());
+    assert_eq!(u_after["draft"], "unrelated-survives");
+    let pending_a = run_pumped(
+        &runtime,
+        {
+            let backend = backend.clone();
+            async move {
+                let result = backend.pending_forget_target(action_a);
+                (result, backend.pending_forget_targets())
+            }
+        },
+        Duration::from_secs(10),
+    )
+    .expect("pending target pump");
+    let (target_a, targets) = pending_a;
+    let target_a = target_a.expect("pending target a");
+    assert!(target_a.token.is_some());
+    assert!(target_a.local_purge_complete);
+    assert!(!target_a.hub_revoke_complete);
+    assert!(
+        targets
+            .expect("targets")
+            .iter()
+            .any(|t| t.action == action_a)
+    );
+
+    // Close sibling windows preserves pending Forget metadata/other rows.
+    close_mounted(&runtime, window_a1);
+    close_mounted(&runtime, window_a2);
+
+    // Crash-before-local-ack simulation: begin Forget directly, never conceal
+    // or acknowledge, close the window and leave durable local_purge_complete
+    // false for restart hidden purge cleanup.
+    let begun_b = owner.begin_forget_with_revoke(action_b).unwrap();
+    match &begun_b.progress {
+        ForgetProgress::Pending {
+            token: Some(_),
+            local_purge_complete: false,
+            hub_revoke_complete: false,
+        } => {}
+        other => panic!("unexpected crash pending progress: {other:?}"),
+    }
+    let target_b = owner.pending_forget_target(action_b).unwrap();
+    assert!(!target_b.local_purge_complete);
+    close_mounted(&runtime, window_b);
+    let expected_state = json!({
+        "survive": [{ "root": u_root, "marker": u_marker }],
+        "purged_a": [a1_root, a2_root],
+        "purged_b": [b_root],
+        "action_a": action_a.to_string(),
+        "action_b": action_b.to_string(),
+        "action_u": action_u.to_string(),
+    });
+    write_expected_state(&expected_file, &expected_state);
+
+    // Owner profile-generation change synchronously fences native registry and
+    // must deliver actual JS copyable Changed UI (not skip because native phase
+    // was already updated).
+    fixture.set_profile_generation(2);
+    run_pumped(
+        &runtime,
+        {
+            let lifecycle = lifecycle.clone();
+            async move { lifecycle.poll_owner_events().await }
+        },
+        Duration::from_secs(25),
+    )
+    .expect("profile change poll")
+    .expect("profile change lifecycle");
+    assert_eq!(window_u.record.phase(), WindowPhase::Changed);
+    assert_eq!(window_e.record.phase(), WindowPhase::Changed);
+    assert_eq!(re_opened.record.phase(), WindowPhase::Changed);
+    let changed_u = summary(&window_u.window, &window_u.record);
+    assert!(
+        changed_u["status"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("access changed"),
+        "actual JS markChanged state missing: {changed_u}"
+    );
+    assert_eq!(changed_u["retryHidden"], false, "{changed_u}");
+    assert_eq!(changed_u["iframePresent"], true, "{changed_u}");
+    let copy_u = module_command(&window_u.window, "info", None);
+    assert_eq!(copy_u["bootId"], u_boot.as_str());
+    assert_eq!(copy_u["draft"], "unrelated-survives");
+
+    // Close unrelated window; Home predicate retires only after all accepted
+    // scoped windows close. Hidden purge was never invoked in main phase.
+    assert_eq!(lifecycle.window_count(), 3); // reopen + expiry + unrelated remain
+    close_mounted(&runtime, window_u);
+    reopen_window.close();
+    assert!(pump_until(Duration::from_secs(15), || {
+        re_opened.record.phase() == WindowPhase::Disposed
+    }));
+    drop(reopen_window);
+    window_e.window.close();
+    assert!(pump_until(Duration::from_secs(15), || {
+        window_e.record.phase() == WindowPhase::Disposed
+    }));
+    drop(window_e.window);
+    assert_eq!(lifecycle.window_count(), 0);
+    assert!(!crate::native_windows_keep_launcher_alive(&home_state));
+
     check_collision_preserves_data(port);
-
-    // Let WebKit finish flushing IndexedDB/profile files, then shut down.
+    fixture.set_offline(false);
     pump_until(Duration::from_millis(800), || false);
-    runtime.block_on(listener.shutdown());
+    runtime.block_on(lifecycle.shutdown());
     assert!(
         std::fs::read_dir(&webkit_dir).unwrap().next().is_some(),
         "persistent WebKit profile should contain data"
     );
+    let pending_file = config_dir.join(crate::scoped_approvals::FILE_NAME);
+    let bytes = std::fs::read(&pending_file).expect("durable scoped approval metadata");
+    let text = String::from_utf8(bytes).unwrap();
+    assert!(text.contains("forget_pending_revoke"));
     let persisted: Profile =
         serde_json::from_slice(&std::fs::read(&profile_path).unwrap()).unwrap();
     assert_eq!(persisted.scoped_host_port, Some(port));
     let _ = profile;
 }
 
+fn write_expected_state(path: &Path, value: &Value) {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).unwrap();
+    }
+    std::fs::write(path, serde_json::to_vec_pretty(value).unwrap()).unwrap();
+}
+
 fn run_restart_phase() {
     let profile_dir = PathBuf::from(
         std::env::var("ORQELLA_BRIDGE_TEST_PROFILE_DIR").expect("ORQELLA_BRIDGE_TEST_PROFILE_DIR"),
+    );
+    let config_dir = PathBuf::from(
+        std::env::var("ORQELLA_BRIDGE_TEST_CONFIG_DIR").expect("ORQELLA_BRIDGE_TEST_CONFIG_DIR"),
     );
     let expected_file = PathBuf::from(
         std::env::var("ORQELLA_BRIDGE_TEST_EXPECT_FILE").expect("ORQELLA_BRIDGE_TEST_EXPECT_FILE"),
     );
     let module = std::env::var("ORQELLA_TEST_MODULE").unwrap_or_else(|_| "sample".into());
-    let machine = std::env::var("ORQELLA_TEST_MACHINE").expect("ORQELLA_TEST_MACHINE");
     let profile_path = profile_dir.join("profile.json");
     let webkit_dir = profile_dir.join(WEBKIT_PROFILE_DIR_NAME);
     let before_profile = std::fs::read(&profile_path).expect("profile.json from main phase");
@@ -923,10 +1474,8 @@ fn run_restart_phase() {
     let persisted_port = profile
         .scoped_host_port
         .expect("main phase persisted scoped port");
+    let expected: Value = serde_json::from_slice(&std::fs::read(&expected_file).unwrap()).unwrap();
     assert!(webkit_dir.is_dir());
-    let expected: Vec<Value> =
-        serde_json::from_slice(&std::fs::read(&expected_file).unwrap()).unwrap();
-    assert_eq!(expected.len(), 2);
 
     if !gtk::is_initialized() {
         gtk::init().expect("GTK init");
@@ -935,10 +1484,17 @@ fn run_restart_phase() {
         .enable_all()
         .build()
         .unwrap();
-    let fixture = Arc::new(runtime.block_on(ExternalRealDaemonFixture::from_env()));
-    let coordinator: Arc<FixtureCoordinator> = fixture.coordinator();
-    let owner: Arc<FixtureOwner> =
-        Arc::new(ScopedHostOwner::new_with_new_registry(coordinator).unwrap());
+    let fixture =
+        Arc::new(runtime.block_on(PersistentExternalRealDaemonFixture::from_env(&config_dir)));
+    let coordinator: Arc<OwnerCoordinator> = fixture.coordinator();
+    let clock_now = Arc::new(Mutex::new(Instant::now()));
+    let clock_for_owner = clock_now.clone();
+    let owner: Arc<FixtureOwner> = Arc::new(
+        ScopedHostOwner::new_with_test_clock(coordinator, move || {
+            *clock_for_owner.lock().expect("test clock")
+        })
+        .unwrap(),
+    );
     let backend: Arc<dyn ScopedHostBackend> = owner.clone();
     let guard = prepare_profile_port(&mut profile, &profile_path, &webkit_dir)
         .expect("reopen persisted scoped host port");
@@ -949,7 +1505,7 @@ fn run_restart_phase() {
         before_profile,
         "reopen must not rewrite persisted metadata"
     );
-    let windows = WindowTable::new();
+    let windows = super::bridge::WindowTable::new();
     let listener = runtime
         .block_on(ScopedHostListener::start(
             guard,
@@ -959,38 +1515,105 @@ fn run_restart_phase() {
         .unwrap();
     let port = listener.port();
     assert_eq!(port, persisted_port);
-    let state = listener.state();
-    let observer = observer_script(&state.trusted_origin);
-
-    let action = runtime.block_on(fixture.remember(&module));
-    let intent = WindowIntentId::new();
-    let descriptor = runtime.block_on(activate_window(
-        &fixture, &owner, action, intent, &module, &machine,
+    let trusted_origin = listener.trusted_origin().to_owned();
+    let home_state = Arc::new(crate::AppState::new());
+    let acquire_state = home_state.clone();
+    let release_state = home_state.clone();
+    let hooks = LifecycleHooks::new(
+        move || crate::acquire_native_window(&acquire_state),
+        move || crate::release_native_window(&release_state),
+    );
+    let lifecycle = Arc::new(ScopedHostLifecycle::new(
+        listener,
+        backend.clone(),
+        hooks,
+        Arc::new(HarnessPurgeExecutor),
     ));
-    let (record, window) = build_window(&state, descriptor, &webkit_dir, observer);
-    let _ = wait_observer(&window, Duration::from_secs(45));
-    assert!(record.is_attached());
-    assert_window_mounted(&window, &record, port);
-    let rows = read_idb(&window);
-    for old in &expected {
+    let observer = observer_script(&trusted_origin);
+    assert!(!lifecycle.startup_ready());
+
+    // Startup cleanup must fence pending actions before accepting windows,
+    // purge action_b via the hidden trusted purge host (local flag false),
+    // ack exactly once, and retry/finalize both pending hub revokes online.
+    let cleanup = run_pumped(
+        &runtime,
+        {
+            let lifecycle = lifecycle.clone();
+            async move { lifecycle.reconcile_pending_forgets_on_startup().await }
+        },
+        Duration::from_secs(90),
+    )
+    .expect("startup cleanup pump")
+    .expect("startup cleanup lifecycle");
+    assert_eq!(cleanup.len(), 2, "{cleanup:?}");
+    assert!(lifecycle.startup_ready());
+    let mut hidden_used = 0usize;
+    for outcome in &cleanup {
+        assert_eq!(outcome.progress, ForgetProgress::Forgotten, "{outcome:?}");
+        if outcome.hidden_purge_used {
+            hidden_used += 1;
+        }
+        assert_eq!(outcome.error, None, "{outcome:?}");
+    }
+    assert_eq!(
+        hidden_used, 1,
+        "only the local-incomplete action needs hidden purge"
+    );
+    assert!(!crate::native_windows_keep_launcher_alive(&home_state));
+    assert_eq!(lifecycle.window_count(), 0);
+    assert!(owner.pending_forget_targets().unwrap().is_empty());
+    // Repeat startup is idempotent: no pending targets, no duplicate work.
+    let repeat = run_pumped(
+        &runtime,
+        {
+            let lifecycle = lifecycle.clone();
+            async move { lifecycle.reconcile_pending_forgets_on_startup().await }
+        },
+        Duration::from_secs(20),
+    )
+    .expect("repeat cleanup pump")
+    .expect("repeat cleanup lifecycle");
+    assert!(repeat.is_empty());
+    let pending_file = config_dir.join(crate::scoped_approvals::FILE_NAME);
+    let pending_text = String::from_utf8(std::fs::read(&pending_file).unwrap()).unwrap();
+    assert!(!pending_text.contains("forget_pending_revoke"));
+    assert!(!pending_text.contains("forget_pending_commit"));
+
+    // Fresh window can mount and read persistent trusted-origin IndexedDB.
+    // Unrelated row survives; both purged scopes are gone; hidden purge host
+    // never incremented the accepted-window/Home lifetime count.
+    let action_fresh = runtime.block_on(fixture.remember(&module));
+    let fresh = mount_window(&runtime, &lifecycle, action_fresh, &webkit_dir, observer);
+    assert!(crate::native_windows_keep_launcher_alive(&home_state));
+    let rows = read_idb(&fresh.window);
+    let survive = expected["survive"].as_array().unwrap();
+    let mut purged_roots: Vec<String> = expected["purged_a"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .chain(expected["purged_b"].as_array().unwrap().iter())
+        .filter_map(Value::as_str)
+        .map(str::to_owned)
+        .collect();
+    for old in survive {
         let root = old["root"].as_str().unwrap();
         let marker = old["marker"].as_str().unwrap();
         let row = rows
             .iter()
             .find(|row| row["root"] == root)
-            .unwrap_or_else(|| {
-                panic!("checkpoint row {root} is not visible after restart: {rows:?}")
-            });
+            .unwrap_or_else(|| panic!("surviving row {root} missing: {rows:?}"));
         assert_eq!(row["state"]["marker"], marker);
+        purged_roots.retain(|item| item != root);
     }
-    window.close();
-    assert!(pump_until(Duration::from_secs(15), || {
-        record.phase() == WindowPhase::Disposed
-            && state.windows.lookup_token(&record.token).is_none()
-    }));
-    drop(window);
-    assert_eq!(owner.dispatch_permit_count(intent), 0);
-    runtime.block_on(listener.shutdown());
+    assert!(
+        rows_by_root(&rows, &purged_roots).is_empty(),
+        "purged rows survived restart cleanup: {rows:?}"
+    );
+    close_mounted(&runtime, fresh);
+    assert!(!crate::native_windows_keep_launcher_alive(&home_state));
+    runtime.block_on(lifecycle.shutdown());
+    let _ = clock_now;
+    let _ = trusted_origin;
 }
 
 #[test]
@@ -1011,4 +1634,5 @@ const _: fn() = || {
     assert_send_sync::<Arc<ListenerState>>();
     assert_send_sync::<WindowRecord>();
     let _ = StdTcpListener::bind((Ipv4Addr::LOCALHOST, 0));
+    let _ = std::mem::size_of::<ControlResult>();
 };

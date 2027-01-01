@@ -46,7 +46,7 @@ use crate::approval_coordinator::{
 };
 use crate::scoped_approvals::{
     ApprovalPersistence, CredentialVault, FilePersistence, ForgetBegin, ForgetProgress,
-    ForgetToken, KeyringVault, PurgeScope,
+    ForgetRetryTarget, ForgetToken, KeyringVault, PurgeCompletion, PurgeScope,
 };
 use std::path::Path;
 use std::sync::{Arc, Mutex};
@@ -356,6 +356,16 @@ where
         Self::from_parts(coordinator, registry, transport)
     }
 
+    /// Test-only owner with an injectable registry clock for deterministic
+    /// lease-expiry lifecycle coverage.
+    #[cfg(test)]
+    pub(crate) fn new_with_test_clock(
+        coordinator: Arc<ApprovalCoordinator<P, V, LocalDaemonTransport<C>>>,
+        clock: impl Fn() -> std::time::Instant + Send + Sync + 'static,
+    ) -> Result<Self, ScopedHttpError> {
+        Self::new(coordinator, Arc::new(ScopedHostRegistry::with_clock(clock)))
+    }
+
     /// Crate-private integration/test seam that creates the private registry
     /// internally. Production callers use `open_local` so no un-fenced
     /// coordinator/registry pair is handed around.
@@ -495,6 +505,69 @@ where
         let progress = result?;
         self.append_forget_progress(action, &progress, &mut events);
         Ok(ScopedHostForgetOutcome { progress, events })
+    }
+
+    /// Exact durable pending Forget target read without network or
+    /// connection-usability checks.
+    pub(crate) fn pending_forget_target(
+        &self,
+        action: Uuid,
+    ) -> Result<ForgetRetryTarget, CoordinatorError> {
+        if action.is_nil() {
+            return Err(CoordinatorError::InvalidInput("action"));
+        }
+        self.coordinator.pending_forget_target(action)
+    }
+
+    pub(crate) fn pending_forget_targets(
+        &self,
+    ) -> Result<Vec<ForgetRetryTarget>, CoordinatorError> {
+        self.coordinator.pending_forget_targets()
+    }
+
+    /// Startup/crash replay fence for durable pending action/scope before
+    /// accepting new windows. This never fabricates purge completion.
+    pub(crate) fn fence_pending_forget(
+        &self,
+        action: Uuid,
+        scope: Option<&PurgeScope>,
+    ) -> Vec<WindowEvent> {
+        let mut events = self.registry.fence_forget_action(action);
+        if let Some(scope) = scope {
+            events.extend(self.registry.fence_forget_scope(scope));
+        }
+        events
+    }
+
+    /// Acknowledge the exact Core-store durable purge completion produced by
+    /// the native checkpoint bridge. Local ack is independent of hub
+    /// revocation/network availability; the coordinator/store validates exact
+    /// token+completion and persists local_purge_complete.
+    pub(crate) fn acknowledge_forget_purge(
+        &self,
+        action: Uuid,
+        token: &ForgetToken,
+        completion: &PurgeCompletion,
+    ) -> Result<ScopedHostForgetOutcome, CoordinatorError> {
+        if action.is_nil() {
+            return Err(CoordinatorError::InvalidInput("action"));
+        }
+        let mut events = self.fence_forget_action(action);
+        events.extend(self.fence_forget_scope(token.scope()));
+        let progress = self
+            .coordinator
+            .acknowledge_forget_purge(action, token, completion)?;
+        self.append_forget_progress(action, &progress, &mut events);
+        Ok(ScopedHostForgetOutcome { progress, events })
+    }
+
+    /// Post-activation changed fence used by lifecycle adoption failure paths.
+    pub(crate) fn fence_window_changed(
+        &self,
+        window_intent: WindowIntentId,
+    ) -> Result<WindowEvent, ScopedHostError> {
+        let _ = self.sync_connection_fence();
+        self.registry.fence_window_changed(window_intent)
     }
 
     /// Reconcile an uncertain approval. Existing/in-flight windows are
@@ -2126,6 +2199,92 @@ mod tests {
             owner.window_snapshot(reconnect_intent).unwrap().state,
             WindowState::Active
         );
+        fixture.stop().await;
+    }
+
+    #[tokio::test]
+    async fn pending_forget_targets_ack_require_exact_token_and_preserve_unrelated_windows() {
+        let fixture = Arc::new(HostLeaseAuthorityFixture::new().await);
+        let owner = owner_for(&fixture);
+        let action_a = fixture.remember("notes").await;
+        let action_b = fixture.remember("other").await;
+        let intent_a = WindowIntentId::new();
+        let intent_b = WindowIntentId::new();
+        activate_window(&fixture, &owner, action_a, intent_a).await;
+        activate_window(&fixture, &owner, action_b, intent_b).await;
+
+        let begin_a = owner.begin_forget_with_revoke(action_a).unwrap();
+        let begin_b = owner.begin_forget_with_revoke(action_b).unwrap();
+        let token_a = ForgetProgress::token(&begin_a.progress)
+            .cloned()
+            .expect("action a token");
+        let token_b = ForgetProgress::token(&begin_b.progress)
+            .cloned()
+            .expect("action b token");
+        assert_eq!(token_a.action(), action_a);
+        assert_eq!(token_b.action(), action_b);
+        assert_eq!(
+            owner.window_snapshot(intent_a).unwrap().state,
+            WindowState::Concealed
+        );
+        assert_eq!(
+            owner.window_snapshot(intent_b).unwrap().state,
+            WindowState::Concealed
+        );
+
+        let target_a = owner.pending_forget_target(action_a).unwrap();
+        let target_b = owner.pending_forget_target(action_b).unwrap();
+        assert_eq!(target_a.action, action_a);
+        assert_eq!(target_b.action, action_b);
+        assert!(!target_a.local_purge_complete);
+        let targets = owner.pending_forget_targets().unwrap();
+        assert_eq!(targets.len(), 2);
+        assert!(targets.iter().any(|target| target.action == action_a));
+        assert!(targets.iter().any(|target| target.action == action_b));
+
+        // Wrong exact token/completion cannot acknowledge the other action.
+        let completion_b = PurgeCompletion::from_verified_bridge(&token_b);
+        assert!(
+            owner
+                .acknowledge_forget_purge(action_a, &token_b, &completion_b)
+                .is_err()
+        );
+        assert!(
+            !owner
+                .pending_forget_target(action_a)
+                .unwrap()
+                .local_purge_complete
+        );
+        // Correct exact token marks only its own action's local half.
+        let completion_a = PurgeCompletion::from_verified_bridge(&token_a);
+        let ack_a = owner
+            .acknowledge_forget_purge(action_a, &token_a, &completion_a)
+            .unwrap();
+        match ack_a.progress {
+            ForgetProgress::Pending {
+                local_purge_complete: true,
+                hub_revoke_complete: false,
+                ..
+            } => {}
+            other => panic!("unexpected ack progress: {other:?}"),
+        }
+        assert!(
+            owner
+                .pending_forget_target(action_a)
+                .unwrap()
+                .local_purge_complete
+        );
+        assert!(
+            !owner
+                .pending_forget_target(action_b)
+                .unwrap()
+                .local_purge_complete
+        );
+
+        // Startup fence for an already-fenced action is idempotent and emits
+        // no fabricated completion for an unknown/new window.
+        let fence_events = owner.fence_pending_forget(action_a, Some(token_a.scope()));
+        assert!(fence_events.is_empty());
         fixture.stop().await;
     }
 }

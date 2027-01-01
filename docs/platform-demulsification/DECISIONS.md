@@ -214,6 +214,29 @@ Implications:
 - Native UI/window/bridge wiring remains a later bounded batch; no UI capability
   or completion is claimed from the JS scoped-host generic concealed signal.
 
+## D013 — native scoped launch and remembered-access defaults
+
+**Accepted by the owner, 1 January 2027.**
+
+Native standalone scoped launch defaults are:
+
+- **Remember on this device** is opt-in from App details. Saving remembered
+  access requires an available, unlocked keyring; an unavailable or locked
+  keyring blocks saving with retry, and there is no plaintext fallback. If a
+  save or cleanup only partially completes, the UI must accurately show pending
+  cleanup rather than claiming nothing was saved.
+- Once an app is remembered, ordinary Home activation focuses/opens its native
+  window rather than creating another hidden or duplicate window.
+- Explicit **Open another view** creates an independent duplicate with its own
+  writable draft slot (consistent with D009).
+- Ordinary startup keeps the current D010 Dashboard/workspace resume behavior;
+  this batch does not automatically reopen native scoped windows on startup.
+
+This decision settles launch defaults only. It does not authorize public
+UI/AppState launch wiring while the native scoped-host lifecycle fix batch is
+still awaiting parent review. D011 remains in force: there is no new signed
+Kit release, tag or publication authorization.
+
 ## Decisions still needed
 
 - Final supported mobile/PWA transport matrix, informed by physical-device

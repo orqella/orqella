@@ -8,6 +8,10 @@ import { createMicrophone } from "./surfaces.js";
 const DIGEST = /^[a-f0-9]{64}$/;
 const REVISION = /^[a-f0-9]{64}$/;
 const ORIGIN_ID = /^m-[a-f0-9]{16}$/;
+// Kept <= the native attach deadline (10 s from native registration, which
+// starts before this document) so a late native attach is never accepted
+// after this JS timeout has already disposed the page.
+const ATTACH_TIMEOUT_MS = 10000;
 const exact = (value, keys) => value && typeof value === "object" && !Array.isArray(value)
   && Object.keys(value).length === keys.length && keys.every(key => Object.hasOwn(value, key));
 
@@ -124,6 +128,7 @@ export async function startScopedHost(adapter) {
     paused = true;
     changed = true;
     mode = "blocked";
+    try { hub?.suspend(); } catch {}
     savedDrafts.hidden = true;
     message("This app's access changed. Copy any unsaved work, then reopen it explicitly.", "Reopen app");
   }
@@ -158,12 +163,22 @@ export async function startScopedHost(adapter) {
       operationGeneration++;
     }
   }
+  function attemptGenerationValue(value) {
+    return Number.isSafeInteger(value) && value >= 0 ? value : undefined;
+  }
+  function taggedGeneration(generation, value) {
+    return Number.isSafeInteger(generation) && generation >= 0
+      ? { ...value, attemptGeneration: generation } : value;
+  }
+  function tagged(token, value) {
+    return taggedGeneration(token?.attemptGeneration, value);
+  }
   function staleResult(token) {
-    if (disposed) return { ok: false, state: "disposed" };
-    if (concealed) return { ok: false, state: "concealed" };
-    if (changed) return { ok: false, changed: true, state: "changed" };
+    if (disposed) return tagged(token, { ok: false, state: "disposed" });
+    if (concealed) return tagged(token, { ok: false, state: "concealed" });
+    if (changed) return tagged(token, { ok: false, changed: true, state: "changed" });
     if (activeAdoption && activeAdoption !== token) {
-      return { ok: false, state: "paused", superseded: true };
+      return tagged(token, { ok: false, state: "paused", superseded: true });
     }
     if (paused) {
       // A suspend invalidated the attempt. If Kit nevertheless reached an
@@ -173,9 +188,9 @@ export async function startScopedHost(adapter) {
         try { hub.suspend(); } catch {}
         showPaused();
       }
-      return { ok: false, changed: false, state: "paused", superseded: true };
+      return tagged(token, { ok: false, changed: false, state: "paused", superseded: true });
     }
-    return { ok: false, state: "paused", superseded: true };
+    return tagged(token, { ok: false, state: "paused", superseded: true });
   }
   const moduleTransport = Object.freeze({
     fetch(path, options) {
@@ -289,22 +304,58 @@ export async function startScopedHost(adapter) {
       return { ok: true, state: "suspended" };
     }
 
-    async function adopt() {
-      if (disposed) return { ok: false, state: "disposed" };
-      if (concealed) return { ok: false, state: "concealed" };
-      if (changed) return { ok: false, changed: true, state: "changed" };
-      if (activeAdoption) return activeAdoption.promise;
-      if (!paused || !heldRevision) return { ok: false, state: "active" };
-      const token = { generation: ++operationGeneration, cancelled: false, promise: null };
+    function expectedScopeValue(value) {
+      if (value === undefined && initial?.purgeScope) return initial.purgeScope;
+      try {
+        const scope = validatePurgeScope(value);
+        if (!sameScope(scope, initial?.purgeScope)) return null;
+        return scope;
+      } catch {
+        return null;
+      }
+    }
+
+    function expectedRevisionValue(value) {
+      return typeof value === "string" && REVISION.test(value) ? value : null;
+    }
+
+    async function verifyAdopt(expectedScope, expectedAttemptGeneration) {
+      const requestedGeneration = attemptGenerationValue(expectedAttemptGeneration);
+      if (disposed) return taggedGeneration(requestedGeneration, { ok: false, state: "disposed" });
+      if (concealed) return taggedGeneration(requestedGeneration, { ok: false, state: "concealed" });
+      if (changed) {
+        return taggedGeneration(requestedGeneration, { ok: false, changed: true, state: "changed" });
+      }
+      const scope = expectedScopeValue(expectedScope);
+      if (!scope) {
+        invalidateAdoption();
+        enterChanged();
+        return taggedGeneration(requestedGeneration, { ok: false, changed: true, state: "changed" });
+      }
+      if (activeAdoption) {
+        const token = activeAdoption;
+        if (requestedGeneration !== undefined &&
+            token.attemptGeneration !== requestedGeneration) {
+          return taggedGeneration(requestedGeneration, { ok: false, state: "paused", superseded: true });
+        }
+        if (token.phase === "verifying" || token.phase === "verified") return token.verifyPromise;
+        return taggedGeneration(requestedGeneration, { ok: false, state: "paused", superseded: true });
+      }
+      if (!paused || !heldRevision) {
+        return taggedGeneration(requestedGeneration, { ok: false, state: "paused" });
+      }
+      const token = {
+        generation: ++operationGeneration, cancelled: false, phase: "verifying",
+        attemptGeneration: requestedGeneration,
+        revision: null, verifyPromise: null, commitPromise: null, legacyPromise: null,
+      };
       activeAdoption = token;
       mode = "candidate";
-      let validationMismatch = false;
       const transport = (path, options) => adoptionTransport(token, path, options);
-      token.promise = (async () => {
+      token.verifyPromise = (async () => {
         try {
           const candidateRevision = await probeSession(transport);
           if (!adoptionCurrent(token)) return staleResult(token);
-
           const info = await requestJSON(transport, "/api/v1/info", { revision: candidateRevision });
           if (!adoptionCurrent(token)) return staleResult(token);
           if (typeof info?.config?.machine_id !== "string") throw new Error("Candidate identity is unavailable.");
@@ -330,27 +381,81 @@ export async function startScopedHost(adapter) {
           if (stableRevision !== candidateRevision) {
             throw new Error("Candidate session changed during verification.");
           }
+          if (!adoptionCurrent(token) || token.phase !== "verifying") return staleResult(token);
+          token.revision = candidateRevision;
+          token.phase = "verified";
+          return tagged(token, { ok: true, state: "candidate_verified", revision: candidateRevision,
+            purgeScope: initial.purgeScope });
+        } catch {
+          if (!adoptionCurrent(token)) return staleResult(token);
+          clearAdoption(token);
+          mode = "blocked";
+          paused = true;
+          showPaused();
+          return tagged(token, { ok: false, changed: false, state: "paused" });
+        }
+      })();
+      return token.verifyPromise;
+    }
 
+    async function commitAdopt(expectedScope, expectedRevision, expectedAttemptGeneration) {
+      const requestedGeneration = attemptGenerationValue(expectedAttemptGeneration);
+      if (disposed) return taggedGeneration(requestedGeneration, { ok: false, state: "disposed" });
+      if (concealed) return taggedGeneration(requestedGeneration, { ok: false, state: "concealed" });
+      if (changed) {
+        return taggedGeneration(requestedGeneration, { ok: false, changed: true, state: "changed" });
+      }
+      const scope = expectedScopeValue(expectedScope);
+      const revision = expectedRevisionValue(expectedRevision);
+      if (!scope || !revision) {
+        return taggedGeneration(requestedGeneration, { ok: false, state: "paused" });
+      }
+      const token = activeAdoption;
+      if (!token || token.phase === "verifying") {
+        return taggedGeneration(requestedGeneration, { ok: false, state: "paused" });
+      }
+      if (requestedGeneration !== undefined &&
+          token.attemptGeneration !== requestedGeneration) {
+        return taggedGeneration(requestedGeneration, { ok: false, state: "paused" });
+      }
+      if (token.phase === "committing") {
+        if (token.revision !== revision) {
+          return taggedGeneration(requestedGeneration, { ok: false, state: "paused" });
+        }
+        return token.commitPromise;
+      }
+      if (!adoptionCurrent(token) || token.phase !== "verified" || token.revision !== revision) {
+        return taggedGeneration(requestedGeneration, { ok: false, state: "paused" });
+      }
+      token.phase = "committing";
+      mode = "candidate";
+      let validationMismatch = false;
+      token.commitPromise = (async () => {
+        try {
           await hub.adoptScopedRevision({
-            expectedRevision: heldRevision, revision: candidateRevision,
+            expectedRevision: heldRevision, revision: token.revision,
             pauseGeneration: hub.pauseGeneration, approvalScope: initial.purgeScope,
             validate: async ({ request }) => {
-              if (!adoptionCurrent(token)) return false;
+              if (!adoptionCurrent(token) || token.phase !== "committing") return false;
               const checkedPage = await request("/api/v1/views/recovery", { method: "GET" });
-              if (!adoptionCurrent(token)) return false;
+              if (!adoptionCurrent(token) || token.phase !== "committing") return false;
               const checked = await request("/api/v1/views/module/recovery", {
                 method: "POST",
                 body: { target: { node: "local", machine: initialDestination.machine, module: module.id },
                   expected: { instance: module.instance_id, grants: module.grant_ids } },
               });
-              if (!adoptionCurrent(token)) return false;
+              if (!adoptionCurrent(token) || token.phase !== "committing") return false;
               const evidence = identityEvidence(checked, module, checkedPage?.owner, initial);
               if (!evidence) throw new Error("Candidate validation evidence is invalid.");
               if (!evidence.matches) { validationMismatch = true; return false; }
               return true;
             },
           });
-          if (!adoptionCurrent(token)) return staleResult(token);
+          if (!adoptionCurrent(token) || hub.revision !== token.revision) {
+            return staleResult(token);
+          }
+          const authorized = tagged(token, { ok: true, state: "authorized",
+            revision: token.revision, purgeScope: initial.purgeScope });
           clearAdoption(token);
           mode = "active";
           paused = false;
@@ -358,7 +463,7 @@ export async function startScopedHost(adapter) {
           heldRevision = hub.revision;
           draftStatus.textContent = ""; draftStatus.hidden = true;
           message("");
-          return { ok: true, state: "authorized" };
+          return authorized;
         } catch {
           if (!adoptionCurrent(token)) return staleResult(token);
           if (validationMismatch) return changedResult(token);
@@ -366,21 +471,44 @@ export async function startScopedHost(adapter) {
           mode = "blocked";
           paused = true;
           showPaused();
-          return { ok: false, changed: false, state: "paused" };
+          return tagged(token, { ok: false, changed: false, state: "paused" });
         }
       })();
-      return token.promise;
+      return token.commitPromise;
+    }
+
+    async function adopt() {
+      if (disposed) return { ok: false, state: "disposed" };
+      if (concealed) return { ok: false, state: "concealed" };
+      if (changed) return { ok: false, changed: true, state: "changed" };
+      if (activeAdoption?.legacyPromise) return activeAdoption.legacyPromise;
+      const token = activeAdoption;
+      if (token && token.phase !== "verifying" && token.phase !== "verified") {
+        return { ok: false, state: "paused", superseded: true };
+      }
+      const verified = verifyAdopt(initial.purgeScope);
+      const adopting = activeAdoption;
+      if (!adopting) return verified;
+      adopting.legacyPromise = (async () => {
+        const first = await verified;
+        if (!first?.ok) return first;
+        return commitAdopt(initial.purgeScope, first.revision);
+      })();
+      return adopting.legacyPromise;
     }
 
     function changedResult(token) {
       if (!adoptionCurrent(token)) return staleResult(token);
+      const changedResult = tagged(token, { ok: false, changed: true, state: "changed" });
       clearAdoption(token);
       enterChanged();
-      return { ok: false, changed: true, state: "changed" };
+      return changedResult;
     }
 
-    async function conceal() {
+    async function conceal(expectedScope) {
       if (disposed) return { ok: false, state: "disposed" };
+      const scope = expectedScopeValue(expectedScope);
+      if (!scope) return { ok: false, state: "concealed", retryable: false };
       if (concealResult?.ok) return concealResult;
       if (concealPromise) return concealPromise;
       invalidateAdoption();
@@ -388,8 +516,12 @@ export async function startScopedHost(adapter) {
       try { hub?.close(); } catch {}
       concealPromise = (async () => {
         try {
-          await recovery?.forgetScope(initial.purgeScope);
-          concealResult = { ok: true, state: "concealed" };
+          const result = await recovery?.forgetScope(scope);
+          if (!result || result.state !== "cleared" || !sameScope(result.scope, scope)) {
+            throw new Error("Draft purge did not clear the exact scope.");
+          }
+          concealResult = { ok: true, state: "concealed", purgeScope: result.scope,
+            purgeState: result.state };
           try { recovery?.close(); } catch {}
           recovery = undefined;
           return concealResult;
@@ -401,6 +533,14 @@ export async function startScopedHost(adapter) {
         }
       })();
       return concealPromise;
+    }
+
+    function markChanged() {
+      if (disposed) return { ok: false, state: "disposed" };
+      if (concealed) return { ok: false, state: "concealed" };
+      invalidateAdoption();
+      if (!changed) enterChanged();
+      return { ok: true, state: "changed" };
     }
 
     function dispose() {
@@ -421,7 +561,7 @@ export async function startScopedHost(adapter) {
     }
 
     const control = Object.freeze({
-      suspend, adopt, conceal, dispose,
+      suspend, verifyAdopt, commitAdopt, adopt, markChanged, conceal, dispose,
       get state() {
         return Object.freeze({
           phase: hub?.state.phase || "closed", paused, changed, concealed, disposed,
@@ -473,8 +613,19 @@ export async function startScopedHost(adapter) {
       } else dispose();
     });
 
-    try { await adapter.attach(control); }
-    catch {
+    try {
+      let attachTimer;
+      try {
+        await Promise.race([
+          adapter.attach(control),
+          new Promise((_, reject) => {
+            attachTimer = setTimeout(() => reject(new Error("Scoped host attach timed out.")), ATTACH_TIMEOUT_MS);
+          }),
+        ]);
+      } finally {
+        if (attachTimer !== undefined) clearTimeout(attachTimer);
+      }
+    } catch {
       dispose();
       message("This app host could not be attached. Reopen it from Orqella.");
     }

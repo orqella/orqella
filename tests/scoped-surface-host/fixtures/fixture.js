@@ -299,6 +299,91 @@
           asideHidden: document.querySelector("aside").hidden });
         return;
       }
+      if (caseName === "split-adopt") {
+        const start = await setup("split-draft");
+        setMode("suspended");
+        await fixture.control.suspend();
+        const pausedInfo = await command("info");
+        state.revision = revisionB;
+        const moduleStart = state.moduleRequests.length;
+        setMode("candidate");
+        const verify = await fixture.control.verifyAdopt(scopeA, 7);
+        const midControl = fixture.control.state;
+        const midInfo = await command("info");
+        const moduleDuringVerify = state.moduleRequests.length - moduleStart;
+        const mismatch = await fixture.control.commitAdopt(scopeA, revisionB, 6);
+        const afterMismatch = fixture.control.state;
+        const commit = await fixture.control.commitAdopt(scopeA, revisionB, 7);
+        const after = await command("info");
+        finish({
+          case: caseName, before: start.info, pausedInfo, verify, midControl, midInfo,
+          moduleDuringVerify, mismatch, afterMismatch, commit, after, control: fixture.control.state,
+          iframeCount: document.querySelectorAll("main iframe").length,
+          bootMessages: state.messages.filter(m => m.event === "boot").length,
+        });
+        return;
+      }
+      if (caseName === "split-races") {
+        const start = await setup("split-race-draft");
+        setMode("suspended");
+        await fixture.control.suspend();
+        state.revision = revisionB;
+        const rule = fixture.holdNext("/api/v1/views/module/recovery", 2, "candidate");
+        setMode("candidate");
+        const verify = await fixture.control.verifyAdopt(scopeA, 9);
+        const pending = fixture.control.commitAdopt(scopeA, revisionB, 9);
+        await waitFor(() => rule.held, "held commit validation probe");
+        const moduleStart = state.moduleRequests.length;
+        const suspend = await fixture.control.suspend();
+        const suspendedControl = fixture.control.state;
+        rule.release();
+        const commit = await pending;
+        const after = await command("info");
+        finish({
+          case: caseName, before: start.info, verify, suspend, suspendedControl, commit,
+          after, control: fixture.control.state, moduleDuringCommit: state.moduleRequests.length - moduleStart,
+          iframeCount: document.querySelectorAll("main iframe").length,
+          bootMessages: state.messages.filter(m => m.event === "boot").length,
+        });
+        return;
+      }
+      if (caseName === "conceal-scope") {
+        const start = await setup("scope-exact-draft");
+        await seedSibling();
+        const beforeRows = (await rows()).map(r => r.state?.text).sort();
+        const wrong = await fixture.control.conceal(scopeB);
+        const wrongIframe = document.querySelectorAll("main iframe").length;
+        const wrongRows = (await rows()).map(r => r.state?.text).sort();
+        const right = await fixture.control.conceal(scopeA);
+        await sleep(100);
+        const finalRows = (await rows()).map(r => r.state?.text).sort();
+        finish({
+          case: caseName, before: start.info, beforeRows, wrong, wrongIframe, wrongRows,
+          right, finalRows, control: fixture.control.state,
+          iframeCount: document.querySelectorAll("main iframe").length,
+        });
+        return;
+      }
+      if (caseName === "mark-changed") {
+        const start = await setup("mark-changed-draft");
+        const first = fixture.control.markChanged();
+        const firstState = fixture.control.state;
+        const statusText = document.querySelector("#status").textContent;
+        const retryText = document.querySelector("#retry").textContent;
+        const retryHidden = document.querySelector("#retry").hidden;
+        const afterInfo = await command("info");
+        const second = fixture.control.markChanged();
+        const changedAdopt = await fixture.control.adopt();
+        const rowsAfter = (await rows()).map(r => r.state?.text).sort();
+        finish({
+          case: caseName, before: start.info, first, firstState, statusText, retryText,
+          retryHidden, afterInfo, second, changedAdopt, rowsAfter,
+          control: fixture.control.state,
+          iframeCount: document.querySelectorAll("main iframe").length,
+          bootMessages: state.messages.filter(m => m.event === "boot").length,
+        });
+        return;
+      }
       if (caseName === "changed") {
         const start = await setup("changed-retain");
         setMode("suspended");

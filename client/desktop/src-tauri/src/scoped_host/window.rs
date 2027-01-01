@@ -15,10 +15,12 @@
 #[cfg(target_os = "linux")]
 use super::bridge::{HANDLER_NAME, NATIVE_WORLD_NAME, adapter_script, native_shim_script};
 use super::bridge::{WindowPhase, WindowRecord};
+use crate::scoped_approvals::PurgeScope;
 use std::path::PathBuf;
 use std::sync::Arc;
 
 pub(crate) type CloseHook = Arc<dyn Fn() + Send + Sync + 'static>;
+pub(crate) type ReopenHook = Arc<dyn Fn() + Send + Sync + 'static>;
 
 #[cfg(target_os = "linux")]
 mod platform {
@@ -111,6 +113,7 @@ mod platform {
             webkit_dir: PathBuf,
             on_closed: CloseHook,
             extra_init_script: Option<String>,
+            on_reopen: Option<ReopenHook>,
         ) -> anyhow::Result<Self> {
             if record.phase() != WindowPhase::Attaching {
                 anyhow::bail!("scoped host window is not in its initial attaching phase");
@@ -141,6 +144,10 @@ mod platform {
                 init.push_str(&extra);
             }
             let native_shim = native_shim_script(&record, &trusted_origin);
+            let (force_tx, force_rx) = std::sync::mpsc::channel::<()>();
+            record.set_force_close_hook(Arc::new(move || {
+                let _ = force_tx.send(());
+            }));
             let record_for_handler = record.clone();
             let trusted_for_handler = trusted_origin.clone();
             let record_for_ui = record.clone();
@@ -239,22 +246,30 @@ mod platform {
                 let descriptor = record.descriptor.clone();
                 let work_token = record.work_token.clone();
                 let policy_record = record.clone();
+                let reopen_hook = on_reopen.clone();
                 view.connect_decide_policy(move |_view, decision, policy_type| match policy_type {
                     PolicyDecisionType::NavigationAction => {
-                        let allowed = decision
+                        let uri = decision
                             .dynamic_cast_ref::<NavigationPolicyDecision>()
                             .and_then(|nav| nav.navigation_action())
                             .and_then(|action| action.request())
-                            .and_then(|request| request.uri())
-                            .is_some_and(|uri| {
-                                navigation_allowed(
-                                    uri.as_str(),
-                                    &trusted,
-                                    &descriptor,
-                                    &work_token,
-                                    port,
-                                )
-                            });
+                            .and_then(|request| request.uri());
+                        if let Some(uri) = uri.as_deref()
+                            && policy_record.phase() == WindowPhase::Changed
+                            && url::Url::parse(uri)
+                                .ok()
+                                .is_some_and(|url| url.origin().ascii_serialization() == trusted)
+                        {
+                            policy_record.note_navigation_violation();
+                            if let Some(hook) = &reopen_hook {
+                                hook();
+                            }
+                            decision.ignore();
+                            return true;
+                        }
+                        let allowed = uri.as_deref().is_some_and(|uri| {
+                            navigation_allowed(uri, &trusted, &descriptor, &work_token, port)
+                        });
                         if allowed {
                             decision.use_();
                         } else {
@@ -308,6 +323,11 @@ mod platform {
                     if event != LoadEvent::Committed {
                         return;
                     }
+                    if record.phase() == WindowPhase::Changed {
+                        record.note_navigation_violation();
+                        view.stop_loading();
+                        return;
+                    }
                     let current = view.uri().unwrap_or_default();
                     let origin = url::Url::parse(&current)
                         .ok()
@@ -356,6 +376,25 @@ mod platform {
             let cleanup_destroy = make_cleanup.clone();
             window.connect_destroy(move |_| cleanup_destroy());
 
+            // Native fail-closed destroy path for same-scope conceal failures.
+            {
+                let force_rx = RefCell::new(force_rx);
+                let cleanup_force = make_cleanup.clone();
+                let window_for_force = window.clone();
+                let closed_for_force = closed_for_cleanup.clone();
+                gtk::glib::timeout_add_local(Duration::from_millis(25), move || {
+                    if closed_for_force.get() {
+                        return gtk::glib::ControlFlow::Break;
+                    }
+                    if force_rx.borrow_mut().try_recv().is_ok() {
+                        cleanup_force();
+                        window_for_force.close();
+                        return gtk::glib::ControlFlow::Break;
+                    }
+                    gtk::glib::ControlFlow::Continue
+                });
+            }
+
             window.show_all();
             view.load_uri(&format!("{trusted_origin}/"));
             Ok(Self {
@@ -380,13 +419,12 @@ mod platform {
         }
     }
 
-    pub(crate) fn evaluate_script_in_world(
-        window: &ScopedHostWindow,
+    fn evaluate_gtk_view(
+        view: &GtkWebView,
         world: Option<&str>,
         script: &str,
     ) -> Result<String, String> {
         let (tx, rx) = std::sync::mpsc::channel();
-        let view = window.webview();
         view.evaluate_javascript(
             script,
             world,
@@ -394,10 +432,7 @@ mod platform {
             None::<&gtk::gio::Cancellable>,
             move |result| {
                 let value = match result {
-                    Ok(value) => {
-                        let text = value.to_string();
-                        Ok(text)
-                    }
+                    Ok(value) => Ok(value.to_string()),
                     Err(error) => Err(error.to_string()),
                 };
                 let _ = tx.send(value);
@@ -411,12 +446,30 @@ mod platform {
             if std::time::Instant::now() >= deadline {
                 return Err("script evaluation timed out".into());
             }
+            pump_gtk(Duration::from_millis(5));
+        }
+    }
+
+    fn pump_gtk(duration: Duration) {
+        let deadline = std::time::Instant::now() + duration;
+        loop {
             let context = gtk::glib::MainContext::default();
             while context.pending() {
                 context.iteration(false);
             }
+            if std::time::Instant::now() >= deadline {
+                break;
+            }
             std::thread::sleep(Duration::from_millis(5));
         }
+    }
+
+    pub(crate) fn evaluate_script_in_world(
+        window: &ScopedHostWindow,
+        world: Option<&str>,
+        script: &str,
+    ) -> Result<String, String> {
+        evaluate_gtk_view(&window.webview(), world, script)
     }
 
     pub(crate) fn evaluate_script(
@@ -425,11 +478,192 @@ mod platform {
     ) -> Result<String, String> {
         evaluate_script_in_world(window, None, script)
     }
+
+    /// Minimal hidden trusted purge consumer. Runs in the same persistent
+    /// WebKit profile/origin as scoped windows, loads only the Desktop-pinned
+    /// purge page and executes the pinned Core recovery-store purgeScope for
+    /// one exact immutable scope. It carries no lease, credential, Home cookie
+    /// or network request and is never counted as an accepted user window.
+    pub(crate) struct PurgeHostWindow {
+        window: gtk::Window,
+        webview: wry::WebView,
+        _context: Rc<RefCell<wry::WebContext>>,
+    }
+
+    impl PurgeHostWindow {
+        pub(crate) fn build(
+            trusted_origin: &str,
+            webkit_dir: &std::path::Path,
+        ) -> anyhow::Result<Self> {
+            if !gtk::is_initialized() {
+                gtk::init().map_err(|error| anyhow::anyhow!("GTK init failed: {error}"))?;
+            }
+            let trusted_url = url::Url::parse(trusted_origin)?;
+            if trusted_url.scheme() != "http"
+                || trusted_url.username() != ""
+                || trusted_url.password().is_some()
+                || trusted_url.path() != "/"
+                || trusted_url.query().is_some()
+                || trusted_url.fragment().is_some()
+                || trusted_url.origin().ascii_serialization() != trusted_origin
+            {
+                anyhow::bail!("invalid trusted scoped host origin");
+            }
+            crate::create_private_dir(webkit_dir)?;
+            let context = shared_context(webkit_dir.to_path_buf());
+            let panel = gtk::Box::new(gtk::Orientation::Vertical, 0);
+            let web = {
+                let mut context = context.borrow_mut();
+                wry::WebViewBuilder::new_with_web_context(&mut context)
+                    .with_new_window_req_handler(|_, _| wry::NewWindowResponse::Deny)
+                    .build_gtk(&panel)?
+            };
+            let view = web.webview();
+            {
+                let trusted = trusted_origin.to_owned();
+                view.connect_decide_policy(move |_view, decision, policy_type| match policy_type {
+                    PolicyDecisionType::NavigationAction => {
+                        let allowed = decision
+                            .dynamic_cast_ref::<NavigationPolicyDecision>()
+                            .and_then(|nav| nav.navigation_action())
+                            .and_then(|action| action.request())
+                            .and_then(|request| request.uri())
+                            .is_some_and(|uri| {
+                                url::Url::parse(uri.as_str()).ok().is_some_and(|url| {
+                                    url.origin().ascii_serialization() == trusted
+                                })
+                            });
+                        if allowed {
+                            decision.use_();
+                        } else {
+                            decision.ignore();
+                        }
+                        true
+                    }
+                    PolicyDecisionType::Response => {
+                        let allowed = decision
+                            .dynamic_cast_ref::<ResponsePolicyDecision>()
+                            .is_some_and(|response| {
+                                response
+                                    .response()
+                                    .and_then(|response| response.uri())
+                                    .or_else(|| {
+                                        response.request().and_then(|request| request.uri())
+                                    })
+                                    .is_some_and(|uri| {
+                                        url::Url::parse(uri.as_str()).ok().is_some_and(|url| {
+                                            url.origin().ascii_serialization() == trusted
+                                        })
+                                    })
+                            });
+                        if allowed {
+                            decision.use_();
+                        } else {
+                            decision.ignore();
+                        }
+                        true
+                    }
+                    PolicyDecisionType::NewWindowAction => {
+                        decision.ignore();
+                        true
+                    }
+                    _ => false,
+                });
+            }
+            let window = gtk::Window::new(gtk::WindowType::Toplevel);
+            window.add(&panel);
+            window.set_default_size(1, 1);
+            view.load_uri(&format!(
+                "{trusted_origin}{}",
+                super::super::assets::PURGE_PAGE.route
+            ));
+            Ok(Self {
+                window,
+                webview: web,
+                _context: context,
+            })
+        }
+
+        pub(crate) fn purge_scope(&self, scope: &PurgeScope) -> Result<(), String> {
+            let view = self.webview.webview();
+            let ready_deadline = std::time::Instant::now() + Duration::from_secs(20);
+            loop {
+                if let Ok(raw) = evaluate_gtk_view(
+                    &view,
+                    None,
+                    "JSON.stringify({ready: window.__orqellaNativePurgeReady === true, fn: typeof window.__orqellaNativePurge})",
+                ) && let Ok(value) = serde_json::from_str::<serde_json::Value>(&raw)
+                    && value.get("ready").and_then(serde_json::Value::as_bool) == Some(true)
+                    && value.get("fn").and_then(serde_json::Value::as_str) == Some("function")
+                {
+                    break;
+                }
+                if std::time::Instant::now() >= ready_deadline {
+                    return Err("hidden purge host page did not become ready".into());
+                }
+                pump_gtk(Duration::from_millis(10));
+            }
+            let scope_json =
+                serde_json::to_string(scope).map_err(|_| "purge scope serialization".to_owned())?;
+            let script = format!(
+                "window.__nativePurgeResult = null; window.__orqellaNativePurge({scope_json}).then(value => {{ window.__nativePurgeResult = {{ ok: true, value }}; }}, error => {{ window.__nativePurgeResult = {{ ok: false, error: String(error?.message || error) }}; }}); 'started';"
+            );
+            evaluate_gtk_view(&view, None, &script)?;
+            let deadline = std::time::Instant::now() + Duration::from_secs(25);
+            loop {
+                if let Ok(raw) = evaluate_gtk_view(
+                    &view,
+                    None,
+                    "JSON.stringify(window.__nativePurgeResult || null)",
+                ) && raw != "null"
+                    && raw != "undefined"
+                {
+                    let value: serde_json::Value = serde_json::from_str(&raw)
+                        .map_err(|_| "invalid hidden purge result".to_owned())?;
+                    if value.get("ok").and_then(serde_json::Value::as_bool) != Some(true) {
+                        return Err(value
+                            .get("error")
+                            .and_then(serde_json::Value::as_str)
+                            .unwrap_or("hidden purge failed")
+                            .to_owned());
+                    }
+                    let result = value.get("value").ok_or("missing purge result")?;
+                    if result.get("ok").and_then(serde_json::Value::as_bool) != Some(true)
+                        || result.get("state").and_then(serde_json::Value::as_str)
+                            != Some("cleared")
+                    {
+                        return Err("hidden purge did not return exact cleared state".into());
+                    }
+                    let returned: PurgeScope = serde_json::from_value(
+                        result
+                            .get("scope")
+                            .cloned()
+                            .ok_or("hidden purge scope missing")?,
+                    )
+                    .map_err(|_| "hidden purge scope invalid".to_owned())?;
+                    if returned != *scope {
+                        return Err("hidden purge scope mismatch".into());
+                    }
+                    return Ok(());
+                }
+                if std::time::Instant::now() >= deadline {
+                    return Err("hidden purge timed out".into());
+                }
+                pump_gtk(Duration::from_millis(10));
+            }
+        }
+
+        pub(crate) fn close(&self) {
+            self.window.close();
+        }
+    }
 }
 
 #[cfg(target_os = "linux")]
 #[allow(unused_imports)]
-pub(crate) use platform::{ScopedHostWindow, evaluate_script, evaluate_script_in_world};
+pub(crate) use platform::{
+    PurgeHostWindow, ScopedHostWindow, evaluate_script, evaluate_script_in_world,
+};
 
 /// Explicit compile-gated unavailable stub for non-Linux targets. This source
 /// stub was inspected but not cross-compiled or tested on a non-Linux host in
@@ -447,6 +681,7 @@ impl ScopedHostWindow {
         _webkit_dir: PathBuf,
         _on_closed: CloseHook,
         _extra_init_script: Option<String>,
+        _on_reopen: Option<ReopenHook>,
     ) -> anyhow::Result<Self> {
         let _ = record.phase();
         anyhow::bail!(
@@ -474,4 +709,25 @@ pub(crate) fn evaluate_script_in_world(
     _script: &str,
 ) -> Result<String, String> {
     Err("native scoped host windows are unavailable on this platform".into())
+}
+
+#[cfg(not(target_os = "linux"))]
+pub(crate) struct PurgeHostWindow;
+
+#[cfg(not(target_os = "linux"))]
+impl PurgeHostWindow {
+    pub(crate) fn build(
+        _trusted_origin: &str,
+        _webkit_dir: &std::path::Path,
+    ) -> anyhow::Result<Self> {
+        anyhow::bail!(
+            "native scoped purge host is unavailable on this platform (Linux GTK/WebKitGTK only)"
+        )
+    }
+
+    pub(crate) fn purge_scope(&self, _scope: &PurgeScope) -> Result<(), String> {
+        Err("native scoped purge host is unavailable on this platform".into())
+    }
+
+    pub(crate) fn close(&self) {}
 }

@@ -749,6 +749,7 @@ pub enum CommitReceiptOutcome {
 /// retry. The coordinator releases the lock and revalidates before commit.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ForgetRetryTarget {
+    pub action: Uuid,
     pub token: Option<ForgetToken>,
     pub metadata: ApprovalMetadata,
     pub device: Uuid,
@@ -1940,6 +1941,7 @@ impl<P: ApprovalPersistence, V: CredentialVault> ScopedApprovals<P, V> {
         let record = self.find(action)?;
         match record {
             Record::ForgetPendingCommit { metadata, .. } => Ok(ForgetRetryTarget {
+                action,
                 token: None,
                 metadata: metadata.clone(),
                 device: self.data.device,
@@ -1962,6 +1964,7 @@ impl<P: ApprovalPersistence, V: CredentialVault> ScopedApprovals<P, V> {
                     scope: intent.scope.clone(),
                 };
                 Ok(ForgetRetryTarget {
+                    action,
                     token: Some(token),
                     metadata: metadata.clone(),
                     device: self.data.device,

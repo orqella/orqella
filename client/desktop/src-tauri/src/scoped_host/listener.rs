@@ -11,8 +11,8 @@ use super::assets::{
     PinnedAsset, TRUSTED_CSP, TRUSTED_SCRIPT_CSP, trusted_route, work_csp, work_route,
 };
 use super::bridge::{ScopedHostBackend, WindowDescriptor, WindowPhase, WindowRecord, WindowTable};
-use super::dispatch::DispatchRequest;
-use super::lease::LeaseUse;
+use super::dispatch::{CandidateProofEndpoint, DispatchRequest};
+use super::lease::{LeaseUse, WindowState};
 use super::profile_port::{ProfilePortError, ScopedHostPortGuard};
 use super::socket::{
     MAX_SOCKET_FRAME_BYTES, MAX_SOCKET_MESSAGE_BYTES, ScopedSocket, ScopedSocketError,
@@ -636,17 +636,13 @@ async fn handle_request(
     }
     let path = uri.path();
     if path == "/favicon.ico" {
+        if active_module_revision(&state, &record).is_err() {
+            return empty_response(StatusCode::SERVICE_UNAVAILABLE);
+        }
         return empty_response(StatusCode::NO_CONTENT);
     }
     if let Some(asset) = work_route(path) {
-        if request.method() != Method::GET && request.method() != Method::HEAD {
-            return empty_response(StatusCode::METHOD_NOT_ALLOWED);
-        }
-        return work_asset_response(
-            asset,
-            request.method() == Method::HEAD,
-            &state.trusted_origin,
-        );
+        return handle_work_static(&state, &record, asset, request.method());
     }
     let mut path_and_query = path.to_owned();
     if let Some(query) = uri.query() {
@@ -685,21 +681,45 @@ fn map_http_error(error: ScopedHttpError) -> Response {
     }
 }
 
+#[derive(Debug)]
+enum RouteDispatch {
+    ActiveHost {
+        revision: String,
+    },
+    ActiveModule {
+        revision: String,
+    },
+    CandidateProof {
+        endpoint: CandidateProofEndpoint,
+        revision: Option<String>,
+    },
+}
+
 async fn authorize_and_stream(
     state: Arc<ListenerState>,
     record: &WindowRecord,
-    use_kind: LeaseUse,
     requested: ScopedHttpRequest,
-    active_revision: &str,
+    route: RouteDispatch,
 ) -> Response {
     let intent = record.descriptor.window_intent;
+    let use_kind = match route {
+        RouteDispatch::ActiveHost { .. } | RouteDispatch::CandidateProof { .. } => LeaseUse::Host,
+        RouteDispatch::ActiveModule { .. } => LeaseUse::Module,
+    };
     let authorization = match state.backend.authorize_request(intent, use_kind).await {
         Ok(value) => value,
         Err(_) => return empty_response(StatusCode::SERVICE_UNAVAILABLE),
     };
-    let dispatch_request = match use_kind {
-        LeaseUse::Host => DispatchRequest::active_host(Some(active_revision)),
-        LeaseUse::Module => DispatchRequest::active_module(Some(active_revision)),
+    let dispatch_request = match &route {
+        RouteDispatch::ActiveHost { revision } => {
+            DispatchRequest::active_host(Some(revision.as_str()))
+        }
+        RouteDispatch::ActiveModule { revision } => {
+            DispatchRequest::active_module(Some(revision.as_str()))
+        }
+        RouteDispatch::CandidateProof { endpoint, revision } => {
+            DispatchRequest::candidate_proof(*endpoint, revision.as_deref())
+        }
     };
     let permit = match state
         .backend
@@ -711,7 +731,9 @@ async fn authorize_and_stream(
     };
     let mut exchange = match state.backend.send_http(permit, requested).await {
         Ok(exchange) => exchange,
-        Err(error) => return map_http_error(error),
+        Err(error) => {
+            return map_http_error(error);
+        }
     };
     let head: ScopedResponseHead = match state.backend.head(&mut exchange).await {
         Ok(head) => head,
@@ -777,34 +799,113 @@ async fn handle_host_capability(
     path_and_query: &str,
     request: Request<Body>,
 ) -> Response {
-    if !matches!(record.phase(), WindowPhase::Attaching | WindowPhase::Open) {
-        return empty_response(StatusCode::SERVICE_UNAVAILABLE);
-    }
     let method = request.method().clone();
     let route = match parse_host_route(&record.descriptor.module_id, &method, path_and_query) {
         Ok(route) => route,
         Err(status) => return empty_response(status),
     };
-    let active_revision = record.descriptor.active_revision.clone();
+    let intent = record.descriptor.window_intent;
+    let snapshot = match state.backend.window_snapshot(intent) {
+        Ok(snapshot) => snapshot,
+        Err(_) => return empty_response(StatusCode::SERVICE_UNAVAILABLE),
+    };
+    let phase = record.phase();
+    // Active trusted-host routes (all read-only/proof routes in the host
+    // allowlist) remain usable during Attaching/Open/Committing so Kit watches
+    // and commit validation cannot deadlock. Module/work traffic is gated in
+    // handle_module_http/websocket to Attaching/Open only, so Committing keeps
+    // module HTTP/WS barred until exact CommitAdopt success.
+    let active_route = snapshot.state == WindowState::Active
+        && snapshot.candidate.is_none()
+        && snapshot.active.is_some()
+        && matches!(
+            phase,
+            WindowPhase::Attaching | WindowPhase::Open | WindowPhase::Committing
+        );
+    let candidate_route = snapshot.state == WindowState::Paused
+        && snapshot.candidate.is_some()
+        && phase == WindowPhase::Validating;
+    if !active_route && !candidate_route {
+        return empty_response(StatusCode::SERVICE_UNAVAILABLE);
+    }
+    let route_dispatch = if active_route {
+        let active = snapshot.active.as_ref().expect("active checked");
+        RouteDispatch::ActiveHost {
+            revision: active.session_revision.clone(),
+        }
+    } else {
+        let candidate = snapshot.candidate.as_ref().expect("candidate checked");
+        let revision = candidate.session_revision.clone();
+        match route {
+            HostRoute::Session => RouteDispatch::CandidateProof {
+                endpoint: CandidateProofEndpoint::Session,
+                revision: None,
+            },
+            HostRoute::Info => RouteDispatch::CandidateProof {
+                endpoint: CandidateProofEndpoint::Info,
+                revision: Some(revision),
+            },
+            HostRoute::Modules => RouteDispatch::CandidateProof {
+                endpoint: CandidateProofEndpoint::Modules,
+                revision: Some(revision),
+            },
+            HostRoute::Recovery => RouteDispatch::CandidateProof {
+                endpoint: CandidateProofEndpoint::Recovery,
+                revision: Some(revision),
+            },
+            HostRoute::ModuleRecovery => RouteDispatch::CandidateProof {
+                endpoint: CandidateProofEndpoint::ModuleRecovery,
+                revision: Some(revision),
+            },
+            HostRoute::Nodes
+            | HostRoute::ModuleAccess(_)
+            | HostRoute::Capabilities
+            | HostRoute::ModuleDetail => {
+                return empty_response(StatusCode::SERVICE_UNAVAILABLE);
+            }
+        }
+    };
+    let candidate_endpoint = match &route_dispatch {
+        RouteDispatch::CandidateProof { endpoint, .. } => Some(*endpoint),
+        _ => None,
+    };
     let (request, body) = match route {
         HostRoute::Session => (
-            ScopedHttpRequest::Host {
-                endpoint: HostEndpoint::Session,
-                body: None,
+            match candidate_endpoint {
+                Some(endpoint) => ScopedHttpRequest::CandidateProof {
+                    endpoint,
+                    body: None,
+                },
+                None => ScopedHttpRequest::Host {
+                    endpoint: HostEndpoint::Session,
+                    body: None,
+                },
             },
             None,
         ),
         HostRoute::Info => (
-            ScopedHttpRequest::Host {
-                endpoint: HostEndpoint::Info,
-                body: None,
+            match candidate_endpoint {
+                Some(endpoint) => ScopedHttpRequest::CandidateProof {
+                    endpoint,
+                    body: None,
+                },
+                None => ScopedHttpRequest::Host {
+                    endpoint: HostEndpoint::Info,
+                    body: None,
+                },
             },
             None,
         ),
         HostRoute::Modules => (
-            ScopedHttpRequest::Host {
-                endpoint: HostEndpoint::Modules,
-                body: None,
+            match candidate_endpoint {
+                Some(endpoint) => ScopedHttpRequest::CandidateProof {
+                    endpoint,
+                    body: None,
+                },
+                None => ScopedHttpRequest::Host {
+                    endpoint: HostEndpoint::Modules,
+                    body: None,
+                },
             },
             None,
         ),
@@ -830,9 +931,15 @@ async fn handle_host_capability(
             None,
         ),
         HostRoute::Recovery => (
-            ScopedHttpRequest::Host {
-                endpoint: HostEndpoint::Recovery,
-                body: None,
+            match candidate_endpoint {
+                Some(endpoint) => ScopedHttpRequest::CandidateProof {
+                    endpoint,
+                    body: None,
+                },
+                None => ScopedHttpRequest::Host {
+                    endpoint: HostEndpoint::Recovery,
+                    body: None,
+                },
             },
             None,
         ),
@@ -852,16 +959,67 @@ async fn handle_host_capability(
                 return empty_response(StatusCode::BAD_REQUEST);
             }
             (
-                ScopedHttpRequest::Host {
-                    endpoint: HostEndpoint::ModuleRecovery,
-                    body: Some(bytes.to_vec()),
+                match candidate_endpoint {
+                    Some(endpoint) => ScopedHttpRequest::CandidateProof {
+                        endpoint,
+                        body: Some(bytes.to_vec()),
+                    },
+                    None => ScopedHttpRequest::Host {
+                        endpoint: HostEndpoint::ModuleRecovery,
+                        body: Some(bytes.to_vec()),
+                    },
                 },
                 Some(bytes),
             )
         }
     };
     let _ = body;
-    authorize_and_stream(state, &record, LeaseUse::Host, request, &active_revision).await
+    authorize_and_stream(state, &record, request, route_dispatch).await
+}
+
+/// Module/work authority-plane gate shared by module HTTP, module WebSocket,
+/// work bootstrap/static assets and favicon. Every work-origin route requires
+/// bridge Attaching/Open plus an Active owner snapshot with no pending
+/// candidate; trusted-origin host read/proof and hidden-purge static routes
+/// do not use this gate.
+fn active_module_revision(
+    state: &ListenerState,
+    record: &Arc<WindowRecord>,
+) -> Result<String, StatusCode> {
+    if !matches!(record.phase(), WindowPhase::Attaching | WindowPhase::Open) {
+        return Err(StatusCode::SERVICE_UNAVAILABLE);
+    }
+    let snapshot = state
+        .backend
+        .window_snapshot(record.descriptor.window_intent)
+        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+    if snapshot.state != WindowState::Active
+        || snapshot.candidate.is_some()
+        || snapshot.active.is_none()
+    {
+        return Err(StatusCode::SERVICE_UNAVAILABLE);
+    }
+    Ok(snapshot
+        .active
+        .as_ref()
+        .expect("active checked")
+        .session_revision
+        .clone())
+}
+
+fn handle_work_static(
+    state: &ListenerState,
+    record: &Arc<WindowRecord>,
+    asset: &PinnedAsset,
+    method: &Method,
+) -> Response {
+    if *method != Method::GET && *method != Method::HEAD {
+        return empty_response(StatusCode::METHOD_NOT_ALLOWED);
+    }
+    if let Err(status) = active_module_revision(state, record) {
+        return empty_response(status);
+    }
+    work_asset_response(asset, *method == Method::HEAD, &state.trusted_origin)
 }
 
 async fn handle_module_http(
@@ -873,19 +1031,27 @@ async fn handle_module_http(
     if method != Method::GET {
         return empty_response(StatusCode::METHOD_NOT_ALLOWED);
     }
-    if !matches!(record.phase(), WindowPhase::Attaching | WindowPhase::Open) {
-        return empty_response(StatusCode::SERVICE_UNAVAILABLE);
-    }
+    let active_revision = match active_module_revision(&state, &record) {
+        Ok(revision) => revision,
+        Err(status) => return empty_response(status),
+    };
     let endpoint = match parse_module_route(&record.descriptor.module_id, path_and_query) {
         Ok(endpoint) => endpoint,
         Err(status) => return empty_response(status),
     };
-    let active_revision = record.descriptor.active_revision.clone();
     let request = ScopedHttpRequest::Module {
         endpoint,
         body: None,
     };
-    authorize_and_stream(state, &record, LeaseUse::Module, request, &active_revision).await
+    authorize_and_stream(
+        state,
+        &record,
+        request,
+        RouteDispatch::ActiveModule {
+            revision: active_revision,
+        },
+    )
+    .await
 }
 
 fn map_socket_error(error: ScopedSocketError) -> Response {
@@ -916,9 +1082,11 @@ async fn handle_module_websocket(
     request: Request<Body>,
     upgrade: WebSocketUpgrade,
 ) -> Response {
-    if !matches!(record.phase(), WindowPhase::Attaching | WindowPhase::Open) {
-        return empty_response(StatusCode::SERVICE_UNAVAILABLE);
-    }
+    let active_revision = match active_module_revision(&state, &record) {
+        Ok(revision) => revision,
+        Err(status) => return empty_response(status),
+    };
+    let intent = record.descriptor.window_intent;
     let Some(origin) = request
         .headers()
         .get(header::ORIGIN)
@@ -952,8 +1120,6 @@ async fn handle_module_websocket(
         }
         Err(_) => return empty_response(StatusCode::BAD_REQUEST),
     };
-    let intent = record.descriptor.window_intent;
-    let active_revision = record.descriptor.active_revision.clone();
     let authorization = match state
         .backend
         .authorize_request(intent, LeaseUse::Module)
@@ -1484,5 +1650,259 @@ mod tests {
             HeaderValue::from_static("bad, "),
         );
         assert_eq!(protocol_headers(&headers), Err(StatusCode::BAD_REQUEST));
+    }
+
+    #[tokio::test]
+    async fn candidate_proof_routes_only_validation_endpoints_and_module_io_stays_barred() {
+        use crate::approval_coordinator::WindowIntentId;
+        use crate::approval_coordinator::tests::{
+            FakePersistence, FakeVault, HostLeaseAuthorityFixture, StaticProbe,
+        };
+        use crate::scoped_host::bridge::{WindowDescriptor, WindowTable};
+        use crate::scoped_host::lease::WindowBinding;
+        use crate::scoped_host::owner::ScopedHostOwner;
+
+        let fixture = Arc::new(HostLeaseAuthorityFixture::new().await);
+        let owner = Arc::new(
+            ScopedHostOwner::<FakePersistence, FakeVault, StaticProbe>::new_with_new_registry(
+                fixture.coordinator(),
+            )
+            .unwrap(),
+        );
+        let backend: Arc<dyn ScopedHostBackend> = owner.clone();
+        let state = ListenerState::new(31940, backend, WindowTable::new());
+        let action = fixture.remember("notes").await;
+        let intent = WindowIntentId::new();
+        let lease = fixture.lease_for(action, intent).await;
+        let revision = lease.session_revision().to_owned();
+        let scope = lease.purge_scope().clone();
+        let hub = lease.hub().machine.clone();
+        let binding = WindowBinding::from_lease(&lease);
+        owner.open_window(intent, binding).unwrap();
+        let attempt = owner.prepare_candidate(intent, lease).await.unwrap();
+        let record = state.register_window(
+            WindowDescriptor::new(intent, hub, "notes".into(), revision, action, scope).unwrap(),
+        );
+        record.set_phase(WindowPhase::Validating);
+
+        let request = axum::http::Request::builder()
+            .method(Method::GET)
+            .body(Body::empty())
+            .unwrap();
+        let response =
+            handle_host_capability(state.clone(), record.clone(), "/__orqella/session", request)
+                .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let request = axum::http::Request::builder()
+            .method(Method::GET)
+            .body(Body::empty())
+            .unwrap();
+        let response =
+            handle_host_capability(state.clone(), record.clone(), "/api/v1/nodes", request).await;
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        let response = handle_module_http(
+            state.clone(),
+            record.clone(),
+            "/m/notes/data.txt",
+            &Method::GET,
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+
+        // Even if the bridge phase is reopened, a Paused+candidate owner
+        // snapshot cannot admit module traffic or active-only host routes.
+        record.set_phase(WindowPhase::Open);
+        let response = handle_module_http(
+            state.clone(),
+            record.clone(),
+            "/m/notes/data.txt",
+            &Method::GET,
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        let response = handle_work_static(
+            &state,
+            &record,
+            work_route("/module-bootstrap.html").unwrap(),
+            &Method::GET,
+        );
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        let request = axum::http::Request::builder()
+            .method(Method::GET)
+            .body(Body::empty())
+            .unwrap();
+        let response =
+            handle_host_capability(state.clone(), record.clone(), "/__orqella/session", request)
+                .await;
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+
+        // Native activation succeeded but JS CommitAdopt is still pending:
+        // explicit Committing phase allows active host proof/read routes while
+        // module HTTP/WS stay barred until exact ack.
+        use crate::scoped_host::lease::{HostCasConfirmation, HostCasOutcome};
+        owner.mark_host_ready(intent).unwrap();
+        owner
+            .activate_initial(
+                intent,
+                HostCasConfirmation {
+                    window_intent: intent,
+                    attempt_generation: attempt.attempt_generation,
+                    session_revision: attempt.session_revision.clone(),
+                    purge_scope: attempt.purge_scope.clone(),
+                    outcome: HostCasOutcome::Authorized,
+                },
+            )
+            .await
+            .unwrap();
+        record.set_phase(WindowPhase::Committing);
+        let request = axum::http::Request::builder()
+            .method(Method::GET)
+            .body(Body::empty())
+            .unwrap();
+        let response =
+            handle_host_capability(state.clone(), record.clone(), "/__orqella/session", request)
+                .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let response = handle_module_http(
+            state.clone(),
+            record.clone(),
+            "/m/notes/data.txt",
+            &Method::GET,
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        record.set_phase(WindowPhase::Open);
+        fixture.stop().await;
+    }
+
+    #[tokio::test]
+    async fn functional_route_status_matrix_separates_trusted_host_work_and_module_boundaries() {
+        use crate::approval_coordinator::WindowIntentId;
+        use crate::approval_coordinator::tests::{
+            FakePersistence, FakeVault, HostLeaseAuthorityFixture, StaticProbe,
+        };
+        use crate::scoped_host::bridge::{WindowDescriptor, WindowTable};
+        use crate::scoped_host::lease::{HostCasConfirmation, HostCasOutcome, WindowBinding};
+        use crate::scoped_host::owner::ScopedHostOwner;
+
+        let fixture = Arc::new(HostLeaseAuthorityFixture::new().await);
+        let owner = Arc::new(
+            ScopedHostOwner::<FakePersistence, FakeVault, StaticProbe>::new_with_new_registry(
+                fixture.coordinator(),
+            )
+            .unwrap(),
+        );
+        let backend: Arc<dyn ScopedHostBackend> = owner.clone();
+        let state = ListenerState::new(31940, backend, WindowTable::new());
+        let action = fixture.remember("notes").await;
+        let intent = WindowIntentId::new();
+        let lease = fixture.lease_for(action, intent).await;
+        let revision = lease.session_revision().to_owned();
+        let scope = lease.purge_scope().clone();
+        let hub = lease.hub().machine.clone();
+        let binding = WindowBinding::from_lease(&lease);
+        owner.open_window(intent, binding).unwrap();
+        let attempt = owner.prepare_candidate(intent, lease).await.unwrap();
+        owner.mark_host_ready(intent).unwrap();
+        owner
+            .activate_initial(
+                intent,
+                HostCasConfirmation {
+                    window_intent: intent,
+                    attempt_generation: attempt.attempt_generation,
+                    session_revision: attempt.session_revision.clone(),
+                    purge_scope: attempt.purge_scope.clone(),
+                    outcome: HostCasOutcome::Authorized,
+                },
+            )
+            .await
+            .unwrap();
+        let record = state.register_window(
+            WindowDescriptor::new(intent, hub, "notes".into(), revision, action, scope).unwrap(),
+        );
+
+        // Transitions follow WindowRecord sticky-phase rules while owner stays
+        // Active with no candidate, isolating the listener bridge-phase matrix.
+        for phase in [
+            WindowPhase::Attaching,
+            WindowPhase::Open,
+            WindowPhase::Paused,
+            WindowPhase::Validating,
+            WindowPhase::Committing,
+            WindowPhase::Changed,
+            WindowPhase::Concealed,
+        ] {
+            record.set_phase(phase);
+            assert_eq!(record.phase(), phase);
+
+            // Trusted static hidden-purge/asset route is always available and
+            // does not depend on a window's authority phase.
+            let trusted = handle_trusted_static(&uri("/__orqella/native/purge"), &Method::GET);
+            assert_eq!(trusted.status(), StatusCode::OK, "trusted static {phase:?}");
+
+            // Trusted-host active reads/proofs stay available through
+            // Attaching/Open/Committing and are barred in other phases.
+            let request = axum::http::Request::builder()
+                .method(Method::GET)
+                .body(Body::empty())
+                .unwrap();
+            let host = handle_host_capability(
+                state.clone(),
+                record.clone(),
+                "/__orqella/session",
+                request,
+            )
+            .await;
+            let expected_host = if matches!(
+                phase,
+                WindowPhase::Attaching | WindowPhase::Open | WindowPhase::Committing
+            ) {
+                StatusCode::OK
+            } else {
+                StatusCode::SERVICE_UNAVAILABLE
+            };
+            assert_eq!(host.status(), expected_host, "host session {phase:?}");
+
+            // All work-origin bootstrap/static assets require Attaching/Open.
+            let module_open = matches!(phase, WindowPhase::Attaching | WindowPhase::Open);
+            for route in [
+                "/module-bootstrap.html",
+                "/module-bootstrap.js",
+                "/module-sw.js",
+                "/module-bridge.js",
+            ] {
+                let response =
+                    handle_work_static(&state, &record, work_route(route).unwrap(), &Method::GET);
+                let expected = if module_open {
+                    StatusCode::OK
+                } else {
+                    StatusCode::SERVICE_UNAVAILABLE
+                };
+                assert_eq!(response.status(), expected, "work static {route} {phase:?}");
+            }
+
+            // Module HTTP and WebSocket share active_module_revision; an
+            // intentionally invalid module path proves gate admission (404
+            // parse rejection) without touching backend transport.
+            let gate = active_module_revision(&state, &record);
+            assert_eq!(gate.is_ok(), module_open, "module route gate {phase:?}");
+            if !module_open {
+                assert_eq!(gate.unwrap_err(), StatusCode::SERVICE_UNAVAILABLE);
+            }
+            let module = handle_module_http(
+                state.clone(),
+                record.clone(),
+                "/m/notes/../secret",
+                &Method::GET,
+            )
+            .await;
+            let expected_module = if module_open {
+                StatusCode::NOT_FOUND
+            } else {
+                StatusCode::SERVICE_UNAVAILABLE
+            };
+            assert_eq!(module.status(), expected_module, "module HTTP {phase:?}");
+        }
+        fixture.stop().await;
     }
 }

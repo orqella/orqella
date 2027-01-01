@@ -2245,6 +2245,41 @@ impl<P: ApprovalPersistence, V: CredentialVault, T: LocalHubTransport>
         Ok(state.store.begin_combined_forget(action)?)
     }
 
+    /// Read-only view of one durable combined-Forget pending target. No
+    /// network or connection-usability gate is applied: pending local purge
+    /// work and offline hub retry remain observable after restart.
+    pub(crate) fn pending_forget_target(
+        &self,
+        action: Uuid,
+    ) -> Result<ForgetRetryTarget, CoordinatorError> {
+        if action.is_nil() {
+            return Err(CoordinatorError::InvalidInput("action"));
+        }
+        let state = self.lock_state();
+        Ok(state.store.combined_forget_target(action)?)
+    }
+
+    /// Enumerate durable combined-Forget pending targets (`ForgetPendingRevoke`
+    /// and receipt-less `ForgetPendingCommit`) in store order. This performs
+    /// no network work and never fabricates a token/scope for receipt-less
+    /// intents.
+    pub(crate) fn pending_forget_targets(
+        &self,
+    ) -> Result<Vec<ForgetRetryTarget>, CoordinatorError> {
+        let state = self.lock_state();
+        let summaries = state.store.list()?;
+        let mut targets = Vec::new();
+        for summary in summaries {
+            if matches!(
+                summary.state,
+                ApprovalState::ForgetPendingCommit(_) | ApprovalState::ForgetPendingRevoke { .. }
+            ) {
+                targets.push(state.store.combined_forget_target(summary.action)?);
+            }
+        }
+        Ok(targets)
+    }
+
     /// Record the native checkpoint bridge's verified durable purge completion
     /// independently of hub revocation. A stale/wrong completion never marks
     /// the local half complete and no hub request is made here.
@@ -6116,6 +6151,107 @@ pub(crate) mod tests {
                 .redeem_renewal_for_host(&grant, intent)
                 .await
                 .unwrap()
+        }
+    }
+
+    /// Crate-test-only real-daemon fixture with durable temp-file approval
+    /// persistence and a switchable local base URL for offline hub-retry
+    /// coverage. Credentials still use the injected fake vault; no real OS
+    /// keychain/user data is touched.
+    pub(crate) struct PersistentExternalRealDaemonFixture {
+        coordinator:
+            Arc<ApprovalCoordinator<FilePersistence, FakeVault, LocalDaemonTransport<StaticProbe>>>,
+        base: Arc<StdMutex<String>>,
+        snapshot: Arc<StdMutex<LocalConnectionSnapshot>>,
+    }
+
+    impl PersistentExternalRealDaemonFixture {
+        pub(crate) async fn from_env(config_dir: &std::path::Path) -> Self {
+            let base = std::env::var("ORQELLA_TEST_DAEMON_URL").unwrap();
+            let bootstrap = std::env::var("ORQELLA_TEST_BOOTSTRAP_TOKEN").unwrap();
+            let machine = std::env::var("ORQELLA_TEST_MACHINE").unwrap();
+            let client = build_local_client().unwrap();
+            let identity_reply = fetch_local_identity(&client, &base, &bootstrap)
+                .await
+                .unwrap();
+            assert_eq!(identity_reply.machine, machine);
+            let identity = VerifiedLocalIdentity {
+                machine: machine.clone(),
+                installation: identity_reply.installation,
+                profile_generation: 1,
+            };
+            let snapshot = Arc::new(StdMutex::new(LocalConnectionSnapshot {
+                profile_generation: 1,
+                connection_epoch: 1,
+                kind: ConnectionKind::Local,
+                machine: Some(machine),
+            }));
+            let probe = StaticProbe {
+                snapshot: snapshot.clone(),
+                identity,
+            };
+            let base_state = Arc::new(StdMutex::new(base));
+            let base_for_transport = base_state.clone();
+            let fixed_bootstrap = bootstrap;
+            let transport = LocalDaemonTransport::new(
+                probe,
+                move || base_for_transport.lock().unwrap().clone(),
+                move || Some(fixed_bootstrap.clone()),
+            )
+            .unwrap();
+            let events = Arc::new(StdMutex::new(Vec::new()));
+            let vault = FakeVault::new(events);
+            std::fs::create_dir_all(config_dir).unwrap();
+            let persistence =
+                FilePersistence::new(config_dir.join(crate::scoped_approvals::FILE_NAME));
+            let coordinator =
+                Arc::new(ApprovalCoordinator::open_with(persistence, vault, transport).unwrap());
+            Self {
+                coordinator,
+                base: base_state,
+                snapshot,
+            }
+        }
+
+        pub(crate) fn coordinator(
+            &self,
+        ) -> Arc<ApprovalCoordinator<FilePersistence, FakeVault, LocalDaemonTransport<StaticProbe>>>
+        {
+            self.coordinator.clone()
+        }
+
+        pub(crate) fn set_offline(&self, offline: bool) {
+            let online = std::env::var("ORQELLA_TEST_DAEMON_URL").unwrap();
+            *self.base.lock().unwrap() = if offline {
+                "http://127.0.0.1:9".into()
+            } else {
+                online
+            };
+        }
+
+        pub(crate) fn set_profile_generation(&self, generation: u64) {
+            self.snapshot.lock().unwrap().profile_generation = generation;
+        }
+
+        pub(crate) fn set_connection_kind(&self, kind: ConnectionKind) {
+            let mut snapshot = self.snapshot.lock().unwrap();
+            snapshot.kind = kind;
+            snapshot.connection_epoch = snapshot.connection_epoch.saturating_add(1);
+        }
+
+        pub(crate) async fn remember(&self, module: &str) -> Uuid {
+            let offer = self
+                .coordinator
+                .review_module(module.into(), "Real Scoped Lifecycle".into())
+                .await
+                .unwrap();
+            assert_eq!(
+                self.coordinator.confirm_review(offer.action).await.unwrap(),
+                CommitOutcome::Remembered {
+                    action: offer.action
+                }
+            );
+            offer.action
         }
     }
 

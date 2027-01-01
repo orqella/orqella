@@ -1997,3 +1997,187 @@ Explicit remaining lifecycle / production gaps (not claimed complete):
   the real harness (test owner seam with fake persistence/vault); module
   capability HTTP is GET page/shared-asset only; non-Linux support is an
   unavailable source stub, not a cross-compiled implementation.
+
+
+## 1 January 2027 — native scoped-host lifecycle wiring (locally committed)
+
+This batch follows accepted bridge commit `f5e3050`. After bounded parent
+review acceptance and the final narrow renew-Suspend follow-up, it is committed
+locally without pushing. Owner decision **D013** (recorded in
+`DECISIONS.md`) settles the next native launch defaults as steering only:
+Remember on this device is opt-in from App details; an available/unlocked
+keyring is required to save with retry and no plaintext fallback, with accurate
+pending-cleanup visibility on partial failure; once remembered, ordinary Home
+activation focuses/opens its native window; explicit Open another view creates
+an independent duplicate; ordinary startup retains current D010 Dashboard
+resume and does not automatically reopen native windows. Public UI/AppState
+launch work remains deferred to a later accepted batch, and D011 still
+withholds signed Kit release/publication authorization. No pushes, tags,
+releases, paid CI, subagents, production restarts or user data/keychain changes
+were performed.
+
+Review hardening applied after the first parent review
+(`/tmp/opencode/native-scoped-lifecycle-review.md`):
+
+- **Commit barrier:** native candidate activation now enters an explicit
+  read-only `WindowPhase::Committing`; trusted-host read/proof routes remain
+  available while all work/capability module HTTP and WebSocket routes stay
+  503-barred until exact successful `CommitAdopt` result. Commit acceptance
+  (token, owner snapshot, bridge phase and JS-delivered Open) is atomic under
+  the lifecycle lock so concurrent Forget/profile fences serialize before or
+  after acceptance.
+- **Native vs JS-delivered state:** lifecycle tracks native phase separately
+  from queued JS delivery (`desired`/sequenced `delivered`). Synchronous
+  owner/profile/connection fence events update native phase and enqueue an
+  idempotent Changed/Paused/Concealed target; flush never skips because native
+  phase already equals target. Real JS `markChanged`/`suspend` delivery is
+  tested during expiry, profile change and Forget/retry.
+- **Forget/action races:** open/renew/reopen/mark_changed take a per-action lock
+  plus action-epoch token and recheck token/owner/phase after every await;
+  acceptance/registration/hook increment is atomic. Forget never waits on the
+  action lock: it synchronously fences owner + lifecycle action epoch/fenced
+  set and queues events before any await, then does async cleanup under a
+  separate Forget lock. Reopen guards old-slot removal against concurrent
+  Forget/close and closes any fresh record/hook on abort.
+- **Bounded unattached cleanup:** conceal force-closes unattached or
+  non-evidence matching windows through a bounded native force-close hook
+  before hidden-purge fallback/ack; JS attach has a 10 s timeout and native
+  poll expires unattached `Attaching` records after the configured deadline,
+  releasing the Home hook exactly once.
+- **Generation/legacy contract:** bridge requires exact echoed
+  `attemptGeneration` on VerifyAdopt/CommitAdopt results and JS echoes the
+  requested generation on success, stale/mismatch and early failure shapes;
+  unused native `ControlMethod::Adopt`/`ControlResult::Adopt` removed while JS
+  `adopt()` compatibility wrapper remains. Pinned `surface-host/scoped-host.js`
+  SHA-256 is
+  `0cddb6902eea71e7594c807308691ebc9a3cc234d83f61bc740e7d27ec0eb2ee`; protocol
+  remains 2; purge page/script digests remain pinned.
+- **Receipt-less/startup cleanup:** a receipt-less retry that adopts a token
+  completes local conceal/hidden-purge+ack in the same pass. Startup
+  reconciliation processes every pending target, collects per-target
+  failures, replays action/scope fences before opening, and lifecycle-gates all
+  open paths (`startup_ready`) until cleanup has run.
+- **Second focused re-review fixes:** the attach deadline now lives on
+  `WindowRecord` at lifecycle registration and `handle_attach` rejects any
+  late attach natively even before the timeout driver runs; timeout polling
+  force-closes every unattached non-Disposed record regardless of phase
+  (Attaching/Paused/Changed/Concealed/Committing), releasing the Home hook
+  exactly once (including bounded fallback when a native force-close hook does
+  not respond). Native 10 s registration deadline and JS 10 s named attach
+  timeout are explicitly coordinated (native starts earlier, so it expires no
+  later than JS disposal). Work-origin bootstrap/static assets and favicon use
+  the same Attaching/Open + Active owner gate as module HTTP/WebSocket via a
+  shared `active_module_revision` predicate; trusted host read/proof and
+  hidden-purge static routes remain separate. Reopen revalidates fresh
+  lifecycle identity/phase and fresh owner Active action/revision/scope after
+  the old-owner snapshot (which can trigger a profile fence) before accepting,
+  cleaning the fresh record/hook exactly once on failure. `flush_window_delivery`
+  clears pending only on matching confirmed delivery, newer-sequence
+  supersession or terminal disposal; non-matching failures remain queued with
+  bounded attempts and no tight in-call retry loop.
+
+Implementation highlights:
+
+- **Narrow renew Suspend fast-path guard:** `renew` only accepts
+  `flush_window_delivery` `Ok(None)` when `suspend_delivery_confirmed` proves
+  a confirmed `delivered == Paused` for the current `WindowRecord` native
+  command generation with no pending/exhausted attempts, attached, and same
+  lifecycle record. Failed, exhausted, stale/closed/not-attached or pending
+  suspend cannot fast-path into candidate verification/activation. Added
+  deterministic regressions for failed and exhausted Suspend (no
+  verify/activate/lease-generation change) and genuine confirmed-delivered
+  Paused idempotent renew proceeding without duplicate Suspend.
+- `surface-host/scoped-host.js`: split probe-only `verifyAdopt` and
+  Kit-CAS `commitAdopt`, compatibility `adopt()`, idempotent `markChanged`,
+  exact-scope `conceal`, bounded attach timeout and generation echo; no other
+  Surface Host/Kit/recovery/module-bootstrap identity file changed.
+- `scoped_host/lifecycle.rs`: owns backend/listener/window records, action and
+  delivery coordination, startup gate, hidden-purge fallback, exact-token
+  acknowledgment/offline hub retry, changed/reopen/expiry and hook accounting.
+  Forget validates exact Core-store evidence (or hidden purge exact scope)
+  before constructing `PurgeCompletion`; never fabricates ack for pending
+  commit; close/shutdown preserve rows/approvals/pending metadata.
+- `scoped_host/bridge.rs`/`assets.rs`: descriptor carries verified
+  action/purge scope, explicit Validating/Committing phases and sticky
+  phase-transition safety, exact result/revision/scope/generation/phase
+  validation, generation/phase-bound pending controls, attach/force-close
+  hooks, backend lifecycle trait seam, pinned hidden purge page/script assets.
+- `scoped_host/listener.rs`: capability role/revision from owner snapshot;
+  candidate-proof restricted to five endpoints under Paused+candidate+Validating;
+  active host routes available while Attaching/Open/Committing; module/work
+  HTTP/WS restricted to Attaching/Open and owner Active.
+- `scoped_host/window.rs`: Changed reload interception via Reopen hook, native
+  force-close hook, hidden `PurgeHostWindow` in shared persistent WebKit
+  context/profile with no lease/credentials/network/top-level UI; non-Linux
+  unavailable stubs remain compile-gated and not cross-compiled.
+- `scoped_host/owner.rs`, `approval_coordinator.rs`, `scoped_approvals.rs`:
+  additive pending Forget target enumeration/action field, exact-token local
+  ack independent of network, fence helpers, test clock and persistent
+  temp-file real-daemon fixture controls; D012 state machine unchanged.
+- Tests/harness (`webkit_tests.rs`, `tests/native-scoped-bridge.sh`,
+  `tests/scoped-surface-host/{driver.mjs,fixtures/fixture.js}`, plus bridge/
+  lifecycle/listener/owner unit tests): real persistent fixture controls held
+  open/commit barriers; actual module work/capability HTTP + WebSocket asserted
+  503 during `Committing` while trusted host proof stays 200 and resumes after
+  exact commit ack; real JS expiry pause and profile-change copyable Changed UI
+  asserted; held open/commit vs Forget, profile fence during verify, unattached
+  force-close, attach timeout, startup multi-target failure collection and
+  same-pass token adoption covered deterministically; generation echo/mismatch
+  covered in bridge unit and real-WebKit scoped fixtures. No exploit-sequence
+  tests were added.
+
+Verification (final logs under `/tmp/opencode/review-*.log`):
+
+- Final narrow-follow-up logs are `/tmp/opencode/accept-*.log`; prior focused
+  re-review logs are `/tmp/opencode/rereview-*.log`. `cargo fmt --all -- --check`,
+  strict default Clippy
+  (`cargo clippy --workspace --all-targets -- -D warnings`), strict
+  harness-feature Clippy
+  (`cargo clippy -p orqella-desktop --all-targets --features scoped-webkit-harness -- -D warnings`)
+  and `git diff --check` passed.
+- `cargo test --workspace`: **279 passed, 0 failed, 8 ignored**
+  (`orqella-desktop` lib 220 + 4 ignored, gateway 48 + 1, transport 11 + 1,
+  plus the two existing ignored desktop integration tests local_smoke/updater).
+  The desktop lib run includes `scoped_host::` **113 passed, 0 failed,
+  2 ignored**; lifecycle has **26 passed** (parent independently verified 23
+  lifecycle tests on the prior final revision before accepting; this narrow
+  follow-up adds the 3 Suspend fast-path regressions) including re-review tests
+  for Changed/Paused unattached deadlines, native late-attach rejection, reopen
+  profile/close/Forget races, non-matching delivery retry, newer-command
+  supersession, bounded retries, terminal disposal and failed/exhausted/
+  idempotent renew Suspend; listener has a functional trusted-host/host-session/
+  work-static/module HTTP route status matrix and bridge covers native
+  late-attach rejection.
+- Real production WebKit harness: **2/2 phases passed** (phase main 1 passed,
+  phase restart 1 passed); held-commit assertions also verify work bootstrap
+  static assets 503 during Committing, trusted hidden-purge static route 200,
+  and bootstrap/module HTTP resuming after exact commit ack.
+- JS checks: default contracts/archive **2 passed**; with disposable real
+  daemon and serial browser concurrency, Playwright `scoped-host.test.mjs` **3**
+  + scoped/recovery/CAS conformance (`recovery-host`, `recovery-store`,
+  `recovery-scope`, `scoped-adoption`, `session`, `boundaries`, `compare`) **52**
+  + real-daemon `recovery.test.mjs` **7** = **62 passed**; full real
+  WebKit/C-probe scoped Surface Host suite **exit 0** with generation/mismatch
+  and split/conceal/markChanged cases plus all existing cases.
+- No harness/daemon/module/Sway/WebKit test process remains. Final focused
+  re-review logs are `/tmp/opencode/rereview-*.log`.
+
+Explicit remaining gaps / non-claims:
+
+- No public UI launch command/menu/deep-link or production Desktop
+  `AppState` instantiation of lifecycle/listener/window manager yet; D013 launch
+  defaults are recorded steering for a later accepted batch. Production
+  main-loop hidden-purge executor wiring and standalone window display remain
+  future integration; harness uses the real AppState lifetime counter hooks
+  and a real GTK-main-thread `PurgeHostWindow` executor.
+- Initial mount still uses the coordinator full-proof lease preactivated before
+  real DOM attach; app layer still builds/displays the real window from
+  `open_initial`/Reopen records (harness performs this).
+- Receipt-less `ForgetPendingCommit` still relies on D012 reconciliation;
+  absent exact receipt/scope it remains durably pending and never fabricates
+  local purge or hub completion. Hidden purge failure leaves durable pending
+  without ack (unit-tested); harness exercises real hidden purge success after
+  crash-before-ack.
+- Non-Linux window/hidden purge stubs remain unavailable source stubs, not
+  cross-compiled implementations; resolver startup check remains a
+  desktop-process check, not a WebKit network-process pin/proxy bypass.

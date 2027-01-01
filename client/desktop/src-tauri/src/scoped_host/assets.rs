@@ -8,7 +8,7 @@
 
 use std::fmt;
 
-pub(crate) const BRIDGE_PROTOCOL: u8 = 1;
+pub(crate) const BRIDGE_PROTOCOL: u8 = 2;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum AssetClass {
@@ -109,7 +109,7 @@ pub(crate) const TRUSTED_ASSETS: &[PinnedAsset] = &[
         "/__orqella/view-assets/scoped-host.js",
         AssetClass::TrustedScript,
         "text/javascript; charset=utf-8",
-        "6773480a6c9e47f3578e2d9964d4ff3dbd897cebbff2c7863ee9eec4438c098c",
+        "0cddb6902eea71e7594c807308691ebc9a3cc234d83f61bc740e7d27ec0eb2ee",
         core_bytes!("surface-host/scoped-host.js"),
     ),
     asset(
@@ -261,6 +261,27 @@ pub(crate) const WORK_ASSETS: &[PinnedAsset] = &[
     ),
 ];
 
+/// Desktop-owned hidden purge host page and module script, served only on the
+/// trusted origin. It imports only the pinned Core recovery-store closure and
+/// performs exact-scope durable purge without credentials, leases or network.
+pub(crate) const PURGE_PAGE: PinnedAsset = asset(
+    "desktop/scoped_host/purge_page.html",
+    "/__orqella/native/purge",
+    AssetClass::TrustedPage,
+    "text/html; charset=utf-8",
+    "ae477f5d45e16cdf77e4fd8cdb8f1e4fc3b3830185b2e504c77db791b0424fb7",
+    include_bytes!("purge_page.html"),
+);
+
+pub(crate) const PURGE_SCRIPT: PinnedAsset = asset(
+    "desktop/scoped_host/purge_page.js",
+    "/__orqella/native/purge.js",
+    AssetClass::TrustedScript,
+    "text/javascript; charset=utf-8",
+    "f12674861107fa50d96701d3364204b7239c4f9aa4ba1832f1215a126b24311f",
+    include_bytes!("purge_page.js"),
+);
+
 /// Complete trusted top static closure. `None` for any other path, including
 /// traversal attempts, encoded separators, known Home routes and arbitrary
 /// filesystem names.
@@ -270,6 +291,12 @@ pub(crate) fn trusted_route(path: &str) -> Option<&'static PinnedAsset> {
     }
     if path == "/assets/theme.css" {
         return Some(&TRUSTED_THEME);
+    }
+    if path == PURGE_PAGE.route {
+        return Some(&PURGE_PAGE);
+    }
+    if path == PURGE_SCRIPT.route {
+        return Some(&PURGE_SCRIPT);
     }
     TRUSTED_ASSETS.iter().find(|asset| asset.route == path)
 }
@@ -316,11 +343,12 @@ mod tests {
 
     #[test]
     fn every_pinned_asset_matches_its_digest_manifest() {
-        for asset in TRUSTED_ASSETS
-            .iter()
-            .chain(WORK_ASSETS.iter())
-            .chain([&TRUSTED_INDEX, &TRUSTED_THEME])
-        {
+        for asset in TRUSTED_ASSETS.iter().chain(WORK_ASSETS.iter()).chain([
+            &TRUSTED_INDEX,
+            &TRUSTED_THEME,
+            &PURGE_PAGE,
+            &PURGE_SCRIPT,
+        ]) {
             assert_eq!(asset.bridge_protocol, BRIDGE_PROTOCOL, "{}", asset.name);
             assert_eq!(digest(asset.bytes), asset.sha256, "{}", asset.name);
             assert!(asset.route.starts_with('/'), "{}", asset.name);

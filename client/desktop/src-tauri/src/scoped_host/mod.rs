@@ -11,6 +11,7 @@ pub(crate) mod assets;
 pub(crate) mod bridge;
 pub(crate) mod dispatch;
 mod lease;
+pub(crate) mod lifecycle;
 pub(crate) mod listener;
 pub(crate) mod owner;
 pub(crate) mod profile_port;
@@ -1019,6 +1020,34 @@ impl ScopedHostRegistry {
             events.push(state.push_event(key, WindowEventReason::Forget));
         }
         events
+    }
+
+    /// Post-activation lifecycle fence for an explicit changed state (for
+    /// example a JS adoption/commit failure after native activation). Clears
+    /// active/candidate authority and emits one Changed event; an already
+    /// Changed window is idempotent. Different windows are untouched.
+    pub(crate) fn fence_window_changed(
+        &self,
+        window_intent: WindowIntentId,
+    ) -> Result<WindowEvent, ScopedHostError> {
+        let key = window_intent.as_uuid();
+        let mut state = self.inner.lock().expect("scoped host registry");
+        let record = state
+            .windows
+            .get(&key)
+            .ok_or(ScopedHostError::WindowNotFound)?;
+        match record.state {
+            WindowState::Closed => return Err(ScopedHostError::WindowClosed),
+            WindowState::Changed => {
+                return Ok(record
+                    .last_event
+                    .clone()
+                    .expect("window always has an event"));
+            }
+            WindowState::Concealed => return Err(ScopedHostError::InvalidState),
+            WindowState::New | WindowState::Active | WindowState::Paused => {}
+        }
+        Ok(state.mark_changed_binding(key, WindowEventReason::CasChanged))
     }
 
     pub(crate) fn close_window(
