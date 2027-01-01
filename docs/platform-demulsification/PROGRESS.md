@@ -1741,3 +1741,75 @@ Next integration boundary: actual production native HTTP/SSE/WebSocket transport
 implementation (listener/proxy/WebKit bridge) and a combined owner wiring the
 synchronous coordinator-authority→registry-fence order are still absent; body/
 path/method validation beyond the candidate enum allowlist remains caller work.
+
+## 31 December 2026 — native scoped HTTP/SSE transport + combined owner
+
+This local accepted batch follows dispatch commit `a1130e8` and changes only
+`client/desktop/src-tauri/src/scoped_host/{transport.rs,owner.rs,mod.rs}`,
+narrow coordinator/dev-fixture hooks in `approval_coordinator.rs`, the existing
+workspace `futures-util` dev-dependency/lock entry, and this progress record.
+No listener/Web proxy, WebSocket execution, WebKit host, UI/GTK, public
+Hub/Kit/Website API, pin, release or product decision is added.
+
+`scoped_host/transport.rs` adds fixed loopback coordinator-target HTTP+SSE
+execution bound to `DispatchPermit`/sealed page material only (no caller URL,
+Home/browser bootstrap/Authorization cookie, redirects, retry, proxy fallback,
+or response Set-Cookie/Clear-Site-Data). Typed Active Host/Module/Candidate
+Proof allowlists match Core scoped routes/revisions/body bounds; module-access
+requires a typed UUID `after` query. Request/response/header/concurrency bounds
+and streaming chunk delivery are enforced, with permit + owner-connection
+watch/epoch selection and post-await revalidation around semaphore acquisition,
+headers, and every chunk. Cancellation drops request/response handles and never
+replays or retargets; accepted OS sends are honestly non-rollbackable. WebSocket
+is explicitly pending.
+
+`scoped_host/owner.rs` is the combined production façade (`open_local`) holding
+the coordinator, private registry, fixed-target transport, and shared
+owner-authoritative connection fence. Uncertain reconcile/revoke operations
+reversibly suspend matching windows (`Paused`/`Suspended` with copyable DOM, no
+forgotten marker); only proven `Revoked`, exact-authority successful revoke, or
+explicit D012 Forget/retry permanently fences. Post-revoke target fencing uses
+the captured action/operation/profile/receipt/scope guard: exact targets are
+terminal-fenced (including a concurrent same-action reattach), while unrelated
+actions/profiles are untouched and failed revoke remains reversible. D012 local
+purge completion stays deferred with exact-scope `ForgetPending` events only;
+explicit `connection_changed` latches a monotonic provider `connection_epoch`
+floor so stale same-profile Local snapshots cannot overwrite disconnect while a
+genuine newer reconnect snapshot recovers. Stale profile generations are
+rejected; snapshot capture/apply is serialized and no locks cross I/O. Close
+remains target-slot only, preserving sibling windows/work/approval.
+
+Review fixes in this final slice:
+
+- Held revoke/reattach test proves no reattached same-action window stays Active
+  after successful revoke, exact target blocks fresh candidates, and unrelated
+  action/newer-profile windows and permits remain untouched; failed revoke test
+  confirms no permanent fencing before retry.
+- Reverse same-profile disconnect/reconnect epoch test confirms stale Local
+  snapshots at/below the event/provider disconnect floor remain denied and a
+  genuinely newer `connection_epoch` snapshot recovers without a disconnected
+  latch; explicit provider `LocalConnectionSnapshot::connection_epoch` contract
+  is documented on the snapshot and `open_local`.
+- Module-access uses required canonical `after=<Uuid>` and the real daemon
+  journey exercises Core's actual parser, module inventory/access revision,
+  scoped RPC POST, candidate module-recovery POST, bounded module-access
+  long-poll, and owner-event long-poll cancellation.
+- Parent independently ran **41 scoped tests** on the reviewed revision before
+  these two minor-race fixes.
+
+Verification (logs `/tmp/opencode/native-scoped-transport-final-*`):
+
+- `scoped_host::transport::tests`: **9 passed**; `scoped_host::owner::tests`:
+  **14 passed**; full `scoped_host::`: **43 passed, 0 failed**.
+- Full `cargo test --workspace` in `client`: **208 passed, 0 failed, 5 ignored**.
+- Env-gated disposable real Core daemon journey: **1 passed** against a fresh
+  temporary home/module/loopback daemon; temp daemon stopped/removed, no user
+  data or keychain touched.
+- `cargo fmt --all --check`, strict workspace Clippy
+  (`cargo clippy --workspace --all-targets -- -D warnings`) and
+  `git diff --check` passed. No push/release/paid CI/subagent/service restart
+  or leftover background job.
+
+Explicit next-integration boundary remains: native loopback listener/proxy,
+WebKit host/attach/adopt/conceal bridge, WebSocket, exact-scope checkpoint purge
+completion, production AppState wiring, and UI/GTK.

@@ -149,6 +149,10 @@ pub enum ConnectionKind {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LocalConnectionSnapshot {
     pub profile_generation: u64,
+    /// Monotonic provider connection-transition version. Every actual
+    /// disconnect/reconnect/identity transition must advance this value; stale
+    /// snapshots with equal or lower versions are rejected by the scoped owner.
+    pub connection_epoch: u64,
     pub kind: ConnectionKind,
     pub machine: Option<String>,
 }
@@ -167,6 +171,29 @@ impl LocalConnectionSnapshot {
             ConnectionKind::Disconnected => Err(CoordinatorError::LocalUnavailable),
         }
     }
+}
+
+/// Exact non-secret target captured before a hub revoke network request and
+/// returned with its proven success for the owner's guarded post-result fence.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct NativeRevokeTarget {
+    pub(crate) action: Uuid,
+    pub(crate) operation: Operation,
+    pub(crate) profile_generation: u64,
+    pub(crate) hub: HubIdentity,
+    pub(crate) device: Uuid,
+    pub(crate) destination: Destination,
+    pub(crate) receipt: Receipt,
+    pub(crate) purge_scope: Option<PurgeScope>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct NativeRevokeSuccess {
+    pub(crate) target: NativeRevokeTarget,
+    /// True only when the local remembered operation/receipt/scope/hub/device
+    /// still exactly match the captured target after the hub acknowledged
+    /// revocation. A false value requires conservative paused/reconcile repair.
+    pub(crate) exact_authority: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -827,6 +854,12 @@ pub trait LocalConnectionProbe: Send + Sync {
 
 pub trait LocalHubTransport: Send + Sync {
     fn snapshot(&self) -> LocalConnectionSnapshot;
+    /// Fixed local daemon base target used by production host dispatch.
+    /// Non-production/fake transports default to unavailable so no arbitrary
+    /// target is assumed.
+    fn local_hub_base(&self) -> Option<String> {
+        None
+    }
     fn verify_identity(&self) -> CoordFuture<'_, Result<VerifiedLocalIdentity, CoordinatorError>>;
     fn review<'a>(
         &'a self,
@@ -1593,6 +1626,10 @@ impl<C: LocalConnectionProbe> LocalHubTransport for LocalDaemonTransport<C> {
         self.probe.snapshot()
     }
 
+    fn local_hub_base(&self) -> Option<String> {
+        Some(self.base())
+    }
+
     fn verify_identity(&self) -> CoordFuture<'_, Result<VerifiedLocalIdentity, CoordinatorError>> {
         self.probe.verify_identity()
     }
@@ -1794,6 +1831,20 @@ impl<P: ApprovalPersistence, V: CredentialVault, T: LocalHubTransport>
 
     fn now(&self) -> Instant {
         (self.clock)()
+    }
+
+    /// Fixed coordinator-verified local daemon base for native scoped-host
+    /// dispatch. Returns None for non-production transports/fixtures that do
+    /// not expose a fixed local target.
+    pub(crate) fn native_local_hub_base(&self) -> Option<String> {
+        self.transport.local_hub_base()
+    }
+
+    /// Current local connection snapshot for the combined scoped-host owner's
+    /// synchronous profile/connection fence. This exposes only the existing
+    /// non-secret profile generation/machine/connection kind.
+    pub(crate) fn native_connection_snapshot(&self) -> LocalConnectionSnapshot {
+        self.transport.snapshot()
     }
 
     fn lock_state(&self) -> std::sync::MutexGuard<'_, CoordinatorState<P, V>> {
@@ -2067,26 +2118,38 @@ impl<P: ApprovalPersistence, V: CredentialVault, T: LocalHubTransport>
     /// authority or purge local checkpoints; observe `revoked_at` through
     /// reconciliation to drive the local tombstone/purge flow.
     pub async fn revoke_server(&self, action: Uuid) -> Result<(), CoordinatorError> {
+        self.revoke_server_with_target(action).await.map(|_| ())
+    }
+
+    /// Crate-private revoke entrypoint that captures the exact local target
+    /// before network I/O and returns it only after the hub acknowledged
+    /// revocation, with a post-reply exact-authority guard for the owner.
+    pub(crate) async fn revoke_server_with_target(
+        &self,
+        action: Uuid,
+    ) -> Result<NativeRevokeSuccess, CoordinatorError> {
         if action.is_nil() {
             return Err(CoordinatorError::InvalidInput("action"));
         }
         let (_snapshot, verified) = self.fresh_identity().await?;
-        let receipt = {
+        let target = {
             let state = self.lock_state();
             self.ensure_current(&verified)?;
             let summary = state
                 .store
                 .describe(action)?
                 .ok_or(CoordinatorError::NotFound)?;
-            let (metadata, receipt) = match &summary.state {
+            let (metadata, receipt, purge_scope) = match &summary.state {
                 ApprovalState::Remembered {
-                    metadata, receipt, ..
-                } => (metadata, *receipt),
+                    metadata,
+                    receipt,
+                    purge_scope,
+                } => (metadata, *receipt, Some(purge_scope.clone())),
                 ApprovalState::ForgetPending {
                     metadata,
                     receipt: Some(receipt),
-                    ..
-                } => (metadata, *receipt),
+                    purge_scope,
+                } => (metadata, *receipt, purge_scope.clone()),
                 _ => return Err(CoordinatorError::NotRemembered),
             };
             if metadata.hub
@@ -2097,9 +2160,18 @@ impl<P: ApprovalPersistence, V: CredentialVault, T: LocalHubTransport>
             {
                 return Err(CoordinatorError::IdentityMismatch);
             }
-            receipt
+            NativeRevokeTarget {
+                action,
+                operation: state.store.operation(action)?,
+                profile_generation: verified.profile_generation,
+                hub: metadata.hub.clone(),
+                device: state.store.device(),
+                destination: metadata.destination.clone(),
+                receipt,
+                purge_scope,
+            }
         };
-        let reply = match self.transport.revoke(&verified, receipt).await {
+        let reply = match self.transport.revoke(&verified, target.receipt).await {
             Ok(reply) => reply,
             Err(error) => return Err(map_call_error(error)),
         };
@@ -2107,7 +2179,39 @@ impl<P: ApprovalPersistence, V: CredentialVault, T: LocalHubTransport>
             return Err(CoordinatorError::InvalidResponse);
         }
         self.ensure_current(&verified)?;
-        Ok(())
+        let exact_authority = {
+            let state = self.lock_state();
+            self.ensure_current(&verified)?;
+            match state
+                .store
+                .describe(action)
+                .ok()
+                .flatten()
+                .map(|summary| summary.state)
+            {
+                Some(ApprovalState::Remembered {
+                    metadata,
+                    receipt,
+                    purge_scope,
+                }) => {
+                    target
+                        .purge_scope
+                        .as_ref()
+                        .is_some_and(|scope| *scope == purge_scope)
+                        && metadata.hub == target.hub
+                        && metadata.destination == target.destination
+                        && receipt == target.receipt
+                        && state.store.device() == target.device
+                        && state.store.operation(action).ok().as_ref() == Some(&target.operation)
+                        && target.profile_generation == verified.profile_generation
+                }
+                _ => false,
+            }
+        };
+        Ok(NativeRevokeSuccess {
+            target,
+            exact_authority,
+        })
     }
 
     /// Explicit local Forget. Returns a retained pending purge token for
@@ -3300,7 +3404,7 @@ pub(crate) mod tests {
     }
 
     #[derive(Clone)]
-    struct FakeVault {
+    pub(crate) struct FakeVault {
         state: Arc<StdMutex<VaultState>>,
         events: Arc<StdMutex<Vec<String>>>,
     }
@@ -3353,7 +3457,7 @@ pub(crate) mod tests {
     }
 
     #[derive(Clone)]
-    struct FakePersistence(Arc<StdMutex<PersistState>>);
+    pub(crate) struct FakePersistence(Arc<StdMutex<PersistState>>);
 
     impl FakePersistence {
         fn new() -> Self {
@@ -3490,6 +3594,7 @@ pub(crate) mod tests {
     fn test_snapshot(generation: u64) -> LocalConnectionSnapshot {
         LocalConnectionSnapshot {
             profile_generation: generation,
+            connection_epoch: generation,
             kind: ConnectionKind::Local,
             machine: Some("studio".into()),
         }
@@ -4307,6 +4412,7 @@ pub(crate) mod tests {
         fixture.transport.set_identity(Ok(good));
         fixture.transport.set_snapshot(LocalConnectionSnapshot {
             profile_generation: 1,
+            connection_epoch: 2,
             kind: ConnectionKind::UnsupportedRemote,
             machine: Some("studio".into()),
         });
@@ -4917,7 +5023,7 @@ pub(crate) mod tests {
         }
     }
 
-    struct StaticProbe {
+    pub(crate) struct StaticProbe {
         snapshot: Arc<StdMutex<LocalConnectionSnapshot>>,
         identity: VerifiedLocalIdentity,
     }
@@ -4936,12 +5042,12 @@ pub(crate) mod tests {
     }
 
     #[derive(Clone)]
-    struct ServerCall {
-        path: String,
-        cookie: Option<String>,
-        bootstrap: Option<String>,
-        revision: Option<String>,
-        page_host: Option<String>,
+    pub(crate) struct ServerCall {
+        pub(crate) path: String,
+        pub(crate) cookie: Option<String>,
+        pub(crate) bootstrap: Option<String>,
+        pub(crate) revision: Option<String>,
+        pub(crate) page_host: Option<String>,
     }
 
     struct ListHold {
@@ -4999,6 +5105,7 @@ pub(crate) mod tests {
         oversized_list: bool,
         redirect_hit: usize,
         hold_list: Option<ListHold>,
+        revoke_gate: Option<Gate>,
         page_host: String,
         page_cookie: String,
         page_revision: String,
@@ -5030,6 +5137,7 @@ pub(crate) mod tests {
             oversized_list: false,
             redirect_hit: 0,
             hold_list: None,
+            revoke_gate: None,
             page_host: format!("{}.pages.orqella.invalid", "a".repeat(48)),
             page_cookie: "c".repeat(32),
             page_revision: "d".repeat(64),
@@ -5635,6 +5743,15 @@ pub(crate) mod tests {
         if let Some(response) = session_gate(&state.lock().unwrap(), &headers) {
             return response;
         }
+        let gate = state.lock().unwrap().revoke_gate.take();
+        if let Some(gate) = gate {
+            if let Some(entered) = gate.entered {
+                let _ = entered.send(());
+            }
+            if let Some(release) = gate.release {
+                let _ = release.await;
+            }
+        }
         let receipt: Receipt = serde_json::from_value(body).unwrap();
         for approval in &mut state.lock().unwrap().approvals {
             if approval["receipt"] == serde_json::to_value(receipt).unwrap() {
@@ -5791,6 +5908,8 @@ pub(crate) mod tests {
         coordinator:
             Arc<ApprovalCoordinator<FakePersistence, FakeVault, LocalDaemonTransport<StaticProbe>>>,
         snapshot: Arc<StdMutex<LocalConnectionSnapshot>>,
+        server_state: Arc<StdMutex<ServerState>>,
+        base: String,
         handle: StdMutex<Option<tokio::task::JoinHandle<()>>>,
     }
 
@@ -5802,7 +5921,7 @@ pub(crate) mod tests {
                 installation,
                 profile_generation: 1,
             };
-            let (_server_state, base, handle) = start_test_server(installation).await;
+            let (server_state, base, handle) = start_test_server(installation).await;
             let snapshot = Arc::new(StdMutex::new(test_snapshot(1)));
             let probe = StaticProbe {
                 snapshot: snapshot.clone(),
@@ -5823,12 +5942,51 @@ pub(crate) mod tests {
             Self {
                 coordinator,
                 snapshot,
+                server_state,
+                base,
                 handle: StdMutex::new(Some(handle)),
             }
         }
 
+        pub(crate) fn coordinator(
+            &self,
+        ) -> Arc<ApprovalCoordinator<FakePersistence, FakeVault, LocalDaemonTransport<StaticProbe>>>
+        {
+            self.coordinator.clone()
+        }
+
         pub(crate) fn set_profile_generation(&self, generation: u64) {
             *self.snapshot.lock().unwrap() = test_snapshot(generation);
+        }
+
+        pub(crate) fn set_snapshot(&self, snapshot: LocalConnectionSnapshot) {
+            *self.snapshot.lock().unwrap() = snapshot;
+        }
+
+        pub(crate) fn set_policy_deny(&self, deny: bool) {
+            self.server_state.lock().unwrap().policy_deny = deny;
+        }
+
+        pub(crate) fn clear_server_approvals(&self) {
+            self.server_state.lock().unwrap().approvals.clear();
+        }
+
+        pub(crate) fn hold_next_revoke(&self) -> (oneshot::Receiver<()>, oneshot::Sender<()>) {
+            let (entered_tx, entered_rx) = oneshot::channel();
+            let (release_tx, release_rx) = oneshot::channel();
+            self.server_state.lock().unwrap().revoke_gate = Some(Gate {
+                entered: Some(entered_tx),
+                release: Some(release_rx),
+            });
+            (entered_rx, release_tx)
+        }
+
+        pub(crate) fn base(&self) -> String {
+            self.base.clone()
+        }
+
+        pub(crate) fn server_calls(&self) -> Vec<ServerCall> {
+            self.server_state.lock().unwrap().calls.clone()
         }
 
         pub(crate) async fn remember(&self, module: &str) -> Uuid {
@@ -7723,6 +7881,7 @@ pub(crate) mod tests {
         };
         let snapshot = Arc::new(StdMutex::new(LocalConnectionSnapshot {
             profile_generation: 1,
+            connection_epoch: 1,
             kind: ConnectionKind::Local,
             machine: Some(identity.machine.clone()),
         }));
@@ -7827,6 +7986,338 @@ pub(crate) mod tests {
             coordinator.forget(offer.action).unwrap(),
             ForgetBegin::PurgePending(_)
         ));
+    }
+
+    #[tokio::test]
+    #[ignore = "requires a disposable ORQELLA_TEST_DAEMON_URL, ORQELLA_TEST_BOOTSTRAP_TOKEN, ORQELLA_TEST_MODULE, ORQELLA_TEST_MACHINE"]
+    async fn disposable_real_daemon_scoped_host_transport_uses_sealed_page_proof() {
+        use crate::scoped_host::dispatch::{
+            CandidateProofEndpoint, DispatchCancelled, DispatchRequest,
+        };
+        use crate::scoped_host::owner::ScopedHostOwner;
+        use crate::scoped_host::transport::{HostEndpoint, ModuleEndpoint, ScopedHttpRequest};
+        use crate::scoped_host::{
+            HostCasConfirmation, HostCasOutcome, LeaseUse, WindowBinding, WindowState,
+        };
+
+        let base = std::env::var("ORQELLA_TEST_DAEMON_URL").unwrap();
+        let bootstrap = std::env::var("ORQELLA_TEST_BOOTSTRAP_TOKEN").unwrap();
+        let module = std::env::var("ORQELLA_TEST_MODULE").unwrap();
+        let machine = std::env::var("ORQELLA_TEST_MACHINE").unwrap();
+        let client = build_local_client().unwrap();
+        let identity_reply = fetch_local_identity(&client, &base, &bootstrap)
+            .await
+            .unwrap();
+        assert_eq!(identity_reply.machine, machine);
+        let identity = VerifiedLocalIdentity {
+            machine: machine.clone(),
+            installation: identity_reply.installation,
+            profile_generation: 1,
+        };
+        let snapshot = Arc::new(StdMutex::new(LocalConnectionSnapshot {
+            profile_generation: 1,
+            connection_epoch: 1,
+            kind: ConnectionKind::Local,
+            machine: Some(identity.machine.clone()),
+        }));
+        let probe = StaticProbe { snapshot, identity };
+        let fixed_base = base.clone();
+        let fixed_bootstrap = bootstrap.clone();
+        let transport = LocalDaemonTransport::new(
+            probe,
+            move || fixed_base.clone(),
+            move || Some(fixed_bootstrap.clone()),
+        )
+        .unwrap();
+        let events = Arc::new(StdMutex::new(Vec::new()));
+        let vault = FakeVault::new(events);
+        let coordinator = Arc::new(
+            ApprovalCoordinator::open_with(FakePersistence::new(), vault, transport).unwrap(),
+        );
+        let offer = coordinator
+            .review_module(module.clone(), "Disposable Transport Probe".into())
+            .await
+            .unwrap();
+        assert_eq!(
+            coordinator.confirm_review(offer.action).await.unwrap(),
+            CommitOutcome::Remembered {
+                action: offer.action
+            }
+        );
+        let owner = ScopedHostOwner::new_with_new_registry(coordinator.clone()).unwrap();
+        let intent = WindowIntentId::new();
+        let grant = owner.request_renewal(offer.action, intent).await.unwrap();
+        let lease = owner.redeem_renewal_for_host(&grant, intent).await.unwrap();
+        let revision = lease.session_revision().to_owned();
+        let binding = WindowBinding::from_lease(&lease);
+        owner.open_window(intent, binding).unwrap();
+        let attempt = owner.prepare_candidate(intent, lease).await.unwrap();
+        owner.mark_host_ready(intent).unwrap();
+        owner
+            .activate_initial(
+                intent,
+                HostCasConfirmation {
+                    window_intent: intent,
+                    attempt_generation: attempt.attempt_generation,
+                    session_revision: attempt.session_revision.clone(),
+                    purge_scope: attempt.purge_scope.clone(),
+                    outcome: HostCasOutcome::Authorized,
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            owner.window_snapshot(intent).unwrap().state,
+            WindowState::Active
+        );
+
+        // Real disposable Core scoped page request with the sealed page cookie,
+        // page host and revision. A missing/wrong credential or revision is
+        // denied by Core before this 200 page body is returned.
+        let module_auth = owner
+            .authorize_request(intent, LeaseUse::Module)
+            .await
+            .unwrap();
+        let permit = owner
+            .begin_dispatch(&module_auth, DispatchRequest::active_module(None))
+            .await
+            .unwrap();
+        let exchange = owner
+            .send_http(
+                permit,
+                ScopedHttpRequest::Module {
+                    endpoint: ModuleEndpoint::Page {
+                        relative_path: String::new(),
+                        query: None,
+                    },
+                    body: None,
+                },
+            )
+            .await
+            .unwrap();
+        let (head, body) = owner
+            .collect_bounded(exchange, 2 * 1024 * 1024)
+            .await
+            .unwrap();
+        assert_eq!(head.status(), 200);
+        assert!(!body.is_empty());
+        assert_eq!(owner.dispatch_permit_count(intent), 0);
+
+        // Active Host API proof request carries the exact revision.
+        let host_auth = owner
+            .authorize_request(intent, LeaseUse::Host)
+            .await
+            .unwrap();
+        let permit = owner
+            .begin_dispatch(
+                &host_auth,
+                DispatchRequest::active_host(Some(revision.as_str())),
+            )
+            .await
+            .unwrap();
+        let exchange = owner
+            .send_http(
+                permit,
+                ScopedHttpRequest::Host {
+                    endpoint: HostEndpoint::Info,
+                    body: None,
+                },
+            )
+            .await
+            .unwrap();
+        let (head, body) = owner.collect_bounded(exchange, 64 * 1024).await.unwrap();
+        assert_eq!(head.status(), 200);
+        let info: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(info["config"]["machine_id"], machine.as_str());
+        assert_eq!(owner.dispatch_permit_count(intent), 0);
+
+        // Real scoped module inventory/access revision, RPC POST, and
+        // module-access required-after query against Core's actual parser.
+        let permit = owner
+            .begin_dispatch(
+                &host_auth,
+                DispatchRequest::active_host(Some(revision.as_str())),
+            )
+            .await
+            .unwrap();
+        let exchange = owner
+            .send_http(
+                permit,
+                ScopedHttpRequest::Host {
+                    endpoint: HostEndpoint::Modules,
+                    body: None,
+                },
+            )
+            .await
+            .unwrap();
+        let (head, body) = owner.collect_bounded(exchange, 512 * 1024).await.unwrap();
+        assert_eq!(head.status(), 200);
+        let rows: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        let row = rows
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["id"] == module.as_str())
+            .expect("real module row");
+        let instance_id = row["instance_id"].as_str().unwrap().to_owned();
+        let grant_ids = row["grant_ids"].clone();
+        let access_revision: Uuid = serde_json::from_value(row["access_revision"].clone()).unwrap();
+        assert!(!access_revision.is_nil());
+
+        let rpc_body = serde_json::to_vec(&serde_json::json!({
+            "method": "module.info",
+            "params": {},
+            "instance_id": instance_id,
+            "grant_ids": grant_ids
+        }))
+        .unwrap();
+        let module_auth = owner
+            .authorize_request(intent, LeaseUse::Module)
+            .await
+            .unwrap();
+        let permit = owner
+            .begin_dispatch(
+                &module_auth,
+                DispatchRequest::active_module(Some(revision.as_str())),
+            )
+            .await
+            .unwrap();
+        let exchange = owner
+            .send_http(
+                permit,
+                ScopedHttpRequest::Module {
+                    endpoint: ModuleEndpoint::Rpc,
+                    body: Some(rpc_body),
+                },
+            )
+            .await
+            .unwrap();
+        let (head, body) = owner.collect_bounded(exchange, 64 * 1024).await.unwrap();
+        assert_eq!(head.status(), 200);
+        let rpc: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(rpc["ok"], true);
+        assert_eq!(rpc["result"]["id"], module.as_str());
+
+        let permit = owner
+            .begin_dispatch(
+                &host_auth,
+                DispatchRequest::active_host(Some(revision.as_str())),
+            )
+            .await
+            .unwrap();
+        let exchange = owner
+            .send_http(
+                permit,
+                ScopedHttpRequest::Host {
+                    endpoint: HostEndpoint::ModuleAccess {
+                        after: access_revision,
+                    },
+                    body: None,
+                },
+            )
+            .await
+            .unwrap();
+        let (head, body) = tokio::time::timeout(
+            Duration::from_secs(5),
+            owner.collect_bounded(exchange, 4096),
+        )
+        .await
+        .expect("bounded module-access wait")
+        .unwrap();
+        assert_eq!(head.status(), 200);
+        let access: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(
+            serde_json::from_value::<Uuid>(access["revision"].clone()).unwrap(),
+            access_revision
+        );
+
+        // Candidate-proof read-only transport route against the actual module
+        // fixture using a fresh sealed proof lease and exact revision.
+        let candidate_intent = WindowIntentId::new();
+        let grant = owner
+            .request_renewal(offer.action, candidate_intent)
+            .await
+            .unwrap();
+        let lease = owner
+            .redeem_renewal_for_host(&grant, candidate_intent)
+            .await
+            .unwrap();
+        let candidate_revision = lease.session_revision().to_owned();
+        let binding = WindowBinding::from_lease(&lease);
+        owner.open_window(candidate_intent, binding).unwrap();
+        let _attempt = owner
+            .prepare_candidate(candidate_intent, lease)
+            .await
+            .unwrap();
+        let candidate_auth = owner
+            .authorize_request(candidate_intent, LeaseUse::Host)
+            .await
+            .unwrap();
+        let recovery_body = serde_json::to_vec(&serde_json::json!({
+            "target": {"node": "local", "machine": machine, "module": module},
+            "expected": {"instance": instance_id, "grants": grant_ids}
+        }))
+        .unwrap();
+        let permit = owner
+            .begin_dispatch(
+                &candidate_auth,
+                DispatchRequest::candidate_proof(
+                    CandidateProofEndpoint::ModuleRecovery,
+                    Some(candidate_revision.as_str()),
+                ),
+            )
+            .await
+            .unwrap();
+        let exchange = owner
+            .send_http(
+                permit,
+                ScopedHttpRequest::CandidateProof {
+                    endpoint: CandidateProofEndpoint::ModuleRecovery,
+                    body: Some(recovery_body),
+                },
+            )
+            .await
+            .unwrap();
+        let (head, body) = owner.collect_bounded(exchange, 64 * 1024).await.unwrap();
+        assert_eq!(head.status(), 200);
+        let recovery: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert!(recovery["owner"].as_str().is_some());
+        assert!(recovery["binding"].as_str().is_some());
+        assert!(recovery["purgeScope"].is_object());
+
+        // A real Core module-access long-poll (bounded internally to ~2s) is
+        // cancelled promptly by an owner authoritative connection event.
+        let permit = owner
+            .begin_dispatch(
+                &host_auth,
+                DispatchRequest::active_host(Some(revision.as_str())),
+            )
+            .await
+            .unwrap();
+        let send = owner.send_http(
+            permit,
+            ScopedHttpRequest::Host {
+                endpoint: HostEndpoint::ModuleAccess {
+                    after: access_revision,
+                },
+                body: None,
+            },
+        );
+        let cancel = async {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            owner.connection_changed();
+        };
+        let (result, ()) =
+            tokio::time::timeout(Duration::from_secs(1), async { tokio::join!(send, cancel) })
+                .await
+                .expect("real module-access wait must cancel promptly on owner event");
+        assert!(matches!(
+            result,
+            Err(crate::scoped_host::transport::ScopedHttpError::Cancelled(
+                DispatchCancelled::Fenced
+            ))
+        ));
+        assert_eq!(owner.dispatch_permit_count(intent), 0);
     }
 
     #[tokio::test]

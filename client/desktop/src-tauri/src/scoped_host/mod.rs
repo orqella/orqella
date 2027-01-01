@@ -6,11 +6,13 @@
 
 pub(crate) mod dispatch;
 mod lease;
+pub(crate) mod owner;
+pub(crate) mod transport;
 
 use crate::approval_coordinator::{
-    CoordinatorError, NativeLeaseAuthority, SealedPageLease, WindowIntentId,
+    CoordinatorError, NativeLeaseAuthority, NativeRevokeTarget, SealedPageLease, WindowIntentId,
 };
-use crate::scoped_approvals::{ApprovalError, PurgeScope};
+use crate::scoped_approvals::{ApprovalError, Destination, HubIdentity, PurgeScope, Receipt};
 use lease::{CandidateSlot, LeaseIdentity, SealedLeaseSlot};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex};
@@ -46,10 +48,35 @@ impl WindowRecord {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct RevokedTargetFence {
+    action: Uuid,
+    profile_generation: u64,
+    hub: HubIdentity,
+    device: Uuid,
+    destination: Destination,
+    receipt: Receipt,
+    purge_scope: PurgeScope,
+}
+
+impl RevokedTargetFence {
+    fn matches_lease(&self, lease: &SealedPageLease) -> bool {
+        self.action == lease.receipt().action
+            && self.profile_generation == lease.connection_generation()
+            && self.hub == *lease.hub()
+            && self.device == lease.device()
+            && self.destination == *lease.destination()
+            && self.receipt == lease.receipt()
+            && self.purge_scope == *lease.purge_scope()
+    }
+}
+
 struct RegistryState {
     windows: BTreeMap<Uuid, WindowRecord>,
     events: Vec<WindowEvent>,
     forgotten_scopes: Vec<PurgeScope>,
+    forgotten_actions: BTreeSet<Uuid>,
+    revoked_targets: Vec<RevokedTargetFence>,
     dispatch_permits: BTreeMap<Uuid, BTreeSet<Uuid>>,
 }
 
@@ -232,7 +259,7 @@ fn authority_error_to_host(error: CoordinatorError) -> ScopedHostError {
 /// Per-window native scoped lease registry. Mutexes cover only short registry
 /// transitions/snapshots; async authority validation always runs after the
 /// lock is released and rechecks a captured generation before committing.
-pub(crate) struct ScopedHostRegistry {
+struct ScopedHostRegistry {
     inner: Arc<Mutex<RegistryState>>,
     clock: Arc<dyn Fn() -> Instant + Send + Sync>,
 }
@@ -254,6 +281,8 @@ impl ScopedHostRegistry {
                 windows: BTreeMap::new(),
                 events: Vec::new(),
                 forgotten_scopes: Vec::new(),
+                forgotten_actions: BTreeSet::new(),
+                revoked_targets: Vec::new(),
                 dispatch_permits: BTreeMap::new(),
             })),
             clock: Arc::new(clock),
@@ -336,10 +365,15 @@ impl ScopedHostRegistry {
             if state.expire_if_needed(key, now) {
                 return Err(ScopedHostError::LeaseExpired);
             }
-            let forgotten = state
-                .forgotten_scopes
-                .iter()
-                .any(|scope| scope == lease.purge_scope());
+            let forgotten = state.forgotten_actions.contains(&lease.receipt().action)
+                || state
+                    .forgotten_scopes
+                    .iter()
+                    .any(|scope| scope == lease.purge_scope())
+                || state
+                    .revoked_targets
+                    .iter()
+                    .any(|target| target.matches_lease(&lease));
             let Some((record_state, binding_match, approval_matches)) =
                 state.windows.get(&key).map(|record| {
                     (
@@ -708,6 +742,28 @@ impl ScopedHostRegistry {
                 .then_some(*key)
             })
             .collect();
+        Self::fence_connection_windows(&mut state, keys)
+    }
+
+    /// Synchronously fence every open window on loss/change of the verified
+    /// local connection identity when generation alone is insufficient.
+    pub(crate) fn connection_changed(&self) -> Vec<WindowEvent> {
+        let mut state = self.inner.lock().expect("scoped host registry");
+        let keys: Vec<Uuid> = state
+            .windows
+            .iter()
+            .filter_map(|(key, record)| {
+                (!matches!(
+                    record.state,
+                    WindowState::Closed | WindowState::Concealed | WindowState::Changed
+                ))
+                .then_some(*key)
+            })
+            .collect();
+        Self::fence_connection_windows(&mut state, keys)
+    }
+
+    fn fence_connection_windows(state: &mut RegistryState, keys: Vec<Uuid>) -> Vec<WindowEvent> {
         let mut events = Vec::new();
         for key in keys {
             {
@@ -719,6 +775,198 @@ impl ScopedHostRegistry {
                 let _ = record.bump_generation();
             }
             events.push(state.push_event(key, WindowEventReason::ProfileChanged));
+        }
+        events
+    }
+
+    /// Reversibly cancel in-flight permits/candidates for an approval action
+    /// while an uncertain coordinator operation (revoke/reconcile) is checked.
+    /// Windows stay copyable in Paused state and no permanent forgotten action
+    /// or scope marker is recorded; a later verified candidate can reattach.
+    pub(crate) fn suspend_action(&self, action: Uuid) -> Vec<WindowEvent> {
+        self.suspend_action_matching(action, None)
+    }
+
+    pub(crate) fn suspend_action_profile(
+        &self,
+        action: Uuid,
+        profile_generation: u64,
+    ) -> Vec<WindowEvent> {
+        self.suspend_action_matching(action, Some(profile_generation))
+    }
+
+    fn suspend_action_matching(
+        &self,
+        action: Uuid,
+        profile_generation: Option<u64>,
+    ) -> Vec<WindowEvent> {
+        let mut state = self.inner.lock().expect("scoped host registry");
+        let keys: Vec<Uuid> = state
+            .windows
+            .iter()
+            .filter_map(|(key, record)| {
+                (record.binding.action == action
+                    || record
+                        .approval
+                        .as_ref()
+                        .is_some_and(|identity| identity.receipt.action == action))
+                .then_some(*key)
+            })
+            .filter(|key| {
+                let record = state.windows.get(key).expect("window exists");
+                !matches!(
+                    record.state,
+                    WindowState::Closed | WindowState::Concealed | WindowState::Changed
+                ) && profile_generation
+                    .is_none_or(|generation| record.binding.profile_generation == generation)
+            })
+            .collect();
+        let mut events = Vec::new();
+        for key in keys {
+            {
+                let record = state.windows.get_mut(&key).expect("window exists");
+                record.candidate = None;
+                record.state = WindowState::Paused;
+                let _ = record.bump_generation();
+            }
+            events.push(state.push_event(key, WindowEventReason::Suspended));
+        }
+        events
+    }
+
+    /// Post-result fence for a proven successful hub revoke. Windows matching
+    /// the exact captured action/profile/identity are terminally fenced when
+    /// local authority proof is exact; other same-binding windows are only
+    /// reversibly suspended. Different actions/profiles remain untouched.
+    pub(crate) fn fence_revoked_target(
+        &self,
+        target: &NativeRevokeTarget,
+        exact_authority: bool,
+    ) -> Vec<WindowEvent> {
+        let mut state = self.inner.lock().expect("scoped host registry");
+        let exact_scope = exact_authority
+            .then(|| target.purge_scope.clone())
+            .flatten();
+        if let Some(scope) = &exact_scope {
+            let fence = RevokedTargetFence {
+                action: target.action,
+                profile_generation: target.profile_generation,
+                hub: target.hub.clone(),
+                device: target.device,
+                destination: target.destination.clone(),
+                receipt: target.receipt,
+                purge_scope: scope.clone(),
+            };
+            if !state.revoked_targets.contains(&fence) {
+                state.revoked_targets.push(fence);
+            }
+        }
+        let keys: Vec<Uuid> = state
+            .windows
+            .iter()
+            .filter_map(|(key, record)| {
+                let binding = &record.binding;
+                (binding.action == target.action
+                    && binding.profile_generation == target.profile_generation
+                    && binding.hub == target.hub
+                    && binding.device == target.device
+                    && binding.destination == target.destination)
+                    .then_some(*key)
+            })
+            .collect();
+        let mut events = Vec::new();
+        for key in keys {
+            let (closed, exact) = {
+                let record = state.windows.get(&key).expect("window exists");
+                (
+                    record.state == WindowState::Closed,
+                    exact_scope.as_ref().is_some_and(|scope| {
+                        record.approval.as_ref().is_some_and(|identity| {
+                            identity.receipt == target.receipt && identity.purge_scope == *scope
+                        })
+                    }),
+                )
+            };
+            if closed {
+                continue;
+            }
+            {
+                let record = state.windows.get_mut(&key).expect("window exists");
+                if exact {
+                    if record.state != WindowState::Concealed {
+                        record.active = None;
+                        record.candidate = None;
+                        record.host_ready = false;
+                        record.state = WindowState::Concealed;
+                        let _ = record.bump_generation();
+                        events.push(state.push_event(key, WindowEventReason::Forget));
+                        continue;
+                    }
+                } else if !matches!(record.state, WindowState::Concealed | WindowState::Changed) {
+                    record.candidate = None;
+                    record.state = WindowState::Paused;
+                    let _ = record.bump_generation();
+                    events.push(state.push_event(key, WindowEventReason::Suspended));
+                }
+            }
+        }
+        events
+    }
+
+    /// Synchronously fence every window bound/claimed to an approval action
+    /// before explicit D012 Forget or proven revocation. Records a permanent
+    /// action fence so late/new candidates for that action cannot install.
+    pub(crate) fn fence_forget_action(&self, action: Uuid) -> Vec<WindowEvent> {
+        let mut state = self.inner.lock().expect("scoped host registry");
+        state.forgotten_actions.insert(action);
+        let keys: Vec<Uuid> = state
+            .windows
+            .iter()
+            .filter_map(|(key, record)| {
+                (record.binding.action == action
+                    || record
+                        .approval
+                        .as_ref()
+                        .is_some_and(|identity| identity.receipt.action == action))
+                .then_some(*key)
+            })
+            .collect();
+        let mut events = Vec::new();
+        for key in keys {
+            let (should_emit, scope) = {
+                let record = state.windows.get_mut(&key).expect("window exists");
+                if matches!(record.state, WindowState::Closed | WindowState::Concealed) {
+                    (
+                        false,
+                        record
+                            .approval
+                            .as_ref()
+                            .map(|identity| identity.purge_scope.clone()),
+                    )
+                } else {
+                    let scope = record
+                        .approval
+                        .as_ref()
+                        .map(|identity| identity.purge_scope.clone());
+                    record.active = None;
+                    record.candidate = None;
+                    record.host_ready = false;
+                    record.state = WindowState::Concealed;
+                    let _ = record.bump_generation();
+                    (true, scope)
+                }
+            };
+            if let Some(scope) = scope
+                && !state
+                    .forgotten_scopes
+                    .iter()
+                    .any(|forgotten| forgotten == &scope)
+            {
+                state.forgotten_scopes.push(scope);
+            }
+            if should_emit {
+                events.push(state.push_event(key, WindowEventReason::Forget));
+            }
         }
         events
     }
@@ -748,11 +996,13 @@ impl ScopedHostRegistry {
         for key in keys {
             {
                 let record = state.windows.get_mut(&key).expect("window exists");
+                let action = record.binding.action;
                 record.active = None;
                 record.candidate = None;
                 record.host_ready = false;
                 record.state = WindowState::Concealed;
                 let _ = record.bump_generation();
+                state.forgotten_actions.insert(action);
             }
             events.push(state.push_event(key, WindowEventReason::Forget));
         }
