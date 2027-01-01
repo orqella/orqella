@@ -1676,3 +1676,68 @@ stream/WebSocket cancellation between validation and actual I/O, and no
 listener/proxy/window bridge/UI/exact-scope conceal completion. The next batch
 must add those; this registry only coordinates future JS Kit CAS and does not
 replace Core recovery/checkpoint/CAS.
+
+## 31 December 2026 — native scoped material resolver + dispatch gate prerequisite
+
+This local batch follows accepted registry commit `d16fca6` and changes only
+`scoped_host/dispatch.rs` (new), the existing `scoped_host/{mod,lease}.rs`
+registry wiring/error/test updates, and this progress record. No listener,
+HTTP/socket proxy, WebKit/JS bridge, UI, public API, Kit/Website/pin or release
+change is added.
+
+`ScopedHostRegistry::begin_dispatch` atomically resolves native-only material
+and registers a generation-bound cancellable `DispatchPermit` after async
+coordinator authority validation and short-lock window/operation/lease
+generation/role/state/expiry/revision checks. `NativeLeaseMaterial` is
+non-Clone/non-Serialize/Debug-redacted with no raw cookie getter: only the
+crate-private `with_native_headers` builder callback can apply the exact
+page-host/cookie pair (transient ephemeral request construction contract, drop
+request/headers on cancel/failure; no guaranteed memory zeroization claim).
+`DispatchPermit` exposes pre-send/pre-response-delivery checks, `with_material`,
+`wait_cancelled` (owned watch/deadline future, no spawned timer task), best-effort
+material drop, and Drop deregistration; permits are capped at 256 per window.
+Candidate proof permits use an enum-only read-only endpoint/method allowlist
+(`/__orqella/session`, `/api/v1/info`, `/api/v1/nodes/local/modules`,
+`/api/v1/views/recovery`, `/api/v1/views/module/recovery`) with exact candidate
+revision; candidate cannot issue ActiveHost/ActiveModule permits. Active
+Host/Module role mismatches and active wrong revisions are rejected.
+
+Every generation bump publishes through a per-window `tokio::sync::watch`
+channel, so Suspend/candidate prepare/Forget/profile/close/expiry promptly
+cancel accepted permits; in-memory controlled send/delivery/socket loops stop
+and deliver no late chunk. Honest linearization: a fence before acceptance
+prevents start; accepted in-flight I/O is canceled best-effort and cannot replay
+or expose late results, but bytes already handed to the OS cannot be rolled
+back and no zero-byte-after-send claim is made. Active-only expiry cancels stale
+candidate permits while the valid candidate remains freshly authorizable and
+activatable. Idle deadline wait, aborted idle task, and dropped-registry cleanup
+are covered without task leaks.
+
+Critical combined-owner contract (documented in API docs and here; standalone
+modules are NOT production wired): after permit acceptance, permit checks only
+observe registry fences/deadlines, not coordinator authority per send. Any
+coordinator authority transition (Forget/retirement/revocation reconciliation,
+profile/installation/connection identity change, expiry) MUST synchronously call
+the matching registry fence before continued dispatch or purge/network work:
+observe authority change → synchronously fence registry → generation watch
+cancels permits/material → no new dispatch until fresh identity/proof/
+authorization/activation. No actual HTTP proxy/builder or production wiring is
+claimed.
+
+Verification (logs `/tmp/opencode/native-scoped-dispatch*`):
+
+- `scoped_host::dispatch::tests`: **10 passed** (real sealed-proof leases from
+  isolated fake-daemon fixture + controlled in-memory tasks/channels only; no
+  simulated real network). Parent independently ran **17 scoped tests** on the
+  previous reviewed revision.
+- Full `scoped_host::` suite: **20 passed**.
+- `cargo fmt --all --check` and strict workspace Clippy
+  (`cargo clippy --workspace --all-targets -- -D warnings`) passed.
+- Full `cargo test --workspace` in `client`: **185 passed, 0 failed, 5 ignored**.
+  No push/release/paid CI/subagent/service restart/user data/keychain/daemon
+  changes or leftover background job.
+
+Next integration boundary: actual production native HTTP/SSE/WebSocket transport
+implementation (listener/proxy/WebKit bridge) and a combined owner wiring the
+synchronous coordinator-authority→registry-fence order are still absent; body/
+path/method validation beyond the candidate enum allowlist remains caller work.

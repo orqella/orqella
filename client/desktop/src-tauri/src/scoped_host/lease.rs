@@ -391,6 +391,7 @@ pub(crate) enum ScopedHostError {
     ProfileChanged,
     RequestDenied,
     ScopeForgotten,
+    DispatchLimit,
     Authority(CoordinatorError),
 }
 
@@ -425,6 +426,7 @@ impl fmt::Display for ScopedHostError {
             Self::ProfileChanged => f.write_str("scoped profile or installation changed"),
             Self::RequestDenied => f.write_str("scoped request is not allowed in this state"),
             Self::ScopeForgotten => f.write_str("scoped approval purge scope is already forgotten"),
+            Self::DispatchLimit => f.write_str("scoped dispatch permit limit reached"),
             Self::Authority(error) => write!(f, "scoped lease authority rejected: {error}"),
         }
     }

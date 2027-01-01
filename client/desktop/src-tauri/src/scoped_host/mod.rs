@@ -4,6 +4,7 @@
 //! parallel checkpoint/CAS state machine.
 #![allow(dead_code)]
 
+pub(crate) mod dispatch;
 mod lease;
 
 use crate::approval_coordinator::{
@@ -11,9 +12,10 @@ use crate::approval_coordinator::{
 };
 use crate::scoped_approvals::{ApprovalError, PurgeScope};
 use lease::{CandidateSlot, LeaseIdentity, SealedLeaseSlot};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
+use tokio::sync::watch;
 use uuid::Uuid;
 
 pub(crate) use lease::{
@@ -33,20 +35,25 @@ struct WindowRecord {
     operation_generation: u64,
     next_lease_generation: u64,
     last_event: Option<WindowEvent>,
+    cancel_tx: watch::Sender<u64>,
+}
+
+impl WindowRecord {
+    fn bump_generation(&mut self) -> u64 {
+        self.operation_generation = self.operation_generation.saturating_add(1);
+        let _ = self.cancel_tx.send_replace(self.operation_generation);
+        self.operation_generation
+    }
 }
 
 struct RegistryState {
     windows: BTreeMap<Uuid, WindowRecord>,
     events: Vec<WindowEvent>,
     forgotten_scopes: Vec<PurgeScope>,
+    dispatch_permits: BTreeMap<Uuid, BTreeSet<Uuid>>,
 }
 
 impl RegistryState {
-    fn next_generation(record: &mut WindowRecord) -> u64 {
-        record.operation_generation = record.operation_generation.saturating_add(1);
-        record.operation_generation
-    }
-
     fn push_event(&mut self, key: Uuid, reason: WindowEventReason) -> WindowEvent {
         let record = self.windows.get_mut(&key).expect("window exists");
         let dom_retained = record.ever_active
@@ -94,7 +101,7 @@ impl RegistryState {
             record.candidate = None;
         }
         record.state = WindowState::Paused;
-        Self::next_generation(record);
+        let _ = record.bump_generation();
         self.push_event(key, WindowEventReason::LeaseExpired);
         true
     }
@@ -106,7 +113,7 @@ impl RegistryState {
             record.candidate = None;
             record.host_ready = false;
             record.state = WindowState::Changed;
-            Self::next_generation(record);
+            let _ = record.bump_generation();
         }
         self.push_event(key, reason)
     }
@@ -139,7 +146,7 @@ impl RegistryState {
                 record.host_ready = false;
             }
             record.state = state;
-            Self::next_generation(record);
+            let _ = record.bump_generation();
         }
         let event = self.push_event(key, reason);
         (event, authority_error_to_host(error.clone()))
@@ -226,8 +233,8 @@ fn authority_error_to_host(error: CoordinatorError) -> ScopedHostError {
 /// transitions/snapshots; async authority validation always runs after the
 /// lock is released and rechecks a captured generation before committing.
 pub(crate) struct ScopedHostRegistry {
-    inner: Mutex<RegistryState>,
-    clock: Box<dyn Fn() -> Instant + Send + Sync>,
+    inner: Arc<Mutex<RegistryState>>,
+    clock: Arc<dyn Fn() -> Instant + Send + Sync>,
 }
 
 impl Default for ScopedHostRegistry {
@@ -243,12 +250,13 @@ impl ScopedHostRegistry {
 
     pub(crate) fn with_clock(clock: impl Fn() -> Instant + Send + Sync + 'static) -> Self {
         Self {
-            inner: Mutex::new(RegistryState {
+            inner: Arc::new(Mutex::new(RegistryState {
                 windows: BTreeMap::new(),
                 events: Vec::new(),
                 forgotten_scopes: Vec::new(),
-            }),
-            clock: Box::new(clock),
+                dispatch_permits: BTreeMap::new(),
+            })),
+            clock: Arc::new(clock),
         }
     }
 
@@ -269,6 +277,7 @@ impl ScopedHostRegistry {
         if state.windows.contains_key(&key) {
             return Err(ScopedHostError::WindowExists);
         }
+        let (cancel_tx, _) = watch::channel(1);
         let record = WindowRecord {
             intent: window_intent,
             binding,
@@ -281,6 +290,7 @@ impl ScopedHostRegistry {
             operation_generation: 1,
             next_lease_generation: 0,
             last_event: None,
+            cancel_tx,
         };
         state.windows.insert(key, record);
         state.push_event(key, WindowEventReason::Created);
@@ -375,7 +385,7 @@ impl ScopedHostRegistry {
                     record.candidate = None;
                     record.host_ready = false;
                     record.state = WindowState::Concealed;
-                    RegistryState::next_generation(record);
+                    let _ = record.bump_generation();
                     let _ = state.push_event(key, WindowEventReason::Forget);
                 }
                 return Err(ScopedHostError::ScopeForgotten);
@@ -440,11 +450,11 @@ impl ScopedHostRegistry {
         }
         if now >= lease_arc.lease_expires_at() {
             record.state = WindowState::Paused;
-            RegistryState::next_generation(record);
+            let _ = record.bump_generation();
             let _ = state.push_event(key, WindowEventReason::LeaseExpired);
             return Err(ScopedHostError::LeaseExpired);
         }
-        let attempt_generation = RegistryState::next_generation(record);
+        let attempt_generation = record.bump_generation();
         record.next_lease_generation = record.next_lease_generation.saturating_add(1);
         let lease_generation = record.next_lease_generation;
         record.candidate = Some(CandidateSlot::new(
@@ -485,7 +495,7 @@ impl ScopedHostRegistry {
         }
         record.candidate = None;
         record.state = WindowState::Paused;
-        RegistryState::next_generation(record);
+        let _ = record.bump_generation();
         Ok(state.push_event(key, WindowEventReason::Suspended))
     }
 
@@ -622,7 +632,7 @@ impl ScopedHostRegistry {
         ));
         record.ever_active = true;
         record.state = WindowState::Active;
-        RegistryState::next_generation(record);
+        let _ = record.bump_generation();
         let reason = if initial_activation {
             WindowEventReason::InitialActivated
         } else {
@@ -680,7 +690,7 @@ impl ScopedHostRegistry {
             }
             HostCasOutcome::Authorized => unreachable!(),
         };
-        RegistryState::next_generation(record);
+        let _ = record.bump_generation();
         Ok(state.push_event(key, reason))
     }
 
@@ -706,7 +716,7 @@ impl ScopedHostRegistry {
                 record.candidate = None;
                 record.host_ready = false;
                 record.state = WindowState::Changed;
-                RegistryState::next_generation(record);
+                let _ = record.bump_generation();
             }
             events.push(state.push_event(key, WindowEventReason::ProfileChanged));
         }
@@ -742,7 +752,7 @@ impl ScopedHostRegistry {
                 record.candidate = None;
                 record.host_ready = false;
                 record.state = WindowState::Concealed;
-                RegistryState::next_generation(record);
+                let _ = record.bump_generation();
             }
             events.push(state.push_event(key, WindowEventReason::Forget));
         }
@@ -766,7 +776,7 @@ impl ScopedHostRegistry {
         record.candidate = None;
         record.host_ready = false;
         record.state = WindowState::Closed;
-        RegistryState::next_generation(record);
+        let _ = record.bump_generation();
         Ok(state.push_event(key, WindowEventReason::Closed))
     }
 
