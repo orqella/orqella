@@ -2401,3 +2401,96 @@ Verification:
   `aed40f214d4180d12af9c5cf8228fdf20fca42894d442c3d5708cdc9b44e77e4`.
 
 Next: public Dashboard UI integration in a separate batch using this contract.
+
+## 1 January 2027 — Dashboard remembered-module UI integration and local Shell Kit 0.1.13 (uncommitted)
+
+This Core integration embeds the accepted Dashboard remembered-module UI and
+records the local Shell Kit 0.1.13 boundary fixes and reproducible package
+attestations. It is a local-only integration batch: no push, tag, release,
+deployment, signed-kit fabrication, paid CI, user data/keychain mutation,
+service restart or subagent delegation occurred.
+
+Boundary defects found during exact integration and fixed locally:
+
+- Core `a8dc18638b006bdbd87dcfffa85d4d21f4cf2dea` adds the official
+  `OrqellaRemembered` host global name `Remembered` to the Shell Kit
+  conformance boundary allowlist (`shell-kit/conformance/boundaries.mjs`) and
+  its focused boundary test. `node --test
+  shell-kit/conformance/boundaries.test.mjs` passed **2 tests**.
+- Dashboard `2985a1289ee2059257ea30606178057d05ccdb2d` replaces computed
+  adapter-method access in `js/remembered.js` with explicit per-method
+  `typeof adapter.remembered... === "function"` checks rejected by the
+  official boundary lint, and updates its static consumer-contract test.
+- Dashboard `6fb45b004adeda6cfc7912ddb680a0b03be2e77c` pins source Kit revision
+  `a8dc186` in `tests/platform.json`, refreshes the embedded official
+  attestation/package lock and docs, and keeps the worktree clean. Reviewed
+  attestation hashes: `tests/platform.json`
+  `0e90f3badb555d79ac4279baf9379bfbe5ad0305eb923d96d70d72bc29f2c403`,
+  `tests/connect-report.json`
+  `c09d80e42d8a343d78d7fe7d23c8c19581b7b4129a01b2336fb11d6e86ca1279`,
+  `kit.lock.json`
+  `102bd22c8b5212a5001fd95dccd55f9642f62cb2dd5a1638950ed07e41de36a4`,
+  `PLATFORM_DEMULSIFICATION.md`
+  `b2163c015839711c7be927b49b06d03f4fe140c4f402b24cc56250e96a25f1ad`.
+  The exact clean Dashboard candidate check against Core `a8dc186` passed
+  **257 tests, 0 failed, 0 skipped**, release rehearsal with Minisign 2.0.1,
+  official package-boundary check and 33 browser scenarios (including
+  Connect); log `/tmp/opencode/d013-dashboard-check-candidate-final.log`.
+
+Core embeds Dashboard attestation `6fb45b0` through the existing `web`
+submodule/worktree workflow. Official packaged outputs rebuilt from Core
+`web` at `6fb45b0` byte-match the Dashboard candidate:
+
+- Shell Kit `0.1.13` source-derived local archive (twice deterministic):
+  compressed
+  `8701ee7d523967ddae5ff53ad67cb1af1eed2d33f44839a987a8b3a4519a8ee6`,
+  uncompressed tar
+  `0b05d8f2c672fd827c00501f20098573fe7f0aa709d585150cd97968ed7616ea`.
+  **Local source-derived unsigned Kit, not a published/signed release.**
+  Published `0.1.11` baseline archive
+  `3f016cd86645e1bbba3574a15779f88f12853ae1b855f8db8565fa9707f585d1`
+  remains the verified Minisign-signed release; local `0.1.12` archive
+  `308a7159bc8ec77d8f54af5c80b385e1720ccdd73ba6028348f3539e277eb7ea`
+  is a previously reviewed local artifact, not a signed release.
+- Official Dashboard `0.10.3` package: archive
+  `1e7f1a86bbebcfc4e2fc15f695632d2fe31568ced582430d7db45a7e099d1a68`,
+  manifest
+  `3b7782611e9341da69df6ecda5b3dadc426320d1a87a9470ef537407c7ab10cc`,
+  tree
+  `1c71d543da75232d8fb25d7bab3a034d3af82eb4c72d50984e24e5a9917fadeb`.
+- Atlas `0.1.6` with sourceKit `0.1.13` (twice deterministic): archive
+  `6fa5848b499d222f866f86c6f5ffe04131df47ddcba9c81a9de2059a16f40f24`,
+  manifest
+  `1f503a65ab39c2569bee6f12723aa786c92687ea1764d9c4b089646e22667140`,
+  tree
+  `3dcf3438bdf7d89b85a6776dac1cedf4d0bdae0b0ebb020d48b2b2385aa22ece`.
+
+Verification:
+
+- Core shell-kit/archive/contract comparison checks passed: `node --test
+  tests/shell-kit-archive.test.mjs contracts/shell/adapters.test.mjs
+  contracts/shell/remembered-modules.test.mjs` **9 passed**; Kit `0.1.13`
+  compare against authentic local `0.1.12` extraction passed; `bash
+  tests/shell-kit-release.sh` passed with Minisign 2.0.1.
+- New real Linux Desktop WebKit remembered-module journey
+  (`tests/desktop-remembered-modules.sh`) passes in an isolated disposable
+  bwrap/Sway/WebKit/gnome-keyring environment against the source-matched
+  release daemon, rebuilt Desktop executable and official package. It drives
+  the actual Dashboard UI through explicit Remember review/confirm, keyring
+  storage, Home activation opening then focusing an existing native window
+  without a new renewal grant, independent duplicate window/draft, duplicate
+  close vs Home-close lifetime, closing every native window without revoking,
+  exact Forget offline-pending (blocked revoke through an internal logging
+  proxy) with real keyring credential removal and cleared live-window draft,
+  and explicit Retry Forget completing to revoked/forgotten history with no
+  Retry action. No host daemon, keychain, display, session bus or user data
+  was touched.
+- Website and Mobile canonical consumer pins are refreshed in their own local
+  commits against this Core revision (uncompressed Kit tar, official Kit lock,
+  official manifest, Atlas manifest and Mobile installed official archive);
+  their exact clean gates and full Website Python suite are recorded in
+  `/tmp/opencode/native-launch-integration-result.md`.
+- D011 remains a genuine blocker: no signed public Shell Kit `0.1.13` release
+  exists, and signed consumer `scripts/verify-kit.sh` CI is not bypassed or
+  fabricated. Existing unchanged full native Core test count (317 passed/8
+  ignored) was not rerun.
