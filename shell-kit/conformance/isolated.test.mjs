@@ -60,7 +60,8 @@ test("isolated surfaces: target CSP, duplicate cards, worker and inline nested d
     import { createSession } from "./kit.js";
     import { mount } from "./surfaces.js";
     import { themeAdmin } from "./admin.js";
-    const hub = createSession();
+    const nativeFetch = globalThis.fetch.bind(globalThis), NativeSocket = globalThis.WebSocket;
+    const hub = createSession({ transport: nativeFetch });
     await hub.connect();
     const themes = themeAdmin(hub);
     let catalog = await themes.catalog();
@@ -71,12 +72,28 @@ test("isolated surfaces: target CSP, duplicate cards, worker and inline nested d
     };
     const nodes = await hub.nodes();
     window.views = [];
+    window.viewRequests = [];
+    globalThis.fetch = () => { throw new Error("Unbound module fetch"); };
+    globalThis.WebSocket = class { constructor() { throw new Error("Unbound module socket"); } };
     for (const id of ["local", "peer", "peer"]) {
       const node = nodes.find(n => n.id === id);
       const [module] = await hub.target(id).modules();
       const root = document.createElement("section");
       document.querySelector("main").append(root);
+      const slot = views.length;
+      const transport = {
+        fetch(path, init) {
+          viewRequests.push({ slot, path });
+          return nativeFetch(path, init);
+        },
+        socket(path, protocols) {
+          const url = new URL(path, location.href);
+          url.protocol = "ws:";
+          return new NativeSocket(url, protocols);
+        },
+      };
       views.push(mount(root, { hub, node, module, surface: "overview", theme: theme(),
+        transport,
         onEvent(e) {
           if (["loading", "ready", "timeout", "closed", "error", "replaced", "paused", "resumed"].includes(e.type)) root.dataset.phase = e.type;
         } }));
@@ -105,6 +122,8 @@ test("isolated surfaces: target CSP, duplicate cards, worker and inline nested d
     await hub.unlock(page);
     try {
       await page.waitForFunction(() => document.querySelectorAll("section[data-phase=ready]").length === 3);
+      const paths = await page.evaluate(() => viewRequests);
+      for (const slot of [0, 1, 2]) assert.ok(paths.some(item => item.slot === slot && item.path.endsWith("/m/sample/overview")));
       assert.equal(policies.size, 3);
       for (const [index, version] of ["1.0.0", "2.0.0", "2.0.0"].entries()) {
         const frame = page.locator("section").nth(index).frameLocator("iframe");

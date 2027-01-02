@@ -6,7 +6,27 @@ use crate::shells::{
 
 pub(super) fn controller(recovery: bool) -> Response {
     let html = include_str!("../assets/control.html")
-        .replace("{{mode}}", if recovery { "recovery" } else { "boot" });
+        .replace("{{mode}}", if recovery { "recovery" } else { "boot" })
+        .replace(
+            "{{presentation}}",
+            if recovery { "recovery" } else { "opening" },
+        )
+        .replace(
+            "{{title}}",
+            if recovery {
+                "Shells and recovery"
+            } else {
+                "Opening Orqella"
+            },
+        )
+        .replace(
+            "{{status}}",
+            if recovery {
+                "Checking access…"
+            } else {
+                "Connecting to your workspace…"
+            },
+        );
     ([
         (header::CACHE_CONTROL, "no-store"),
         (header::REFERRER_POLICY, "no-referrer"),

@@ -5,8 +5,19 @@ const pin = "studio\0sample";
 const dashboard = { id: "work", name: "Work", visible: { sample: false, "studio:sample": true } };
 const layout = { order: ["studio:sample", "sample"], columns: 2 };
 const launch = { host: "demo.orqella.localhost", mount: "demo", node: "local", handoff: true };
+const appDestination = { host: launch.host, mount: "demo", node: "local", title: "Demo",
+  url: "http://demo.orqella.localhost:9477/", expected: { machine: "desk", binding: digest } };
 const review = { node: "studio", review: digest };
+const approvalReceipt = { installation: revision, id: revision, generation: revision, action: revision };
 export const examples = {
+  "approvals.review": [{ machine: "studio", destination: { kind: "module", id: "sample" }, device: revision, action: revision, label: "Editor" },
+    { machine: "studio", destination: { kind: "module", id: "sample" }, label: "Editor" }],
+  "approvals.commit": [{ review: revision, credential: "A".repeat(43) }, { review: revision, credential: "short" }],
+  "approvals.revoke": [approvalReceipt, { id: revision }],
+  "views.moduleEntry": [{ target: { node: "local", machine: "desk", module: "sample" }, path: "/" }, { path: "/" }],
+  "views.moduleConsume": [{ target: { node: "local", machine: "desk", module: "sample" }, code: "synthetic" }, { code: "synthetic" }],
+  "views.moduleRecovery": [{ target: { node: "local", machine: "desk", module: "sample" }, expected: { instance: revision, grants: {} } }, { target: { node: "local" } }],
+  "views.signOut": [{}, { unexpected: true }],
   "products.publisher": [{ product: "org.example.atlas", repository: "example/atlas", key: digest }, { repository: "example/atlas" }],
   "products.update": [{ revision, apply_manifest: digest }, { revision, apply_manifest: digest, repair_generation: revision }],
   "products.change": [{ revision, change: { action: "rollback", key: digest, generation: revision } },
@@ -20,6 +31,8 @@ export const examples = {
     { action: "restore", id: "sample", snapshot: "a", preview: true, confirmation: digest }],
   "nodes.workshop": [{ action: "apply", id: revision, digest }, { action: "apply", id: revision }],
   "apps.access": [launch, { ...launch, path: "/" }],
+  "apps.entry": [{ node: "local", mount: "demo", machine: "desk", path: "/" }, { node: "local", mount: "demo" }],
+  "apps.consume": [{ code: "synthetic", node: "local", mount: "demo", machine: "desk" }, { code: "synthetic" }],
   "instances.resolve": [{ node: "local", module: "sample", action: "pick", instance: revision, grants: {} }, { action: "pick" }],
   "instances.access": [{ machine: "studio", module: "sample", action: "review" }, { machine: "studio", module: "sample", action: "save", members: {} }],
   "pages.access": [{ machine: "studio", node: "local", module: "example.probe" },
@@ -110,6 +123,19 @@ const check = { ok: true, available: true, review: digest, current: "1.0.0", lat
 const direct = { installed: true, enabled: true, running: true, serve_configured: true,
   serve_url: "https://studio.example:9443", peers: [], error: null };
 export const responses = {
+  "approvals.list": [{ approvals: [] }, { approvals: [{}] }],
+  "approvals.review": [{ review: revision, action: revision, device: revision, machine: "studio",
+    destination: { kind: "module", id: "sample" }, resource: { name: "Sample", permissions: ["storage"] }, expires_in_secs: 120 }, { review: revision }],
+  "approvals.commit": [{ receipt: approvalReceipt }, { receipt: { id: revision } }],
+  "approvals.revoke": [{ ok: true }, { ok: false }],
+  "views.moduleEntry": [{ code: "synthetic", expires_in_secs: 30 }, { code: "synthetic" }],
+  "views.moduleConsume": [{ path: "/?session=example", binding: { instance: revision, resume: null, version: "1.0.0", permissions: digest, grants: {} } }, { path: "/" }],
+  "views.moduleRecovery": [{ owner: digest, binding: digest }, { owner: "invalid" }],
+  "views.recoveryStatus": [{ owner: digest }, { owner: "invalid" }],
+  "views.signOut": [{ ok: true }, { ok: false }],
+  "apps.destination": [appDestination, { ...appDestination, expected: {} }],
+  "apps.entry": [{ code: "synthetic", expires_in_secs: 30 }, { code: "synthetic" }],
+  "apps.consume": [{ ...appDestination, path: "/work", handoff: "/login" }, { ...appDestination, expected: null }],
   "dashboards.copy": [{ destination: "studio", preview: true, name: "Work", saved: null, dropped: [],
     review: { destination: "studio", revision: 1, matching: [], omitted: [], cards: ["system"] } }, { preview: true }],
   "themes.preview": [{ id: "blue", css: ":root{}", scheme: "dark" }, { id: "blue" }],

@@ -72,6 +72,31 @@ navigation is unchanged.
 
 ## Shell bundles
 
+The platform-demulsification branch also embeds a module, board and forwarded-app
+[Surface Host](platform-demulsification/SURFACE_HOST.md) at
+`/__orqella/view/v1`. It opens independently of the selected dashboard or Focus.
+The versioned destination descriptor includes the expected hub identity;
+authorization still uses the existing session and module checks. The complete
+destination feature is not advertised while remaining host services and
+standalone renewal remain under development.
+
+Module detail also exposes `approval_continuity`: a freshly checked comparison
+identity for remembered scoped access. Unlike document/draft continuity, it can
+survive a managed same-publisher signed update with unchanged reviewed authority.
+It conveys no access itself; see the [renewal contract](platform-demulsification/RENEWAL.md).
+
+The local `ApprovalStore` persists scoped device/destination approvals separately
+from sessions and content backups. Reconstructed approval leases expire after
+five minutes and end on revocation. Session-bound HTTP reviews and independently
+authenticated renewal reconstruct local module pages and board cards with current
+grant IDs, and forwarded apps with current mount bindings, using
+`AccessLease::Scoped` rather than a Home session. The store alone never authorizes
+a route. The isolated browser preview has transactional owner storage, explicit
+enrollment UI and separate Home/renewal transports. Its network bridge binds TLS
+to the saved authorized node; an independent identity endpoint checks the machine
+and approval-store installation before credential use. Native owner integration,
+remote-resource reconstruction and standalone work routing remain under development.
+
 Dashboard shells are privileged static applications. The daemon embeds the
 official [`orqella-shell`](https://github.com/orqella/orqella-shell) from the
 `web/` submodule for recovery. Independently released products coexist:
@@ -93,6 +118,11 @@ before fetching the inventory. It resolves an allowed, hub-scoped client
 preference or the hub default. Launch checks the registry revision, approval
 and verified snapshot. A CLI install is visible without restarting the daemon;
 an already open document retains its own content-addressed assets.
+
+Normal launch initially presents one opening canvas, with optional help, rather
+than the recovery controls. Sign-in requirements and launch failures reveal
+their actionable state in that same document. Explicit recovery still opens
+the chooser directly. Presentation does not skip session or generation checks.
 
 The daemon serves every product on the same listener and controls sessions,
 grants, routing, verified files, platform assets and durable data. A dashboard

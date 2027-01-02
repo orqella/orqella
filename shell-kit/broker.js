@@ -9,6 +9,23 @@ export function cleanModuleInnerPath(value) {
 const MAX_BODY = 32 * 1024 * 1024;
 const MAX_ASSET = MAX_BODY / 2;
 
+// A transport is bound by the trusted host, never by a module message. Its
+// paths remain subject to the same module/machine filters as ordinary fetch.
+const browserTransport = Object.freeze({
+  fetch: (path, options) => fetch(path, options),
+  socket(path, protocols) {
+    const url = new URL(path, location.href);
+    url.protocol = location.protocol === "https:" ? "wss:" : "ws:";
+    return new WebSocket(url.toString(), protocols);
+  },
+});
+function transportFor(value = browserTransport) {
+  if (typeof value?.fetch !== "function" || typeof value?.socket !== "function") {
+    throw new Error("Invalid module transport");
+  }
+  return Object.freeze({ fetch: value.fetch.bind(value), socket: value.socket.bind(value) });
+}
+
 // Content-Length can be absent or refer to compressed bytes. Stop reading as
 // soon as the decoded size exceeds the budget, including chunked responses.
 async function readBytes(response, max) {
@@ -53,7 +70,7 @@ function moduleDocumentPath(module, surface, path) {
   return `${prefix}${inner}`;
 }
 
-async function fetchModuleDocument(module, surface, path, signal) {
+async function fetchModuleDocument(module, surface, path, signal, transport = browserTransport) {
   const target = moduleDocumentPath(module, surface, path);
   const prefix = module.remote_node
     ? `/n/${encodeURIComponent(module.remote_node)}/m/${encodeURIComponent(module.id)}`
@@ -65,7 +82,7 @@ async function fetchModuleDocument(module, surface, path, signal) {
   if (resolved.pathname !== prefix && !resolved.pathname.startsWith(`${prefix}/`)) {
     throw new Error("module path left its origin scope");
   }
-  const response = await fetch(target, {
+  const response = await transport.fetch(target, {
     signal,
     credentials: "same-origin",
     cache: "no-store",
@@ -94,8 +111,8 @@ function moduleAssetTarget(module, baseHref, value) {
   return brokerTargetPath(module, resolved.pathname + resolved.search);
 }
 
-async function fetchBundleAsset(target, signal) {
-  const response = await fetch(target, {
+async function fetchBundleAsset(target, signal, transport) {
+  const response = await transport.fetch(target, {
     signal,
     credentials: "same-origin",
     cache: "no-store",
@@ -148,8 +165,8 @@ async function inlineCss(css, cssBase, module, assetFor, depth = 0, seen = new S
 }
 
 async function bundleModuleDocument(module, surface, path, options = {}) {
-  const { signal } = options;
-  let html = await fetchModuleDocument(module, surface, path, signal);
+  const { signal, transport = browserTransport } = options;
+  let html = await fetchModuleDocument(module, surface, path, signal, transport);
   const baseMatch = html.match(/<base\b[^>]*\bhref\s*=\s*(?:"([^"]*)"|'([^']*)')[^>]*>/i);
   const baseHref = baseMatch?.[1] || baseMatch?.[2]
     || (module.remote_node
@@ -175,7 +192,7 @@ async function bundleModuleDocument(module, surface, path, options = {}) {
   const pending = new Map();
   function assetFor(target) {
     if (!pending.has(target)) {
-      pending.set(target, fetchBundleAsset(target, signal).finally(() => pending.delete(target)));
+      pending.set(target, fetchBundleAsset(target, signal, transport).finally(() => pending.delete(target)));
     }
     return pending.get(target);
   }
@@ -383,7 +400,7 @@ async function handleBrokerHttp(entry, message, signal) {
     body = message.body;
   }
   try {
-    const response = await fetch(target, {
+    const response = await entry.transport.fetch(target, {
       method,
       signal,
       headers: brokerHeaders(message.headers),
@@ -415,7 +432,7 @@ async function handleBrokerHttp(entry, message, signal) {
   }
 }
 
-function openBrokerSocket(entry, message) {
+async function openBrokerSocket(entry, message) {
   const id = String(message.id || "");
   const target = brokerWsTargetPath(entry.module, message.path || "");
   function reject() {
@@ -438,28 +455,56 @@ function openBrokerSocket(entry, message) {
   const existing = entry.sockets.get(id);
   if (existing) {
     entry.sockets.delete(id);
-    try { existing.close(1000, "replaced"); } catch (_) {}
+    try { existing.abort(); } catch (_) {}
   }
   if (entry.sockets.size >= 32) {
     return reject();
   }
   let socket;
+  const controller = new AbortController();
+  const pending = {
+    get readyState() { return socket?.readyState ?? 0; },
+    get bufferedAmount() { return socket?.bufferedAmount ?? 0; },
+    send(data) { socket?.send(data); },
+    close(code, reason) {
+      if (socket) { socket.close(code, reason); return; }
+      pending.abort();
+    },
+    abort() {
+      controller.abort();
+      socket?.close();
+      if (!socket && entry.sockets.get(id) === pending) {
+        entry.sockets.delete(id);
+        if (!entry.closed && !entry.paused) entry.port.postMessage({ type: "ws.event", id, event: "close", code: 1006, clean: false });
+      }
+    },
+  };
+  entry.sockets.set(id, pending);
+  const signal = controller.signal;
+  const timer = setTimeout(() => pending.abort(), 30000);
   try {
     const protocols = Array.isArray(message.protocols) && message.protocols.length
       ? message.protocols
-      : undefined;
-    socket = protocols ? new WebSocket(url.toString(), protocols) : new WebSocket(url.toString());
+      : [];
+    socket = await entry.transport.socket(url.pathname + url.search, protocols, { signal });
+    if (signal.aborted || entry.closed || entry.paused || entry.sockets.get(id) !== pending) {
+      socket.close();
+      return;
+    }
   } catch (_) {
-    return reject();
-  }
-  socket.binaryType = "arraybuffer";
-  entry.sockets.set(id, socket);
-  socket.onopen = () => {
-    if (entry.closed || entry.sockets.get(id) !== socket) return;
+    if (entry.sockets.get(id) === pending) {
+      entry.sockets.delete(id);
+      if (!entry.closed && !entry.paused) reject();
+    }
+    return;
+  } finally { clearTimeout(timer); }
+  if ("binaryType" in socket) socket.binaryType = "arraybuffer";
+  socket.addEventListener("open", () => {
+    if (entry.closed || entry.paused || entry.sockets.get(id) !== pending) return;
     entry.port.postMessage({ type: "ws.event", id, event: "open", protocol: socket.protocol });
-  };
-  socket.onmessage = (event) => {
-    if (entry.closed || entry.sockets.get(id) !== socket) return;
+  });
+  socket.addEventListener("message", (event) => {
+    if (entry.closed || entry.paused || entry.sockets.get(id) !== pending) return;
     if ((typeof event.data === "string" ? new TextEncoder().encode(event.data).length : event.data.byteLength) > MAX_BODY) {
       socket.close(4009, "Receive limit reached");
       return;
@@ -475,15 +520,15 @@ function openBrokerSocket(entry, message) {
         data: base64FromBytes(new Uint8Array(event.data)),
       });
     }
-  };
-  socket.onerror = () => {
-    if (entry.closed || entry.sockets.get(id) !== socket) return;
+  });
+  socket.addEventListener("error", () => {
+    if (entry.closed || entry.paused || entry.sockets.get(id) !== pending) return;
     entry.port.postMessage({ type: "ws.event", id, event: "error" });
-  };
-  socket.onclose = (event) => {
-    if (entry.sockets.get(id) !== socket) return;
+  });
+  socket.addEventListener("close", (event) => {
+    if (entry.sockets.get(id) !== pending) return;
     entry.sockets.delete(id);
-    if (entry.closed) return;
+    if (entry.closed || entry.paused) return;
     entry.port.postMessage({
       type: "ws.event",
       id,
@@ -492,7 +537,7 @@ function openBrokerSocket(entry, message) {
       reason: event.reason || "",
       clean: event.wasClean !== false,
     });
-  };
+  });
 }
 
 function nestedPath(module, target) {
@@ -509,10 +554,10 @@ function nestedPath(module, target) {
 
 // Opaque frames cannot present SameSite cookies. The host fetches only the
 // nested HTML. Relative JS/CSS use the daemon's injected base as usual.
-export async function nestedDocument(module, path, signal) {
+export async function nestedDocument(module, path, signal, transport) {
   const inner = nestedPath(module, brokerTargetPath(module, path));
   if (!inner) throw new Error("Invalid nested module path");
-  const html = await fetchModuleDocument(module, "page", inner, signal);
+  const html = await fetchModuleDocument(module, "page", inner, signal, transportFor(transport));
   signal.throwIfAborted();
   const value = input => JSON.stringify(input).replace(/</g, "\\u003c");
   const marker = `<script>window.__ORQELLA_MODULE_URL=${value(moduleDocumentPath(module, "page", inner))};window.__ORQELLA_MODULE_HOST=${value(location.host)};window.__ORQELLA_MODULE_PROTOCOL=${value(location.protocol)};</script>`;
@@ -528,6 +573,7 @@ async function handleBrokerBundle(entry, message, signal) {
     if (!inner) throw new Error("nested module document is not allowed");
     const html = await bundleModuleDocument(entry.module, "page", inner, {
       signal,
+      transport: entry.transport,
       nested: true, origin: entry.origin,
       urlPath: `/m/${encodeURIComponent(entry.module.id)}${inner}`,
     });
@@ -614,7 +660,8 @@ function unavailable(entry, id, bundle) {
 }
 
 /** The parent must match the window and assigned origin before calling receive. */
-export function createModuleBroker({ module, origin, surface, nonce, isCurrent }) {
+export function createModuleBroker({ module, origin, surface, nonce, isCurrent, transport }) {
+  transport = transportFor(transport);
   if (!nonce || !module?.enabled || !origin || origin === location.origin ||
       !/^https?:\/\//.test(origin) || new URL(origin).origin !== origin) {
     throw new Error("Invalid module broker binding");
@@ -625,13 +672,14 @@ export function createModuleBroker({ module, origin, surface, nonce, isCurrent }
   let active;
   function disconnect() {
     if (!active) return;
-    for (const { controller } of active.pending.values()) controller.abort();
-    active.pending.clear();
-    active.port.postMessage({ type: "orqella:module-broker-error", error: "Module disconnected." });
-    active.port.close();
-    for (const socket of active.sockets.values()) socket.close();
-    active.sockets.clear();
+    const previous = active;
     active = null;
+    for (const { controller } of previous.pending.values()) controller.abort();
+    previous.pending.clear();
+    previous.port.postMessage({ type: "orqella:module-broker-error", error: "Module disconnected." });
+    previous.port.close();
+    for (const socket of previous.sockets.values()) socket.abort();
+    previous.sockets.clear();
   }
   function close() {
     closed = true;
@@ -650,7 +698,7 @@ export function createModuleBroker({ module, origin, surface, nonce, isCurrent }
     active.pending.clear();
     for (const [id, socket] of active.sockets) {
       active.port.postMessage({ type: "ws.event", id, event: "close", code: 1006, clean: false });
-      socket.close();
+      socket.abort();
     }
     active.sockets.clear();
   }
@@ -660,7 +708,7 @@ export function createModuleBroker({ module, origin, surface, nonce, isCurrent }
     if (message.type === "orqella:module-broker") {
       disconnect();
       const entry = {
-        module, origin, port, sockets: new Map(), pending: new Map(),
+        module, origin, port, transport, sockets: new Map(), pending: new Map(),
         get paused() { return paused; },
         get closed() { return closed || this !== active || !isCurrent(); },
       };
@@ -676,8 +724,8 @@ export function createModuleBroker({ module, origin, surface, nonce, isCurrent }
     bootstrap = controller;
     const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(30000)]);
     const request = message.inline === true
-      ? bundleModuleDocument(module, surface, message.path, { signal, origin })
-      : fetchModuleDocument(module, surface, message.path, signal);
+      ? bundleModuleDocument(module, surface, message.path, { signal, origin, transport })
+      : fetchModuleDocument(module, surface, message.path, signal, transport);
     request.then(html => {
       if (!signal.aborted && isCurrent()) port.postMessage({ type: "orqella:module-document", html });
     }).catch(() => {

@@ -21,6 +21,10 @@ const HOST: &str = "orqella.localhost:9477";
 
 static TAILSCALE_BIN_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
+#[cfg(unix)]
+#[path = "http_api/remembered.rs"]
+mod remembered;
+
 struct Harness {
     _root: tempfile::TempDir,
     paths: Paths,
@@ -1231,6 +1235,13 @@ async fn module_lifecycle_serves_assets_enforces_permissions_and_config() {
         .unwrap();
     assert_eq!(hex::decode(resume.as_str().unwrap()).unwrap().len(), 32);
     assert!(modules[0].get("resume_id").is_none());
+    let recovery = peer_modules[0]
+        .as_object_mut()
+        .unwrap()
+        .remove("recovery_id")
+        .unwrap();
+    assert_eq!(hex::decode(recovery.as_str().unwrap()).unwrap().len(), 32);
+    assert!(modules[0].get("recovery_id").is_none());
     let mut expected = serde_json::to_value(&harness.state.modules.list()[0]).unwrap();
     let cursor = modules[0]["access_revision"].as_str().unwrap();
     expected["access_revision"] = json!(cursor);

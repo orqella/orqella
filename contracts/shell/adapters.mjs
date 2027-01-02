@@ -17,15 +17,18 @@ const cases = {
   desktop: ["resolveApp", "registerFrame", "fullscreen", "notify", "settings", "openExternal"],
   shortcut: ["createFocusShortcut", "appLauncher"],
   bookmark: ["setFocusTarget"],
-  windowed: ["openApp", "verifiedHandoff", "appWindows"],
+  windowed: ["focusApp", "openApp", "verifiedHandoff", "appWindows"],
+  remembered: ["rememberedModuleViews", "rememberedModuleAvailability", "listRememberedModules",
+    "statusRememberedModule", "reviewRememberedModule", "confirmRememberedModule", "reconcileRememberedModule",
+    "cancelRememberedModule", "openRememberedModule", "forgetRememberedModule", "retryRememberedModuleForget"],
   connect: ["sharedOrigin", "transportId", "basePath", "resolveApp", "documentUrl"],
-  mobile: [...mobile, "resolveApp", "openApp", "verifiedHandoff"],
+  mobile: [...mobile, "resolveApp", "focusApp", "openApp", "verifiedHandoff", "appWindows"],
   simulated: ["requireIsolation", "moduleOriginSuffix"],
 };
 assert.deepEqual(new Set(Object.values(cases).flat()), new Set([...adapter.operations, ...adapter.flags]),
   "New or removed adapter members require an explicit client case");
 
-export function verifyBridge(source, client, enabled = true, nativeView = false, shortcuts = false) {
+export function verifyBridge(source, client, enabled = true, nativeView = false, shortcuts = false, remembered = false) {
   const kind = ["android", "ios"].includes(client) ? "mobile" : client;
   checkSource(client, source, "bridge", adapter);
   const window = new EventTarget();
@@ -45,6 +48,7 @@ export function verifyBridge(source, client, enabled = true, nativeView = false,
   assert.ok(property.value === bridge && !property.writable && !property.configurable, `${client}: replaceable adapter`);
   const expected = [...(kind === "mobile" && !enabled ? mobile : cases[kind])];
   if (kind === "desktop" && nativeView) expected.push(...cases.windowed);
+  if (kind === "desktop" && remembered) expected.push(...cases.remembered);
   if (shortcuts) expected.push(...(kind === "desktop" ? cases.shortcut : cases.bookmark));
   assert.deepEqual(Reflect.ownKeys(bridge).sort(), [...base, ...expected].sort(), `${client}: adapter drift`);
   for (const key of expected) assert.equal(typeof bridge[key] === "function", adapter.operations.includes(key), key);
@@ -57,7 +61,8 @@ export async function checkClient(kind, root) {
   const paths = {
     desktop: ["client/crates/orqella-desktop-gateway/src/adapter.js", "client/crates/orqella-desktop-gateway/src/lib.rs",
       "client/desktop/src-tauri/src/lib.rs", "client/crates/orqella-desktop-gateway/src/app_view.rs",
-      "client/desktop/src-tauri/src/app_view.rs"],
+      "client/desktop/src-tauri/src/app_view.rs", "client/crates/orqella-desktop-gateway/src/remembered_modules.rs",
+      "client/desktop/src-tauri/src/remembered_modules.rs"],
     connect: ["connect/gateway-app-resolver.js", "connect-sw.js", "connect/gateway-core.js"],
     mobile: ["adapter/mobile.js", "android/app/src/main/java/dev/orqella/mobile/MainActivity.kt",
       "ios/OrqellaMobile/ContentView.swift"],
@@ -67,6 +72,9 @@ export async function checkClient(kind, root) {
   if (kind === "desktop") {
     verifyBridge(bridge, kind);
     verifyBridge(bridge.replace("__APP_VIEW__", "yes"), kind, true, true, true);
+    verifyBridge(bridge.replace("__REMEMBERED_MODULE_VIEWS__", "yes"), kind, true, false, false, true);
+    verifyBridge(bridge.replace("__APP_VIEW__", "yes").replace("__REMEMBERED_MODULE_VIEWS__", "yes"),
+      kind, true, true, true, true);
     for (const file of ["control", "open-app", "shortcut", "reconnect"]) {
       const name = `src/assets/${file}.js`;
       checkSource(name, await source(name), "controller", adapter);

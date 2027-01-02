@@ -195,8 +195,9 @@ addresses per hub and refuses to give another app an address already in use.
   and several apps side by side. Reopening the same app on the same machine
   raises its window; a new destination or sign-in opens there. Use **Back**
   (`Alt+Left`) for app history or **Close app** (`Ctrl+W`) to close just
-  that app. Reloading the dashboard, opening Desktop Settings or recovery,
-  and switching hubs close the app windows.
+  that app. Dashboard reload, recovery and closing Home preserve accepted
+  app windows. The native connection stays alive until the last window closes.
+  Disconnect, Quit and confirmed hub switches retire the connection and apps.
 - `F5` or `Ctrl+R` (`Cmd+R` on macOS) reloads the current window.
 - For a blank dashboard, use **Shells and recovery…** in the menu or tray.
   **Open official UI once** bypasses the selected product and development folder.
@@ -216,7 +217,7 @@ addresses per hub and refuses to give another app an address already in use.
   normal connection, never switches hubs from a link and asks before
   replacing an open dashboard. A cold shortcut is consumed once. A running
   client must be showing its main dashboard, not Settings or recovery.
-  Save edits first: switching can close app windows owned by that dashboard.
+  Save dashboard edits before replacing its document.
 - **Settings → Updates** checks the signed release channel and can download,
   install, and relaunch when a release is published.
 

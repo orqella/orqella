@@ -31,6 +31,9 @@ fn local() -> Support {
             "modules.permissions.live",
             "modules.permissions.watch",
             "modules.surfaces.resume",
+            "modules.inventory.identity",
+            "fs.dirs.identity",
+            "apps.destinations.v1",
             "modules.instances",
             "modules.agent.owned-jobs",
             "modules.config.checked",
@@ -61,7 +64,7 @@ pub(super) fn platform() -> Value {
         "profiles": ["core", "modules", "overview", "settings", "apps", "remote",
             "workspace", "build", "administration", "fleet", "connect-shared-origin"],
         "local": local(),
-        "features": ["targets.capabilities", "targets.wake.verified", "shell.products", "shell.recovery", "shell.document", "apps.access", "apps.handoff", "modules.navigation.checked", "modules.instances",
+        "features": ["targets.capabilities", "targets.wake.verified", "targets.inventory.identity", "fs.dirs.identity", "modules.entries.v1", "modules.recovery.v1", "views.approvals.local.v1", "shell.products", "shell.recovery", "shell.document", "apps.access", "apps.handoff", "apps.destinations.v1", "modules.navigation.checked", "modules.instances",
             "shell.focus", "modules.page-continuity", "shell.product-updates", "updates.reviewed", "config.agent.checked", "config.theme.checked", "pairing.disconnect", "dashboards.layouts", "dashboards.initial-layouts",
             "dashboards.sync.checked", "dashboards.sync.retry", "dashboards.sync.fleet", "dashboards.copy.review", "dashboards.recents", "ecosystem.pins", "config.theme.preview"],
     })

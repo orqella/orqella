@@ -1,0 +1,21 @@
+--- a/wasm_js.go
++++ b/wasm_js.go
+@@ -246,6 +246,18 @@
+ 			}
+ 			return jsIPN.dialTCP(args[0].String(), args[1].String(), args[2])
+ 		}),
++		"peerIdentity": js.FuncOf(func(this js.Value, args []js.Value) any {
++			if len(args) != 1 || args[0].Type() != js.TypeString {
++				return nil
++			}
++			return jsIPN.peerIdentity(args[0].String())
++		}),
++		"dialTLSPinned": js.FuncOf(func(this js.Value, args []js.Value) any {
++			if len(args) != 4 {
++				return nil
++			}
++			return jsIPN.dialTLSPinned(args[0].String(), args[1].String(), args[2].String(), args[3])
++		}),
+ 	}
+ }
+ 

@@ -128,7 +128,7 @@ export const schemas = {
     memory_used: count, memory_total: count, processes: count }),
   Directories: row({ path: string, parent: nullable(string), home: string, entries: array(row({ name: string, path: string })) }),
   Module: row({ ...moduleFields, ...installed }, {
-    ...manifestFields, ...revisions, permission_revision: id, access_revision: uuid, resume_id: digest, remote_node: id,
+    ...manifestFields, ...revisions, permission_revision: id, access_revision: uuid, resume_id: digest, recovery_id: digest, remote_node: id,
     ws_token: nullable(string), browser_origin_id: id, sidecar, source: string, installed_at: instant,
     backend_sandbox_effective: bool, git_signer: nullable(string), instance_signer: id, config_changes: configChanges,
     permission_changes: row({ added: strings, removed: strings, backend_policy_changed: bool }),
@@ -216,7 +216,9 @@ export const schemas = {
     row({ app: ref("AppDestination") }),
     row({ external: ok, url: webUrl }),
   ] },
-  AppLaunch: input(access, { handoff: bool }),
+  AppLaunch: input(access, { handoff: bool, expected: input({ machine: moduleId, binding: digest }) }),
+  BoundAppDestination: row({ ...access, url: id, title: string, expected: input({ machine: moduleId, binding: digest }) },
+    { path: string, handoff: string }),
   AppAccess: row({ code: id, origin: id, expires_in_secs: integer(1), handoff_id: nullable(id) }),
   Wake: row({ ok, node: id, online: bool, name: string, sent: count, tcp_targets: count, tcp_connected: count }),
   Device: row({ revision: uuid, machine_id: id, name: string, current: bool, kind: string, transport: string, revoked: bool },
@@ -339,6 +341,50 @@ bind("nodes.workshopInfo", row({ protocol: literal(1), clear_finished: bool, age
 bind("nodes.workshop", union(started, cleared), ref("Workshop"), "build.workshop");
 bind("apps.status", row({ ok: bool, id, title: string, url: string, latency_ms: count }));
 bind("apps.access", ref("AppAccess"), ref("AppLaunch"), "apps.access");
+bind("apps.destination", ref("BoundAppDestination"), null, "apps.destinations.v1");
+bind("apps.entry", row({ code: id, expires_in_secs: integer(1) }),
+  input({ node: moduleId, mount: moduleId, machine: moduleId }, { path: string, handoff: string }), "apps.destinations.v1");
+bind("apps.consume", ref("BoundAppDestination"), input({ code: id, node: moduleId, mount: moduleId, machine: moduleId }), "apps.destinations.v1");
+const moduleEntryTarget = input({ node: moduleId, machine: moduleId, module: moduleId });
+const approvalReceipt = input({ installation: uuid, id: uuid, generation: uuid, action: uuid });
+const approvalTransport = union(row({ kind: literal("local") }), row({ kind: literal("tailnet"), node: id }),
+  row({ kind: literal("pair"), credential: digest, node: nullable(id) }));
+const approvalTarget = row({ machine: moduleId, transport: approvalTransport });
+const approvalResource = union(row({ kind: literal("module"), id: moduleId, approval: digest }),
+  row({ kind: literal("app"), mount: moduleId, binding: digest }),
+  row({ kind: literal("board"), id, epoch: uuid, cards: array(row({
+    target: approvalTarget, module: moduleId, approval: digest,
+  }), { maxItems: 128 }) }));
+bind("approvals.list", row({ approvals: array(row({
+  receipt: approvalReceipt, label: string, created_at: instant, revoked_at: nullable(instant),
+  scope: row({ owner: row({ principal: array(integer(0, 255), { minItems: 32, maxItems: 32 }),
+    device: uuid, transport: approvalTransport }), target: approvalTarget, resource: approvalResource }),
+}), { maxItems: 4096 }) }), null, "views.approvals.local.v1");
+const approvalDestination = union(
+  input({ kind: choice("module", "app"), id: moduleId }),
+  input({ kind: literal("board"), id: dashboard.id }));
+bind("approvals.review", row({ review: uuid, action: uuid, device: uuid, machine: moduleId,
+  destination: approvalDestination, resource: union(row({ name: string, permissions }),
+    row({ name: string, host: id }),
+    row({ name: string, cards: array(row({ module: moduleId, name: string, machine: moduleId, permissions }), { minItems: 1, maxItems: 128 }) })),
+  expires_in_secs: integer(1) }),
+  input({ machine: moduleId, destination: approvalDestination, device: uuid, action: uuid,
+    label: bytes({ ...string, pattern: "^[^\\u0000-\\u001f\\u007f-\\u009f]*$" }, 200) }), "views.approvals.local.v1");
+bind("approvals.commit", row({ receipt: approvalReceipt }),
+  input({ review: uuid, credential: { ...string, pattern: "^[A-Za-z0-9_-]{43}$" } }), "views.approvals.local.v1");
+bind("approvals.revoke", row({ ok }), approvalReceipt, "views.approvals.local.v1");
+bind("views.recoveryStatus", row({ owner: digest }), null, "modules.recovery.v1");
+bind("views.signOut", row({ ok: literal(true) }), input({}), "modules.recovery.v1");
+bind("views.moduleRecovery", row({ owner: digest, binding: digest }),
+  input({ target: moduleEntryTarget, expected: input({ instance: uuid, grants: map(uuid) }) }), "modules.recovery.v1");
+bind("views.moduleEntry", row({ code: id, expires_in_secs: integer(1) }),
+  input({ target: moduleEntryTarget, path: appPath }, {
+    expected: input({ instance: uuid, grants: map(uuid) }),
+  }), "modules.entries.v1");
+bind("views.moduleConsume", row({ path: appPath, binding: row({
+  instance: uuid, resume: nullable(digest), version: id, permissions: id, grants: map(uuid),
+}) }),
+  input({ target: moduleEntryTarget, code: id }), "modules.entries.v1");
 const preview = { origin: { ...id, pattern: "^http://[a-f0-9]{48}\\.pages\\.orqella\\.invalid$" },
   code: { ...id, pattern: "^[a-f0-9]{32}$" } };
 bind("pages.access", row({ title: string, ...preview }), input({ machine: id, node: moduleId, module: moduleId }), "modules.home");
@@ -390,9 +436,11 @@ bind("keys.list", array(row({ public_key: id, label: string })));
 bind("audit.list", row({ enabled: bool, events: array(record, { maxItems: 200 }) }));
 
 export const query = {
-  "nodes.moduleAccess": input({ after: uuid }),
+  "apps.destination": input({ node: moduleId, mount: moduleId, machine: moduleId }),
+  "nodes.modules": input({}, { expected_machine: moduleId }),
+  "nodes.moduleAccess": input({ after: uuid }, { expected_machine: moduleId }),
   "directories.list": input({}, { path: string }),
-  "nodes.directories": input({}, { path: string }),
+  "nodes.directories": input({}, { path: string, expected_machine: moduleId }),
   "pairing.revokeAll": input({}, { rotate: choice("true", "false") }),
   "tailnet.identity": input({}, { ip: id }),
 };

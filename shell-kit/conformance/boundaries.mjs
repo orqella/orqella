@@ -6,8 +6,8 @@ import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
 const kit = fileURLToPath(new URL("../", import.meta.url));
-const runtime = ["kit", "surfaces", "origins", "broker", "recording", "apps", "workspace", "admin"].map(n => `${n}.js`);
-const officialGlobals = /^(?:Orqella(?:Api|Store|Session|Settings|Build|Dashboard|Fleet|Frames|Persistence|Home|Workspace|Ecosystem|Search|History|Recipes|Onboarding)|__orqellaSession(?:Ready|Error))$/;
+const runtime = ["kit", "surfaces", "origins", "broker", "recording", "apps", "workspace", "admin", "destinations", "checkpoints", "recovery-store"].map(n => `${n}.js`);
+const officialGlobals = /^(?:Orqella(?:Api|Store|Session|Settings|Build|Dashboard|Fleet|Frames|Persistence|Home|Workspace|Ecosystem|Search|History|Recipes|Onboarding|Approvals|Remembered)|__orqellaSession(?:Ready|Error))$/;
 const stock = /\b(?:moduleFrame|appFrame|overviewGrid|settingsPanel|pageTabs|data-overview-frame|data-module-frame)\b|\/assets\/(?:js\/(?:store|session|frames|persistence|home|dashboard|ecosystem)\.js|ecosystem\.css)/;
 const privateBridge = /(?:\/__orqella\/native\/|X-Orqella-Native|__TAURI\w*|__orqella(?:MobileReply|ConnectFrame)|orqellaNativeChannel|webkit\s*\.\s*messageHandlers|Orqella(?:Native|Desktop|Mobile|Android|IOS)\b)/i;
 const lookup = /\b(?:querySelector(?:All)?|getElementById|getElementsBy(?:Name|ClassName|TagName))\s*\(/;

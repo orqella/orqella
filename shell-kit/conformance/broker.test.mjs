@@ -2,12 +2,12 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { createModuleBroker, nestedDocument } from "../broker.js";
 
-function fixture(t, fetch) {
+function fixture(t, fetch, transport) {
   const previous = { location: globalThis.location, fetch: globalThis.fetch };
   Object.assign(globalThis, { location: new URL("https://hub.example/"), fetch });
   const scope = { id: "demo", remote_node: "peer", enabled: true, ws_token: "private" };
   const broker = createModuleBroker({ module: scope, origin: "https://module.example", surface: "overview",
-    nonce: "current", isCurrent: () => true });
+    nonce: "current", isCurrent: () => true, transport });
   const ports = [];
   function connect(message = {}) {
     const { port1, port2 } = new MessageChannel();
@@ -160,4 +160,71 @@ test("broker: bounded stalled requests, duplicate IDs, stale registrations and t
   broker.close();
   broker.close();
   assert.ok(signals.every(s => s.aborted));
+});
+
+test("bound transports own initial documents, nested HTML and filtered requests without ambient fetch", { timeout: 5000 }, async t => {
+  const calls = [];
+  const transport = {
+    async fetch(path, init) {
+      assert.equal(this, transport);
+      calls.push({ path, init });
+      return new Response("<p>view-owned</p>", { headers: { "Content-Type": "text/html" } });
+    },
+    socket() { throw new Error("Unused"); },
+  };
+  const { broker, connect } = fixture(t, () => { throw new Error("Ambient fetch is unavailable"); }, transport);
+  const initial = new MessageChannel();
+  t.after(() => initial.port1.close());
+  const ready = new Promise(resolve => { initial.port1.onmessage = ({ data }) => resolve(data); });
+  broker.receive({ type: "orqella:module-bootstrap", module: "demo", node: "peer", nonce: "current",
+    surface: "overview", path: "/" }, initial.port2);
+  assert.deepEqual(await ready, { type: "orqella:module-document", html: "<p>view-owned</p>" });
+  const nested = await nestedDocument({ id: "demo", remote_node: "peer" }, "/m/demo/nested.html",
+    new AbortController().signal, transport);
+  assert.ok(nested.endsWith("<p>view-owned</p>"));
+  const port = connect();
+  const response = new Promise(resolve => { port.onmessage = ({ data }) => resolve(data); });
+  port.postMessage({ type: "http.request", id: "one", path: "/m/demo/data", method: "POST",
+    body: new Uint8Array([7]).buffer, headers: { Cookie: "discarded", "Content-Type": "text/plain" } });
+  assert.equal((await response).status, 200);
+  assert.deepEqual(calls.map(call => call.path), ["/n/peer/m/demo/overview", "/n/peer/m/demo/nested.html", "/n/peer/m/demo/data"]);
+  assert.ok(calls.every(call => call.init.redirect === "error"));
+  assert.deepEqual(calls[2].init.headers, { "Content-Type": "text/plain" });
+  assert.throws(() => createModuleBroker({ transport: { fetch() {} } }), /Invalid module transport/);
+});
+
+test("async socket opens are view-bound, cancel on pause, and cannot attach a late socket", { timeout: 5000 }, async t => {
+  const started = Promise.withResolvers(), release = Promise.withResolvers();
+  let signal, closed = 0, sent = 0;
+  const socket = new EventTarget();
+  Object.assign(socket, { readyState: 1, protocol: "chat", send() { sent++; }, close() { closed++; } });
+  const { broker, connect } = fixture(t, () => { throw new Error("Ambient fetch"); }, {
+    fetch() { throw new Error("Unused"); },
+    async socket(path, protocols, options) {
+      assert.equal(path, "/n/peer/m/demo/ws/live?__orqella_ws=private");
+      assert.deepEqual(protocols, ["chat"]);
+      signal = options.signal;
+      started.resolve();
+      await release.promise;
+      return socket;
+    },
+  });
+  const port = connect();
+  const reply = new Promise(resolve => { port.onmessage = ({ data }) => resolve(data); });
+  port.postMessage({ type: "ws.open", id: "stream", path: "/m/demo/ws/live", protocols: ["chat"] });
+  await started.promise;
+  broker.pause();
+  assert.equal(signal.aborted, true);
+  assert.deepEqual(await reply, { type: "ws.event", id: "stream", event: "close", code: 1006, clean: false });
+  const lateClosed = Promise.withResolvers();
+  socket.close = () => { closed++; lateClosed.resolve(); };
+  release.resolve();
+  await lateClosed.promise;
+  broker.resume();
+  const settled = new Promise(resolve => { port.onmessage = ({ data }) => resolve(data); });
+  port.postMessage({ type: "ws.send", id: "stream", kind: "text", data: "old input" });
+  port.postMessage({ type: "http.request", id: "barrier", path: "/api/v1/info" });
+  assert.equal((await settled).status, 403);
+  assert.equal(closed, 1);
+  assert.equal(sent, 0);
 });

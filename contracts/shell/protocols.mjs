@@ -24,6 +24,7 @@ define("window", "sdk", "host", {
   "orqella:frame-ready": { ...nonce, documentId: "uuid?" },
   "orqella:scroll": { ...nonce, atTop: "boolean" },
   "orqella:frame-height": { nonce: "string?", height: "finite-number" },
+  "orqella:view-state": { ...nonce, schema: "string[1..96]", version: "positive-integer", "$transfer": "MessagePort" },
 });
 define("context-port", "sdk", "host", {
   "orqella:context-ready": nonce,
@@ -86,20 +87,28 @@ const profiles = {
 };
 const adapter = {
   version: 1, clients: ["browser", "desktop", "android", "ios", "connect"],
-  operations: ["documentUrl", "resolveApp", "openApp", "registerFrame", "fullscreen", "notify", "settings",
+  operations: ["documentUrl", "resolveApp", "focusApp", "openApp", "registerFrame", "fullscreen", "notify", "settings",
     "openExternal", "download", "disconnect", "switchHub", "openConnectionSettings", "setPullToRefresh",
     "setKeepScreenOn", "setBackgroundKeepAlive", "dashboardChoice", "pagePreference",
-    "setFocusTarget", "createFocusShortcut"],
+    "setFocusTarget", "createFocusShortcut", "rememberedModuleAvailability", "listRememberedModules",
+    "statusRememberedModule", "reviewRememberedModule", "confirmRememberedModule", "reconcileRememberedModule",
+    "cancelRememberedModule", "openRememberedModule", "forgetRememberedModule", "retryRememberedModuleForget"],
   flags: ["requireIsolation", "moduleOriginSuffix", "sharedOrigin", "transportId", "basePath", "appUnavailable",
-    "verifiedHandoff", "appWindows", "keepScreenOn", "backgroundKeepAlive", "appLauncher"],
+    "verifiedHandoff", "appWindows", "rememberedModuleViews", "keepScreenOn", "backgroundKeepAlive", "appLauncher"],
 };
 const sequences = {
   sdk: ["frame-ready", "init+port", "context", "queued requests and ready callbacks", "context-ready if documentId", "request/response or context updates", "disconnected"],
   verification: ["active", "paused", "fresh session, inventory and grants", "context or disconnected"],
   worker: ["register", "fetch+port", "http.response or error or cancel", "retire"],
   socket: ["ws.open", "open or error", "ordered messages", "close"],
-  app: ["resolveApp", "apps.access", "optional handoff load + apps.handoff delivered", "destination", "close"],
+  app: ["resolveApp", "optional verified focusApp before grant", "apps.access",
+    "optional handoff load + apps.handoff delivered", "destination", "close"],
+  rememberedModule: ["fresh authenticated Home session, revision and machine", "explicit review",
+    "confirm same opaque action", "optional reconcile", "focus before grant or explicit duplicate open",
+    "D012 Forget with separate local/hub completion", "pending Forget retry"],
   lifecycle: ["preview", "review", "confirm same plan", "verify committed result or reconcile"],
+  viewState: ["view-state+port", "verified identity and installation", "restore", "restored outcome",
+    "save/discard with sequence ID", "storage acknowledgment or visible error", "retire on withdrawal"],
   updates: ["check target", "review signed release", "apply same target and review", "reconcile or reconnect"],
 };
 const context = {
@@ -110,7 +119,7 @@ const context = {
   nodes: "[node]", surface: "page|overview|settings", config: "ConfigValues",
   client: "browser|desktop|mobile", theme: "light|dark", theme_id: "string", theme_stamp: "sha256?",
   origin: "hub-origin", ws_token: "string", paused: "boolean?",
-  standalone: "boolean?", instances: "{navigation:1}?",
+  standalone: "boolean?", instances: "{navigation:1}?", view_state: "1?",
 };
 const transitions = {
   session: {
@@ -134,7 +143,8 @@ export const protocols = {
     desktop: {
       native: [
         ["GET", "shim/{token}"], ["ANY", "health"], ["POST", "app-origin"], ["POST", "app-view"], ["POST", "notify"],
-        ["POST", "settings"], ["POST", "shortcut"], ["POST", "fullscreen"], ["ANY", "test-download"],
+        ["POST", "settings"], ["POST", "shortcut"], ["POST", "fullscreen"], ["POST", "remembered-modules"],
+        ["ANY", "test-download"],
       ].map(([method, name]) => ({
         method, path: `/__orqella/native/${name}`, audience: "client-only",
         id: `desktop.${name.split("/")[0]}`, debugOnly: name === "test-download",

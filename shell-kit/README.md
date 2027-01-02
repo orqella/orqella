@@ -13,7 +13,7 @@ from the download being checked. In a fresh directory, with `set -e` enabled:
 
 ```sh
 set -e
-archive=orqella-shell-kit-0.1.11.tar.gz
+archive=orqella-shell-kit-0.1.13.tar.gz
 minisign -VHm "$archive.sha256" -x "$archive.sha256.minisig" -p /trusted/orqella/release/orqella-update.pub
 sha256sum "$archive" | cmp - "$archive.sha256"
 mkdir kit
@@ -25,7 +25,65 @@ The exact filename in the signed line binds the version; the hash covers
 the runtime, declarations, contracts, examples and conformance runner.
 Locally built, unpublished archives have a checksum only until signed.
 
+## Device-local trusted-host checkpoints
+
+`checkpoints.js` and `recovery-store.js` provide optional storage for a trusted
+host's own work, such as Build drafts. Module documents use `orqella.viewState`
+instead. The store is shared with Surface Host: 256 KiB per snapshot, 128
+records and 8 MiB overall, with no silent eviction.
+
+Create one `createCheckpoints({ namespace, verify, notify })` manager per
+document. Its `verify(key)` callback must revalidate the authenticated owner,
+exact target machine and applicable access; return `{ owner, binding, machine }`.
+Use the owner from `GET /api/v1/views/recovery`, never browser-supplied identity.
+Bindings compare identity; they are not credentials. `open(key, { schema,
+version, restore })` calls verification before and after reading saved state.
+The application must validate every field and resource identity in `restore`,
+returning false if it cannot accept the snapshot. A rejected copy stays saved.
+
+The returned `save(state, { dirty })` serializes and coalesces writes. Await it
+before a submission when recording uncertain delivery, and keep failures
+visible. No submission is replayed by the manager. Duplicated documents fork
+writable slots; consecutive reloads preserve ancestry until replacement is
+acknowledged. Purge epochs reject late writes from suspended documents.
+
+The handle's `saved()` lists `{ id, updated }` for other matching dirty copies
+after revalidation. `restore(id)` revalidates again and calls the application's
+restore callback with `{ explicit: true }`; automatic ancestry restoration
+uses `{ explicit: false }`. Preserve conflicting in-memory work when importing.
+An explicit restore does not consume its source until a later complete save
+succeeds, and never consumes a source owned by a live window.
+
+`clearOwner()` invalidates all drafts for the verified owner and broadcasts
+the purge before explicit sign-out/disconnect. `close()` only releases the
+manager; ordinary session expiry and document closure preserve saved work.
+`clearCheckpoints(owner)` performs the same purge without opening a document
+slot, using the current or last-verified owner solely for local deletion.
+The caller owns unload warnings, copy/discard UI, and any restoration chooser.
+
 ## First dashboard
+
+### View-owned module transport
+
+`mount(..., { transport })` and `createModuleBroker({ transport, ... })` accept
+an optional trusted-host `ModuleTransport`. Its `fetch(path, init)` returns a
+standard `Response`; its `socket(path, protocols, { signal })` returns a socket
+handle, or a promise for one. Socket events must begin after that promise
+resolves, so the broker can attach listeners. See `broker.d.ts` for the handle.
+
+The host binds this transport to one verified writable view. The broker still
+filters every path to the assigned module and machine, strips caller authority
+headers, bounds responses and passes cancellation signals. Initial documents,
+inlined assets, nested documents, HTTP and sockets all use the supplied handle.
+Custom-transport mounts require an isolated module origin; they cannot fall back
+to direct iframe loading. Pausing cancels pending socket opens as well as active
+I/O, and resuming never replays a request or message.
+
+This hook does not supply authorization, renewal or a work-origin deployment.
+The connection owner must validate the original identity and document generation
+before delivering data, keep its cookies private and honor `redirect: "error"`.
+Do not replace global `fetch`/`WebSocket`, share Home credentials with a view or
+execute returned module HTML on the connection origin.
 
 For a static ES module build, run `node conformance/boundaries.mjs product
 PATH_TO_WEB` from the extracted kit. This optional lint checks literal imports
@@ -112,7 +170,9 @@ Use browser ES modules with `fetch`, streaming response bodies, `URL`,
 No build step or package registry is required. `kit.js` alone covers session,
 selection and preferences. Add `surfaces.js` with `origins.js`, `broker.js`
 and `recording.js` for module views. `apps.js`, `workspace.js` and `admin.js`
-are optional; copy their relative imports too. Distribute the matching `.d.ts`
+are optional; copy their relative imports too. `destinations.js` is the
+dependency-free entry-address contract for the built-in Surface Host under
+development; see [destination entries](#destination-entries). Distribute the matching `.d.ts`
 files alongside the JavaScript for typed consumers. A missing optional
 browser or adapter capability is an unavailable action, not permission to
 weaken isolation. See the broker section for worker fallback.
@@ -564,6 +624,35 @@ own key. Offer `downloadDraft(record)` and retry with `record.data` if a
 conflict copy exceeds 50 dashboards. Use `shelf.list()` to offer recovery
 after a restart. Private drafts include the editor's base document.
 
+### Destination entries
+
+`destinations.js` describes version 1 independent-view addresses. The contract
+is available in the kit. The daemon hosts local/verified remote modules, boards and
+forwarded apps, but the full host-services contract and feature advertisement are not
+complete yet. Call `supportsDestinations(info)` before offering
+links; it requires `views.destinations.v1` in `info.platform.features`.
+
+- Module: `{version: 1, hub, kind: "module", node, machine, module}`.
+- Board: `{version: 1, hub, kind: "board", board}`.
+- Forwarded app: `{version: 1, hub, kind: "app", node, machine, mount}`.
+
+`hub` and `machine` are durable machine IDs. `node` is the route on that hub;
+`local` requires `machine === hub`. Boards belong to the serving hub and keep
+their own per-card targets. Labels are resolved from live inventory.
+
+`destination(value)` returns a validated frozen copy. `destinationPath(value)`
+encodes a same-hub `/__orqella/view/v1?...` path. `readDestination(pathOrURL)`
+decodes it; extra fields, duplicate query keys, URL credentials and fragments
+are rejected. Consume bootstrap fragments through the session layer before
+parsing an entry. Private paths, handoffs, credentials, drafts and instance
+state are deliberately not part of bookmark addresses.
+
+`matchesDestination(value, {hub, node, machine})` compares independently verified
+identity. It does not verify a remote host, grant access or check the selected
+module/board/mount. Hosts must separately validate live identity, availability,
+installation and permissions before loading a view. Never retarget a stale
+bookmark to `local` or to a similarly named computer.
+
 ### Pins, recent destinations and changes
 
 Create one `const activity = createActivity(hub)` per connected session
@@ -683,8 +772,9 @@ allow the app to outlive the module that launched it. A native `openApp`
 owns the launch instead of calling `show`. Never try both on failure.
 When `adapter.appWindows` and `adapter.openApp` are both present, keep the
 launcher mounted and omit `onNative` and `onReturn`. An accepted app lives
-in its own window until closed or the dashboard document or session ends.
-Aborting after acceptance detaches callbacks without closing that window.
+in its own native window or retained work view until closed or its connection
+session ends. Launcher navigation, reload or closure does not own accepted
+views. Aborting after acceptance detaches callbacks without closing that view.
 For a native app that takes over the dashboard, pass
 `onNative({title, origin})` to release the launcher after native
 acceptance. Supply `onReturn()` for browser Back or native Close and
@@ -692,10 +782,36 @@ abort the launch controller there. Return to the preceding dashboard
 or shell view; a module page may auto-launch, so offer **Reopen module**
 and **Home** instead of mounting it automatically. Forward never replays
 the app. The kit calls `openApp(app, signal, onClose, confirmHandoff?)` with
-a signal that remains live after acceptance. Invoke `onClose` only for that
-request. For a handoff the adapter must advertise `verifiedHandoff: true`,
-wait for native load, then await `confirmHandoff()` exactly once. Only
-`true` on a still-live request permits opening the destination.
+a signal that remains live after acceptance. `app` contains `{title, url,
+handoff}` and, for a verified focus-capable adapter, the exact `destination`.
+Invoke `onClose` only for that request. For a handoff the adapter must advertise
+`verifiedHandoff: true`, wait for native load, then await `confirmHandoff()`
+exactly once. Only `true` on a still-live request permits opening the
+destination.
+
+When an adapter provides `focusApp(destination, signal)` and the hub advertises
+`apps.destinations.v1`, `presentApp` resolves the app and re-reads
+`GET /api/v1/apps/destination?node=...&mount=...&machine=...` before focusing or
+issuing a grant. The expected machine is `payload.expected.machine`, otherwise
+`info.config.machine_id` for `node: "local"` or `payload.node`. Validate the
+response `node`, `mount`, `host`, `url` and `expected` against the original
+payload and any `payload.expected`. The verified destination contains exactly
+`{hub, node, machine, mount, host, binding}`: `hub` is the serving machine,
+`machine` is the absolute target machine, and `binding` is 64 lowercase hex
+digits. Verification errors and mismatches reject without a grant or legacy
+fallback. A focus hook without `apps.destinations.v1` rejects `unsupported`.
+Adapters without `focusApp` keep the existing flow.
+
+Only an ordinary root launch — no handoff, no nonempty `path_template`, `path`
+absent, empty or `/`, and `duplicate !== true` — calls `focusApp` through the
+existing 15-second client deadline. Only literal `true` means the existing
+exact app was focused: call `onNative({title, origin})` and return without
+requesting `apps.access` or calling `openApp`. Literal `false` proceeds to one
+fresh launch. Errors, timeouts, cancellation and other results reject without
+minting a grant or falling back. Private paths, non-root templates, handoffs
+and `duplicate: true` bypass focus. The fresh verified `expected` binds the
+subsequent `POST /api/v1/apps/access` request, and native `openApp` receives the
+verified `destination` so it records that exact binding.
 
 The kit substitutes `{server_key}` in `path_template` after resolving the
 final origin. It uses a separate, temporary frame for a one-time handoff.

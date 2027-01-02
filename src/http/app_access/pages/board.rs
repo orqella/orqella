@@ -5,6 +5,8 @@ use dashboards::{SharedDashboard, home_snapshot};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicBool, Ordering};
 
+pub(in crate::http::app_access) mod remembered;
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(in crate::http) struct RequestBody {
@@ -63,7 +65,7 @@ pub(super) async fn source(
         }
         Some(peer)
     };
-    let entries = inventory(state.clone(), node).await?;
+    let entries = inventory(state.clone(), node, None).await?;
     if peer
         .as_ref()
         .is_some_and(|p| !launches::same_route(state, node, p))
@@ -329,11 +331,13 @@ impl Board {
             })?
             .clone();
         let mut lease = owner.clone();
-        let AccessLease::Session { card, .. } = &mut lease else {
-            return None;
+        let card = match &mut lease {
+            AccessLease::Session { card, .. } | AccessLease::Scoped { card, .. } => card,
+            _ => return None,
         };
-        let AccessLease::Session { card: watch, .. } = selected.owner else {
-            return None;
+        let watch = match selected.owner {
+            AccessLease::Session { card, .. } | AccessLease::Scoped { card, .. } => card,
+            _ => return None,
         };
         *card = watch;
         selected.owner = lease;
@@ -364,6 +368,7 @@ impl Board {
                 let theme = theme::resolve(&state.paths.config_dir, &state.config().theme);
                 Json(json!({"api":{"current":crate::shells::API_VERSION},"sdk_protocol":crate::shells::SDK_PROTOCOL,
                     "broker_protocol":crate::shells::BROKER_PROTOCOL,"platform":capabilities::platform(),
+                    "config":{"machine_id":state.config().machine_id},
                     "board":true,"theme":{"id":theme.id,"color_scheme":theme.scheme,"stamp":theme.stamp()}})).into_response()
             }
             "/api/v1/nodes" => {

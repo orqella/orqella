@@ -2,6 +2,7 @@ import type { Adapter, Machine, Module, Session, Theme } from "./kit.js";
 import type { Target } from "./kit.js";
 import type { Microphone } from "./recording.js";
 import type { App } from "./apps.js";
+import type { ModuleTransport } from "./broker.js";
 export { createMicrophone } from "./recording.js";
 
 export type Surface = "page" | "overview" | "settings";
@@ -45,9 +46,10 @@ export interface View {
   theme?: Theme;
 }
 export function moduleContext(view: View & {
-  surface: Surface; client: Adapter["client"]; isolated?: boolean; instances?: boolean; instanceTabs?: boolean; standalone?: boolean;
+  surface: Surface; client: Adapter["client"]; isolated?: boolean; instances?: boolean; instanceTabs?: boolean; standalone?: boolean; viewState?: boolean;
 }): ModuleContext;
 export interface ModuleContext {
+  view_state?: 1;
   instances?: { navigation: 1; tabs?: 1 };
   standalone?: true;
   node: Machine & { id: "local"; remote?: true };
@@ -65,6 +67,7 @@ export interface ModuleContext {
 }
 export function openModuleChannel(options: {
   frame: HTMLIFrameElement; nonce: string; origin: string;
+  transport?: ModuleTransport;
   isCurrent(): boolean;
   request(data: { id: string; method: string; params?: unknown; nonce: string }, signal: AbortSignal): unknown;
   onReady?(): void;
@@ -151,12 +154,13 @@ export function surfaceStartup(notify: (event: StartupEvent) => void, timeout?: 
   start(): void; progress(stage: StartupStage): void; ready(): void; failed(): void; stop(): void;
 };
 export type SurfaceEvent = StartupEvent | { type: "closed" | "paused" | "resumed" } |
+  { type: "access"; module: Module } |
   { type: "unavailable"; withdrawal?: import("./kit.js").TargetWithdrawal } |
   { type: "focus"; focused: boolean } | { type: "shortcut"; action: "recovery" } |
   ({ type: "replaced" } & Replacement) |
   { type: "scroll"; atTop: boolean } | { type: "height"; height: number };
 export function mount(container: Element, options: View & {
-  hub: Session; surface?: Surface; path?: string; timeout?: number; standalone?: boolean; instanceTabs?: boolean;
-  microphone?: Microphone;
+  hub: Session; surface?: Surface; path?: string; timeout?: number; standalone?: boolean; instanceTabs?: boolean; viewState?: boolean;
+  microphone?: Microphone; transport?: ModuleTransport;
   handlers?: HostHandlers; onEvent?: (event: SurfaceEvent) => void;
 }): Handle;

@@ -35,6 +35,290 @@ test("resolved origins bind both paths, tunnel parameters and arbitrary server-k
     error.code === "adapter" && !error.message.includes("private"));
 });
 
+const nativeApp = {
+  node: "local", mount: "demo", host: "demo.studio.orqella.localhost",
+  url: "http://demo.studio.orqella.localhost:9477/", title: "Demo",
+};
+const nativeInfo = {
+  platform: { features: ["apps.access", "apps.handoff", "apps.destinations.v1"] },
+  config: { machine_id: "desk" },
+};
+const appBinding = "b".repeat(64);
+const exactDestination = {
+  hub: "desk", node: "local", machine: "desk", mount: "demo",
+  host: nativeApp.host, binding: appBinding,
+};
+function nativeLocation(t) {
+  const previous = globalThis.location;
+  globalThis.location = location;
+  t.after(() => {
+    if (previous === undefined) delete globalThis.location;
+    else globalThis.location = previous;
+  });
+}
+function verifiedApp(payload = nativeApp, expected = { machine: "desk", binding: appBinding }) {
+  return {
+    node: payload.node, mount: payload.mount, host: payload.host, url: payload.url,
+    title: payload.title, expected,
+  };
+}
+function nativeHub(payload = nativeApp, { destination = verifiedApp(payload), failure } = {}) {
+  const requests = [];
+  return {
+    requests,
+    async request(path, options = {}) {
+      requests.push({ path, options });
+      options.signal?.throwIfAborted();
+      if (path.startsWith("/api/v1/apps/destination?")) {
+        if (failure) throw failure;
+        return destination;
+      }
+      if (path === "/api/v1/apps/access") {
+        return { origin: payload.url, code: "a".repeat(32),
+          ...(payload.handoff && { handoff_id: "c".repeat(32) }) };
+      }
+      if (path === "/api/v1/apps/handoff") return { delivered: true };
+      throw new Error(`Unexpected request ${path}`);
+    },
+  };
+}
+
+test("ordinary root launch focuses the exact app before grant issuance and stops on hit", async t => {
+  nativeLocation(t);
+  const focus = [], opened = [], native = [];
+  let resolved = 0, returns = 0;
+  const hub = nativeHub();
+  const adapter = {
+    client: "desktop",
+    resolveApp() { resolved++; return nativeApp.url; },
+    focusApp(destination, signal) {
+      assert.ok(signal instanceof AbortSignal);
+      focus.push(destination);
+      return true;
+    },
+    openApp() { opened.push(1); return true; },
+  };
+  await presentApp({ ...nativeApp, path: "/" }, {
+    hub, info: nativeInfo, adapter, signal: new AbortController().signal,
+    show: assert.fail, onNative(value) { native.push(value); }, onReturn() { returns++; },
+  });
+  assert.equal(resolved, 1);
+  assert.deepEqual(focus, [exactDestination]);
+  assert.equal(Object.isFrozen(focus[0]), true);
+  assert.deepEqual(hub.requests.map(request => request.path),
+    [`/api/v1/apps/destination?node=local&mount=demo&machine=desk`]);
+  assert.equal(hub.requests[0].options.limit, 4096);
+  assert.deepEqual(native, []);
+  assert.equal(opened.length, 0);
+  assert.equal(returns, 0);
+});
+
+test("focus miss issues one bound grant and one native launch with the verified destination", async t => {
+  nativeLocation(t);
+  const focus = [], opened = [], native = [];
+  const hub = nativeHub();
+  const adapter = {
+    client: "desktop",
+    resolveApp() { return nativeApp.url; },
+    focusApp(destination) { focus.push(destination); return false; },
+    openApp(app) { opened.push(app); return true; },
+  };
+  await presentApp(nativeApp, {
+    hub, info: nativeInfo, adapter, signal: new AbortController().signal,
+    show: assert.fail, onNative(value) { native.push(value); },
+  });
+  assert.deepEqual(focus, [exactDestination]);
+  const access = hub.requests.filter(request => request.path === "/api/v1/apps/access");
+  assert.equal(access.length, 1);
+  assert.deepEqual(access[0].options.body, {
+    host: nativeApp.host, mount: "demo", node: "local",
+    expected: { machine: "desk", binding: appBinding },
+  });
+  assert.equal(opened.length, 1);
+  assert.deepEqual(opened[0].destination, exactDestination);
+  assert.equal(opened[0].handoff, "");
+  assert.match(opened[0].url, /^http:\/\/demo\.studio\.orqella\.localhost:9477\/\?__orqella_access=a{32}$/);
+  assert.deepEqual(native, [{ title: "Demo", origin: "http://demo.studio.orqella.localhost:9477" }]);
+});
+
+test("private paths, templates, handoffs and explicit duplicates bypass focus", async t => {
+  nativeLocation(t);
+  const variants = [
+    { ...nativeApp, path: "/private" },
+    { ...nativeApp, path_template: "/view/{server_key}" },
+    { ...nativeApp, duplicate: true },
+    { ...nativeApp, handoff: "/pair" },
+  ];
+  for (const payload of variants) {
+    const focus = [], opened = [], native = [];
+    let handoffs = 0;
+    const hub = nativeHub(payload);
+    const adapter = {
+      client: "desktop", verifiedHandoff: true,
+      resolveApp() { return payload.url; },
+      focusApp() { focus.push(1); return true; },
+      async openApp(app, _signal, _close, confirm) {
+        opened.push(app);
+        if (payload.handoff) {
+          handoffs++;
+          assert.equal(await confirm(), true);
+        }
+        return true;
+      },
+    };
+    await presentApp(payload, {
+      hub, info: nativeInfo, adapter, signal: new AbortController().signal,
+      show: assert.fail, onNative(value) { native.push(value); },
+    });
+    assert.equal(focus.length, 0, JSON.stringify(payload));
+    assert.equal(opened.length, 1);
+    assert.deepEqual(opened[0].destination, exactDestination);
+    assert.equal(hub.requests.filter(request => request.path === "/api/v1/apps/access").length, 1);
+    assert.equal(hub.requests.filter(request => request.path === "/api/v1/apps/handoff").length,
+      payload.handoff ? 1 : 0);
+    assert.equal(handoffs, payload.handoff ? 1 : 0);
+    assert.equal(native.length, 1);
+    if (payload.handoff) {
+      const access = hub.requests.find(request => request.path === "/api/v1/apps/access");
+      assert.equal(access.options.body.handoff, true);
+    }
+  }
+});
+
+test("changed bindings and descriptor verification failures reject without focus or fallback", async t => {
+  nativeLocation(t);
+  const payload = { ...nativeApp, expected: { machine: "desk", binding: appBinding } };
+  const cases = [
+    [payload, verifiedApp(payload, { machine: "desk", binding: "c".repeat(64) }), undefined, "app"],
+    [payload, { ...verifiedApp(payload), host: "other.studio.orqella.localhost" }, undefined, "app"],
+    [payload, { ...verifiedApp(payload), url: "http://other.studio.orqella.localhost:9477/" }, undefined, "app"],
+    [payload, null, new Error("descriptor unavailable"), "descriptor unavailable"],
+  ];
+  for (const [input, response, failure, expected] of cases) {
+    const focus = [], opened = [], native = [];
+    const hub = nativeHub(payload, { destination: response, failure });
+    const adapter = {
+      client: "desktop",
+      resolveApp() { return payload.url; },
+      focusApp() { focus.push(1); return true; },
+      openApp() { opened.push(1); return true; },
+    };
+    await assert.rejects(presentApp(input, {
+      hub, info: nativeInfo, adapter, signal: new AbortController().signal,
+      show: assert.fail, onNative() { native.push(1); },
+    }), error => typeof expected === "string" && expected !== "app"
+      ? error === failure : error.code === expected);
+    assert.equal(focus.length, 0);
+    assert.equal(opened.length, 0);
+    assert.equal(native.length, 0);
+    assert.equal(hub.requests.some(request => request.method === "POST" ||
+      request.path === "/api/v1/apps/access" || request.options.method === "POST"), false);
+    assert.equal(hub.requests.filter(request => request.path.startsWith("/api/v1/apps/destination?")).length, 1);
+  }
+});
+
+test("focus cancellation and adapter errors never mint a grant or fall back", async t => {
+  nativeLocation(t);
+  const opened = [], native = [];
+  const started = Promise.withResolvers();
+  const controller = new AbortController();
+  let focusSignal;
+  const hub = nativeHub();
+  const adapter = {
+    client: "desktop",
+    resolveApp() { return nativeApp.url; },
+    focusApp(_destination, signal) {
+      focusSignal = signal;
+      started.resolve();
+      return new Promise(() => {});
+    },
+    openApp() { opened.push(1); return true; },
+  };
+  const task = presentApp(nativeApp, {
+    hub, info: nativeInfo, adapter, signal: controller.signal,
+    show: assert.fail, onNative() { native.push(1); },
+  });
+  await started.promise;
+  controller.abort();
+  await assert.rejects(task, { name: "AbortError" });
+  assert.equal(focusSignal.aborted, true);
+  assert.equal(opened.length, 0);
+  assert.equal(native.length, 0);
+  assert.equal(hub.requests.some(request => request.path === "/api/v1/apps/access"), false);
+
+  const failedHub = nativeHub();
+  const failing = {
+    client: "desktop",
+    resolveApp() { return nativeApp.url; },
+    focusApp() { throw new Error("private focus failure"); },
+    openApp() { opened.push(1); return true; },
+  };
+  await assert.rejects(presentApp(nativeApp, {
+    hub: failedHub, info: nativeInfo, adapter: failing,
+    signal: new AbortController().signal, show: assert.fail, onNative() { native.push(1); },
+  }), error => error.code === "adapter" && !error.message.includes("private"));
+  assert.equal(opened.length, 0);
+  assert.equal(native.length, 0);
+  assert.equal(failedHub.requests.some(request => request.path === "/api/v1/apps/access"), false);
+});
+
+test("focus timeout never mints a grant or falls back", async t => {
+  nativeLocation(t);
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const opened = [], native = [];
+  const started = Promise.withResolvers();
+  const hub = nativeHub();
+  const adapter = {
+    client: "desktop",
+    resolveApp() { return nativeApp.url; },
+    focusApp() { started.resolve(); return new Promise(() => {}); },
+    openApp() { opened.push(1); return true; },
+  };
+  const task = presentApp(nativeApp, {
+    hub, info: nativeInfo, adapter, signal: new AbortController().signal,
+    show: assert.fail, onNative() { native.push(1); },
+  });
+  await started.promise;
+  t.mock.timers.tick(15000);
+  await assert.rejects(task, { code: "timeout" });
+  assert.equal(opened.length, 0);
+  assert.equal(native.length, 0);
+  assert.equal(hub.requests.some(request => request.path === "/api/v1/apps/access"), false);
+});
+
+test("focus requires verified destinations and legacy adapters keep the existing launch payload", async t => {
+  nativeLocation(t);
+  let focus = 0, resolved = 0, opened = 0;
+  const hub = nativeHub();
+  const adapter = {
+    client: "desktop",
+    resolveApp() { resolved++; return nativeApp.url; },
+    focusApp() { focus++; return true; },
+    openApp() { opened++; return true; },
+  };
+  const legacyInfo = { platform: { features: ["apps.access"] }, config: { machine_id: "desk" } };
+  await assert.rejects(presentApp(nativeApp, {
+    hub, info: legacyInfo, adapter, signal: new AbortController().signal, show: assert.fail,
+  }), { code: "unsupported" });
+  assert.deepEqual([focus, resolved, opened], [0, 0, 0]);
+  assert.equal(hub.requests.length, 0);
+
+  const legacyOpen = [];
+  const legacyHub = nativeHub();
+  const legacy = {
+    client: "desktop",
+    resolveApp() { return nativeApp.url; },
+    openApp(app) { legacyOpen.push(app); return true; },
+  };
+  await presentApp(nativeApp, {
+    hub: legacyHub, info: legacyInfo, adapter: legacy, signal: new AbortController().signal,
+    show: assert.fail, onNative() {},
+  });
+  assert.deepEqual(legacyHub.requests.map(request => request.path), ["/api/v1/apps/access"]);
+  assert.equal(legacyOpen.length, 1);
+  assert.deepEqual(Object.keys(legacyOpen[0]).sort(), ["handoff", "title", "url"]);
+});
+
 test("abort retires a pending app resolution even if the adapter never answers", async () => {
   const controller = new AbortController();
   let operation;

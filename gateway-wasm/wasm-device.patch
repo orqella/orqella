@@ -1,0 +1,14 @@
+--- a/wasm_js.go
++++ b/wasm_js.go
+@@ -158,6 +158,10 @@
+ 	logid := lpc.PublicID
+ 	srv := ipnserver.New(logf, logid, sys.Bus.Get(), sys.NetMon.Get())
+-	lb, err := ipnlocal.NewLocalBackend(logf, logid, sys, controlclient.LoginEphemeral)
++	loginFlags := controlclient.LoginEphemeral
++	if persistent := jsConfig.Get("persistentDevice"); persistent.Type() == js.TypeBoolean && persistent.Bool() {
++		loginFlags = controlclient.LoginDefault
++	}
++	lb, err := ipnlocal.NewLocalBackend(logf, logid, sys, loginFlags)
+ 	if err != nil {
+ 		log.Fatalf("ipnlocal.NewLocalBackend: %v", err)
+ 	}

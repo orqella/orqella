@@ -1,0 +1,80 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>Orqella · 1.0 experience study</title>
+  <link rel="icon" href="data:,">
+  <link rel="stylesheet" href="style.css">
+  <script src="app.js" defer></script>
+</head>
+<body>
+  <div class="study"><strong>1.0 experience study</strong><span>Interactive concept · sample data · no hub connection</span></div>
+  <header class="topbar" id="topbar">
+    <a class="brand" href="#home"><span class="mark" aria-hidden="true">o</span>Orqella</a>
+    <nav aria-label="Main"><a href="#home">Home</a><a href="#settings/general">Settings</a></nav>
+    <span class="machine">Studio <span class="dot" aria-label="Sample machine online"></span></span>
+  </header>
+  <div id="control">
+    <section id="home" class="home" hidden>
+      <p class="eyebrow">YOUR WORKSPACE</p>
+      <h1>What would you like to open?</h1>
+      <label class="search"><span class="sr-only">Find an app or board</span><input id="launcherSearch" type="search" placeholder="Find an app or board…"></label>
+      <h2>Apps &amp; boards</h2>
+      <div class="launch-grid" id="launchGrid">
+        <a class="launch" href="index.html#surface/files" target="_blank" rel="noopener" data-name="Files documents app"><span class="app-icon">F</span><strong>Files</strong><span>Studio · opens in a new tab ↗</span></a>
+        <a class="launch" href="index.html#surface/board" target="_blank" rel="noopener" data-name="Overview dashboard board system"><span class="app-icon">▦</span><strong>Overview</strong><span>Board · opens in a new tab ↗</span></a>
+        <a class="launch" href="#settings/apps" data-name="Manage apps install settings"><span class="app-icon">＋</span><strong>Manage apps</strong><span>Installed on Studio</span></a>
+      </div>
+      <p id="noApps" hidden>No matching apps or boards.</p>
+      <div class="quiet-note"><strong>A place to launch your work.</strong><p>Apps and boards have their own address and view. This window stays available for finding and managing things.</p></div>
+    </section>
+    <section id="settings" class="settings" hidden>
+      <aside id="sidebar">
+        <h1>Settings</h1>
+        <label class="search"><span class="sr-only">Find a setting</span><input id="settingsSearch" type="search" placeholder="Find a setting…"></label>
+        <nav id="settingsNav" aria-label="Settings"></nav>
+        <p id="noSettings" class="muted" hidden>No matching settings.</p>
+        <a class="about-link" href="#settings/about">About Orqella</a>
+      </aside>
+      <div class="settings-content">
+        <a class="mobile-back" href="#settings">‹ Settings</a>
+        <header class="page-head"><div><p class="eyebrow" id="scope"></p><h2 id="pageTitle" tabindex="-1"></h2><p id="pageIntro" class="muted"></p></div></header>
+        <div id="settingsPage"></div>
+        <p id="saveStatus" class="save-status" role="status"></p>
+      </div>
+    </section>
+  </div>
+  <section id="surface" hidden>
+    <header class="surface-bar"><div><strong id="surfaceTitle">Files</strong><span class="muted">Studio</span></div><a href="index.html#home" target="_blank" rel="noopener">Open Orqella ↗</a></header>
+    <div class="connection-space"><p id="connectionStatus" role="status"></p></div>
+    <main id="surfaceBody" class="surface-body">
+      <section id="filesView">
+        <p class="eyebrow">DOCUMENTS / PROJECT NOTES</p><h1>Room to keep working.</h1>
+        <p class="muted">A sample editor, standing in for a module-owned draft.</p>
+        <label for="draft">Your draft</label>
+        <textarea id="draft" rows="9" placeholder="Type here, then try an interruption below…"></textarea>
+        <div class="row"><span id="draftStatus" class="muted">Kept in this demo tab until it closes or reloads.</span><button id="submitDraft" class="primary">Save sample</button></div>
+      </section>
+      <section id="boardView" hidden>
+        <p class="eyebrow">YOUR BOARD</p><h1>Overview</h1>
+        <div class="metrics"><article><span class="muted">CPU · Studio</span><strong>12<span>%</span></strong><p>Sample reading</p></article><article><span class="muted">Memory · Studio</span><strong>8.4<span> GB</span></strong><p>Sample reading</p></article></div>
+        <label for="boardDraft">Board note</label><textarea id="boardDraft" rows="5" placeholder="A draft to keep during the interruption…"></textarea>
+        <p class="muted">Sample cards. In the product, each card keeps its own machine assignment.</p>
+      </section>
+    </main>
+    <div id="accessGate" class="access-gate" hidden role="region" aria-labelledby="gateTitle">
+      <h2 id="gateTitle"></h2><p id="gateText"></p><button id="signIn" class="primary">Sign in here (simulate)</button>
+    </div>
+    <details class="scenario-panel" open>
+      <summary>Prototype controls</summary>
+      <p>These simulate presentation only. They do not test a network, authentication or OS suspension.</p>
+      <div class="row wrap">
+        <button id="interrupt">3-second interruption</button><button id="expire">Session expired</button><button id="revoke">Access revoked</button><button id="cold">Cold launch</button><button id="reset">Reset demo</button>
+      </div>
+      <p id="scenarioResult" role="status">Try a draft, then an interruption. You can close the launcher tab independently.</p>
+    </details>
+    <div id="launchCover" class="launch-cover" hidden><span class="mark" aria-hidden="true">o</span><h2 id="launchTitle">Opening Files</h2></div>
+  </section>
+</body>
+</html>

@@ -54,6 +54,102 @@ code and grant checks. On loss of a peer pause that peer alone; confirmed
 removal or denial closes its content. A replaced installation requires a
 reviewed reopen. See [continuity and grant binding](../SHELL.md).
 
+### Identity-bound module inventory
+
+With `targets.inventory.identity`, a host can add `expected_machine=<durable-id>`
+to `GET /api/v1/nodes/{node}/modules` and
+`GET /api/v1/nodes/{node}/module-access?after=<revision>`. Bind both initial
+inventory and every later access/continuity refresh. The hub validates its
+local identity or resolves the remote machine through the authenticated live
+route, compares the expected ID and rechecks the route before returning data.
+Names and cached health are not identity evidence.
+
+Peers advertising `modules.inventory.identity` label inventory and access
+revision responses with `X-Orqella-Machine`. The hub requires that header to
+match the expectation on the response being consumed, as well as the live
+identity lookup. Missing or mismatched evidence returns
+`409 destination_unverified`; the host stays paused and never falls back to an
+unbound read or the local machine. An unavailable route is not proof that a
+module was deleted. This expectation only narrows an already-authorized read;
+it does not grant access.
+
+### Identity-bound folder selection
+
+With `fs.dirs.identity`, the trusted host adds `expected_machine=<durable-id>`
+to `GET /api/v1/nodes/{node}/fs/dirs?path=...`. The hub verifies the live
+destination before reading and checks the actual peer response's
+`X-Orqella-Machine`, unchanged route and live lease before returning it.
+The peer read retains the required `X-Orqella: 1` marker and authenticated
+transport. Successful listings use `Cache-Control: no-store`.
+This is a privileged shell read, not a module filesystem API. The host must
+check the caller's `fs.pick` grant and return only a path explicitly chosen by
+the user. Do not substitute a local picker after remote failure.
+
+### Private module launch entries
+
+`modules.entries.v1` adds `POST /api/v1/views/module/entry` with
+`{ target: { node, machine, module }, path }`. A successful response is
+`{ code, expires_in_secs: 30 }`. Both the target machine and enabled page
+installation are checked. The envelope is bound to its originating session
+and the current instance, version and permission revision. It is stored only
+in daemon memory.
+
+After Kit's instance chooser, also send
+`expected: { instance, grants }` from the checked instance-open result.
+Preparation rejects a changed installation or grant set rather than adopting
+a new result between the chooser and envelope creation. Keep one
+`createInstanceHost` per mounted document; never share its reference map
+between board cards or separate windows.
+
+The destination sends `{ target: { node, machine, module }, code }` to
+`POST /api/v1/views/module/entry/consume`, receiving `{ path, binding }`, where
+`binding` contains `instance`, nullable `resume`, `version`, `grants` and `permissions`
+(the permission revision). Compare these fields against the fresh inventory
+before mounting; a later retry must keep that same expectation. Consumption
+is single-use and rechecks the current target and installation. Another session
+cannot consume it. These responses are `no-store`. An expired, changed or
+failed launch requires a fresh initiating action, never automatic consumption
+retry or fallback to the module root. Module authorization still applies.
+
+The built-in host uses an `orqella_module_launch` fragment, removes it before
+session requests, and keeps the returned private path in memory only. Plain
+bookmarks open the module root. The source may close after obtaining the link.
+
+### Independent app destinations
+
+`apps.destinations.v1` adds `GET /api/v1/apps/destination` with required
+`node`, `mount` and `machine` query fields. The authenticated response supplies
+the canonical app payload and `expected: { machine, binding }`. The binding
+identifies the destination's current mount configuration without exporting
+its upstream address. Remote resolution checks live machine identity and
+reads the mount binding from the authenticated peer's
+`GET /api/v1/peer/apps/{mount}/destination`.
+
+Pass `expected` through Kit's `authorizeApp`/`presentApp` to
+`POST /api/v1/apps/access`. Focus-capable adapters verify the descriptor before
+focus or open and bind access to the fresh expected value. Issuance revalidates
+the exact machine, host and mount binding. Bound app cookies carry that expectation on every new proxy
+request, including WebSocket upgrades. The destination compares it against
+the configuration being used before forwarding application headers or data.
+The peer-only `X-Orqella-App-Machine` and `X-Orqella-App-Binding` headers are
+not forwarded to upstream applications.
+
+For private paths or one-use sign-in handoffs, `POST /api/v1/apps/entry`
+accepts `{ node, mount, machine, path?, handoff? }` and returns a 30-second
+single-use code. The in-memory envelope belongs to that dashboard session
+and records the checked binding. The independent entry consumes it through
+`POST /api/v1/apps/entry/consume` with `{ code, node, mount, machine }`.
+Consumption does not grant app access: the subsequent launch still rechecks
+the bound destination. Never retry consumption or a failed handoff
+automatically. A different session cannot consume the envelope.
+
+The built-in host uses an `orqella_launch` fragment for this private code,
+erasing it before session requests. It never puts private paths, handoffs or
+codes in the persistent destination descriptor or browser storage. A plain
+bookmark opens the app root. Closing the launcher after obtaining the link
+does not prevent the new view from consuming it. The existing handoff receipt
+still proves delivery only, not successful third-party sign-in.
+
 ## Client adapter 1
 
 The client installs a frozen `window.OrqellaClient` as a non-writable,
@@ -81,8 +177,9 @@ or frame name. Never give a module the adapter or transport proof.
 | `setFocusTarget(target)` | Optional in public Connect. For the active Focus document only, replace the current tab’s address with a reusable bookmark and return its URL. Accept only `{hub, node, module}` IDs; use the live controller’s verified HTTPS Serve address. Pass `null` to clear. Never use a frame URL as a bookmark. |
 | `createFocusShortcut(target, signal?)` | Optional in Desktop. User action in Focus with `{hub, node, module, label, launcher}`. Set `launcher` only if `appLauncher` is true and the user chose the applications menu. Verify the serving hub and identifiers, show a native confirmation, then create a new shortcut without overwriting. Resolve `true` on save, `false` on cancellation. No caller-provided filename, path, executable, URL or command. |
 | `registerFrame({frame,kind,origin})` | Register the connected iframe and its exact expected origin before navigation. Dispose the returned registration on failure, replacement or teardown. Never infer a window from DOM IDs. Check both source and origin on every event; e.g. Desktop accepts `orqella:notify` only from a live registered app at its leased origin. |
-| `resolveApp`, `openApp` | Resolve only `{mount,node,host}` before requesting app access. See [handoff](#navigation-handoff-and-releases). A browser can resolve a canonical app host directly. Missing native resolution or `appUnavailable` means stop; offer a WebView update for `webview_update`. Without `openApp`, use a registered frame at the resolved origin. With it, await acceptance, retain the signal until disposal and handle Close once. |
-| `appWindows` | Optional with `openApp`. The dashboard stays usable. Abort cancels a pending launch; after acceptance it detaches callbacks. The owning dashboard document and gateway bound the lifetime of all its windows. |
+| `resolveApp`, `openApp` | Resolve only `{mount,node,host}` before requesting app access. See [handoff](#navigation-handoff-and-releases). A browser can resolve a canonical app host directly. Missing native resolution or `appUnavailable` means stop; offer a WebView update for `webview_update`. Without `openApp`, use a registered frame at the resolved origin. With it, await acceptance, retain the signal until disposal and handle Close once. For verified focus-capable adapters, `openApp` receives the exact verified `destination` after a focus miss or a non-root/private launch. |
+| `focusApp(destination, signal)` | Optional pre-grant focus for an ordinary root launch when `apps.destinations.v1` is advertised; missing feature rejects `unsupported`. Before focus or open, Kit re-reads `/api/v1/apps/destination` for the payload's exact node, mount and expected machine, validates `node`, `mount`, `host`, `url` and `expected`, and binds access to the fresh expectation. `destination` is exactly `{hub, node, machine, mount, host, binding}` with absolute serving/target machines and a 64 lowercase hex binding. Literal `true` means the existing exact app was focused; `false` means fresh launch. Errors, timeouts and cancellation never grant or fall back. Private paths, non-root templates, handoffs and `duplicate: true` bypass focus. |
+| `appWindows` | Optional with `openApp`. The dashboard stays usable. Abort cancels a pending launch; after acceptance it detaches callbacks. Accepted windows or retained native work views belong to the connection session and survive launcher navigation, reload and closure. Explicit close or gateway retirement ends them. |
 | `fullscreen(enabled)`, `notify(title,body?)`, `settings()` | Promise of acceptance. Use the initiating view's signal. Exit fullscreen when the owner closes, including a late successful entry. A notification is a title and plain body, never a URL, DOM event or credential. No generic browser equivalent for native settings. |
 | `openExternal(url)`, `download(url,filename)` | Synchronous boolean: accepted for delivery, not proof of display or save. For HTTP(S) links require user activation in the source or show the destination host and a fresh Open button. Validate scoped tickets first. Without native download use a browser attachment where supported; Android/iOS require native support. Never return a ticket to the module. |
 | `disconnect()`, `switchHub()`, `openConnectionSettings()` | User commands, no return value. Retire pending work on disconnect or hub change. Start a new verified session before restoring views. |
@@ -304,6 +401,49 @@ preserve negotiated protocols, message order, text vs base64 binary and
 close ordering. Do not report open before upstream acceptance. `error`
 may precede close. Close is terminal. Retire the binding on navigation or
 disconnection; never reopen a socket or replay a request automatically.
+
+## Device-local module recovery
+
+`modules.recovery.v1` exposes:
+
+- `GET /api/v1/views/recovery` → `{ owner }`, an opaque comparison identity for
+  the verified principal on this hub.
+- `POST /api/v1/views/module/recovery` with
+  `{ target: { node, machine, module }, expected: { instance, grants } }` →
+  `{ owner, binding }`. Both values are 64-character lowercase hex comparison
+  identities, never credentials. Fresh inventory, actual peer identity and the
+  exact installation/grants must match. No draft contents are accepted.
+- `POST /api/v1/views/session/end` with `{}` → `{ ok: true }`, ending the
+  current cookie session. Clear the owner's local checkpoints before explicit
+  sign-out; ordinary expiry must not discard them.
+
+Peer inventory's optional `recovery_id` binds code/installation continuity to
+a persisted permission-review epoch. It survives process restart, unlike live
+instance/grant IDs and permission-review tokens. Reinstallation, backup restore
+and permission review do not inherit the old recovery identity.
+
+Hosts advertise `context.view_state = 1` only when they implement the
+`orqella:view-state` window handshake: frame nonce, schema name, positive schema
+version and a transferred MessagePort. Check the sending window, origin and
+current nonce before accepting it. The separate port carries:
+
+| Direction | Message |
+| --- | --- |
+| Host → module | `{type:"restore", state:null\|JSON, dirty:boolean, maxBytes:number}` |
+| Module → host | `{type:"restored", ok:boolean}` |
+| Module → host | `{type:"save", id:integer, state:JSON, dirty:boolean}` |
+| Module → host | `{type:"discard", id:integer}` |
+| Host → module | `{id:integer, ok:true}` or `{id:integer, error:string}` |
+| Host → module | `{type:"error", error:string}` or `{type:"revoked"}` |
+
+Do not accept saves before a successful restoration outcome. Bound storage and
+pending writes, report failures and retain the previous saved copy. Revalidate
+identity/access before releasing stored contents. A paused, previously verified
+document may checkpoint locally, but cannot gain authority or replay RPCs.
+
+Kit `suspend()` pauses existing documents and privileged I/O without scheduling
+reconnect work; `resume()` checks the original session before resuming. Use this
+pair for history-cache suspension, not `close()` followed by implicit remount.
 
 ## First-party module integration inventory
 

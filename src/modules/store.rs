@@ -10,6 +10,10 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, RwLock, Weak};
 use std::time::{Duration, Instant};
 
+mod approval;
+#[cfg(test)]
+mod approval_tests;
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ModuleState {
     #[serde(default = "default_true")]
@@ -33,6 +37,11 @@ pub struct ModuleState {
     // restore, or a disable/enable cycle. This is not a grant or RPC token.
     #[serde(default)]
     document_epoch: uuid::Uuid,
+    // Draft restoration survives process restart, but never a grant review.
+    #[serde(default)]
+    recovery_epoch: uuid::Uuid,
+    #[serde(default)]
+    approval: approval::Continuity,
     #[serde(skip)]
     code_digest: Arc<std::sync::OnceLock<Option<String>>>,
     #[serde(skip)]
@@ -117,6 +126,8 @@ impl Default for ModuleState {
             config_lineage: uuid::Uuid::new_v4(),
             agent_lineage: uuid::Uuid::new_v4(),
             document_epoch: uuid::Uuid::new_v4(),
+            recovery_epoch: uuid::Uuid::new_v4(),
+            approval: Default::default(),
             code_digest: Default::default(),
             instance_signer: Default::default(),
             config_changes: ConfigChanges::default(),
@@ -370,6 +381,8 @@ pub(crate) fn reconcile_restored_grants(state_file: &Path, modules: &Path) -> Re
         for record in records.values_mut() {
             if let Some(fields) = record.as_object_mut() {
                 changed |= fields.remove("document_epoch").is_some();
+                changed |= fields.remove("recovery_epoch").is_some();
+                changed |= fields.remove("approval").is_some();
             }
         }
     }
@@ -448,6 +461,23 @@ impl InstalledModule {
         ))
         .ok()?;
         Some(hex::encode(Sha256::digest(bytes)))
+    }
+
+    pub(crate) fn recovery_id(&self, machine: &str) -> Option<String> {
+        use sha2::{Digest, Sha256};
+        if self.state.recovery_epoch.is_nil() {
+            return None;
+        }
+        Some(hex::encode(Sha256::digest(
+            serde_json::to_vec(&(
+                "orqella.module.recovery.v1",
+                self.resume_id(machine)?,
+                self.state.recovery_epoch,
+                &self.state.granted_permissions,
+                &self.state.policy_fingerprint,
+            ))
+            .ok()?,
+        )))
     }
 
     pub(crate) fn grant_ids(&self) -> BTreeMap<String, uuid::Uuid> {
@@ -531,6 +561,8 @@ pub struct ModuleView {
     pub instance_id: Option<uuid::Uuid>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub resume_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub recovery_id: Option<String>,
     pub permission_revision: String,
     pub permission_changes: PermissionChanges,
     pub config_schema: crate::modules::manifest::ModuleConfigSchema,
@@ -607,6 +639,7 @@ impl ModuleView {
             grant_ids: module.grant_ids(),
             instance_id: module.grant_id(""),
             resume_id: None,
+            recovery_id: None,
             pending_permissions: module.state.pending_permissions.clone(),
             permission_revision: module.permission_revision(sandbox),
             permission_changes: module.state.permission_changes.clone(),
@@ -778,6 +811,10 @@ impl ModuleStore {
                 .get(&manifest.id)
                 .cloned()
                 .unwrap_or_else(|| conservative_module_state(&manifest));
+            let previous_authority = (
+                state.granted_permissions.clone(),
+                state.policy_fingerprint.clone(),
+            );
             let (values, changes) = merge_config(state.config, &manifest, None);
             state.config = values;
             if !changes.removed.is_empty() || !changes.reset.is_empty() {
@@ -791,11 +828,19 @@ impl ModuleStore {
             if missing_epoch {
                 state.document_epoch = uuid::Uuid::new_v4();
             }
+            let missing_recovery = state.recovery_epoch.is_nil();
+            if missing_recovery {
+                state.recovery_epoch = uuid::Uuid::new_v4();
+            }
             let missing_owner = state.agent_lineage.is_nil();
             if missing_owner {
                 state.agent_lineage = uuid::Uuid::new_v4();
             }
-            if state.drop_unsupported_grants(&manifest) || missing_owner || missing_epoch {
+            if state.drop_unsupported_grants(&manifest)
+                || missing_owner
+                || missing_epoch
+                || missing_recovery
+            {
                 reconciled.push(manifest.id.clone());
             }
             let policy = backend_policy_fingerprint(&manifest);
@@ -818,6 +863,14 @@ impl ModuleStore {
                 .filter(|permission| !state.granted_permissions.contains(permission))
                 .cloned()
                 .collect();
+            let authority_changed = previous_authority
+                != (
+                    state.granted_permissions.clone(),
+                    state.policy_fingerprint.clone(),
+                );
+            if state.approval.reconcile(&root, authority_changed) {
+                reconciled.push(manifest.id.clone());
+            }
             let mut access = LiveGrants::default();
             access.publish(&state);
             modules.insert(
@@ -969,6 +1022,7 @@ impl ModuleStore {
             .map(|(module, slot)| {
                 let mut view = self.cached_view(&module, slot);
                 view.resume_id = peer_machine.and_then(|machine| module.resume_id(machine));
+                view.recovery_id = peer_machine.and_then(|machine| module.recovery_id(machine));
                 if view.resume_id.is_some() {
                     view.instance_signer = module.instance_signer();
                 }
@@ -1019,6 +1073,7 @@ impl ModuleStore {
         let mut module = self.get(id).context("module not found")?;
         if module.state.enabled != enabled {
             module.state.document_epoch = uuid::Uuid::new_v4();
+            module.state.approval.rotate();
             module.state.code_digest = Default::default();
             module.state.instance_signer = Default::default();
             module.state.enabled = enabled;
@@ -1317,6 +1372,8 @@ impl ModuleStore {
                 .map(|module| module.state.agent_lineage)
                 .unwrap_or_else(uuid::Uuid::new_v4),
             document_epoch: uuid::Uuid::new_v4(),
+            recovery_epoch: uuid::Uuid::new_v4(),
+            approval: Default::default(),
             code_digest: Default::default(),
             instance_signer: Default::default(),
             config_changes,
@@ -1639,13 +1696,14 @@ impl ModuleStore {
                 }
             );
         }
-        let state = Self::next_state(
+        let mut state = Self::next_state(
             &change,
             previous.as_ref(),
             plan.source_changed,
             plan.git_signer.clone(),
             plan.signer_changed,
         );
+        state.approval = self.next_approval(&change, previous.as_ref(), &state, &plan);
         let mut candidate = self.state.read().expect("state lock").clone();
         candidate.modules.insert(id.clone(), state.clone());
         match &change.mode {
@@ -1901,6 +1959,12 @@ impl ModuleStore {
         }
         module.state.review = uuid::Uuid::new_v4();
         module.state.permission_changes = PermissionChanges::default();
+        module.state.recovery_epoch = uuid::Uuid::new_v4();
+        if approval::permissions(&module.state.granted_permissions)
+            != approval::permissions(&permissions)
+        {
+            module.state.approval.rotate();
+        }
         module.state.granted_permissions = permissions.clone();
         module.state.policy_fingerprint = backend_policy_fingerprint(&module.manifest);
         module.state.pending_permissions = module
@@ -3496,6 +3560,44 @@ default = "Example"
         let clean = store.apply(restore, Some(&plan.confirmation)).unwrap();
         assert_eq!(clean.config["refresh_ms"], 3000);
         assert_eq!(clean.config["mode"], "compact");
+    }
+
+    #[tokio::test]
+    async fn recovery_binding_survives_restart_but_not_review_reinstall_or_restore() {
+        let paths = temp_paths();
+        paths.ensure().unwrap();
+        let source = tempfile::tempdir().unwrap();
+        write_config_source(source.path());
+        let store = ModuleStore::load(paths.clone()).await.unwrap();
+        store.install_from_path(source.path()).unwrap();
+        let key = |store: &ModuleStore| {
+            store
+                .get("test.config")
+                .unwrap()
+                .recovery_id("machine")
+                .unwrap()
+        };
+        let original = key(&store);
+        assert_ne!(
+            store.get("test.config").unwrap().recovery_id("other"),
+            Some(original.clone())
+        );
+        drop(store);
+        let store = ModuleStore::load(paths.clone()).await.unwrap();
+        assert_eq!(key(&store), original);
+        store.set_permissions("test.config", vec![]).unwrap();
+        let reviewed = key(&store);
+        assert_ne!(reviewed, original);
+        drop(store);
+        let store = ModuleStore::load(paths.clone()).await.unwrap();
+        assert_eq!(key(&store), reviewed);
+        store.install_from_path(source.path()).unwrap();
+        let installed = key(&store);
+        assert_ne!(installed, reviewed);
+        drop(store);
+        reconcile_restored_grants(&paths.state_file, &paths.modules_dir).unwrap();
+        let store = ModuleStore::load(paths).await.unwrap();
+        assert_ne!(key(&store), installed);
     }
 
     #[tokio::test]

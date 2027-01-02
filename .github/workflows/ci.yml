@@ -79,7 +79,7 @@ jobs:
           cargo test --locked --lib minisign2 -- --ignored
           cargo build --locked --release
           sh shell-kit/archive.sh
-          node --test contracts/shell/adapters.test.mjs
+          node --test tests/shell-kit-archive.test.mjs contracts/shell/adapters.test.mjs contracts/shell/remembered-modules.test.mjs
           bash tests/shell-kit-release.sh
           npm install --prefix "$RUNNER_TEMP/kit-browser" --ignore-scripts --save-exact playwright@1.64.1 typescript@5.9.3
           npm audit --prefix "$RUNNER_TEMP/kit-browser" --audit-level=high
@@ -135,6 +135,8 @@ jobs:
           node --test --test-reporter=tap --test-concurrency=4 conformance/*.test.mjs | tee "$RUNNER_TEMP/kit.tap"
           grep -qx '# skipped 0' "$RUNNER_TEMP/kit.tap"
           grep -qx '# todo 0' "$RUNNER_TEMP/kit.tap"
+          cd "$GITHUB_WORKSPACE"
+          node --test tests/scoped-surface-host/scoped-host.test.mjs
       - name: Check dashboard recovery and module keyboard focus across engines
         if: github.event_name == 'workflow_dispatch'
         run: |

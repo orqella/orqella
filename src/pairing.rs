@@ -118,6 +118,12 @@ impl PairedDevice {
 #[derive(Debug, Clone)]
 pub(crate) enum AccessLease {
     Peer(PairLease),
+    Scoped {
+        id: uuid::Uuid,
+        approval: crate::approvals::ApprovalLease,
+        home: Option<tokio::sync::watch::Receiver<()>>,
+        card: Option<tokio::sync::watch::Receiver<()>>,
+    },
     Session {
         id: uuid::Uuid,
         expires: Instant,
@@ -132,7 +138,7 @@ impl AccessLease {
     pub fn id(&self) -> uuid::Uuid {
         match self {
             Self::Peer(pair) => pair.id,
-            Self::Session { id, .. } => *id,
+            Self::Session { id, .. } | Self::Scoped { id, .. } => *id,
         }
     }
 
@@ -140,10 +146,24 @@ impl AccessLease {
         match self {
             Self::Peer(pair) => Some(pair),
             Self::Session { pair, .. } => pair.as_ref(),
+            Self::Scoped { .. } => None,
         }
     }
 
     pub fn valid(&self) -> bool {
+        if let Self::Scoped {
+            approval,
+            home,
+            card,
+            ..
+        } = self
+        {
+            return approval.valid()
+                && home.as_ref().is_none_or(|h| h.has_changed().is_ok())
+                && card
+                    .as_ref()
+                    .is_none_or(|c| !c.has_changed().unwrap_or(true));
+        }
         if let Self::Session {
             expires,
             live,
@@ -166,6 +186,18 @@ impl AccessLease {
     pub async fn revoked(self) {
         match self {
             Self::Peer(pair) => pair.revoked().await,
+            Self::Scoped {
+                approval,
+                home,
+                card,
+                ..
+            } => {
+                tokio::select! {
+                    _ = approval.revoked() => {},
+                    _ = async { if let Some(mut home) = home { let _ = home.changed().await; } }, if home.is_some() => {},
+                    _ = async { if let Some(mut card) = card { let _ = card.changed().await; } }, if card.is_some() => {},
+                }
+            }
             Self::Session {
                 expires,
                 mut live,

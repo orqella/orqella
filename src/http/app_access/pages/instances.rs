@@ -48,7 +48,10 @@ impl Member {
             let response = module_pages::node_access(
                 State(state.clone()),
                 Path(self.node.clone()),
-                axum::extract::Query(module_pages::AccessQuery { after }),
+                axum::extract::Query(module_pages::AccessQuery {
+                    after,
+                    expected_machine: Some(self.node.clone()),
+                }),
             )
             .await;
             if !response.status().is_success() {
@@ -96,7 +99,7 @@ pub(super) async fn member(state: &Arc<AppState>, module: &str, node: &str) -> O
         if launches::verified_machine(state, node).await.ok()? != node {
             return None;
         }
-        let inventory = inventory(state.clone(), node).await?;
+        let inventory = inventory(state.clone(), node, Some(node)).await?;
         if !launches::same_route(state, node, &route) {
             return None;
         }

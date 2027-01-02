@@ -39,11 +39,12 @@ tar -xzf "$tmp"/dist/*.tar.gz -C "$tmp/kit"
 # that case, in addition to the package manifest and current platform kit.
 if jq -e 'has("official_kit_lock_sha256")' "$pins" >/dev/null; then
   test "$(sha256sum web/kit.lock.json | cut -d ' ' -f1)" = "$(jq -er .official_kit_lock_sha256 "$pins")"
-  for file in kit surfaces origins broker recording apps workspace admin; do
-    test "$(sha256sum "web/js/$file.js" | cut -d ' ' -f1)" = "$(jq -er --arg f "js/$file.js" '.files[$f]' web/kit.lock.json)"
-  done
+  while IFS= read -r file; do
+    [[ $file =~ ^js/[a-z][a-z-]*\.js$ ]]
+    test "$(sha256sum "web/$file" | cut -d ' ' -f1)" = "$(jq -er --arg f "$file" '.files[$f]' web/kit.lock.json)"
+  done < <(jq -er '.files | keys[]' web/kit.lock.json)
 else
-  for file in kit surfaces origins broker recording apps workspace admin; do
+  for file in kit surfaces origins broker recording apps workspace admin destinations checkpoints recovery-store; do
     cmp "web/js/$file.js" "$tmp/kit/$file.js"
   done
 fi
@@ -83,6 +84,12 @@ if [[ -z ${PLAYWRIGHT_MODULE:-} ]]; then
 fi
 test "$(jq -er .version "$(dirname "$PLAYWRIGHT_MODULE")/package.json")" = "$version"
 test -x "$CHROMIUM_PATH"
+if [[ $client == connect ]]; then
+  # The worker acceptance uses the real patched runtime, not a skipped source
+  # probe. Build it before the browser suite, and reuse it for the site artifact.
+  (cd gateway-wasm && npm ci && npm run build && npm test)
+  export ORQELLA_GATEWAY_VENDOR="$PWD/gateway-wasm/vendor"
+fi
 cd "$source_dir"
 node --test --test-reporter=tap "${tests[@]}" | tee "$tmp/client.tap"
 grep -qx '# skipped 0' "$tmp/client.tap"

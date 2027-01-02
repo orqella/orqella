@@ -24,6 +24,36 @@ export class HubError extends Error {
   readonly status: number;
   readonly details: unknown;
 }
+export interface AppDestination {
+  hub: string; node: string; machine: string; mount: string; host: string; binding: string;
+}
+export interface RememberedModuleAvailability {
+  available: boolean;
+  reason: "ready" | "remote" | "unsupported" | "unavailable";
+}
+export interface RememberedModuleSummary {
+  action: string; module: string; label: string;
+  phase: "preparing" | "unconfirmed" | "uncertain" | "remembered" | "pending-forget" |
+    "pending-forget-commit" | "pending-forget-revoke" | "local-only" | "forgotten";
+  localPurgeComplete: boolean; hubRevokeComplete: boolean;
+}
+export interface RememberedReview {
+  action: string; module: string; resourceName: string; permissions: string[]; expiresInSecs: number;
+}
+export interface RememberedConfirm {
+  action: string; phase: "remembered" | "pending-forget" | "uncertain";
+}
+export interface RememberedReconcile {
+  action: string; phase: "remembered" | "not_remembered" | "revoked" | "pending";
+}
+export interface RememberedForgetState {
+  action: string; phase: "pending" | "forgotten" | "local-only";
+  localPurgeComplete: boolean; hubRevokeComplete: boolean;
+}
+export interface RememberedModuleOpen {
+  state: "focused" | "opened" | "not_remembered" | "ambiguous";
+  action: string | null;
+}
 export interface Adapter {
   readonly version: 1;
   readonly client: "browser" | "desktop" | "android" | "ios" | "connect";
@@ -41,11 +71,27 @@ export interface Adapter {
     signal?: AbortSignal): Promise<boolean>;
   readonly appUnavailable?: "webview_update" | "transport";
   resolveApp?(app: { mount: string; node: string; host: string }, signal: AbortSignal): string | Promise<string>;
+  /** Focus an existing exact app view. Literal true means focused; false means fresh launch. */
+  focusApp?(destination: AppDestination, signal: AbortSignal): Promise<boolean>;
   readonly verifiedHandoff?: boolean;
   /** Accepted apps live in independent windows owned by this dashboard document. */
   readonly appWindows?: boolean;
-  openApp?(app: { title: string; url: string; handoff: string }, signal: AbortSignal, onClose: () => void,
+  openApp?(app: { title: string; url: string; handoff: string; destination?: AppDestination },
+    signal: AbortSignal, onClose: () => void,
     confirmHandoff?: () => Promise<boolean>): boolean | Promise<boolean>;
+  /** Distinct local native remembered-module management; never forwarded-app openApp/focusApp. */
+  readonly rememberedModuleViews?: boolean;
+  rememberedModuleAvailability?(signal: AbortSignal): Promise<RememberedModuleAvailability>;
+  listRememberedModules?(signal?: AbortSignal): Promise<RememberedModuleSummary[]>;
+  statusRememberedModule?(action: string, signal: AbortSignal): Promise<RememberedModuleSummary>;
+  reviewRememberedModule?(input: { module: string; label?: string }, signal: AbortSignal): Promise<RememberedReview>;
+  confirmRememberedModule?(action: string, signal: AbortSignal): Promise<RememberedConfirm>;
+  reconcileRememberedModule?(action: string, signal: AbortSignal): Promise<RememberedReconcile>;
+  cancelRememberedModule?(action: string, signal: AbortSignal): Promise<{ action: string; canceled: true }>;
+  openRememberedModule?(input: { action?: string; module: string; duplicate?: boolean }, signal: AbortSignal):
+    Promise<RememberedModuleOpen>;
+  forgetRememberedModule?(action: string, signal: AbortSignal): Promise<RememberedForgetState>;
+  retryRememberedModuleForget?(action: string, signal: AbortSignal): Promise<RememberedForgetState>;
   registerFrame?(view: { frame: HTMLIFrameElement; origin: string; kind: "app" | "module" }): () => void;
   fullscreen?(enabled: boolean, signal?: AbortSignal): Promise<boolean>;
   notify?(title: string, body?: string, signal?: AbortSignal): Promise<boolean>;
@@ -99,6 +145,7 @@ export interface Module {
   permission_revision?: string;
   instance_id?: string | null;
   resume_id?: string;
+  recovery_id?: string;
   access_revision?: string;
   grant_ids?: Readonly<Record<string, string>>;
   config_schema?: { fields: ConfigField[] };
@@ -209,11 +256,44 @@ export function createInventory(hub: Session): {
   }>>;
   close(): void;
 };
+export interface ScopedRecoveryScope {
+  readonly version: 1;
+  readonly installation: string;
+  readonly approval: string;
+  readonly generation: string;
+  readonly device: string;
+  readonly destination: { readonly kind: "module" | "app" | "board"; readonly id: string };
+}
+export interface ScopedApprovalOption {
+  readonly scope: ScopedRecoveryScope;
+}
+export interface ScopedAdoptionContext {
+  readonly signal: AbortSignal;
+  readonly expectedRevision: string;
+  readonly revision: string;
+  readonly pauseGeneration: number;
+  readonly approvalScope: ScopedRecoveryScope;
+  request(path: string, options?: RequestOptions & { method?: string; body?: unknown }): Promise<unknown>;
+}
+export interface ScopedAdoption {
+  expectedRevision: string;
+  revision: string;
+  pauseGeneration: number;
+  approvalScope: ScopedRecoveryScope;
+  validate(context: ScopedAdoptionContext): boolean | Promise<boolean>;
+}
 export interface Session {
   readonly adapter: Adapter;
   readonly state: SessionState;
+  readonly revision: string | null;
+  readonly pauseGeneration: number;
+  /** Establish the exact initial remembered approval scope once before any pause. */
+  establishScopedApproval(input: ScopedApprovalOption): void;
   connect(): Promise<SessionState>;
   check(): Promise<SessionState>;
+  suspend(): SessionState;
+  resume(): Promise<SessionState>;
+  adoptScopedRevision(input: ScopedAdoption): Promise<SessionState>;
   subscribe(listener: (state: SessionState) => void): () => void;
   describe(): Promise<HubInfo>;
   availability(requirements?: Requirements, signal?: AbortSignal): Promise<Availability>;
@@ -245,4 +325,6 @@ export function createSession(options?: {
   onState?: (state: SessionState) => void;
   timeout?: number;
   transport?: typeof fetch;
+  /** Explicit opt-in for fixed-scope approval adoption; default remains disabled. */
+  scopedApproval?: true;
 }): Session;

@@ -143,8 +143,15 @@ impl Page {
     }
 }
 
-async fn inventory(state: Arc<AppState>, node: &str) -> Option<Vec<Value>> {
-    let response = module_pages::node_modules(State(state), Path(node.to_owned())).await;
+async fn inventory(state: Arc<AppState>, node: &str, expected: Option<&str>) -> Option<Vec<Value>> {
+    let response = module_pages::node_modules(
+        State(state),
+        Path(node.to_owned()),
+        Query(module_pages::InventoryQuery {
+            expected_machine: expected.map(str::to_owned),
+        }),
+    )
+    .await;
     if response.status() != StatusCode::OK {
         return None;
     }
@@ -155,7 +162,7 @@ async fn inventory(state: Arc<AppState>, node: &str) -> Option<Vec<Value>> {
 }
 
 async fn selected(state: Arc<AppState>, launch: &Launch, card: bool) -> Option<Value> {
-    let entries = inventory(state, &launch.node).await?;
+    let entries = inventory(state, &launch.node, None).await?;
     let mut matches = entries.into_iter().filter(|m| m["id"] == launch.module);
     let entry = matches.next()?;
     (matches.next().is_none()
@@ -180,7 +187,7 @@ fn fleet_continuity(peer: &crate::config::PeerConfig, entry: &Value) -> Option<S
         .then(|| format!("{}\0{id}", peer.tailnet_node_id))
 }
 
-fn parent(
+pub(super) fn parent(
     state: &AppState,
     headers: &HeaderMap,
     machine: &str,
@@ -273,8 +280,9 @@ pub(in crate::http) async fn issue(
 fn offer(state: &AppState, mut page: Page, mut response: Value) -> Response {
     // Reuse parent expiry, revocation and pairing checks, never its socket
     // or media identity. The independent browser gets a third generation.
-    let AccessLease::Session { id, home, .. } = &mut page.owner else {
-        return *denied();
+    let (id, home) = match &mut page.owner {
+        AccessLease::Session { id, home, .. } | AccessLease::Scoped { id, home, .. } => (id, home),
+        AccessLease::Peer(_) => return *denied(),
     };
     *id = uuid::Uuid::new_v4();
     *home = Some(page._live.subscribe());
@@ -304,6 +312,56 @@ fn offer(state: &AppState, mut page: Page, mut response: Value) -> Response {
     response["code"] = json!(code);
     pages.codes.insert(code, (now + TTL, Arc::new(page)));
     ([(header::CACHE_CONTROL, "no-store")], Json(response)).into_response()
+}
+
+pub(super) fn renewed_local(
+    state: &AppState,
+    approval: crate::approvals::ApprovalLease,
+    module: &crate::modules::store::InstalledModule,
+) -> Response {
+    let scope = approval.scope();
+    let crate::approvals::Resource::Module { id, .. } = &scope.resource else {
+        return *denied();
+    };
+    if id != &module.manifest.id
+        || !matches!(scope.target.transport, crate::approvals::Transport::Local)
+    {
+        return *denied();
+    }
+    let digest = fingerprint(&format!(
+        "{}\0local\0{}\0{}",
+        scope.target.machine, scope.target.machine, id
+    ));
+    let page = Page {
+        scope: Scope::View {
+            grants: json!(module.grant_ids()),
+        },
+        launch: Launch {
+            node: "local".into(),
+            module: id.clone(),
+            machine: scope.target.machine.clone(),
+        },
+        host: format!("{}.pages.orqella.invalid", hex::encode(&digest[..24])),
+        owner: AccessLease::Scoped {
+            id: uuid::Uuid::new_v4(),
+            approval,
+            home: None,
+            card: None,
+        },
+        peer: None,
+        destination: None,
+        instance: module
+            .grant_id("")
+            .map(|id| id.to_string())
+            .unwrap_or_default(),
+        binding: None,
+        _live: tokio::sync::watch::channel(()).0,
+    };
+    offer(
+        state,
+        page,
+        json!({ "title": module.manifest.name, "expires_in_secs": TTL.as_secs(), "lease_expires_in_secs": 300 }),
+    )
 }
 
 fn resolve(state: &AppState, request: &Request<Body>) -> Option<(Arc<Page>, bool)> {
@@ -348,6 +406,12 @@ pub(in crate::http) async fn serve(
     let Some((page, redeem)) = resolve(&state, &request) else {
         return *denied();
     };
+    if let AccessLease::Scoped { approval, .. } = &page.owner
+        && !remembered::source_matches(&state, request.headers(), &approval.scope().owner, false)
+            .await
+    {
+        return *denied();
+    }
     if let AccessLease::Session {
         pair: Some(pair), ..
     } = &page.owner
@@ -496,6 +560,91 @@ async fn authorized(
     guard_stream(result, Some(owner))
 }
 
+fn valid_board_destination(id: &str) -> bool {
+    // Mirrors the authoritative dashboard ID rules and recovery-store board
+    // identifier: leading punctuation is allowed, but "." and ".." are not.
+    !id.is_empty()
+        && id != "."
+        && id != ".."
+        && id.chars().count() <= 80
+        && id
+            .chars()
+            .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_' | '.'))
+}
+
+fn purge_scope_descriptor(
+    receipt: crate::approvals::Receipt,
+    device: uuid::Uuid,
+    kind: &str,
+    id: &str,
+) -> Option<Value> {
+    if receipt.installation.is_nil()
+        || receipt.id.is_nil()
+        || receipt.generation.is_nil()
+        || device.is_nil()
+    {
+        return None;
+    }
+    let valid = match kind {
+        "board" => valid_board_destination(id),
+        "module" | "app" => util::validate_module_id(id).is_ok(),
+        _ => false,
+    };
+    if !valid {
+        return None;
+    }
+    Some(json!({
+        "version": 1,
+        "installation": receipt.installation.to_string(),
+        "approval": receipt.id.to_string(),
+        "generation": receipt.generation.to_string(),
+        "device": device.to_string(),
+        "destination": { "kind": kind, "id": id },
+    }))
+}
+
+// Derived only from the live verified approval lease and its checked resource.
+// Never accepts a request-supplied scope or exposes approval credentials.
+fn purge_scope(approval: &crate::approvals::ApprovalLease) -> Option<Value> {
+    let receipt = approval.receipt;
+    let scope = approval.scope();
+    let (kind, id) = match &scope.resource {
+        crate::approvals::Resource::Module { id, .. } => ("module", id),
+        crate::approvals::Resource::App { mount, .. } => ("app", mount),
+        crate::approvals::Resource::Board { id, .. } => ("board", id),
+    };
+    purge_scope_descriptor(receipt, scope.owner.device, kind, id)
+}
+
+async fn with_purge_scope(response: Response, purge_scope: Value) -> Response {
+    if response.status() != StatusCode::OK {
+        return response;
+    }
+    let (mut parts, body) = response.into_parts();
+    let Ok(bytes) = axum::body::to_bytes(body, MAX_REQUEST_BYTES).await else {
+        return *denied();
+    };
+    let Ok(mut value) = serde_json::from_slice::<Value>(&bytes) else {
+        return *denied();
+    };
+    value["purgeScope"] = purge_scope;
+    let Ok(bytes) = serde_json::to_vec(&value) else {
+        return *denied();
+    };
+    parts.headers.remove(header::CONTENT_LENGTH);
+    Response::from_parts(parts, Body::from(bytes))
+}
+
+fn shared_asset(path: &str) -> bool {
+    matches!(
+        path,
+        "/assets/theme.css"
+            | "/assets/module.css"
+            | "/assets/themes/current.css"
+            | "/assets/logo.png"
+    )
+}
+
 async fn dispatch(
     state: &Arc<AppState>,
     page: &Page,
@@ -523,11 +672,62 @@ async fn dispatch(
     {
         return *denied();
     }
+    if path == "/api/v1/views/recovery" && request.method() == Method::GET {
+        let Some(owner) = surface_host::recovery_identity(state, &page.owner) else {
+            return *denied();
+        };
+        let mut response = json!({ "owner": owner });
+        if let AccessLease::Scoped { approval, .. } = &page.owner {
+            let Some(purge_scope) = purge_scope(approval) else {
+                return *denied();
+            };
+            response["purgeScope"] = purge_scope;
+        }
+        return Json(response).into_response();
+    }
+    if path == "/api/v1/views/module/recovery" && request.method() == Method::POST {
+        let Ok(body) = axum::body::to_bytes(request.into_body(), MAX_REQUEST_BYTES).await else {
+            return StatusCode::BAD_REQUEST.into_response();
+        };
+        let Ok(input) = serde_json::from_slice::<surface_host::entries::Recovery>(&body) else {
+            return StatusCode::BAD_REQUEST.into_response();
+        };
+        let Some(module) = input.local_module(&state.config().machine_id) else {
+            return *denied();
+        };
+        let selected = if let Scope::Board(board) = &page.scope {
+            board.route(
+                state,
+                &format!("/api/v1/nodes/local/modules/{module}/rpc"),
+                &page.owner,
+            )
+        } else if page.peer.is_none()
+            && page.launch.module == module
+            && matches!(
+                page.scope,
+                Scope::Module | Scope::View { .. } | Scope::Card { .. }
+            )
+        {
+            Some(page.clone())
+        } else {
+            None
+        };
+        let Some(selected) = selected.filter(|p| p.peer.is_none() && p.current(state)) else {
+            return *denied();
+        };
+        let response =
+            surface_host::entries::recovery_for(state.clone(), selected.owner.clone(), input).await;
+        let AccessLease::Scoped { approval, .. } = &selected.owner else {
+            return response;
+        };
+        let Some(purge_scope) = purge_scope(approval) else {
+            return *denied();
+        };
+        return with_purge_scope(response, purge_scope).await;
+    }
     if let Scope::Group(group) = &page.scope
-        && !matches!(
-            path,
-            "/" | "/__orqella/session" | "/assets/theme.css" | "/assets/module.css"
-        )
+        && !matches!(path, "/" | "/__orqella/session")
+        && !shared_asset(path)
     {
         return group.dispatch(state, &page.owner, request).await;
     }
@@ -535,9 +735,8 @@ async fn dispatch(
         if !matches!(*request.method(), Method::GET | Method::HEAD) {
             return *denied();
         }
-        match path {
-            "/" | "/__orqella/session" | "/assets/theme.css" | "/assets/module.css" => (),
-            _ => return board.read(state, path).await,
+        if !matches!(path, "/" | "/__orqella/session") && !shared_asset(path) {
+            return board.read(state, path).await;
         }
     }
     if request.method() == Method::POST && path == format!("{root}/modules/{module}/rpc") {
@@ -599,7 +798,7 @@ async fn dispatch(
         }
     }
     if path.starts_with(&prefix)
-        || matches!(path, "/assets/module.css" | "/assets/theme.css")
+        || shared_asset(path)
         || path == format!("{root}/module-access")
         || path == format!("{root}/capabilities")
     {
@@ -658,6 +857,7 @@ async fn dispatch(
             let theme = theme::resolve(&state.paths.config_dir, &state.config().theme);
             Json(json!({"api":{"current":crate::shells::API_VERSION},"sdk_protocol":crate::shells::SDK_PROTOCOL,
                 "broker_protocol":crate::shells::BROKER_PROTOCOL,"platform":capabilities::platform(),
+                "config":{"machine_id":state.config().machine_id},
                 "page":{"module":module,"node":node},"theme":{"id":theme.id,"color_scheme":theme.scheme,"stamp":theme.stamp()}})).into_response()
         }
         "/api/v1/nodes" => {
@@ -768,4 +968,79 @@ async fn fleet_link_tracks_verified_node_and_live_instance() {
     fleet.changed = true;
     state.set_fleet_peers(vec![fleet]);
     assert!(page.link_target(&state).is_none());
+}
+
+#[cfg(test)]
+#[test]
+fn shared_scoped_asset_allowlist_is_exact() {
+    for path in [
+        "/assets/theme.css",
+        "/assets/module.css",
+        "/assets/themes/current.css",
+        "/assets/logo.png",
+    ] {
+        assert!(shared_asset(path), "{path}");
+    }
+    for path in [
+        "/assets/themes/daybreak.css",
+        "/assets/themes/",
+        "/assets/themes/current.css/extra",
+        "/assets/logo.png/extra",
+        "/assets/theme.css/extra",
+        "/assets/module.css/extra",
+        "/assets/other.png",
+        "/assets/_shell/id/theme.css",
+        "/n/remote/m/sample/assets/theme.css",
+        "/m/sample/assets/theme.css",
+    ] {
+        assert!(!shared_asset(path), "{path}");
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn purge_scope_accepts_board_ids_outside_module_identifier_rules() {
+    let receipt = crate::approvals::Receipt {
+        installation: uuid::Uuid::new_v4(),
+        id: uuid::Uuid::new_v4(),
+        generation: uuid::Uuid::new_v4(),
+        action: uuid::Uuid::new_v4(),
+    };
+    let device = uuid::Uuid::new_v4();
+    for board_id in ["-board.v1", "_work", ".hidden"] {
+        let descriptor = purge_scope_descriptor(receipt, device, "board", board_id).unwrap();
+        assert_eq!(
+            descriptor,
+            json!({
+                "version": 1,
+                "installation": receipt.installation.to_string(),
+                "approval": receipt.id.to_string(),
+                "generation": receipt.generation.to_string(),
+                "device": device.to_string(),
+                "destination": { "kind": "board", "id": board_id },
+            })
+        );
+        assert!(purge_scope_descriptor(receipt, device, "module", board_id).is_none());
+        assert!(purge_scope_descriptor(receipt, device, "app", board_id).is_none());
+    }
+    assert!(purge_scope_descriptor(receipt, device, "module", "work-1").is_some());
+    let max_board = format!("_{}", "a".repeat(79));
+    assert_eq!(max_board.len(), 80);
+    assert!(purge_scope_descriptor(receipt, device, "board", &max_board).is_some());
+    for bad in ["", ".", "..", "bad id", &"a".repeat(81)] {
+        assert!(
+            purge_scope_descriptor(receipt, device, "board", bad).is_none(),
+            "board id {bad:?} must be rejected"
+        );
+    }
+    let mut nil_receipt = receipt;
+    nil_receipt.installation = uuid::Uuid::nil();
+    assert!(purge_scope_descriptor(nil_receipt, device, "module", "probe").is_none());
+    nil_receipt = receipt;
+    nil_receipt.id = uuid::Uuid::nil();
+    assert!(purge_scope_descriptor(nil_receipt, device, "module", "probe").is_none());
+    nil_receipt = receipt;
+    nil_receipt.generation = uuid::Uuid::nil();
+    assert!(purge_scope_descriptor(nil_receipt, device, "module", "probe").is_none());
+    assert!(purge_scope_descriptor(receipt, uuid::Uuid::nil(), "module", "probe").is_none());
 }

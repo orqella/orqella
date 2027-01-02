@@ -27,7 +27,7 @@ jobs:
           source scripts/ci-minisign.sh
           bash tests/shell-kit-release.sh
           test "shell-kit-v$(node -p 'require("./shell-kit/package.json").version')" = "$GITHUB_REF_NAME"
-          node --test shell-kit/conformance/session.test.mjs
+          node --test shell-kit/conformance/session.test.mjs shell-kit/conformance/scoped-adoption.test.mjs
           sh shell-kit/archive.sh
           (cd target/shell-kit && sha256sum -c *.tar.gz.sha256)
           echo "digest=$(sha256sum target/shell-kit/*.tar.gz | cut -d ' ' -f1)" >> "$GITHUB_OUTPUT"

@@ -24,6 +24,7 @@ const types = {
 const auth = {
   shell: "session", admin: "local-admin-token", public: "none", bootstrap: "local-proof", native: "native-code",
   entry: "single-use-local-entry",
+  approval: "renewal-credential-and-verified-transport",
   serve: "verified-serve", paired: "paired-client", pairing: "pair-code",
   chooser: "session-for-installed", document: "session", transport: "module-transport",
   socket: "scoped-ws-token", media: "media-capability", resource: "session-for-html",
