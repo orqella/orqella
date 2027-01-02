@@ -2494,3 +2494,45 @@ Verification:
   exists, and signed consumer `scripts/verify-kit.sh` CI is not bypassed or
   fabricated. Existing unchanged full native Core test count (317 passed/8
   ignored) was not rerun.
+
+## 1 January 2027 — published-baseline direct migration and final remembered-module assertions (uncommitted)
+
+Parent review approved the direct published-baseline migration note. Added
+`docs/shell/migrations/0.1.11-to-0.1.13.md` with the exact direct comparison
+digest
+`56545978ee185195c78d0cb284850898fc3af0d5d52fb020126794486989845b` from
+authenticated published `0.1.11` to local candidate `0.1.13` (47 contract
+changes). This is a docs-only contract note; no signed Kit release/tag or
+production runtime behavior changed, and D011 signed publication remains
+deferred. The existing `0.1.11-to-0.1.12.md` and `0.1.12-to-0.1.13.md` notes
+remain local-slice records; the direct note is required by
+`shell-kit/conformance/compare.mjs` and `contracts/shell/released.sh` whenever
+latest stable is published `0.1.11`.
+
+Strengthened `tests/desktop-remembered-modules.sh` with direct final
+assertions instead of relying on OCR/completion-artifact copying:
+
+- Pending Forget metadata is asserted directly with `jq`:
+  `phase == "forget_pending_revoke"`, `local_purge_complete == true`,
+  `hub_revoke_complete == false`, and exact receipt/scope/action identity.
+- Final metadata is asserted directly: `phase == "forgotten_revoked"`, exact
+  action/device match, incremented local generation, retained `finalized`
+  token matching the pending local generation and exact pending `intent.scope`,
+  and absence of `intent`/`local_purge_complete`/`hub_revoke_complete`
+  (the final record schema stores `finalized` rather than the pending flags).
+- The real disposable daemon's authenticated `/api/v1/views/approvals` is
+  queried directly for the exact pending action: present with `revoked_at:
+  null` while pending, and exactly one record with a nonempty `revoked_at`
+  after explicit Retry Forget completion.
+- The concealed native window remains exactly the expected single window
+  (`app2`) during pending, completion and final Access & devices views, and
+  its live rendered text contains none of the private module DOM (`Sample
+  remembered window`, `sample-ready`, `Draft forgetme`).
+
+The full isolated Desktop UI harness passed with these assertions using the
+existing ef8cc5a-built release daemon/Desktop binaries (only docs/test files
+changed; runtime source unchanged). Subsequent local commits derive the
+deterministic Kit archive with the direct note, refresh Dashboard
+Kit lock/package attestation through the actual candidate gate, embed it in
+Core, and refresh Website/Mobile pins; the final result/commands/hashes are
+recorded in `/tmp/opencode/native-launch-final-integration-result.md`.

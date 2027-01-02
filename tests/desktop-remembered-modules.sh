@@ -389,6 +389,38 @@ renew_count(){ grep -c 'POST /__orqella/approvals/v1/renew' /artifacts/proxy.log
 block_count(){ grep -c '^BLOCK POST /api/v1/views/approvals/revoke' /artifacts/proxy.log || true; }
 revoke_ok_count(){ grep -c 'POST /api/v1/views/approvals/revoke 200' /artifacts/proxy.log || true; }
 wait_renew(){ local want=$1 attempts=${2:-60}; for ((i=0;i<attempts;i++)); do [[ "$(renew_count)" == "$want" ]] && return 0; sleep .1; done; echo "Wanted $want renew calls, got $(renew_count)" >&2; return 1; }
+query_hub_approvals(){ local output=$1 action=$2 expected=$3 token; token=$(tr -d '\n' </tmp/hub/data/bootstrap.token); node --input-type=module - "$token" "$action" "$expected" "$output" <<'NODE'
+import { writeFile } from "node:fs/promises";
+const [token, action, expected, output] = process.argv.slice(2);
+const base = "http://127.0.0.1:9477";
+const boot = await fetch(base + "/__orqella/bootstrap", {
+  method: "POST", headers: { "X-Orqella": "1", "X-Orqella-Bootstrap": token },
+});
+if (!boot.ok) throw new Error(`bootstrap failed ${boot.status}`);
+const cookies = boot.headers.getSetCookie?.() || [boot.headers.get("set-cookie") || ""];
+const pair = cookies.map(value => value.split(";")[0]).find(value => value.startsWith("orqella_session="));
+if (!pair) throw new Error("missing Home session cookie");
+const sessionResponse = await fetch(base + "/__orqella/session", { headers: { Cookie: pair } });
+if (!sessionResponse.ok) throw new Error(`session failed ${sessionResponse.status}`);
+const session = await sessionResponse.json();
+if (!session.session_revision) throw new Error("missing session revision");
+const response = await fetch(base + "/api/v1/views/approvals", {
+  headers: { Cookie: pair, "X-Orqella": "1", "X-Orqella-Session-Revision": session.session_revision },
+});
+if (!response.ok) throw new Error(`approvals failed ${response.status}`);
+const body = await response.json();
+if (!Array.isArray(body.approvals)) throw new Error("invalid approvals response");
+await writeFile(output, JSON.stringify(body, null, 2));
+const rows = body.approvals.filter(record => record?.receipt?.action === action);
+if (rows.length !== 1) throw new Error(`expected exactly one hub approval for ${action}, saw ${rows.length}`);
+if (expected === "pending") {
+  if (rows[0].revoked_at != null) throw new Error("pending hub approval is already revoked");
+} else if (expected === "revoked") {
+  if (typeof rows[0].revoked_at !== "string" || rows[0].revoked_at.length === 0) throw new Error("hub approval has no revoked_at");
+} else throw new Error(`unknown expectation ${expected}`);
+NODE
+}
+assert_window_private_dom_absent(){ local id=$1 name=$2; capture_id "$id" "$name"; ocr_text "$name"; if grep -Eiq "Sample remembered window|sample-ready|Draft forgetme" "/artifacts/$name.txt"; then echo "Concealed native window still exposed private module DOM" >&2; cat "/artifacts/$name.txt" >&2; return 1; fi; }
 
 sleep 2
 wait_text "Sample is installed|Open Sample" 60 home
@@ -524,10 +556,27 @@ assert_main_has "(Retry|reuy|Retr[a-z]*) (Forget|Forge)" forget-pending
 assert_main_not_has "Forgotten on this device and hub approval revoked" forget-pending
 test "$(block_count)" -ge 1
 cp /tmp/user/.config/io.orqella.desktop/scoped-approvals-v1.json /artifacts/metadata-pending.json
-grep -q 'forget_pending_revoke' /artifacts/metadata-pending.json
+jq -e -n --slurpfile p /artifacts/metadata-pending.json '
+  ($p[0].records | length) == 1 and
+  ($p[0].records[0].phase == "forget_pending_revoke") and
+  ($p[0].records[0].local_purge_complete == true) and
+  ($p[0].records[0].hub_revoke_complete == false) and
+  ($p[0].records[0].intent.receipt.action == $p[0].records[0].action) and
+  ($p[0].records[0].intent.scope.approval == $p[0].records[0].intent.receipt.id) and
+  ($p[0].records[0].intent.scope.generation == $p[0].records[0].intent.receipt.generation) and
+  ($p[0].records[0].intent.scope.device == $p[0].device) and
+  ($p[0].records[0].intent.scope.destination == {"kind":"module","id":"sample"}) and
+  ($p[0].records[0].intent.receipt.installation == $p[0].records[0].intent.scope.installation)
+' >/dev/null
+pending_action=$(jq -er '.records[0].action' /artifacts/metadata-pending.json)
+query_hub_approvals /artifacts/hub-approvals-pending.json "$pending_action" pending
+jq -e --arg action "$pending_action" '[.approvals[] | select(.receipt.action == $action)] | length == 1 and (.[0].revoked_at == null)' /artifacts/hub-approvals-pending.json >/dev/null
 env HOME=/tmp/user XDG_RUNTIME_DIR="$XDG_RUNTIME_DIR" secret-tool search --all service io.orqella.desktop > /artifacts/secret-after-forget.txt 2>&1 || true
 if grep -q 'scoped-approval-v1-' /artifacts/secret-after-forget.txt; then echo "Keychain credential survived local purge" >&2; cat /artifacts/secret-after-forget.txt >&2; exit 1; fi
-if window_exists "$app2"; then capture_id "$app2" window-forget-pending; ocr_text window-forget-pending; if grep -Eiq "Draft forgetme" /artifacts/window-forget-pending.txt; then echo "Live native window retained unsubmitted draft after Forget purge" >&2; cat /artifacts/window-forget-pending.txt >&2; exit 1; fi; fi
+test "$(window_count)" = 1
+test "$(app_windows)" = "$app2"
+window_exists "$app2"
+assert_window_private_dom_absent "$app2" window-forget-pending
 echo "Forget pending locally purged, cleared real keyring credential, and left hub revoke pending"
 rm /artifacts/block-revoke
 sleep .5
@@ -541,6 +590,26 @@ assert_main_has "Forgotten on this device and hub approval revoked" forget-compl
 assert_main_not_has "(Retry|reuy|Retr[a-z]*) (Forget|Forge)" forget-complete
 test "$(revoke_ok_count)" -ge 1
 cp /tmp/user/.config/io.orqella.desktop/scoped-approvals-v1.json /artifacts/metadata-completed.json
+jq -e -n --slurpfile p /artifacts/metadata-pending.json --slurpfile c /artifacts/metadata-completed.json '
+  ($c[0].records | length) == 1 and
+  ($c[0].records[0].phase == "forgotten_revoked") and
+  ($c[0].records[0].action == $p[0].records[0].action) and
+  ($c[0].records[0].local_generation == ($p[0].records[0].local_generation + 1)) and
+  ($c[0].records[0].finalized.action == $p[0].records[0].action) and
+  ($c[0].records[0].finalized.local_generation == $p[0].records[0].local_generation) and
+  ($c[0].records[0].finalized.device == $c[0].device) and
+  ($c[0].device == $p[0].device) and
+  ($c[0].records[0].finalized.scope == $p[0].records[0].intent.scope) and
+  (($c[0].records[0] | has("intent")) | not) and
+  (($c[0].records[0] | has("local_purge_complete")) | not) and
+  (($c[0].records[0] | has("hub_revoke_complete")) | not)
+' >/dev/null
+query_hub_approvals /artifacts/hub-approvals-completed.json "$pending_action" revoked
+jq -e --arg action "$pending_action" '[.approvals[] | select(.receipt.action == $action)] | length == 1 and (.[0].revoked_at | type == "string" and length > 0)' /artifacts/hub-approvals-completed.json >/dev/null
+test "$(window_count)" = 1
+test "$(app_windows)" = "$app2"
+window_exists "$app2"
+assert_window_private_dom_absent "$app2" window-forget-complete
 echo "Forget completion verified after explicit retry"
 click_text "\bClose\b"
 sleep .4
@@ -550,6 +619,10 @@ ocr_text access-after-forget
 assert_main_has "No active remembered approvals" access-after-forget
 assert_main_has "Forgotten or revoked approvals" access-after-forget
 assert_main_not_has "(Retry|reuy|Retr[a-z]*) (Forget|Forge)" access-after-forget
+test "$(window_count)" = 1
+test "$(app_windows)" = "$app2"
+window_exists "$app2"
+assert_window_private_dom_absent "$app2" window-forget-end
 echo "app windows at end: $(window_count)"
 echo "proxy renew count=$(renew_count) block=$(block_count) revoke_ok=$(revoke_ok_count)"
 echo FULL_JOURNEY_DONE
