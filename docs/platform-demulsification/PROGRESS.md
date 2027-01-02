@@ -2536,3 +2536,48 @@ deterministic Kit archive with the direct note, refresh Dashboard
 Kit lock/package attestation through the actual candidate gate, embed it in
 Core, and refresh Website/Mobile pins; the final result/commands/hashes are
 recorded in `/tmp/opencode/native-launch-final-integration-result.md`.
+
+## 1 January 2027 — direct-note archive refresh and Core embed
+
+Following source-Kit revision `3ddcf618b0334cc82856e802153f19db2edb04d0`
+(direct migration note, strengthened E2E assertions and progress), the
+deterministic Shell Kit `0.1.13` archive was rebuilt twice with identical bytes
+and extracted for the actual published-baseline gate:
+
+- compressed archive SHA-256
+  `b43b00de64b8f79805f2075a36b866efabae8b8363ce3b2bb82ded06df8d7c54`
+- uncompressed tar SHA-256
+  `661deccbd70408a86387705d72439f7bf6ed2ecc9386d3c20ddc69fb03c21838`
+- direct `shell-kit/conformance/compare.mjs` against authenticated published
+  `0.1.11` passed with 47 changes and reviewed digest
+  `56545978ee185195c78d0cb284850898fc3af0d5d52fb020126794486989845b`;
+  actual `contracts/shell/released.sh` gate exercised offline with the
+  Minisign-2.0.1-verified `0.1.11` fixture, tag listing/download shims and the
+  new direct note also passed. The `0.1.13` archive remains an unsigned local
+  candidate; D011 signed publication remains deferred and `verify-kit.sh` was
+  not bypassed.
+
+Dashboard attestation commit
+`5ac70ea31e7a4afb27b7cbdf2de49537bfaf2c3b` refreshes `kit.lock.json`
+(SHA-256 `f6f84b9e8e7d8c342c1387d9bb21d934be11fb878bf732f172a3c0291705f7d0`,
+archive `b43b00de...`), pins source Kit `3ddcf61` in `tests/platform.json`,
+and updates docs. The actual clean `scripts/check-candidate.sh` against clean
+Core `3ddcf61` and clean fixture worktree
+`9571c4cd7b19968eec626b5759d2c21d7be4a782` passed **257 tests, 0 failed, 0
+skipped**, official package boundary check and all browser/desktop/android/ios
+scenarios. Its deterministic official package hashes are: archive
+`408947bac2633b920c5f013d5632f19bba93feadf2ec62bc67334912ef272d0d`,
+manifest
+`c110001b7c959ef286c14ff2cea6726397a88ad03bf01454d9dfeaf0d797c008`,
+tree `1c71d543da75232d8fb25d7bab3a034d3af82eb4c72d50984e24e5a9917fadeb`;
+rebuilding from Core `web` at `5ac70ea` byte-matches Dashboard's candidate.
+The `0.1.13` package tree/runtime files remain unchanged; only the attestation
+manifest revision/lock changed.
+
+This Core integration commit embeds Dashboard `5ac70ea` via the existing
+`web` submodule. No production runtime source changed in this refresh batch
+(direct note, test script, docs and attestations/pins only); final binaries
+are rebuilt from this commit and the strengthened isolated Desktop harness is
+rerun. Website/Mobile canonical pins are refreshed in following local commits
+against this Core commit; exact final flags, hashes and gate logs are saved in
+`/tmp/opencode/native-launch-final-integration-result.md`.
